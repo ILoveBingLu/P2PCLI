@@ -47,15 +47,16 @@ try {
   run("set-option", "-t", "check", "status", "off");
   const pane = await eventually(() => {
     const fields = run("display-message", "-p", "-t", "check", format).split("\t");
-    assert.equal(fields.length, 9);
+    assert.equal(fields.length, 10);
     assert(Number(fields[0]) > 0);
     assert.equal(fields[3], "0");
     if (!windows) assert.equal(fields[4], "1");
-    assert.match(fields[6].toLowerCase(), /node/);
-    assert.match(fields[7], /^(0|off)$/);
+    assert(Number(fields[5]) >= 0);
+    assert.match(fields[7].toLowerCase(), /node/);
+    assert.match(fields[8], /^(0|off)$/);
     const target = `check:${fields[1]}.${fields[2]}`;
     const screen = run("capture-pane", "-p", "-t", target);
-    assert.equal(screen.split(/\r?\n/)[Number(fields[5])].trim(), ">");
+    assert.equal(screen.split(/\r?\n/)[Number(fields[6])].trim(), ">");
     return target;
   });
   const otherCapture = path.join(scratch, "other.json");
