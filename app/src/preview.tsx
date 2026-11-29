@@ -188,6 +188,24 @@ function collabAction(action: CollaborationAction, projectId: string | null, tar
     return collabReply({ type: "events", events, cursor: events.at(-1)?.seq ?? action.after });
   }
   if (action.type === "artifacts_list") return collabReply({ type: "artifacts", artifacts: artifacts.filter((artifact) => artifact.task_id === action.task_id) });
+  if (action.type === "messages_list") return collabReply({ type: "messages", messages: [] });
+  if (action.type === "session_remove") {
+    const idx = sessions.findIndex((item) => item.id === action.session_id);
+    if (idx < 0) return { error: { code: "not_found", message: "会话不存在" } };
+    const session = sessions[idx];
+    if (tasks.some((t) => t.spec.assignee.device_id === session.device_id && t.spec.assignee.session_id === session.id && ["queued", "running", "blocked", "cancel_requested"].includes(t.state))) {
+      return collabReject("invalid_state", "该会话还有未结束的任务，暂不能移除");
+    }
+    sessions.splice(idx, 1);
+    return collabReply({ type: "ack" });
+  }
+  if (action.type === "artifact_receipt") {
+    const artifact = artifacts.find((item) => item.id === action.artifact_id);
+    if (!artifact) return { error: { code: "not_found", message: "产物不存在" } };
+    artifact.received = true;
+    artifact.local_path = action.local_path;
+    return collabReply({ type: "artifact", artifact: collabClone(artifact) });
+  }
   if (action.type === "member_set") {
     if (own.role !== "admin") return collabReject("forbidden", "需要管理员角色");
     const member = members.find((item) => item.device_id === action.device_id);
@@ -234,6 +252,7 @@ function collabAction(action: CollaborationAction, projectId: string | null, tar
     if (action.type === "task_requeue") {
       if (!["result_ready", "failed", "cancelled"].includes(task.state) || (task.attempts.length > 0 && !task.attempts.at(-1)?.stopped)) return collabReject("invalid_state", "上一执行尚未停止或当前状态不能重新排队");
       task.state = "queued"; task.progress = null;
+      task.requeue_note = action.feedback?.trim() || null;
     }
     task.version += 1; task.updated_at = Math.floor(Date.now() / 1000);
     return collabReply({ type: "task", task: collabClone(task) });
@@ -922,6 +941,38 @@ mockIPC(
         }, 1500);
         return null;
       }
+      case "collab_bind_terminal": {
+        if (s === "collab-onboarding-old") throw new Error("unsupported_capability: 对方版本暂不支持免打扰自动绑定");
+        const coordinatorId = (args.coordinator as string | null) ?? collabDevice;
+        const projectId = String(args.projectId);
+        const terminalId = String(args.sessionId);
+        const data = collabCoordinators.get(coordinatorId === collabDevice ? "local" : coordinatorId)?.find((item) => item.project.id === projectId);
+        if (!data) throw new Error("项目不存在");
+        const existing = data.sessions.find((item) => item.terminal?.terminal_id === terminalId);
+        if (existing) {
+          existing.available = true;
+          existing.last_seen = Math.floor(Date.now() / 1000);
+          return collabClone(existing);
+        }
+        const terminal = terminalSessions.find((item) => item.id === terminalId);
+        const session: CollaborationSession = {
+          id: `bound-${terminalId}`,
+          project_id: projectId,
+          device_id: collabDevice,
+          name: String(args.name || terminal?.agent?.name || "AI"),
+          mode: "manual_pull",
+          terminal: { host_device_id: collabDevice, owner_device_id: collabDevice, terminal_id: terminalId },
+          cwd: terminal?.details?.current_path ?? null,
+          available: true,
+          last_seen: Math.floor(Date.now() / 1000),
+        };
+        data.sessions.push(session);
+        return collabClone(session);
+      }
+      case "collab_wake_terminal":
+        return null;
+      case "collab_reconcile_artifacts":
+        return 0;
       case "list_dir": {
         // 假的目录树：从路径算出几个子目录，够看列表、筛选和上一级
         await new Promise((r) => setTimeout(r, 200));

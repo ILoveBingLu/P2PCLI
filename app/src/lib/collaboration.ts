@@ -21,6 +21,7 @@ export interface TaskAttempt {
 export interface CollaborationTask {
   id: string; project_id: string; creator_device: string; creator_session: string | null;
   spec: TaskSpec; state: TaskState; version: number; attempts: TaskAttempt[]; progress: string | null;
+  requeue_note?: string | null;
   created_at: number; updated_at: number;
 }
 export interface CollaborationArtifact {
@@ -30,14 +31,23 @@ export interface CollaborationArtifact {
 export interface CollaborationEvent {
   seq: number; kind: string; entity_id: string; data: unknown; created_at: number;
 }
+export interface CollaborationMessage {
+  id: string; project_id: string; task_id: string | null;
+  from: SessionRef; to: SessionRef; body: string;
+  delivered: boolean; consumed: boolean; created_at: number;
+}
 export type CollaborationAction =
   | { type: "projects_list" | "project_get" | "members_list" | "sessions_list" | "tasks_list" }
   | { type: "project_create"; name: string }
   | { type: "member_set"; device_id: string; role: CollaborationRole; revoked: boolean }
+  | { type: "session_remove"; session_id: string }
   | { type: "task_create"; spec: TaskSpec }
   | { type: "task_get" | "artifacts_list"; task_id: string }
-  | { type: "task_accept" | "task_cancel" | "task_requeue"; task_id: string; expected_version: number }
+  | { type: "task_accept" | "task_cancel"; task_id: string; expected_version: number }
+  | { type: "task_requeue"; task_id: string; expected_version: number; feedback?: string }
   | { type: "task_assign"; task_id: string; expected_version: number; assignee: SessionRef }
+  | { type: "messages_list"; task_id?: string | null }
+  | { type: "artifact_receipt"; artifact_id: string; local_path: string }
   | { type: "events_read"; after: number; limit: number };
 export interface CollaborationRequest { request_id: string; project_id: string | null; action: CollaborationAction }
 export type CollaborationResponse =
@@ -49,6 +59,8 @@ export type CollaborationResponse =
   | { type: "sessions"; sessions: CollaborationSession[] }
   | { type: "task"; task: CollaborationTask }
   | { type: "tasks"; tasks: CollaborationTask[] }
+  | { type: "messages"; messages: CollaborationMessage[] }
+  | { type: "artifact"; artifact: CollaborationArtifact }
   | { type: "artifacts"; artifacts: CollaborationArtifact[] }
   | { type: "events"; events: CollaborationEvent[]; cursor: number }
   | { type: "ack" };

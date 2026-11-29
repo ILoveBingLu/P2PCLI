@@ -6,11 +6,13 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::collaboration::model::{Reply, Request};
+use crate::collaboration::model::{AgentSession, Reply, Request};
 
 pub const KIND_MSG: u8 = 1;
 pub const COLLABORATION_V1: &str = crate::collaboration::model::CAPABILITY;
 pub const AGENT_MESSAGE_V1: &str = "agent_message_v1";
+/// 协作终端桥接：由目标设备直接登记协作会话、维持心跳并在空闲时自动唤醒 AI 执行任务
+pub const COLLAB_BRIDGE_V1: &str = "collab_bridge_v1";
 /// 状态栏点路径选目录：列子目录、把会话切过去
 pub const DIR_PICKER_V1: &str = "dir_picker_v1";
 /// 远程编辑：列出目录里的文件、读写文本文件
@@ -126,6 +128,21 @@ pub enum Msg {
     AgentOptionChosen,
     SendAgentMessage { session_id: String, kind: String, request_id: String, text: String },
     AgentMessageSent,
+    /// 将目标设备上的 AI 终端直接绑定到协作项目（登记会话、保存私有凭据、自动心跳与任务唤醒）
+    CollabBindTerminal {
+        coordinator: Option<String>,
+        project_id: String,
+        session_id: String,
+        name: String,
+        agent_kind: String,
+    },
+    CollabTerminalBound { session: AgentSession },
+    /// 立即触发一次任务唤醒检查（新建/重做/改派任务后减少等待延迟）
+    CollabWakeTerminal {
+        project_id: String,
+        session_id: String,
+    },
+    CollabTerminalWoken,
     /// 列出对方电脑上某个目录的子目录；路径空着是用户目录
     ListDir { path: String },
     DirListing { listing: crate::dirs::DirListing },

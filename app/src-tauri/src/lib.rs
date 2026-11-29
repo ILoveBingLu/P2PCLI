@@ -1453,6 +1453,56 @@ async fn send_agent_message(state: State<'_, AppState>, conn_id: u64, session_id
 }
 
 #[tauri::command]
+async fn collab_bind_terminal(
+    state: State<'_, AppState>,
+    conn_id: u64,
+    coordinator: Option<String>,
+    project_id: String,
+    session_id: String,
+    name: String,
+    agent_kind: String,
+) -> Result<p2pcli_core::collaboration::model::AgentSession, String> {
+    state
+        .remote(conn_id)?
+        .collab_bind_terminal(coordinator, project_id, session_id, name, agent_kind)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn collab_wake_terminal(
+    state: State<'_, AppState>,
+    conn_id: u64,
+    project_id: String,
+    session_id: String,
+) -> Result<(), String> {
+    state
+        .remote(conn_id)?
+        .collab_wake_terminal(project_id, session_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn collab_reconcile_artifacts(
+    state: State<'_, AppState>,
+    project_id: String,
+    task_id: String,
+) -> Result<usize, String> {
+    let node = state.node();
+    let groups: Vec<(String, Vec<String>)> = node
+        .files
+        .inbox(100)
+        .into_iter()
+        .map(|item| (item.from, item.paths))
+        .collect();
+    let store = node.host.collaboration.clone();
+    tokio::task::spawn_blocking(move || store.reconcile_task_artifacts(&project_id, &task_id, &groups))
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 async fn open_terminal(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2114,6 +2164,9 @@ pub fn run() {
             launch_agent,
             choose_agent_option,
             send_agent_message,
+            collab_bind_terminal,
+            collab_wake_terminal,
+            collab_reconcile_artifacts,
             end_terminal,
             list_dir,
             change_dir,

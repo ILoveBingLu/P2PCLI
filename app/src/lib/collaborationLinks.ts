@@ -7,6 +7,8 @@ export interface CollaborationEndpoint {
   terminalId?: string;
   sessionName?: string;
   agentKind?: string;
+  cwd?: string | null;
+  agentState?: "working" | "waiting" | "idle";
 }
 export interface CollaborationLink {
   source: CollaborationEndpoint;
@@ -40,6 +42,61 @@ export function matchingSessions(sessions: CollaborationSession[], endpoint: Col
       session.terminal.host_device_id === endpoint.deviceId && session.terminal.owner_device_id === ownerId)));
 }
 
+const AGENT_NAME_HINTS: readonly [string, RegExp][] = [
+  ["antigravity", /\b(antigravity|agy)\b/i],
+  ["claude", /\bclaude\b/i],
+  ["codex", /\bcodex\b/i],
+  ["gemini", /\bgemini\b/i],
+  ["opencode", /\bopencode\b/i],
+  ["zcode", /\bzcode\b/i],
+  ["codebuddy", /\bcodebuddy\b/i],
+  ["copilot", /\bcopilot\b/i],
+  ["cursor", /\bcursor\b/i],
+  ["qoder", /\bqoder\b/i],
+  ["qwen", /\bqwen\b/i],
+  ["kimi", /\bkimi\b/i],
+  ["kiro", /\bkiro\b/i],
+  ["goose", /\bgoose\b/i],
+  ["trae", /\btrae\b/i],
+  ["amp", /\bamp\b/i],
+];
+
+/** 识别协作会话对应的 AI 类型：先按本机已知终端精确匹配，再按会话名推断 */
+export function sessionAgentKind(session: CollaborationSession, terminals: CollaborationEndpoint[]): string | undefined {
+  const matched = session.terminal
+    ? terminals.find((item) => item.deviceId === session.device_id && item.terminalId === session.terminal?.terminal_id)
+    : undefined;
+  if (matched?.agentKind) return matched.agentKind;
+  for (const [kind, pattern] of AGENT_NAME_HINTS) {
+    if (pattern.test(session.name)) return kind;
+  }
+  return undefined;
+}
+
+/** 工作目录缩写：只留最后两段，方便区分同一台电脑上的多个 AI 会话 */
+export function shortWorkdir(cwd: string | null | undefined): string | null {
+  const clean = cwd?.trim().replace(/[\\/]+$/, "");
+  if (!clean) return null;
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  if (!parts.length) return clean;
+  return parts.length <= 2 ? parts.join("/") : parts.slice(-2).join("/");
+}
+
+/** 筛出正在运行、但还没有有效接入协作的 AI 终端 */
+export function unlinkedTerminals(
+  terminals: CollaborationEndpoint[],
+  sessions: CollaborationSession[],
+  ownerId: string,
+  now = Date.now() / 1000,
+): CollaborationEndpoint[] {
+  return terminals.filter((endpoint) => {
+    if (!endpoint.terminalId) return false;
+    return !matchingSessions(sessions, endpoint, ownerId).some(
+      (session) => session.available && now - session.last_seen <= 120,
+    );
+  });
+}
+
 export function sessionReady(session: CollaborationSession, members: CollaborationMember[], now = Date.now() / 1000) {
   return session.available && now - session.last_seen <= 120 &&
     members.some((member) => member.device_id === session.device_id && !member.revoked && member.role !== "viewer");
@@ -69,11 +126,63 @@ export function teamParticipants(sessions: CollaborationSession[], lead: Collabo
   });
 }
 
+export interface TaskWorkspace {
+  workdir?: string;
+  repo?: string;
+  branch?: string;
+  commit?: string;
+}
+
+export function workspaceInputs(workspace?: TaskWorkspace | null): Record<string, unknown> {
+  if (!workspace) return {};
+  const workdir = workspace.workdir?.trim() || undefined;
+  const repo = workspace.repo?.trim() || undefined;
+  const branch = workspace.branch?.trim() || undefined;
+  const commit = workspace.commit?.trim() || undefined;
+  if (!workdir && !repo && !branch && !commit) return {};
+  return {
+    p2pcli_workspace: {
+      version: 1,
+      ...(workdir ? { workdir } : {}),
+      ...(repo ? { repo } : {}),
+      ...(branch ? { branch } : {}),
+      ...(commit ? { commit } : {}),
+    },
+  };
+}
+
+export function taskWorkspace(task: CollaborationTask): TaskWorkspace | null {
+  const inputs = task.spec.inputs;
+  if (!inputs || typeof inputs !== "object" || !("p2pcli_workspace" in inputs)) return null;
+  const raw = inputs.p2pcli_workspace;
+  if (!raw || typeof raw !== "object") return null;
+  const pick = (key: string) =>
+    key in raw && typeof (raw as Record<string, unknown>)[key] === "string"
+      ? String((raw as Record<string, unknown>)[key]).trim() || undefined
+      : undefined;
+  const ws: TaskWorkspace = {
+    workdir: pick("workdir"),
+    repo: pick("repo"),
+    branch: pick("branch"),
+    commit: pick("commit"),
+  };
+  return ws.workdir || ws.repo || ws.branch || ws.commit ? ws : null;
+}
+
+/** 粗略判断路径是否只是用户主目录或根目录（提示用户选具体项目文件夹） */
+export function looksLikeHomeDir(path?: string | null): boolean {
+  const trimmed = path?.trim().replace(/[\\/]+$/, "") ?? "";
+  if (!trimmed || trimmed === "~" || trimmed === "/" || /^[A-Za-z]:$/.test(trimmed)) return true;
+  if (/^\/(Users|home)\/[^/]+$/.test(trimmed)) return true;
+  if (/^[A-Za-z]:\\Users\\[^\\]+$/i.test(trimmed)) return true;
+  return false;
+}
+
 export function teamTaskSpec({
-  source, destination, ownerId, coordinatorId, goal, acceptance, lead, participants, members, now = Date.now() / 1000,
+  source, destination, ownerId, coordinatorId, goal, acceptance, lead, participants, members, workspace, now = Date.now() / 1000,
 }: {
   source: CollaborationEndpoint; destination: CollaborationEndpoint; ownerId: string; coordinatorId: string; goal: string; acceptance: string;
-  lead: CollaborationSession; participants: CollaborationSession[]; members: CollaborationMember[]; now?: number;
+  lead: CollaborationSession; participants: CollaborationSession[]; members: CollaborationMember[]; workspace?: TaskWorkspace | null; now?: number;
 }): TaskSpec {
   if (!goal.trim()) throw new Error(t("请填写任务目标"));
   if (!canCoordinate(lead, members, now)) throw new Error(t("主会话不可用或没有调度权限，请重新选择"));
@@ -88,9 +197,15 @@ export function teamTaskSpec({
     assignee: ref(lead),
     inputs: {
       ...linkInputs(source, ownerId, destination),
+      ...workspaceInputs(workspace),
       p2pcli_team: {
         version: 1, coordinator_id: coordinatorId, lead: ref(lead),
-        participants: workers.map((session) => ({ ...ref(session), name: session.name })),
+        ...(lead.cwd ? { lead_cwd: lead.cwd } : {}),
+        participants: workers.map((session) => ({
+          ...ref(session),
+          name: session.name,
+          ...(session.cwd ? { cwd: session.cwd } : {}),
+        })),
         strategy: "balanced_workload",
         instructions: [
           t("你是此主任务的主会话。先确认并领取分配给自己的主任务，再拆分、调度和汇总，不把完整主任务重复广播给每个会话。"),
@@ -136,6 +251,14 @@ export function taskTeam(task: CollaborationTask): { lead: SessionRef; participa
     !("lead" in team) || !isRef(team.lead) ||
     !("participants" in team) || !Array.isArray(team.participants) || !team.participants.every(isRef)) return null;
   return { lead: team.lead, participants: team.participants };
+}
+
+export function taskParentId(task: CollaborationTask): string | null {
+  const inputs = task.spec.inputs;
+  if (!inputs || typeof inputs !== "object" || !("p2pcli_parent" in inputs)) return null;
+  const parent = inputs.p2pcli_parent;
+  if (!parent || typeof parent !== "object" || !("task_id" in parent) || typeof parent.task_id !== "string") return null;
+  return parent.task_id.trim() || null;
 }
 
 export function taskSource(task: CollaborationTask): CollaborationEndpoint {

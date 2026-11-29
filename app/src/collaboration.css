@@ -1,7 +1,36 @@
 /* 标题栏“协作”打开的面板（HeroUI Drawer）。只管布局和间距，颜色、圆角这些用 HeroUI 自己的 */
 
-.collab-panel { width: min(420px, calc(100vw - 24px)); }
-.collab-panel-header { display: flex; flex-direction: row; align-items: center; gap: 6px; padding-right: 36px; }
+/* 标题栏协作按钮待处理角标 */
+.collab-titlebar-btn { position: relative; }
+.collab-titlebar-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
+/* 从 44px 标题栏下方展开，避免顶部按钮被 Windows / macOS 原生窗口控件遮挡 */
+.collab-drawer {
+  top: 44px;
+  bottom: 0;
+  height: calc(var(--visual-viewport-height, 100vh) - 44px);
+}
+.collab-panel {
+  width: min(420px, calc(100vw - 24px));
+  border-top: 1px solid var(--border);
+  border-left: 1px solid var(--border);
+}
+.collab-panel-header { display: flex; flex-direction: row; align-items: center; gap: 6px; }
 .collab-panel-header > [data-slot="heading"], .collab-panel-header h2 { flex: 1; min-width: 0; margin: 0; font-size: 14px; font-weight: 600; }
 .collab-panel-header > svg { flex: none; color: var(--accent); }
 .collab-panel-body { display: flex; flex-direction: column; gap: 12px; }
@@ -26,16 +55,47 @@
 .collab-facts dt { color: var(--muted-foreground); }
 .collab-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .collab-detail-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.collab-requeue-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
 .collab-reassign { display: flex; align-items: flex-end; gap: 8px; }
 .collab-reassign > [data-slot="select"] { flex: 1; min-width: 0; }
 .collab-section { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.collab-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .collab-section h4 { margin: 0; color: var(--muted-foreground); font-size: 12px; font-weight: 500; }
 .collab-section h5 { margin: 6px 0 2px; font-size: 12px; font-weight: 500; }
 .collab-section p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .collab-section ul { margin: 0; padding-left: 18px; }
 .collab-artifact { display: flex; align-items: flex-start; gap: 8px; }
 .collab-artifact > svg { flex: none; margin-top: 2px; color: var(--muted-foreground); }
-.collab-artifact > div { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.collab-artifact-info { display: flex; flex-direction: column; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.collab-inline-link { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-align: left; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.collab-inline-link:hover { opacity: 0.85; }
+.collab-subtasks { display: flex; flex-direction: column; gap: 6px; }
+.collab-subtask-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--foreground);
+  text-align: left;
+  cursor: pointer;
+}
+.collab-subtask-row:hover { background: var(--default); }
+.collab-subtask-row > svg { color: var(--muted-foreground); }
+.collab-subtask-main { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.collab-subtask-head { display: flex; align-items: center; gap: 6px; }
+.collab-subtask-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; }
+.collab-subtask-meta { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted-foreground); }
+.collab-subtask-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-section-title-icon { display: inline-flex; align-items: center; gap: 4px; }
+.collab-messages { display: flex; flex-direction: column; gap: 6px; }
+.collab-message-card { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 12px; }
+.collab-message-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.collab-message-route { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 11px; color: var(--muted-foreground); }
+.collab-message-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .collab-attempt { display: flex; flex-direction: column; gap: 2px; }
 .collab-error-text { margin: 0; color: var(--danger); font-size: 12px; }
 
@@ -49,10 +109,56 @@
 .collab-role { width: 120px; flex: none; }
 .collab-device-session { display: flex; align-items: center; gap: 8px; padding-left: 24px; font-size: 12px; }
 .collab-device-session > svg { flex: none; color: var(--muted-foreground); }
-.collab-device-session-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.collab-device-actions { display: flex; justify-content: flex-end; }
+.collab-session-info { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 1px; }
+.collab-device-session-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-session-cwd { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-device-empty { padding-left: 24px; font-size: 12px; }
+.collab-device-actions { display: flex; justify-content: flex-end; gap: 6px; padding-left: 24px; }
 .collab-device-add { display: flex; align-items: flex-end; gap: 8px; }
 .collab-device-add > [data-slot="select"] { flex: 1; min-width: 0; }
+
+/* 按设备分组的 AI 会话选择项、任务详情里的执行者行 */
+.collab-select-value { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.collab-option-text { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 1px; }
+.collab-option-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-assignee-inline { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+
+/* 新建任务里的待接入 AI 快捷列表与按需启动入口 */
+.collab-unlinked-box { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.collab-unlinked-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.collab-launch-block { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.collab-launch-panel { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+
+/* 抽屉内嵌 AI 启动器与目录浏览器 */
+.collab-launcher { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.collab-launcher-head { display: flex; align-items: center; gap: 4px; }
+.collab-launcher-title { flex: 1; min-width: 0; font-size: 12px; font-weight: 500; color: var(--foreground); }
+.collab-launcher-dir-bar { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted-foreground); }
+.collab-launcher-dir-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--foreground); }
+.collab-launcher-status { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 12px; color: var(--muted-foreground); }
+.collab-launcher-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.collab-launcher-pill { gap: 6px; }
+.collab-dir-browser { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--background); }
+.collab-dir-browser-head { display: flex; align-items: center; gap: 6px; }
+.collab-dir-browser-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--muted-foreground); }
+.collab-dir-filter { height: 28px; font-size: 12px; }
+.collab-dir-list { display: flex; flex-direction: column; max-height: 150px; overflow-y: auto; gap: 2px; }
+.collab-dir-item { display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--foreground); font-size: 12px; text-align: left; }
+.collab-dir-item:hover { background: var(--default); }
+.collab-dir-item > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-dir-item > svg { color: var(--muted-foreground); }
+
+/* 任务工作项目 / 目录上下文卡片 */
+.collab-workspace-box { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.collab-workspace-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.collab-workspace-label { font-size: 12px; font-weight: 500; }
+.collab-workspace-actions { display: flex; align-items: center; gap: 2px; }
+.collab-workspace-bar { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted-foreground); }
+.collab-workspace-warn { font-size: 11px; color: var(--warning); }
+.collab-workspace-meta { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
+.collab-workspace-meta-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.collab-workspace-fact { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.collab-git-chip { gap: 4px; max-width: 100%; }
 
 /* 最底下收起的“更多设置”、任务详情里的“执行记录” */
 .collab-panel-body > .collab-more { margin-top: auto; padding-top: 12px; }

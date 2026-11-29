@@ -16,12 +16,12 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use crate::PROTO_VERSION;
-use crate::collaboration::{Store, model::{Reply, Request}};
+use crate::collaboration::{Store, model::{AgentSession, Reply, Request}};
 use crate::files::Files;
 use crate::identity::DeviceInfo;
 use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
-use crate::proto::{AGENT_MESSAGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, Frame, write_data};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, Frame, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::sessions::SessionManager;
@@ -32,7 +32,7 @@ use crate::store::{TrustStore, write_private};
 /// 本机能回应对面的哪些能力。手机端（关掉 host）不开终端、不让对面碰本机的文件和程序，只剩 AI 协作消息
 fn serves(capability: &str) -> bool {
     #[cfg(feature = "host")]
-    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SSH_V1);
+    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SSH_V1);
     #[cfg(not(feature = "host"))]
     return capability == COLLABORATION_V1;
 }
@@ -266,6 +266,8 @@ pub struct Host {
     delegate: Arc<dyn HostDelegate>,
     /// 传文件那一头，Files 建好以后挂上来：对面推文件到指定目录、拉文件时要用
     files: OnceLock<Weak<Files>>,
+    /// 当前激活的节点，用于协作终端桥接反向联系协调设备
+    node: RwLock<Weak<crate::node::Node>>,
     /// 抓屏、编码、注入键鼠的平台实现；桌面端在支持的系统上挂上来，没挂就不提供远程画面
     screen_backend: RwLock<Option<Arc<dyn ScreenBackend>>>,
     /// 正在看本机画面的：编号 → (摘要, 叫它停下)
@@ -303,6 +305,7 @@ impl Host {
             next_id: AtomicU64::new(1),
             delegate,
             files: OnceLock::new(),
+            node: RwLock::new(Weak::new()),
             screen_backend: RwLock::new(None),
             screens: Mutex::new(HashMap::new()),
             #[cfg(feature = "host")]
@@ -313,6 +316,45 @@ impl Host {
     /// 挂上远程画面的平台实现
     pub fn set_screen_backend(&self, backend: Arc<dyn ScreenBackend>) {
         *self.screen_backend.write().unwrap() = Some(backend);
+    }
+
+    /// 挂上当前激活的节点（换配置后会更新为新节点）
+    pub fn set_node(&self, node: Weak<crate::node::Node>) {
+        *self.node.write().unwrap() = node;
+    }
+
+    pub async fn bind_collab_terminal(
+        &self,
+        owner: String,
+        coordinator: Option<String>,
+        project_id: String,
+        terminal_id: String,
+        name: String,
+        agent_kind: String,
+    ) -> Result<AgentSession> {
+        #[cfg(feature = "host")]
+        {
+            let node = self.node.read().unwrap().upgrade().ok_or_else(|| anyhow::anyhow!("节点尚未激活"))?;
+            crate::collaboration::bridge::bind_terminal(&node, owner, coordinator, project_id, terminal_id, name, agent_kind).await
+        }
+        #[cfg(not(feature = "host"))]
+        {
+            let _ = (owner, coordinator, project_id, terminal_id, name, agent_kind);
+            bail!("unsupported_capability: 当前设备不支持绑定终端")
+        }
+    }
+
+    pub async fn wake_collab_terminal(&self, owner: &str, project_id: &str, terminal_id: &str) -> Result<()> {
+        #[cfg(feature = "host")]
+        {
+            let node = self.node.read().unwrap().upgrade().ok_or_else(|| anyhow::anyhow!("节点尚未激活"))?;
+            crate::collaboration::bridge::wake_terminal(&node, owner, project_id, terminal_id).await
+        }
+        #[cfg(not(feature = "host"))]
+        {
+            let _ = (owner, project_id, terminal_id);
+            Ok(())
+        }
     }
 
     fn screen_backend(&self) -> Option<Arc<dyn ScreenBackend>> {
@@ -737,6 +779,22 @@ impl Host {
                 Msg::SendAgentMessage { session_id, kind, request_id, text } => {
                     self.terminals.send_agent_message(&owner, &session_id, &kind, &request_id, &text).await?;
                     write_msg(&mut send, &Msg::AgentMessageSent).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::CollabBindTerminal { coordinator, project_id, session_id, name, agent_kind } => {
+                    if !collaboration {
+                        bail!("unsupported_capability: 未协商 collaboration_v1");
+                    }
+                    let session = self.bind_collab_terminal(owner.clone(), coordinator, project_id, session_id, name, agent_kind).await?;
+                    write_msg(&mut send, &Msg::CollabTerminalBound { session }).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::CollabWakeTerminal { project_id, session_id } => {
+                    if !collaboration {
+                        bail!("unsupported_capability: 未协商 collaboration_v1");
+                    }
+                    self.wake_collab_terminal(&owner, &project_id, &session_id).await?;
+                    write_msg(&mut send, &Msg::CollabTerminalWoken).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::ListInstalledAgents { refresh } => {

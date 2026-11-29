@@ -1,11 +1,17 @@
 import { useState } from "react";
-import { Alert, Chip, Description, Label, ListBox, Select } from "@heroui/react";
-import { Monitor, Terminal } from "lucide-react";
+import { Alert, Chip, Description, Label, ListBox, Select, Spinner } from "@heroui/react";
+import { Monitor, Plus, Trash2 } from "lucide-react";
 import { api } from "../api";
 import {
   collaborationAgo, collaborationErrorText, expectCollaboration, roleLabels,
   type CollaborationMember, type CollaborationRole,
 } from "../lib/collaboration";
+import {
+  endpointKey, sessionAgentKind, shortWorkdir, unlinkedTerminals,
+  type CollaborationEndpoint,
+} from "../lib/collaborationLinks";
+import { AgentIcon } from "./Agent";
+import { CollaborationAgentLauncher } from "./CollaborationAgentLauncher";
 import { useCollaboration } from "./CollaborationContext";
 import { useCollaborationRole } from "./CollaborationDrawer";
 import { Button } from "./ui/button";
@@ -24,19 +30,27 @@ function roleHints(): Record<CollaborationRole, string> {
   };
 }
 
-/** 设备页：哪些设备在协作里、各能做什么、上面接入了哪些 AI。管理员能改权限、移出、加设备 */
+/** 设备页：哪些设备在协作里、各能做什么、上面有哪些 AI CLI（已接入、运行中待接入、已安装可一键启动） */
 export function CollaborationDevices() {
   const collab = useCollaboration();
   const { canAdmin } = useCollaborationRole();
   const [adding, setAdding] = useState<string | null>(null);
+  const [launchingFor, setLaunchingFor] = useState<string | null>(null);
+  const [onboardingKey, setOnboardingKey] = useState<string | null>(null);
+  const [removingSession, setRemovingSession] = useState<string | null>(null);
   const [error, setError] = useState("");
   const self = collab.overview?.endpoint_id;
   const coordinator = collab.project?.coordinator_id;
   const disabled = collab.busy || collab.loading || !!collab.error;
 
-  // 成员和接入了 AI 的设备合在一起列：本机在最前
-  const ids = [...new Set([...collab.members.map((m) => m.device_id), ...collab.sessions.map((s) => s.device_id)])]
-    .sort((a, b) => Number(b === self) - Number(a === self) || collab.deviceName(a).localeCompare(collab.deviceName(b)));
+  // 本机、成员、已登记会话与正在运行 AI 的设备合在一起列：本机在最前
+  const ids = [...new Set([
+    ...(self ? [self] : []),
+    ...collab.members.map((m) => m.device_id),
+    ...collab.sessions.map((s) => s.device_id),
+    ...collab.terminals.map((item) => item.deviceId),
+  ])].sort((a, b) => Number(b === self) - Number(a === self) || collab.deviceName(a).localeCompare(collab.deviceName(b)));
+
   const known = new Map([
     ...(collab.overview?.recent ?? []).map((d) => [d.endpoint_id, d.name] as const),
     ...(collab.overview?.nearby ?? []).map((d) => [d.endpoint_id, d.name] as const),
@@ -62,34 +76,136 @@ export function CollaborationDevices() {
     }
   };
 
+  const onboard = async (endpoint: CollaborationEndpoint) => {
+    if (disabled || onboardingKey) return;
+    const key = endpointKey(endpoint);
+    setOnboardingKey(key);
+    setError("");
+    try {
+      await collab.onboardEndpoint(endpoint);
+    } catch (e) {
+      setError(collaborationErrorText(e));
+    } finally {
+      setOnboardingKey(null);
+    }
+  };
+
+  const removeSession = async (sessionId: string) => {
+    if (disabled || removingSession || !collab.project) return;
+    setRemovingSession(sessionId);
+    setError("");
+    try {
+      await collab.run(async () => {
+        const response = await api.collabRequest(collab.target, collab.project!.id, {
+          type: "session_remove",
+          session_id: sessionId,
+        });
+        if (response.type === "queued" || response.type === "committed_unverified") {
+          toast.notice(t("已提交，等协调设备确认"));
+        } else {
+          expectCollaboration(response, "ack");
+        }
+      });
+    } catch (e) {
+      setError(collaborationErrorText(e));
+    } finally {
+      setRemovingSession(null);
+    }
+  };
+
   return <div className="collab-devices">
     {error && <Alert status="danger" role="alert"><Alert.Indicator /><Alert.Content><Alert.Description>{error}</Alert.Description></Alert.Content></Alert>}
     {!ids.length && !collab.loading && <Description>{t("还没有设备加入协作。")}</Description>}
     {ids.map((id) => {
       const member = collab.members.find((m) => m.device_id === id);
       const sessions = collab.sessions.filter((s) => s.device_id === id);
+      const unlinked = unlinkedTerminals(
+        collab.terminals.filter((item) => item.deviceId === id),
+        collab.sessions,
+        self ?? "",
+      );
       const editable = canAdmin && !!member && id !== self && id !== coordinator;
+      const blockedByRole = !!member && (member.revoked || member.role === "viewer");
+      const canUseDevice = !blockedByRole && (!!member || id === self || canAdmin);
+      const canLaunch = canUseDevice && collab.canReachDevice(id);
+      const launcherOpen = launchingFor === id;
+
       return <section key={id} className="collab-device" data-revoked={member?.revoked || undefined}>
         <div className="collab-device-head">
           <Monitor className="size-4" aria-hidden="true" />
           <Label className="collab-device-name">{id === self ? t("{{name}}（本机）", { name: collab.deviceName(id) }) : collab.deviceName(id)}</Label>
           {member?.revoked ? <Chip size="sm" variant="soft" color="danger">{t("已移出")}</Chip>
-            : !editable ? <Chip size="sm" variant="soft">{member ? roleLabels()[member.role] : t("未加入")}</Chip>
+            : !editable ? <Chip size="sm" variant="soft">{member ? roleLabels()[member.role] : id === self ? roleLabels().admin : t("未加入")}</Chip>
             : <RoleSelect member={member} disabled={disabled} onChange={(role) => void setMember(id, role, false)} />}
         </div>
+
         {sessions.map((session) => {
           const live = session.available && Date.now() / 1000 - session.last_seen < STALE_SECONDS;
+          const kind = sessionAgentKind(session, collab.terminals);
+          const cwd = shortWorkdir(session.cwd);
+          const waiting = live && !!session.terminal?.terminal_id && collab.terminals.some((term) =>
+            term.deviceId === session.device_id && term.terminalId === session.terminal?.terminal_id && term.agentState === "waiting",
+          );
+          const hasActiveTask = collab.tasks.some((task) =>
+            task.spec.assignee.device_id === session.device_id
+            && task.spec.assignee.session_id === session.id
+            && ["queued", "running", "blocked", "cancel_requested"].includes(task.state),
+          );
+          const canRemove = (canAdmin || session.device_id === self) && !hasActiveTask;
           return <div key={session.id} className="collab-device-session">
-            <Terminal className="size-3.5" aria-hidden="true" />
-            <span className="collab-device-session-name">{session.name}</span>
-            <Chip size="sm" variant="soft" color={live ? "success" : "default"}>{live ? t("在线") : t("离线")}</Chip>
+            <AgentIcon kind={kind ?? ""} className="size-4 shrink-0" />
+            <div className="collab-session-info">
+              <span className="collab-device-session-name">{session.name}</span>
+              {cwd && <Description className="collab-session-cwd" title={session.cwd ?? undefined}>{cwd}</Description>}
+            </div>
+            <Chip size="sm" variant="soft" color={waiting ? "warning" : live ? "success" : "default"}>
+              {waiting ? t("等待确认") : live ? t("在线") : t("离线")}
+            </Chip>
             <Description>{collaborationAgo(session.last_seen)}</Description>
+            {canRemove && <Button
+              size="icon-xs"
+              variant="ghost"
+              disabled={disabled || removingSession === session.id}
+              aria-label={live ? t("断开协作接入") : t("移除离线会话")}
+              title={live ? t("断开协作接入") : t("移除离线会话")}
+              onPress={() => void removeSession(session.id)}
+            >
+              {removingSession === session.id ? <Spinner size="sm" /> : <Trash2 className="size-3.5" />}
+            </Button>}
           </div>;
         })}
-        {editable && <div className="collab-device-actions">
-          <Button size="sm" variant={member.revoked ? "secondary" : "ghost"} disabled={disabled}
-            onPress={() => void setMember(id, member.role, !member.revoked)}>{member.revoked ? t("恢复") : t("移出协作")}</Button>
+
+        {unlinked.map((endpoint) => {
+          const key = endpointKey(endpoint);
+          const cwd = shortWorkdir(endpoint.cwd);
+          return <div key={key} className="collab-device-session collab-device-session-unlinked">
+            <AgentIcon kind={endpoint.agentKind ?? ""} className="size-4 shrink-0" />
+            <div className="collab-session-info">
+              <span className="collab-device-session-name">{endpoint.sessionName}</span>
+              {cwd && <Description className="collab-session-cwd" title={endpoint.cwd ?? undefined}>{cwd}</Description>}
+            </div>
+            <Chip size="sm" variant="soft" color="warning">{t("未接入")}</Chip>
+            <Button size="xs" variant="secondary" disabled={disabled || !canUseDevice || onboardingKey !== null}
+              onPress={() => void onboard(endpoint)}>
+              {onboardingKey === key ? <Spinner size="sm" /> : t("接入")}
+            </Button>
+          </div>;
+        })}
+
+        {!sessions.length && !unlinked.length && (
+          <Description className="collab-device-empty">{t("暂无运行中的 AI 会话")}</Description>
+        )}
+
+        {(canLaunch || editable) && <div className="collab-device-actions">
+          {canLaunch && <Button size="sm" variant={launcherOpen ? "secondary" : "ghost"} disabled={disabled}
+            onPress={() => setLaunchingFor(launcherOpen ? null : id)}>
+            <Plus />{t("启动 AI")}
+          </Button>}
+          {editable && <Button size="sm" variant={member.revoked ? "secondary" : "ghost"} disabled={disabled}
+            onPress={() => void setMember(id, member.role, !member.revoked)}>{member.revoked ? t("恢复") : t("移出协作")}</Button>}
         </div>}
+
+        {launcherOpen && <CollaborationAgentLauncher deviceId={id} disabled={disabled} onClose={() => setLaunchingFor(null)} />}
       </section>;
     })}
 
@@ -110,7 +226,7 @@ export function CollaborationDevices() {
       <Alert.Indicator />
       <Alert.Content>
         <Alert.Title>{t("怎么让 AI 接入协作")}</Alert.Title>
-        <Alert.Description>{t("在左边设备栏，把一个 AI 会话右边的小圆点拖到另一个会话上。按提示确认后，它们就能互相派任务了。")}</Alert.Description>
+        <Alert.Description>{t("直接在这里点运行中 AI 旁的「接入」或「启动 AI」，也可以在左边设备栏把一个 AI 会话的小圆点拖到另一个上。")}</Alert.Description>
       </Alert.Content>
     </Alert>
   </div>;
