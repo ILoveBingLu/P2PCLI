@@ -18,7 +18,7 @@ import { PlatformIcon } from "./PlatformIcon";
 import { type useUpdater } from "./useUpdater";
 import { applyLocaleChoice, intlLocale, storedLocaleChoice, t, tr, type LocaleChoice } from "@/i18n";
 import { isMobile } from "@/lib/platform";
-import { currentTheme, setTheme, THEMES, type ThemeId } from "@/lib/theme";
+import { currentAppearance, resolveTheme, setAppearance, setThemeId, themeLabel, THEME_IDS, useAppTheme, type Appearance } from "@/lib/theme";
 import { BACKDROP_KINDS, MAX_BLUR, selectBackdrop, setBackdropImage, updateBackdrop, useBackdrop, useBackdropImage, type BackdropKind } from "@/lib/backdrop";
 
 /** 牵线服务器选“自定义”时的取值，预设项的取值就是它的地址 */
@@ -62,40 +62,73 @@ function LanguageField() {
   );
 }
 
-/** 界面主题立刻生效，也不跟“保存设置”走；别的窗口（编辑器、远程画面）一起换 */
+/** 外观：跟随系统、浅色、深色。立刻生效，所有窗口一起换；终端一直是深色 */
+function AppearanceField() {
+  const [choice, setChoice] = useState<Appearance>(() => currentAppearance());
+  return (
+    <RadioGroup
+      value={choice}
+      onChange={(value) => {
+        const next = value as Appearance;
+        setChoice(next);
+        setAppearance(next);
+      }}
+    >
+      <FieldLabel>{t("外观")}</FieldLabel>
+      <Radio value="system">
+        <Radio.Content className="gap-3 text-sm">
+          <Radio.Control><Radio.Indicator /></Radio.Control>
+          {t("跟随系统")}
+        </Radio.Content>
+      </Radio>
+      <Radio value="light">
+        <Radio.Content className="gap-3 text-sm">
+          <Radio.Control><Radio.Indicator /></Radio.Control>
+          {t("浅色")}
+        </Radio.Content>
+      </Radio>
+      <Radio value="dark">
+        <Radio.Content className="gap-3 text-sm">
+          <Radio.Control><Radio.Indicator /></Radio.Control>
+          {t("深色")}
+        </Radio.Content>
+      </Radio>
+      <FieldDescription>{t("浅色外观下终端仍保持深色。")}</FieldDescription>
+    </RadioGroup>
+  );
+}
+
+/** 配色立刻生效，也不跟“保存设置”走；色块按当前的深浅色显示 */
 function ThemeField() {
-  const [choice, setChoice] = useState<ThemeId>(() => currentTheme().id);
+  const theme = useAppTheme();
   return (
     <div className="flex flex-col gap-2">
       <FieldLabel id="theme-label">{t("界面主题")}</FieldLabel>
       <div className="theme-swatches" role="radiogroup" aria-labelledby="theme-label">
-        {THEMES.map((theme) => {
-          const [background, surface, accent] = theme.preview;
+        {THEME_IDS.map((id) => {
+          const [background, surface, accent] = resolveTheme(id, theme.mode).preview;
           return (
             <button
-              key={theme.id}
+              key={id}
               type="button"
               role="radio"
-              aria-checked={choice === theme.id}
+              aria-checked={theme.id === id}
               className="theme-swatch"
-              onClick={() => {
-                setChoice(theme.id);
-                setTheme(theme.id);
-              }}
+              onClick={() => setThemeId(id)}
             >
               <span className="theme-swatch-preview" style={{ background }} aria-hidden="true">
                 <span style={{ background: surface }} />
                 <span style={{ background: accent }} />
               </span>
               <span className="theme-swatch-label">
-                {choice === theme.id && <Check aria-hidden="true" />}
-                {theme.label()}
+                {theme.id === id && <Check aria-hidden="true" />}
+                {themeLabel(id, theme.mode)}
               </span>
             </button>
           );
         })}
       </div>
-      <FieldDescription>{t("都是暗色主题，只换底色色调和强调色；纯黑适合 OLED 屏幕。")}</FieldDescription>
+      <FieldDescription>{t("换底色色调和强调色，浅色、深色各有一套。")}</FieldDescription>
     </div>
   );
 }
@@ -422,6 +455,7 @@ export function SettingsPage({
                 ) : (
                   <FieldGroup className="gap-5">
                     <LanguageField />
+                    {!isMobile && <AppearanceField />}
                     <ThemeField />
                     {!isMobile && <BackdropField />}
                     <Field data-disabled={saving}>

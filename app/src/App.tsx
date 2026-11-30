@@ -1192,7 +1192,8 @@ export default function App() {
                         <div
                           className={cn(
                             "terminal-tab",
-                            tab.key === activeKey && "is-active",
+                            // 选中的标签和下面的终端连成一体，浅色外观下也是深色
+                            tab.key === activeKey && "is-active dark terminal-scope",
                           )}
                         >
                           <div {...(domProps as ComponentProps<"div">)} />
@@ -1257,7 +1258,7 @@ export default function App() {
                   shouldForceMount
                   key={tab.key}
                   id={String(tab.key)}
-                  className="terminal-panel"
+                  className="terminal-panel dark terminal-scope"
                   hidden={tab.key !== activeKey}
                 >
                   <TerminalView
@@ -1351,7 +1352,7 @@ export default function App() {
               ))}
               {/* 右侧悬浮：代码编辑器（单独的窗口）、端口转发。不占标签栏，也不挡终端的字 */}
               {activeTab && activeTab.state === "open" && !showSettings && !sessionTarget && (
-                <div className="terminal-dock" role="toolbar" aria-label={t("设备工具")}>
+                <div className="terminal-dock dark terminal-scope" role="toolbar" aria-label={t("设备工具")}>
                   <Button variant="ghost" size="icon-sm" className="terminal-dock-button" aria-label={t("代码编辑器")}
                     title={t("在单独的窗口里打开代码编辑器，直接编辑这台设备上的文件")} onClick={() => openEditor(activeTab)}>
                     <FileCode2 />
@@ -1365,6 +1366,8 @@ export default function App() {
               )}
             </div>
             {activeTab && activeAgent && (
+              // 输入框贴着终端，和终端一样一直是深色；contents 不影响布局
+              <div className="dark terminal-scope contents">
               <AgentComposer
                 key={`composer-${activeTab.key}`}
                 agent={activeAgent}
@@ -1409,6 +1412,7 @@ export default function App() {
                   />
                 }
               />
+              </div>
             )}
             {activeTab && <TerminalStatusbar
               key={activeTab.key}

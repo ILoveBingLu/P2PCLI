@@ -1245,7 +1245,8 @@ async fn open_editor_window(app: AppHandle, state: State<'_, AppState>, endpoint
     #[cfg(target_os = "windows")]
     let builder = {
         use tauri_plugin_window_controls::WindowControlsBuilderExt;
-        builder.theme(Some(tauri::Theme::Dark)).window_controls_height(44)
+        // 不写死深色：跟随系统，前端按“外观”设置再调（lib/theme.ts）
+        builder.window_controls_height(44)
     };
     #[cfg(target_os = "windows")]
     let builder = match portable_webview_dir() {

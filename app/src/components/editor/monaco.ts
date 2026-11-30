@@ -25,17 +25,17 @@ for (const defaults of [monaco.typescript.typescriptDefaults, monaco.typescript.
 
 /** 编辑器配色跟着界面主题走：每个主题注册一份，换主题时整个窗口的编辑器一起换 */
 function defineEditorTheme(theme: AppTheme): string {
-  const name = `p2pcli-${theme.id}`;
+  const name = `p2pcli-${theme.id}-${theme.mode}`;
   const c = theme.editor;
   monaco.editor.defineTheme(name, {
-    base: "vs-dark",
+    base: c.base,
     inherit: true,
     rules: [],
     colors: {
       "editor.background": c.background,
       "editorGutter.background": c.background,
       "minimap.background": c.background,
-      "editor.lineHighlightBackground": "#ffffff08",
+      "editor.lineHighlightBackground": c.lineHighlight,
       "editorLineNumber.foreground": c.lineNumber,
       "editorLineNumber.activeForeground": c.lineNumberActive,
       "editorWidget.background": c.widget,
