@@ -18,6 +18,7 @@ import { PlatformIcon } from "./PlatformIcon";
 import { type useUpdater } from "./useUpdater";
 import { applyLocaleChoice, intlLocale, storedLocaleChoice, t, tr, type LocaleChoice } from "@/i18n";
 import { isMobile } from "@/lib/platform";
+import { currentTheme, setTheme, THEMES, type ThemeId } from "@/lib/theme";
 
 /** 牵线服务器选“自定义”时的取值，预设项的取值就是它的地址 */
 const CUSTOM_SERVER = "custom";
@@ -57,6 +58,44 @@ function LanguageField() {
         {t("跟随系统时，中文环境用简体中文，其他环境用英文。")}
       </FieldDescription>
     </RadioGroup>
+  );
+}
+
+/** 界面主题立刻生效，也不跟“保存设置”走；别的窗口（编辑器、远程画面）一起换 */
+function ThemeField() {
+  const [choice, setChoice] = useState<ThemeId>(() => currentTheme().id);
+  return (
+    <div className="flex flex-col gap-2">
+      <FieldLabel id="theme-label">{t("界面主题")}</FieldLabel>
+      <div className="theme-swatches" role="radiogroup" aria-labelledby="theme-label">
+        {THEMES.map((theme) => {
+          const [background, surface, accent] = theme.preview;
+          return (
+            <button
+              key={theme.id}
+              type="button"
+              role="radio"
+              aria-checked={choice === theme.id}
+              className="theme-swatch"
+              onClick={() => {
+                setChoice(theme.id);
+                setTheme(theme.id);
+              }}
+            >
+              <span className="theme-swatch-preview" style={{ background }} aria-hidden="true">
+                <span style={{ background: surface }} />
+                <span style={{ background: accent }} />
+              </span>
+              <span className="theme-swatch-label">
+                {choice === theme.id && <Check aria-hidden="true" />}
+                {theme.label()}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <FieldDescription>{t("都是暗色主题，只换底色色调和强调色；纯黑适合 OLED 屏幕。")}</FieldDescription>
+    </div>
   );
 }
 
@@ -288,6 +327,7 @@ export function SettingsPage({
                 ) : (
                   <FieldGroup className="gap-5">
                     <LanguageField />
+                    <ThemeField />
                     <Field data-disabled={saving}>
                       <FieldLabel htmlFor="device-name">{t("设备名称")}</FieldLabel>
                       <Input

@@ -1616,5 +1616,10 @@
   "比如：P2PCLI 或 git 仓库地址": "e.g. P2PCLI or Git repository URL",
   "分支（可选）": "Branch (optional)",
   "基线提交（可选）": "Base commit (optional)",
-  "工作项目": "Workspace"
+  "工作项目": "Workspace",
+  "界面主题": "Theme",
+  "午夜蓝": "Midnight",
+  "暮紫": "Dusk",
+  "琥珀": "Amber",
+  "都是暗色主题，只换底色色调和强调色；纯黑适合 OLED 屏幕。": "All themes are dark; they change the background tint and accent color. Black suits OLED screens."
 }

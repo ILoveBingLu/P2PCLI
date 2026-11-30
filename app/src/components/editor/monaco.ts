@@ -5,6 +5,7 @@ import TsWorker from "monaco-editor/languages/features/typescript/ts.worker.js?w
 import JsonWorker from "monaco-editor/languages/features/json/json.worker.js?worker";
 import CssWorker from "monaco-editor/languages/features/css/css.worker.js?worker";
 import HtmlWorker from "monaco-editor/languages/features/html/html.worker.js?worker";
+import { currentTheme, onThemeChange, type AppTheme } from "@/lib/theme";
 
 // 自己建 worker：Monaco 默认用 blob: 地址起 worker，会被软件的内容安全策略挡住
 self.MonacoEnvironment = {
@@ -22,21 +23,34 @@ for (const defaults of [monaco.typescript.typescriptDefaults, monaco.typescript.
   defaults.setDiagnosticsOptions({ noSemanticValidation: true, noSuggestionDiagnostics: true, noSyntaxValidation: false });
 }
 
-monaco.editor.defineTheme("p2pcli-dark", {
-  base: "vs-dark",
-  inherit: true,
-  rules: [],
-  colors: {
-    "editor.background": "#111114",
-    "editorGutter.background": "#111114",
-    "minimap.background": "#111114",
-    "editor.lineHighlightBackground": "#ffffff08",
-    "editorLineNumber.foreground": "#5a5a66",
-    "editorLineNumber.activeForeground": "#b8b8c4",
-    "editorWidget.background": "#1b1b20",
-    "editorWidget.border": "#2a2a31",
-  },
-});
+/** 编辑器配色跟着界面主题走：每个主题注册一份，换主题时整个窗口的编辑器一起换 */
+function defineEditorTheme(theme: AppTheme): string {
+  const name = `p2pcli-${theme.id}`;
+  const c = theme.editor;
+  monaco.editor.defineTheme(name, {
+    base: "vs-dark",
+    inherit: true,
+    rules: [],
+    colors: {
+      "editor.background": c.background,
+      "editorGutter.background": c.background,
+      "minimap.background": c.background,
+      "editor.lineHighlightBackground": "#ffffff08",
+      "editorLineNumber.foreground": c.lineNumber,
+      "editorLineNumber.activeForeground": c.lineNumberActive,
+      "editorWidget.background": c.widget,
+      "editorWidget.border": c.widgetBorder,
+    },
+  });
+  return name;
+}
+
+/** 新建编辑器时用的主题名 */
+export function editorThemeName(): string {
+  return defineEditorTheme(currentTheme());
+}
+
+onThemeChange((theme) => monaco.editor.setTheme(defineEditorTheme(theme)));
 
 /** 按文件名挑语言：先看完整文件名（Dockerfile、Makefile），再看扩展名 */
 export function languageFor(name: string): string {

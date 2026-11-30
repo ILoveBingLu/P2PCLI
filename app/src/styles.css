@@ -51,6 +51,8 @@
   --ring: var(--focus);
   --sidebar: var(--background);
   --terminal: #111114;
+  /* 选中文字的底色；其他主题由 lib/theme.ts 挂到 <html> 上覆盖 */
+  --selection: #8b7cf84d;
 
   /* User preference: no added focus outline, ring or focused field border. */
   --field-border-focus: var(--field-border);
@@ -79,7 +81,7 @@
     cursor: not-allowed;
   }
   ::selection {
-    background: #8b7cf84d;
+    background: var(--selection);
   }
   * {
     scrollbar-width: thin;
@@ -767,6 +769,64 @@
 .settings-content .tabs__panel {
   padding: 0;
 }
+/* 设置页的主题色块：底色上叠一块卡片色和一块强调色 */
+.theme-swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 10px;
+}
+.theme-swatch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted-foreground);
+  text-align: left;
+}
+.theme-swatch[aria-checked="true"] {
+  color: var(--foreground);
+}
+.theme-swatch-preview {
+  position: relative;
+  height: 52px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  transition: border-color 120ms;
+}
+.theme-swatch:hover .theme-swatch-preview {
+  border-color: var(--border-tertiary);
+}
+.theme-swatch[aria-checked="true"] .theme-swatch-preview {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.theme-swatch-preview > span {
+  position: absolute;
+  border-radius: 4px;
+}
+.theme-swatch-preview > span:first-child {
+  inset: 10px 26px 10px 10px;
+}
+.theme-swatch-preview > span:last-child {
+  right: 10px;
+  bottom: 10px;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+}
+.theme-swatch-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.theme-swatch-label svg {
+  width: 12px;
+  height: 12px;
+}
 .settings-footer {
   flex: none;
   display: flex;
@@ -1087,7 +1147,7 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: #111114bf;
+  background: color-mix(in srgb, var(--terminal) 75%, transparent);
   backdrop-filter: blur(3px);
 }
 .terminal-loading {
