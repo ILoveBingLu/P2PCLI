@@ -28,3 +28,4 @@ devices.db*
 .env*
 .workbuddy/
 /.claude/launch.json
+docs/

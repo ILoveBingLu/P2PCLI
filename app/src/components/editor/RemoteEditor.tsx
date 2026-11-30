@@ -14,7 +14,7 @@ import { useContextMenu, type MenuAction } from "../ContextMenu";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { t, tr } from "@/i18n";
-import { languageFor, monaco } from "./monaco";
+import { editorThemeName, languageFor, monaco } from "./monaco";
 import { baseName, dirName, gitMarks, isUnder, joinPath, movePath, type GitKind } from "./paths";
 import { NameDialog, ProblemsPanel, QuickOpen, SearchPanel, SymbolSearch, type SearchTarget } from "./EditorPanels";
 import { LspManager, type LspStatus } from "./lsp";
@@ -83,7 +83,7 @@ let modelSeq = 0;
 const modelUri = (kind: string, name: string) => monaco.Uri.from({ scheme: "p2pcli", authority: `${kind}${++modelSeq}`, path: "/" + name });
 
 const editorOptions = (): monaco.editor.IEditorOptions & monaco.editor.IGlobalEditorOptions => ({
-  theme: "p2pcli-dark",
+  theme: editorThemeName(),
   automaticLayout: true,
   fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || "monospace",
   fontSize: 13,

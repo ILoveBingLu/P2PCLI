@@ -14,6 +14,7 @@ import { terminalResizeFrame } from "./lib/terminalResizeFrame";
 import { emptyShellPrompt, promptGuard } from "./lib/launcherPrompt";
 import { readClipboardText, writeClipboardText } from "./lib/clipboard";
 import { t } from "@/i18n";
+import { currentTheme, onThemeChange, type AppTheme } from "@/lib/theme";
 
 const isMac = navigator.platform.toLowerCase().includes("mac");
 
@@ -36,15 +37,12 @@ function fitTerminal(term: Terminal, el: HTMLElement, beforeResize?: () => void)
   term.resize(cols, rows);
 }
 
-const theme = {
-  background: "#111114",
-  foreground: "#e6e8ee",
+/** 16 色和滚动条各主题通用，底色、字色、光标、选区跟着主题走 */
+const ansi = {
   // 悬浮滚动条：半透明，不滚的时候自己淡出
   scrollbarSliderBackground: "#ffffff1f",
   scrollbarSliderHoverBackground: "#ffffff38",
   scrollbarSliderActiveBackground: "#ffffff52",
-  cursor: "#e6e8ee",
-  selectionBackground: "#8b7cf84d",
   black: "#1b1f2a",
   red: "#f87171",
   green: "#34d399",
@@ -62,6 +60,8 @@ const theme = {
   brightCyan: "#67e8f9",
   brightWhite: "#f9fafb",
 };
+
+const terminalTheme = (theme: AppTheme) => ({ ...ansi, ...theme.terminal });
 
 /** 终端对外的操作：底部输入框靠它把整段文字发给终端里的 AI */
 export interface TerminalHandle {
@@ -161,7 +161,7 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
       scrollback: 10000,
       allowProposedApi: true,
       macOptionIsMeta: true,
-      theme,
+      theme: terminalTheme(currentTheme()),
     });
     term.loadAddon(new Unicode11Addon());
     term.unicode.activeVersion = "11";
@@ -175,6 +175,7 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
       // 没有 WebGL 就用默认渲染
     }
     termRef.current = term;
+    const stopTheme = onThemeChange((theme) => { term.options.theme = terminalTheme(theme); });
     window.__ptTest?.terms.push(term);
     // 编译报错、AI 输出里的 src/main.rs:42:5 这类路径：⌘/Ctrl+点击在编辑器里打开（和 VS Code 一样，普通点击照常选文字）
     const links = term.registerLinkProvider({
@@ -419,6 +420,7 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
       subs.forEach((s) => s.dispose());
       if (termId != null) invoke("term_close", { termId });
       links.dispose();
+      stopTheme();
       term.dispose();
     };
   // sessionId identifies this attachment at mount; onReady publishes the assigned ID.
