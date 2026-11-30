@@ -10,8 +10,8 @@ import { initTheme } from "./lib/theme";
 
 // 手机的样式都挂在 html[data-mobile] 下面
 if (isMobile) document.documentElement.dataset.mobile = "";
-// 先挂上主题颜色再渲染，免得一闪默认色
-initTheme();
+// 先挂上主题颜色再渲染，免得一闪默认色。手机端和远程画面窗口固定深色
+initTheme({ forceDark: isMobile || new URLSearchParams(location.search).get("window") === "screen" });
 
 // 代码编辑器的单独窗口（index.html?window=editor）只渲染编辑器，主窗口照旧
 const isEditorWindow = new URLSearchParams(location.search).get("window") === "editor";

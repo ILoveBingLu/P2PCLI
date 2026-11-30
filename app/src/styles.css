@@ -34,8 +34,9 @@
   --font-mono: "Cascadia Code", "SF Mono", Consolas, monospace;
 }
 
-:root {
-  /* Application aliases follow HeroUI's default dark theme. */
+:root,
+.terminal-scope {
+  /* 本软件用的别名，指向 HeroUI 的主题变量。终端区域（.terminal-scope）换成暗色变量后要重新算一遍，所以也写在它上面 */
   --card: var(--surface);
   --card-foreground: var(--surface-foreground);
   --popover: var(--overlay);
@@ -50,13 +51,30 @@
   --input: var(--field-border);
   --ring: var(--focus);
   --sidebar: var(--background);
-  --terminal: #111114;
-  /* 选中文字的底色；其他主题由 lib/theme.ts 挂到 <html> 上覆盖 */
-  --selection: #8b7cf84d;
 
   /* User preference: no added focus outline, ring or focused field border. */
   --field-border-focus: var(--field-border);
   --focus: transparent;
+}
+
+:root {
+  /* 终端底色（浅色外观下也是深色）、代码编辑器底色、选中文字的底色。lib/theme.ts 按主题覆盖 */
+  --terminal: #111114;
+  --editor: #111114;
+  --selection: #8b7cf84d;
+  /* Git 状态和符号颜色（VS Code 的配色），浅色外观下换深一点的 */
+  --git-modified: #e2c08d;
+  --git-added: #73c991;
+  --git-deleted: #c74e39;
+  --git-conflict: #e5786d;
+  --symbol-kind: #c586c0;
+}
+:root.light {
+  --git-modified: #895503;
+  --git-added: #007100;
+  --git-deleted: #ad0707;
+  --git-conflict: #ad0707;
+  --symbol-kind: #af00db;
 }
 
 @layer base {
@@ -85,7 +103,7 @@
   }
   * {
     scrollbar-width: thin;
-    scrollbar-color: #3a3a43 transparent;
+    scrollbar-color: color-mix(in srgb, var(--foreground) 20%, transparent) transparent;
   }
 }
 
@@ -821,6 +839,7 @@ html[data-app-backdrop] .terminal-home-panel {
 html[data-app-backdrop] .terminal-panel:not(.terminal-home-panel) {
   background: var(--terminal);
 }
+html.light .terminal-home-tab[data-selected="true"],
 html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
   background: color-mix(in srgb, var(--foreground) 8%, transparent);
 }
@@ -932,7 +951,7 @@ html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
   right: 3px;
   width: 6px;
   border-radius: 999px;
-  background: rgb(255 255 255 / 0.2);
+  background: color-mix(in srgb, var(--foreground) 20%, transparent);
   opacity: 0;
   touch-action: none;
   transition: opacity 0.25s ease, width 0.15s ease, right 0.15s ease, background-color 0.15s ease;
@@ -945,7 +964,7 @@ html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
 .overlay-scroll-thumb[data-dragging] {
   right: 2px;
   width: 8px;
-  background: rgb(255 255 255 / 0.36);
+  background: color-mix(in srgb, var(--foreground) 36%, transparent);
 }
 @media (prefers-reduced-motion: reduce) {
   .overlay-scroll-thumb {
@@ -1972,7 +1991,7 @@ img.agent-icon {
   padding: 5px 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgb(255 255 255 / 0.04);
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
   color: var(--foreground);
   font: 13px/1.55 var(--font-sans);
   outline: none;
@@ -2019,7 +2038,7 @@ img.agent-icon {
 .agent-chip:hover,
 .agent-chip[data-pressed],
 .agent-chip[aria-expanded="true"] {
-  background: rgb(255 255 255 / 0.06);
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
   color: var(--foreground);
 }
 .agent-chip[data-disabled] {
@@ -2110,7 +2129,7 @@ img.agent-icon {
 }
 .terminal-status-path-button:hover,
 .terminal-status-path-button[aria-expanded="true"] {
-  background: rgb(255 255 255 / 0.06);
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
   color: var(--foreground);
 }
 .connection-signal {
@@ -2266,7 +2285,7 @@ img.agent-icon {
 }
 .terminal-status-dir-button:hover,
 .terminal-status-dir-button[aria-expanded="true"] {
-  background: rgb(255 255 255 / 0.06);
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
   color: var(--foreground);
 }
 .dir-picker {
@@ -2337,7 +2356,7 @@ img.agent-icon {
 }
 .dir-picker-item:hover,
 .dir-picker-item[aria-selected="true"] {
-  background: rgb(255 255 255 / 0.07);
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
 }
 /* 鼠标在列表上时只亮鼠标那一行，键盘选中的先让开 */
 .dir-picker-list:hover .dir-picker-item[aria-selected="true"]:not(:hover) {
@@ -2418,7 +2437,7 @@ img.agent-icon {
 .editor-window {
   display: flex;
   height: 100vh;
-  background: var(--terminal);
+  background: var(--editor);
 }
 .editor-window > .remote-editor-placeholder { position: static; flex: 1; }
 .remote-editor {
@@ -2537,7 +2556,7 @@ img.agent-icon {
   cursor: pointer;
 }
 .remote-editor-side-tabs > button[role="tab"]:hover { color: var(--foreground); }
-.remote-editor-side-tabs > button.is-active { color: var(--foreground); background: rgb(255 255 255 / 0.08); }
+.remote-editor-side-tabs > button.is-active { color: var(--foreground); background: color-mix(in srgb, var(--foreground) 8%, transparent); }
 .remote-editor-side-tabs svg { width: 13px; height: 13px; }
 /* 地方小：只有选中的那个标签显示文字，其余只留图标（名字在提示里） */
 .remote-editor-side-tabs > button[role="tab"] { white-space: nowrap; flex: none; }
@@ -2562,8 +2581,8 @@ img.agent-icon {
   color: var(--foreground);
   cursor: pointer;
 }
-.remote-editor-node:hover { background: rgb(255 255 255 / 0.05); }
-.remote-editor-node.is-active { background: rgb(255 255 255 / 0.09); }
+.remote-editor-node:hover { background: color-mix(in srgb, var(--foreground) 5%, transparent); }
+.remote-editor-node.is-active { background: color-mix(in srgb, var(--foreground) 9%, transparent); }
 .remote-editor-node.is-hidden { color: var(--muted-foreground); }
 .remote-editor-node svg {
   width: 14px;
@@ -2611,9 +2630,9 @@ img.agent-icon {
   user-select: none;
 }
 .remote-editor-tab.is-active {
-  background: var(--terminal);
+  background: var(--editor);
   color: var(--foreground);
-  box-shadow: inset 0 -1px 0 var(--terminal), inset 0 1px 0 var(--accent);
+  box-shadow: inset 0 -1px 0 var(--editor), inset 0 1px 0 var(--accent);
 }
 .remote-editor-tab-close {
   display: grid;
@@ -2633,7 +2652,7 @@ img.agent-icon {
 .remote-editor-tab-close[data-dirty] .dot { opacity: 1; }
 .remote-editor-tab-close[data-dirty]:hover .dot { opacity: 0; }
 .remote-editor-tab-close[data-dirty]:hover svg { opacity: 1; }
-.remote-editor-tab-close:hover { background: rgb(255 255 255 / 0.08); }
+.remote-editor-tab-close:hover { background: color-mix(in srgb, var(--foreground) 8%, transparent); }
 .remote-editor-surface {
   position: relative;
   flex: 1;
@@ -2678,15 +2697,15 @@ img.agent-icon {
 /* 选中（新建放在哪）和 Git 改动的颜色，和 VS Code 的习惯一致 */
 .remote-editor-node.is-selected:not(.is-active) { box-shadow: inset 2px 0 0 var(--accent); }
 .remote-editor-node.git-modified,
-.remote-editor-tab.git-modified { color: #e2c08d; }
+.remote-editor-tab.git-modified { color: var(--git-modified); }
 .remote-editor-node.git-added,
 .remote-editor-node.git-untracked,
 .remote-editor-tab.git-added,
-.remote-editor-tab.git-untracked { color: #73c991; }
+.remote-editor-tab.git-untracked { color: var(--git-added); }
 .remote-editor-node.git-deleted,
 .remote-editor-node.git-conflict,
-.remote-editor-tab.git-conflict { color: #e5786d; }
-.remote-editor-node.git-inside > .truncate { color: color-mix(in oklab, #e2c08d 70%, var(--foreground)); }
+.remote-editor-tab.git-conflict { color: var(--git-conflict); }
+.remote-editor-node.git-inside > .truncate { color: color-mix(in oklab, var(--git-modified) 70%, var(--foreground)); }
 .remote-editor-git-letter {
   margin-left: auto;
   padding-left: 6px;
@@ -2699,7 +2718,7 @@ img.agent-icon {
   margin-left: auto;
   flex: none;
   border-radius: 50%;
-  background: #e2c08d;
+  background: var(--git-modified);
   opacity: 0.7;
 }
 .remote-editor-tab.is-gone > .truncate { text-decoration: line-through; }
@@ -2791,7 +2810,7 @@ img.agent-icon {
   cursor: pointer;
 }
 .remote-editor-search-file:hover,
-.remote-editor-search-match:hover { background: rgb(255 255 255 / 0.05); }
+.remote-editor-search-match:hover { background: color-mix(in srgb, var(--foreground) 5%, transparent); }
 .remote-editor-search-file svg,
 .remote-editor-quickopen-item svg { width: 13px; height: 13px; flex: none; color: var(--muted-foreground); }
 .remote-editor-search-file .chevron { width: 12px; height: 12px; }
@@ -2805,7 +2824,7 @@ img.agent-icon {
   margin-left: auto;
   padding: 0 6px;
   border-radius: 8px;
-  background: rgb(255 255 255 / 0.08);
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
   font-size: 10px;
 }
 .remote-editor-search-match {
@@ -2817,7 +2836,7 @@ img.agent-icon {
 .remote-editor-search-match mark,
 .remote-editor-quickopen mark {
   border-radius: 2px;
-  background: color-mix(in oklab, #e2c08d 35%, transparent);
+  background: color-mix(in oklab, var(--git-modified) 35%, transparent);
   color: var(--foreground);
 }
 
@@ -2841,7 +2860,7 @@ img.agent-icon {
   padding: 6px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: #1b1b20;
+  background: var(--overlay);
   box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
 }
 .remote-editor-quickopen input { height: 30px; font-size: 13px; }
@@ -2853,7 +2872,7 @@ img.agent-icon {
   height: 26px;
   border-radius: 6px;
 }
-.remote-editor-quickopen-item[aria-selected="true"] { background: rgb(255 255 255 / 0.09); }
+.remote-editor-quickopen-item[aria-selected="true"] { background: color-mix(in srgb, var(--foreground) 9%, transparent); }
 
 /* 问题面板 */
 .remote-editor-problem {
@@ -2870,7 +2889,7 @@ img.agent-icon {
   color: var(--foreground);
   cursor: pointer;
 }
-.remote-editor-problem:hover { background: rgb(255 255 255 / 0.05); }
+.remote-editor-problem:hover { background: color-mix(in srgb, var(--foreground) 5%, transparent); }
 .remote-editor-problem svg { width: 13px; height: 13px; flex: none; color: var(--muted-foreground); }
 .remote-editor-problem.is-error svg { color: var(--danger); }
 .remote-editor-problem.is-warning svg { color: var(--warning); }
@@ -2879,7 +2898,7 @@ img.agent-icon {
   margin-left: 3px;
   padding: 0 5px;
   border-radius: 8px;
-  background: rgb(255 255 255 / 0.1);
+  background: color-mix(in srgb, var(--foreground) 10%, transparent);
   font-size: 10px;
   line-height: 15px;
 }
@@ -2902,7 +2921,7 @@ img.agent-icon {
 .remote-editor-symbol-kind {
   flex: none;
   width: 14px;
-  color: #c586c0;
+  color: var(--symbol-kind);
   font-family: var(--font-mono);
   font-size: 11px;
   text-align: center;
@@ -2997,7 +3016,7 @@ img.agent-icon {
   resize: vertical;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: rgb(255 255 255 / 0.03);
+  background: color-mix(in srgb, var(--foreground) 3%, transparent);
   color: var(--foreground);
   font: inherit;
   font-size: 12px;
@@ -3025,7 +3044,7 @@ img.agent-icon {
   padding: 0 8px 0 16px;
   font-size: 12px;
 }
-.git-row:hover { background: rgb(255 255 255 / 0.05); }
+.git-row:hover { background: color-mix(in srgb, var(--foreground) 5%, transparent); }
 .git-row > button[aria-label] { visibility: hidden; }
 .git-row:hover > button[aria-label], .git-row:focus-within > button[aria-label] { visibility: visible; }
 .git-row-main {
@@ -3041,10 +3060,10 @@ img.agent-icon {
 }
 .git-row-main svg { color: var(--muted-foreground); }
 .git-code { width: 12px; flex: none; font-family: var(--font-mono); font-size: 11px; text-align: center; }
-.git-code-M .git-code, .git-code-R .git-code, .git-code-C .git-code { color: #e2c08d; }
-.git-code-A .git-code, .git-code-U .git-code { color: #73c991; }
-.git-code-D .git-code { color: #c74e39; }
-.git-code-conflict .git-code { color: #e4676b; font-weight: 700; }
+.git-code-M .git-code, .git-code-R .git-code, .git-code-C .git-code { color: var(--git-modified); }
+.git-code-A .git-code, .git-code-U .git-code { color: var(--git-added); }
+.git-code-D .git-code { color: var(--git-deleted); }
+.git-code-conflict .git-code { color: var(--git-conflict); font-weight: 700; }
 .git-commit {
   display: flex;
   align-items: center;
@@ -3251,7 +3270,7 @@ html[data-mobile] [role="dialog"] {
 }
 .screen-path-button:hover,
 .screen-path-button[aria-expanded="true"] {
-  background: rgb(255 255 255 / 0.06);
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
   color: var(--foreground);
 }
 .screen-stage {

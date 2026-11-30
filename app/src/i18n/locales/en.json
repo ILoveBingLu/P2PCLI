@@ -1621,7 +1621,6 @@
   "午夜蓝": "Midnight",
   "暮紫": "Dusk",
   "琥珀": "Amber",
-  "都是暗色主题，只换底色色调和强调色；纯黑适合 OLED 屏幕。": "All themes are dark; they change the background tint and accent color. Black suits OLED screens.",
   "背景图案": "Background pattern",
   "无": "None",
   "点阵": "Dots",
@@ -1633,5 +1632,11 @@
   "模糊": "Blur",
   "换一张图片": "Choose another image",
   "读不了这张图片：{{error}}": "Couldn't read this image: {{error}}",
-  "铺在标题栏、侧边栏、首页和设置页底下，终端里不显示。图案颜色跟着主题走。": "Shown behind the title bar, sidebar, home and settings pages, never inside terminals. Pattern colors follow the theme."
+  "铺在标题栏、侧边栏、首页和设置页底下，终端里不显示。图案颜色跟着主题走。": "Shown behind the title bar, sidebar, home and settings pages, never inside terminals. Pattern colors follow the theme.",
+  "外观": "Appearance",
+  "浅色": "Light",
+  "深色": "Dark",
+  "纯白": "White",
+  "浅色外观下终端仍保持深色。": "Terminals stay dark in the light appearance.",
+  "换底色色调和强调色，浅色、深色各有一套。": "Changes the background tint and accent color; each has a light and a dark version."
 }

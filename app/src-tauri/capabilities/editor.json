@@ -12,6 +12,7 @@
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text",
     "core:window:allow-start-dragging",
+    "core:window:allow-set-theme",
     "core:window:allow-toggle-maximize"
   ]
 }
