@@ -6,7 +6,7 @@
 //! 3. 中继链路流量护栏：需要走主控机中继代理下载时要求用户确认；
 //! 4. 优先用 Chromium `--app=` 独立无边框应用窗口打开，或回退到系统默认浏览器。
 
-use p2pcli_core::web_ide::{WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeStatus};
+use p2pcli_core::web_ide::{WebIdeDataMode, WebIdeProxyMode, WebIdeStatus};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
@@ -46,6 +46,7 @@ pub(crate) struct WebIdeStatusView {
     pub(crate) proxy_exit: ControllerProxyExit,
 }
 
+#[cfg_attr(mobile, allow(dead_code))]
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct WebIdeStartParams {
     pub(crate) conn_id: u64,
@@ -81,13 +82,6 @@ pub(crate) struct WebIdeStartedView {
     pub(crate) data_mode: WebIdeDataMode,
 }
 
-#[derive(Clone, Serialize)]
-pub(crate) struct WebIdeProgressEvent {
-    pub(crate) conn_id: u64,
-    pub(crate) endpoint_id: String,
-    pub(crate) progress: WebIdeProgress,
-}
-
 #[cfg(desktop)]
 mod desktop_impl {
     use super::*;
@@ -98,12 +92,19 @@ mod desktop_impl {
 
     use p2pcli_core::client::{RemoteHost, WebIdeStartEvent};
     use p2pcli_core::reverse::{DIRECT_PROXY_TARGET, ProxyKind, ReverseForward};
-    use p2pcli_core::web_ide::{WebIdeBackendKind, WebIdeStage, WebIdeStartRequest, build_web_ide_url_path, stable_local_port};
+    use p2pcli_core::web_ide::{WebIdeBackendKind, WebIdeProgress, WebIdeStage, WebIdeStartRequest, build_web_ide_url_path, stable_local_port};
     use tauri::Emitter;
     use tracing::info;
 
     const PORTS_FILE: &str = "web_ide_ports.json";
     const FALLBACK_PROXY: &str = "127.0.0.1:7890";
+
+    #[derive(Clone, Serialize)]
+    struct WebIdeProgressEvent {
+        conn_id: u64,
+        endpoint_id: String,
+        progress: WebIdeProgress,
+    }
 
     fn ports_file(dir: &Path) -> PathBuf {
         dir.join(PORTS_FILE)
