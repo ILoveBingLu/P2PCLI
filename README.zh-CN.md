@@ -1,5 +1,7 @@
 **简体中文** | [English](README.md)
 
+<img src="WeChat.png" alt="WeChat" style="zoom:15%;" />
+
 # P2PCLI
 
 点对点远程终端。输入另一台电脑的设备码和配对密码，对方点同意，就能在软件窗口里用它的终端。claude、codex 这类命令行 AI 直接用对方电脑上的账号和环境跑。
