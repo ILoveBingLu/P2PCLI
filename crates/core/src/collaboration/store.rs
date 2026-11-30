@@ -133,6 +133,106 @@ impl Store {
         &self.data_dir
     }
 
+    /// 收到文件落盘后，扫描本机协调库中尚未签收且由该设备声明的交付产物；
+    /// 大小与 BLAKE3 哈希完全一致时自动以本机协调者身份签发 `ArtifactReceipt`。
+    pub fn reconcile_received_files(&self, provider_device: &str, paths: &[String]) -> usize {
+        if provider_device.is_empty() || paths.is_empty() {
+            return 0;
+        }
+        let groups = [(provider_device.to_owned(), paths.to_vec())];
+        self.reconcile_artifacts(None, Some(provider_device), &groups)
+    }
+
+    /// 针对单个任务的待签收产物，扫描候选已收文件分组 `(provider_device, paths)` 并自动签收。
+    pub fn reconcile_task_artifacts(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        candidate_groups: &[(String, Vec<String>)],
+    ) -> usize {
+        if candidate_groups.is_empty() {
+            return 0;
+        }
+        self.reconcile_artifacts(Some((project_id, task_id)), None, candidate_groups)
+    }
+
+    fn reconcile_artifacts(
+        &self,
+        task_filter: Option<(&str, &str)>,
+        provider_filter: Option<&str>,
+        candidate_groups: &[(String, Vec<String>)],
+    ) -> usize {
+        let pending: Vec<(String, Artifact)> = {
+            let Ok(conn) = self.connection.lock() else { return 0 };
+            let query = match task_filter {
+                Some(_) => "SELECT project_id, data FROM artifacts WHERE project_id = ?1 AND task_id = ?2",
+                None => "SELECT project_id, data FROM artifacts",
+            };
+            let Ok(mut stmt) = conn.prepare(query) else { return 0 };
+            let mut rows = match task_filter {
+                Some((project_id, task_id)) => match stmt.query(params![project_id, task_id]) {
+                    Ok(r) => r,
+                    Err(_) => return 0,
+                },
+                None => match stmt.query([]) {
+                    Ok(r) => r,
+                    Err(_) => return 0,
+                },
+            };
+            let mut out = Vec::new();
+            while let Ok(Some(row)) = rows.next() {
+                let Ok(project_id): Result<String, _> = row.get(0) else { continue };
+                let Ok(data): Result<String, _> = row.get(1) else { continue };
+                let Ok(artifact) = serde_json::from_str::<Artifact>(&data) else { continue };
+                if artifact.received {
+                    continue;
+                }
+                if provider_filter.is_some_and(|p| artifact.provider_device != p) {
+                    continue;
+                }
+                out.push((project_id, artifact));
+            }
+            out
+        };
+        if pending.is_empty() {
+            return 0;
+        }
+
+        // 先按 provider 收集候选常规文件与大小，不碰符号链接、限制最大文件数避免大目录阻塞
+        let mut by_provider: std::collections::HashMap<&str, Vec<(String, u64)>> = std::collections::HashMap::new();
+        for (provider, paths) in candidate_groups {
+            if !pending.iter().any(|(_, a)| a.provider_device == *provider) {
+                continue;
+            }
+            let entry = by_provider.entry(provider.as_str()).or_default();
+            for raw in paths {
+                collect_candidate_files(Path::new(raw), 0, entry, 512);
+            }
+        }
+
+        let mut verified_count = 0usize;
+        for (project_id, artifact) in pending {
+            let Some(files) = by_provider.get(artifact.provider_device.as_str()) else { continue };
+            let matched = files
+                .iter()
+                .filter(|(_, size)| *size == artifact.size)
+                .find(|(path, _)| verify_artifact(&artifact, path).is_ok());
+            let Some((local_path, _)) = matched else { continue };
+            let request = Request::new(
+                Some(project_id),
+                Action::ArtifactReceipt {
+                    artifact_id: artifact.id.clone(),
+                    local_path: local_path.clone(),
+                },
+            );
+            let reply = self.process(&self.local_device, &request);
+            if reply.error.is_none() {
+                verified_count += 1;
+            }
+        }
+        verified_count
+    }
+
     pub fn process(&self, actor: &str, request: &Request) -> Reply {
         match self.process_inner(actor, request) {
             Ok(reply) => reply,
@@ -276,6 +376,7 @@ impl Store {
             | Action::TaskCancel { .. }
             | Action::TaskAccept { .. }
             | Action::TaskRequeue { .. }
+            | Action::MessagesList { .. }
                 if !matches!(role, Role::Admin | Role::Dispatcher) =>
             {
                 return reject("forbidden", "dispatcher or admin role required");
@@ -490,6 +591,48 @@ impl Store {
                 )?;
                 Ok(Response::Ack)
             }
+            Action::SessionRemove { session_id } => {
+                nonempty(session_id, "session id")?;
+                let session: Option<AgentSession> = load(
+                    tx,
+                    "SELECT data FROM agent_sessions WHERE project_id = ?1 AND id = ?2",
+                    params![project, session_id],
+                )?;
+                let Some(session) = session else {
+                    return reject("not_found", "session not found");
+                };
+                if role != Role::Admin && session.device_id != actor {
+                    return reject(
+                        "forbidden",
+                        "only an admin or the session's own device may remove this session",
+                    );
+                }
+                let has_active_tasks: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE project_id = ?1 AND device_id = ?2 AND session_id = ?3 AND status IN ('queued', 'running', 'blocked', 'cancel_requested'))",
+                    params![project, session.device_id, session.id],
+                    |row| row.get(0),
+                )?;
+                if has_active_tasks {
+                    return reject(
+                        "invalid_state",
+                        "cannot remove a session with active tasks",
+                    );
+                }
+                tx.execute(
+                    "DELETE FROM agent_sessions WHERE project_id = ?1 AND id = ?2",
+                    params![project, session_id],
+                )?;
+                event(
+                    tx,
+                    project,
+                    "session_removed",
+                    &session.id,
+                    None,
+                    Some(&session.device_id),
+                    json!(session),
+                )?;
+                Ok(Response::Ack)
+            }
             Action::TaskCreate { spec } => {
                 nonempty(&spec.title, "task title")?;
                 nonempty(&spec.goal, "task goal")?;
@@ -504,6 +647,7 @@ impl Store {
                     version: 1,
                     attempts: Vec::new(),
                     progress: None,
+                    requeue_note: None,
                     created_at: now(),
                     updated_at: now(),
                 };
@@ -749,7 +893,11 @@ impl Store {
             Action::TaskRequeue {
                 task_id,
                 expected_version,
+                feedback,
             } => {
+                if let Some(note) = feedback {
+                    text_limit(note)?;
+                }
                 let mut task = visible_task(tx, project, actor, role, task_id)?;
                 check_version(&task, *expected_version)?;
                 require_state(
@@ -768,6 +916,11 @@ impl Store {
                 }
                 task.state = TaskState::Queued;
                 task.progress = None;
+                task.requeue_note = feedback
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 save_task(tx, &mut task, "task_requeued")?;
                 Ok(Response::Task { task })
             }
@@ -813,6 +966,30 @@ impl Store {
                     json!(message),
                 )?;
                 Ok(Response::Message { message })
+            }
+            Action::MessagesList { task_id } => {
+                let mut stmt = tx.prepare(
+                    "SELECT data FROM messages WHERE project_id = ?1 ORDER BY rowid DESC",
+                )?;
+                let mut cursor = stmt.query([project])?;
+                let mut messages: Vec<Message> = Vec::new();
+                let mut total = 0usize;
+                while let Some(row) = cursor.next()? {
+                    let data: String = row.get(0)?;
+                    let msg: Message = serde_json::from_str(&data)?;
+                    if let Some(tid) = task_id.as_deref()
+                        && msg.task_id.as_deref() != Some(tid)
+                    {
+                        continue;
+                    }
+                    total += data.len();
+                    if total > MAX_REPLY_BYTES - 1024 || messages.len() >= 100 {
+                        break;
+                    }
+                    messages.push(msg);
+                }
+                messages.reverse();
+                Ok(Response::Messages { messages })
             }
             Action::Inbox => {
                 let session = authenticated_session(tx, project, actor, request.auth.as_ref())?;
@@ -1309,6 +1486,31 @@ fn verify_artifact(artifact: &Artifact, path: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn collect_candidate_files(path: &Path, depth: usize, out: &mut Vec<(String, u64)>, limit: usize) {
+    if depth > 8 || out.len() >= limit {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_file() {
+        if let Ok(abs) = std::path::absolute(path) {
+            out.push((abs.to_string_lossy().into_owned(), meta.len()));
+        }
+        return;
+    }
+    if meta.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else { return };
+        for entry in entries.flatten() {
+            if out.len() >= limit {
+                break;
+            }
+            collect_candidate_files(&entry.path(), depth + 1, out, limit);
+        }
+    }
 }
 
 fn text_limit(value: &str) -> Result<()> {

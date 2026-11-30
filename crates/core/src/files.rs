@@ -808,6 +808,18 @@ impl Files {
                     dir: dir.clone(),
                     paths: paths.clone(),
                 };
+                // 若文件正好对应某个待签收的协作产物，自动按大小与 BLAKE3 校验并签发回执
+                {
+                    let store = self.host.collaboration.clone();
+                    let provider = remote.to_string();
+                    let received_paths = paths.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let verified = store.reconcile_received_files(&provider, &received_paths);
+                        if verified > 0 {
+                            info!(verified, "已自动签收匹配的协作交付文件");
+                        }
+                    });
+                }
                 match target {
                     Target::Inbox => {
                         self.remember(InboxItem {

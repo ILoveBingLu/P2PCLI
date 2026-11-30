@@ -100,6 +100,7 @@ enum SessionCommand {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         available: bool,
     },
+    Remove { session_id: String },
 }
 
 #[derive(Args)]
@@ -178,7 +179,11 @@ enum TaskCommand {
         #[arg(long)] attempt: String,
     },
     Accept(TaskVersion),
-    Requeue(TaskVersion),
+    Requeue {
+        #[command(flatten)] task: TaskVersion,
+        /// Optional revision feedback for the next attempt
+        #[arg(long, alias = "feedback")] message: Option<String>,
+    },
     Assign { #[command(flatten)] task: TaskVersion, #[command(flatten)] assignee: Assignee },
     /// Wait for result_ready or a terminal state; timeout never cancels the task
     Wait {
@@ -195,6 +200,9 @@ enum MessageCommand {
         #[command(flatten)] to: Assignee,
         #[arg(long)] task: Option<String>,
         #[command(flatten)] text: Text,
+    },
+    List {
+        #[arg(long)] task: Option<String>,
     },
     Consume { message_id: String },
 }
@@ -340,7 +348,7 @@ fn task_version(action: &mut Action) -> Option<(&str, &mut u64)> {
         Action::TaskCancel { task_id, expected_version } |
         Action::TaskStopAck { task_id, expected_version, .. } |
         Action::TaskAccept { task_id, expected_version } |
-        Action::TaskRequeue { task_id, expected_version } => Some((task_id, expected_version)),
+        Action::TaskRequeue { task_id, expected_version, .. } => Some((task_id, expected_version)),
         _ => None,
     }
 }
@@ -622,6 +630,7 @@ pub async fn run(cli: Cli, dir: &Path, json_output: bool) -> Result<ExitCode> {
             }
             SessionCommand::List => Action::SessionsList,
             SessionCommand::Heartbeat { available } => Action::SessionHeartbeat { available },
+            SessionCommand::Remove { session_id } => Action::SessionRemove { session_id },
         },
         Command::Task { command } => match command {
             TaskCommand::Create { file, title, goal, device, session, acceptance, inputs_file } => {
@@ -657,7 +666,11 @@ pub async fn run(cli: Cli, dir: &Path, json_output: bool) -> Result<ExitCode> {
                 task_id: task.task_id, attempt_id: attempt, expected_version: task.version.unwrap_or(0),
             },
             TaskCommand::Accept(task) => Action::TaskAccept { task_id: task.task_id, expected_version: task.version.unwrap_or(0) },
-            TaskCommand::Requeue(task) => Action::TaskRequeue { task_id: task.task_id, expected_version: task.version.unwrap_or(0) },
+            TaskCommand::Requeue { task, message } => Action::TaskRequeue {
+                task_id: task.task_id,
+                expected_version: task.version.unwrap_or(0),
+                feedback: message,
+            },
             TaskCommand::Assign { task, assignee } => Action::TaskAssign {
                 task_id: task.task_id, assignee: assignee.reference(), expected_version: task.version.unwrap_or(0),
             },
@@ -669,6 +682,7 @@ pub async fn run(cli: Cli, dir: &Path, json_output: bool) -> Result<ExitCode> {
         },
         Command::Message { command } => match command {
             MessageCommand::Send { to, task, text } => Action::MessageSend { to: to.reference(), task_id: task, body: text.read()? },
+            MessageCommand::List { task } => Action::MessagesList { task_id: task },
             MessageCommand::Consume { message_id } => Action::MessageConsume { message_id },
         },
         Command::Inbox => Action::Inbox,

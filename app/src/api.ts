@@ -1,6 +1,6 @@
 // 和 Rust 端对应的类型与调用
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { unwrapCollaboration, type CollaborationAction, type CollaborationReply, type CollaborationDelivery } from "./lib/collaboration";
+import { unwrapCollaboration, type CollaborationAction, type CollaborationReply, type CollaborationDelivery, type CollaborationSession } from "./lib/collaboration";
 import { t } from "@/i18n";
 import { isMobile } from "./lib/platform";
 import { pickPhoneFiles, stagePhoneFiles } from "./lib/phoneFiles";
@@ -769,6 +769,12 @@ export const api = {
     invoke<void>("choose_agent_option", { connId, sessionId, approvalId, optionId }),
   sendAgentMessage: (connId: number, sessionId: string, kind: string, requestId: string, text: string) =>
     invoke<void>("send_agent_message", { connId, sessionId, kind, requestId, text }),
+  collabBindTerminal: (connId: number, coordinator: string | null, projectId: string, sessionId: string, name: string, agentKind: string) =>
+    invoke<CollaborationSession>("collab_bind_terminal", { connId, coordinator, projectId, sessionId, name, agentKind }),
+  collabWakeTerminal: (connId: number, projectId: string, sessionId: string) =>
+    invoke<void>("collab_wake_terminal", { connId, projectId, sessionId }),
+  collabReconcileArtifacts: (projectId: string, taskId: string) =>
+    invoke<number>("collab_reconcile_artifacts", { projectId, taskId }),
   endTerminal: (connId: number, sessionId: string) => invoke("end_terminal", { connId, sessionId }),
   /** 列出对方电脑上某个目录的子目录；path 空着是用户目录 */
   listDir: (connId: number, path: string) => invoke<DirListing>("list_dir", { connId, path }),

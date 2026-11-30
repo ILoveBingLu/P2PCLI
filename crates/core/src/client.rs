@@ -14,11 +14,11 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::time::timeout;
 
-use crate::collaboration::model::{Reply, Request};
+use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::{ALPN_TERM, PROTO_VERSION};
@@ -117,7 +117,7 @@ pub async fn handshake(
             password,
             version: me.version.clone(),
             os: me.os.clone(),
-            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), SSH_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
+            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), SSH_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
         },
     )
     .await?;
@@ -322,6 +322,45 @@ impl RemoteHost {
         match self.session_request(Msg::SendAgentMessage { session_id, kind, request_id, text }).await? {
             Msg::AgentMessageSent => Ok(()),
             other => bail!("接入请求未确认：{other:?}"),
+        }
+    }
+
+    pub async fn collab_bind_terminal(
+        &self,
+        coordinator: Option<String>,
+        project_id: String,
+        session_id: String,
+        name: String,
+        agent_kind: String,
+    ) -> Result<AgentSession> {
+        if let Link::Local { host, owner } = &self.link {
+            let (owner, id) = local_target(owner, &session_id);
+            return host.bind_collab_terminal(owner.to_string(), coordinator, project_id, id.to_string(), name, agent_kind).await;
+        }
+        if let Link::Net { capabilities, .. } = &self.link
+            && !capabilities.iter().any(|capability| capability == COLLAB_BRIDGE_V1)
+        {
+            bail!("unsupported_capability: 对方版本暂不支持免打扰自动绑定");
+        }
+        match self.session_request(Msg::CollabBindTerminal { coordinator, project_id, session_id, name, agent_kind }).await? {
+            Msg::CollabTerminalBound { session } => Ok(session),
+            other => bail!("绑定协作终端失败：{other:?}"),
+        }
+    }
+
+    pub async fn collab_wake_terminal(&self, project_id: String, session_id: String) -> Result<()> {
+        if let Link::Local { host, owner } = &self.link {
+            let (owner, id) = local_target(owner, &session_id);
+            return host.wake_collab_terminal(owner, &project_id, id).await;
+        }
+        if let Link::Net { capabilities, .. } = &self.link
+            && !capabilities.iter().any(|capability| capability == COLLAB_BRIDGE_V1)
+        {
+            return Ok(());
+        }
+        match self.session_request(Msg::CollabWakeTerminal { project_id, session_id }).await? {
+            Msg::CollabTerminalWoken => Ok(()),
+            other => bail!("唤醒协作终端失败：{other:?}"),
         }
     }
 

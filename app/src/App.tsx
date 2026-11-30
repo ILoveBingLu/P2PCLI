@@ -30,6 +30,7 @@ import {
   type ReverseView,
   type HostEvent,
   type IncomingRequest,
+  type InstalledAgent,
   type Overview,
   type PathInfo,
   type RemoteInfo,
@@ -71,12 +72,15 @@ import { SettingsPage } from "./components/SettingsPage";
 import { Welcome } from "./components/Welcome";
 import { Titlebar } from "./components/Titlebar";
 import { SplashScreen } from "./components/SplashScreen";
-import { CollaborationProvider } from "./components/CollaborationContext";
+import { CollaborationProvider, useCollaboration, type CollaborationLaunchRequest } from "./components/CollaborationContext";
 import { CollaborationPorts } from "./components/CollaborationPorts";
 import { CollaborationDrawer } from "./components/CollaborationDrawer";
 import { sessionTitles } from "./components/sessionText";
-import { connectCollaborationSession, endpointKey, type CollaborationDraft, type CollaborationEndpoint } from "./lib/collaborationLinks";
-import { expectCollaboration } from "./lib/collaboration";
+import {
+  connectCollaborationSession, endpointKey, registrationDrafts, shortWorkdir,
+  type CollaborationDraft, type CollaborationEndpoint,
+} from "./lib/collaborationLinks";
+import { expectCollaboration, type CollaborationSession } from "./lib/collaboration";
 import { rememberRelation } from "./lib/collaborationWires";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -150,10 +154,20 @@ export default function App() {
   const pendingCollaborationDrafts = useRef(new Map<string, CollaborationDraft>());
   const onboardingInFlight = useRef(new Map<string, Promise<void>>());
   const onboardingController = useRef(new AbortController());
+  const collabConnections = useRef(new Map<string, { connId: number; info: RemoteInfo; code: string | null }>());
+  const collabConnecting = useRef(new Map<string, Promise<{ connId: number; info: RemoteInfo; code: string | null }>>());
+  const installedAgentsCache = useRef(new Map<string, InstalledAgent[]>());
+  const pendingTabReady = useRef(new Map<number, { resolve: (sessionId: string) => void; reject: (err: Error) => void }>());
   useEffect(() => {
     const controller = new AbortController();
     onboardingController.current = controller;
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      for (const [, conn] of collabConnections.current) {
+        void api.disconnect(conn.connId).catch(() => {});
+      }
+      collabConnections.current.clear();
+    };
   }, []);
   const termHandles = useRef(new Map<number, TerminalHandle>());
   const [sessionTarget, setSessionTarget] = useState<SessionTarget | null>(null);
@@ -218,6 +232,9 @@ export default function App() {
       listen("server-status", refresh),
       listen<{ conn_id: number; reason: string }>("remote-closed", (e) => {
         const { conn_id, reason } = e.payload;
+        for (const [deviceId, conn] of collabConnections.current) {
+          if (conn.connId === conn_id) collabConnections.current.delete(deviceId);
+        }
         setSessionTarget((target) => target?.connId === conn_id ? null : target);
         setTabs((ts) =>
           ts.map((tab) =>
@@ -434,14 +451,14 @@ export default function App() {
     );
   }, [liveConnectionKey]);
 
-  const addTab = (connId: number, info: RemoteInfo, code: string | null, sessionId?: string, keepConnection = false) => {
+  const addTab = (connId: number, info: RemoteInfo, code: string | null, sessionId?: string, keepConnection = false): number => {
     if (sessionTarget && sessionTarget.connId !== connId && !tabs.some((tab) => tab.connId === sessionTarget.connId))
       void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
     const existing = sessionId ? tabs.find((tab) => tab.info.endpoint_id === info.endpoint_id && tab.sessionId === sessionId && (tab.state === "open" || tab.state === "opening")) : null;
     if (existing) {
       if (!keepConnection && existing.connId !== connId && !tabs.some((tab) => tab.connId === connId))
         void api.disconnect(connId).catch((e) => toast.error(String(e)));
-      setActiveKey(existing.key); setSessionTarget(null); setShowSettings(false); return;
+      setActiveKey(existing.key); setSessionTarget(null); setShowSettings(false); return existing.key;
     }
     // A restored session gets a fresh view; remove the stale disconnected view of that same session.
     setSessionTarget(null);
@@ -452,13 +469,9 @@ export default function App() {
       { key, connId, info, code, state: "opening", note: null, sessionId },
     ]);
     setActiveKey(key);
+    return key;
   };
-  const openCollaborationDrafts = (connId: number, info: RemoteInfo, code: string | null, drafts: CollaborationDraft[]) => {
-    const needsConnection = tabs.some((tab) => tab.connId === connId) || drafts.some(({ endpoint }) =>
-      !tabs.some((tab) => tab.info.endpoint_id === endpoint.deviceId && tab.sessionId === endpoint.terminalId &&
-        (tab.state === "open" || tab.state === "opening")));
-    // Reusing one tab must not disconnect a connection needed by another tab in this batch.
-    for (const draft of drafts) addTab(connId, info, code, draft.endpoint.terminalId, true);
+  const runCollaborationOnboarding = (connId: number, drafts: CollaborationDraft[], disconnectAfter = false) => {
     setShowCollaboration(false);
     for (const draft of drafts) pendingCollaborationDrafts.current.delete(endpointKey(draft.endpoint));
     const signal = onboardingController.current.signal;
@@ -474,25 +487,44 @@ export default function App() {
       };
       const existing = onboardingInFlight.current.get(key);
       if (existing) return existing.then(record);
-      const request = connectCollaborationSession(draft, {
-        signal,
-        read: async () => {
-          const target = draft.coordinatorId === draft.ownerId ? null : draft.coordinatorId;
-          const [sessions, members] = await Promise.all([
-            api.collabRequest(target, draft.projectId, { type: "sessions_list" }),
-            api.collabRequest(target, draft.projectId, { type: "members_list" }),
-          ]);
-          return {
-            sessions: expectCollaboration(sessions, "sessions").sessions,
-            members: expectCollaboration(members, "members").members,
-          };
-        },
-        send: () => {
-          if (!draft.endpoint.agentKind) throw new Error(t("未识别目标 AI，未发送接入请求"));
-          return api.sendAgentMessage(connId, draft.endpoint.terminalId!, draft.endpoint.agentKind, draft.requestId, draft.prompt);
-        },
-        wait: () => new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
-      }).then(record).finally(() => onboardingInFlight.current.delete(key));
+      const request = (async () => {
+        // 优先走免打扰直绑（由目标设备自动登记、保活并在空闲时唤醒执行任务）
+        if (draft.endpoint.terminalId) {
+          const coord = draft.coordinatorId === draft.endpoint.deviceId ? null : draft.coordinatorId;
+          try {
+            await api.collabBindTerminal(
+              connId,
+              coord,
+              draft.projectId,
+              draft.endpoint.terminalId,
+              draft.endpoint.sessionName ?? draft.endpoint.deviceName,
+              draft.endpoint.agentKind ?? "",
+            );
+            return;
+          } catch (bindError) {
+            if (!String(bindError).includes("unsupported_capability")) throw bindError;
+          }
+        }
+        await connectCollaborationSession(draft, {
+          signal,
+          read: async () => {
+            const target = draft.coordinatorId === draft.ownerId ? null : draft.coordinatorId;
+            const [sessions, members] = await Promise.all([
+              api.collabRequest(target, draft.projectId, { type: "sessions_list" }),
+              api.collabRequest(target, draft.projectId, { type: "members_list" }),
+            ]);
+            return {
+              sessions: expectCollaboration(sessions, "sessions").sessions,
+              members: expectCollaboration(members, "members").members,
+            };
+          },
+          send: () => {
+            if (!draft.endpoint.agentKind) throw new Error(t("未识别目标 AI，未发送接入请求"));
+            return api.sendAgentMessage(connId, draft.endpoint.terminalId!, draft.endpoint.agentKind, draft.requestId, draft.prompt);
+          },
+          wait: () => new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
+        });
+      })().then(record).finally(() => onboardingInFlight.current.delete(key));
       onboardingInFlight.current.set(key, request);
       return request;
     });
@@ -507,8 +539,16 @@ export default function App() {
       });
       refresh();
     }).finally(() => {
-      if (!needsConnection) void api.disconnect(connId).catch((e) => toast.error(String(e)));
+      if (disconnectAfter) void api.disconnect(connId).catch((e) => toast.error(String(e)));
     });
+  };
+  const openCollaborationDrafts = (connId: number, info: RemoteInfo, code: string | null, drafts: CollaborationDraft[]) => {
+    const needsConnection = tabs.some((tab) => tab.connId === connId) || drafts.some(({ endpoint }) =>
+      !tabs.some((tab) => tab.info.endpoint_id === endpoint.deviceId && tab.sessionId === endpoint.terminalId &&
+        (tab.state === "open" || tab.state === "opening")));
+    // Reusing one tab must not disconnect a connection needed by another tab in this batch.
+    for (const draft of drafts) addTab(connId, info, code, draft.endpoint.terminalId, true);
+    runCollaborationOnboarding(connId, drafts, !needsConnection);
   };
 
   /** 连接后执行用户指定的会话操作；清除操作已在会话菜单中确认。 */
@@ -599,6 +639,11 @@ export default function App() {
   };
 
   const setTabState = (key: number, status: TermStatus) => {
+    const waiting = pendingTabReady.current.get(key);
+    if (waiting) {
+      pendingTabReady.current.delete(key);
+      waiting.reject(new Error(status.type === "exited" ? t("终端视图已结束") : (status.reason ?? t("已脱离会话"))));
+    }
     setTabs((ts) =>
       ts.map((tab) => {
         if (tab.key !== key || tab.state === "closed") return tab;
@@ -724,9 +769,239 @@ export default function App() {
         deviceId, deviceName: ov?.remarks[deviceId]?.device || (deviceId === ov?.endpoint_id ? ov.name : ov?.recent.find((device) => device.endpoint_id === deviceId)?.name ?? deviceId.slice(0, 8)),
         terminalId: session.id, sessionName: ov?.remarks[deviceId]?.sessions[session.id] || titles.get(session.id) || session.agent.name,
         agentKind: session.agent.kind,
+        cwd: session.details?.current_path ?? null,
+        agentState: session.agent.state,
       });
     }
   }
+  useEffect(() => {
+    if (showCollaboration) return;
+    for (const [deviceId, conn] of collabConnections.current) {
+      const used = conn.connId === ov?.local?.conn_id
+        || sessionTarget?.connId === conn.connId
+        || tabs.some((tab) => tab.connId === conn.connId && tab.state !== "closed");
+      if (!used) void api.disconnect(conn.connId).catch(() => {});
+      collabConnections.current.delete(deviceId);
+    }
+  }, [showCollaboration, ov?.local?.conn_id, sessionTarget, tabs]);
+
+  const canReachDevice = (deviceId: string) => {
+    if (deviceId === ov?.endpoint_id && ov.local) return true;
+    if (sessionTarget?.info.endpoint_id === deviceId) return true;
+    if (tabs.some((tab) => tab.info.endpoint_id === deviceId && tab.state !== "closed")) return true;
+    if (collabConnections.current.has(deviceId)) return true;
+    if (ov?.nearby.some((device) => device.endpoint_id === deviceId && device.online)) return true;
+    if (ov?.devices.some((device) => device.endpoint_id === deviceId && device.state === "online")) return true;
+    return false;
+  };
+
+  const resolveDeviceConnection = async (deviceId: string): Promise<{ connId: number; info: RemoteInfo; code: string | null }> => {
+    if (deviceId === ov?.endpoint_id && ov.local) return { connId: ov.local.conn_id, info: ov.local.info, code: null };
+    if (sessionTarget?.info.endpoint_id === deviceId) return sessionTarget;
+    const openTab = tabs.find((tab) => tab.info.endpoint_id === deviceId && tab.state !== "closed");
+    if (openTab) return { connId: openTab.connId, info: openTab.info, code: openTab.code };
+    const cached = collabConnections.current.get(deviceId);
+    if (cached) return cached;
+    const inflight = collabConnecting.current.get(deviceId);
+    if (inflight) return inflight;
+    const nearby = ov?.nearby.find((device) => device.endpoint_id === deviceId && device.online);
+    const recent = ov?.recent.find((device) => device.endpoint_id === deviceId);
+    const target = nearby?.endpoint_id ?? recent?.code;
+    if (!target) throw new Error(t("此设备还未连接，请先连接设备"));
+    const pending = api.connect(target, null).then((c) => {
+      const conn = { connId: c.conn_id, info: c.info, code: c.code };
+      collabConnections.current.set(deviceId, conn);
+      setPaths((m) => ({ ...m, [c.conn_id]: c.path }));
+      return conn;
+    }).catch((e) => {
+      const f = e as { message?: string };
+      throw new Error(f?.message ?? String(e));
+    }).finally(() => { collabConnecting.current.delete(deviceId); });
+    collabConnecting.current.set(deviceId, pending);
+    return pending;
+  };
+
+  const listInstalledAgents = async (deviceId: string, refreshList = false): Promise<InstalledAgent[]> => {
+    if (!refreshList && installedAgentsCache.current.has(deviceId)) {
+      return installedAgentsCache.current.get(deviceId)!;
+    }
+    const conn = await resolveDeviceConnection(deviceId);
+    const agents = await api.installedAgents(conn.connId, refreshList);
+    installedAgentsCache.current.set(deviceId, agents);
+    return agents;
+  };
+
+  const listDeviceDir = async (deviceId: string, path: string) => {
+    const conn = await resolveDeviceConnection(deviceId);
+    return api.listDir(conn.connId, path);
+  };
+
+  const inspectDeviceGit = async (deviceId: string, path: string) => {
+    if (!path.trim()) return null;
+    try {
+      const conn = await resolveDeviceConnection(deviceId);
+      const status = await api.gitStatus(conn.connId, path);
+      if (!status?.top) return null;
+      return {
+        repo: shortWorkdir(status.top) ?? status.top,
+        branch: status.branch ?? null,
+        top: status.top,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const launchAgentOnDevice = async ({ deviceId, agent, cwd, onboard }: CollaborationLaunchRequest) => {
+    const conn = await resolveDeviceConnection(deviceId);
+    // 移交临时连接到新终端标签，避免关抽屉时误断
+    if (collabConnections.current.get(deviceId)?.connId === conn.connId) {
+      collabConnections.current.delete(deviceId);
+    }
+    const tabKey = addTab(conn.connId, conn.info, conn.code, undefined, true);
+    setShowCollaboration(false);
+    toast.notice(t("正在 {{device}} 上启动 {{name}}…", { device: ov?.remarks[deviceId]?.device || conn.info.name, name: agent.name }));
+    const signal = onboardingController.current.signal;
+    const sleep = (ms: number) => new Promise<void>((resolve, reject) => {
+      if (signal.aborted) return reject(signal.reason ?? new Error("aborted"));
+      const id = window.setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+      const onAbort = () => { window.clearTimeout(id); reject(signal.reason ?? new Error("aborted")); };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      const sessionId = await new Promise<string>((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          pendingTabReady.current.delete(tabKey);
+          reject(new Error(t("打开终端超时")));
+        }, 20_000);
+        pendingTabReady.current.set(tabKey, {
+          resolve: (id) => { window.clearTimeout(timer); resolve(id); },
+          reject: (err) => { window.clearTimeout(timer); reject(err); },
+        });
+      });
+      const waitFor = async (predicate: (session: TerminalSession) => boolean, timeoutMs: number, intervalMs = 400) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          signal.throwIfAborted();
+          const list = await api.listTerminals(conn.connId);
+          const found = list.find((item) => item.id === sessionId);
+          if (found && predicate(found)) return found;
+          await sleep(intervalMs);
+        }
+        return null;
+      };
+      const readyShell = await waitFor((item) => item.details?.shell_ready === true, 15_000, 350);
+      if (!readyShell) throw new Error(t("终端准备超时，请在终端里手动启动 {{name}}", { name: agent.name }));
+      if (cwd) {
+        await api.changeDir(conn.connId, sessionId, cwd);
+        await sleep(300);
+        const afterCd = await waitFor((item) => item.details?.shell_ready === true, 6_000, 350);
+        if (!afterCd) throw new Error(t("切换目录超时，请检查终端状态"));
+      }
+      await api.launchAgent(conn.connId, sessionId, agent.kind, false);
+      setSessionsRev((rev) => rev + 1);
+      if (!onboard) {
+        toast.success(t("已在 {{device}} 上启动 {{name}}", { device: ov?.remarks[deviceId]?.device || conn.info.name, name: agent.name }));
+        return;
+      }
+      const startedAgent = await waitFor((item) => item.agent?.kind === agent.kind, 30_000, 500);
+      if (!startedAgent) {
+        toast.notice(t("{{name}} 已启动，尚未检测到进程就绪", { name: agent.name }), {
+          warning: true,
+          description: t("等终端里的 AI 完全启动后，可在协作面板的「设备」页点「接入」。"),
+          action: { label: t("查看协作"), onPress: () => setShowCollaboration(true) },
+        });
+        return;
+      }
+      const dirTag = shortWorkdir(cwd ?? startedAgent.details?.current_path);
+      const label = dirTag ? `${agent.name} · ${dirTag}` : agent.name;
+      const coord = onboard.coordinatorId === deviceId ? null : onboard.coordinatorId;
+      try {
+        await api.collabBindTerminal(conn.connId, coord, onboard.projectId, sessionId, label, agent.kind);
+        refresh();
+        toast.notice(t("{{name}} 已启动并接入协作", { name: agent.name }), {
+          description: t("已自动保活；有新任务且 AI 空闲时会自动唤醒执行。"),
+          action: { label: t("查看协作"), onPress: () => setShowCollaboration(true) },
+        });
+        return;
+      } catch (bindError) {
+        if (!String(bindError).includes("unsupported_capability")) throw bindError;
+      }
+      // 旧版对端没有 collab_bridge_v1 时，回退到等空闲后向终端发送接入指令
+      const readyAgent = await waitFor((item) => item.agent?.kind === agent.kind && item.agent.state === "idle", 90_000, 700);
+      if (!readyAgent) {
+        toast.notice(t("{{name}} 已启动，尚未完成自动接入", { name: agent.name }), {
+          warning: true,
+          description: t("如果终端正在等待登录或授权，处理完后可在协作面板的「设备」页点「接入」。"),
+          action: { label: t("查看协作"), onPress: () => setShowCollaboration(true) },
+        });
+        return;
+      }
+      await sleep(900);
+      const endpoint: CollaborationEndpoint = {
+        deviceId,
+        deviceName: ov?.remarks[deviceId]?.device || conn.info.name,
+        terminalId: sessionId,
+        sessionName: label,
+        agentKind: agent.kind,
+        cwd: cwd ?? readyAgent.details?.current_path ?? null,
+        agentState: "idle",
+      };
+      const drafts = registrationDrafts(onboard.projectId, onboard.coordinatorId, onboard.ownerId, [endpoint]);
+      runCollaborationOnboarding(conn.connId, drafts, false);
+    } catch (e) {
+      if (signal.aborted) return;
+      toast.error(t("启动 {{name}} 失败：{{error}}", { name: agent.name, error: String(e) }));
+    }
+  };
+
+  const bindCollaborationEndpoint = async (draft: CollaborationDraft): Promise<CollaborationSession | null> => {
+    const { endpoint } = draft;
+    if (!endpoint.terminalId) throw new Error(t("请先选择目标 AI 会话"));
+    const conn = await resolveDeviceConnection(endpoint.deviceId);
+    const coord = draft.coordinatorId === endpoint.deviceId ? null : draft.coordinatorId;
+    try {
+      const session = await api.collabBindTerminal(
+        conn.connId,
+        coord,
+        draft.projectId,
+        endpoint.terminalId,
+        endpoint.sessionName ?? endpoint.deviceName,
+        endpoint.agentKind ?? "",
+      );
+      if (draft.source) {
+        try {
+          rememberRelation({ ownerId: draft.ownerId, coordinatorId: draft.coordinatorId, projectId: draft.projectId },
+            { source: draft.source, destination: endpoint });
+        } catch { /* ignore relation persistence failure */ }
+      }
+      toast.success(t("{{name}} 已接入协作（将自动保活并接收任务）", { name: session.name }));
+      refresh();
+      return session;
+    } catch (e) {
+      if (String(e).includes("unsupported_capability")) return null;
+      throw e;
+    }
+  };
+
+  const wakeCollaborationSession = async (session: CollaborationSession) => {
+    try {
+      const conn = await resolveDeviceConnection(session.device_id);
+      await api.collabWakeTerminal(conn.connId, session.project_id, session.terminal?.terminal_id ?? "");
+    } catch {
+      // 远端后台桥接每 3 秒也会自行拉取唤醒，这里静默容错
+    }
+  };
+
+  const openCollaborationSessionTerminal = async (session: CollaborationSession) => {
+    const conn = await resolveDeviceConnection(session.device_id);
+    if (collabConnections.current.get(session.device_id)?.connId === conn.connId) {
+      collabConnections.current.delete(session.device_id);
+    }
+    addTab(conn.connId, conn.info, conn.code, session.terminal?.terminal_id, true);
+    setShowCollaboration(false);
+  };
+
   const prepareCollaboration = (drafts: CollaborationDraft[]) => {
     const endpoint = drafts[0]?.endpoint;
     if (!endpoint || drafts.some((draft) => !draft.endpoint.terminalId)) throw new Error(t("请先选择目标 AI 会话"));
@@ -754,7 +1029,10 @@ export default function App() {
   return (
     <RemarksProvider snapshot={ov?.remarks}>
     <CollaborationProvider overview={ov} terminals={collaborationTerminals} transfers={transfers} open={showCollaboration}
-      onOpenChange={setShowCollaboration} onPrepare={prepareCollaboration}>
+      onOpenChange={setShowCollaboration} onPrepare={prepareCollaboration} onBindEndpoint={bindCollaborationEndpoint}
+      wakeSession={wakeCollaborationSession} openSessionTerminal={openCollaborationSessionTerminal}
+      canReachDevice={canReachDevice} listInstalledAgents={listInstalledAgents}
+      listDeviceDir={listDeviceDir} inspectDeviceGit={inspectDeviceGit} launchAgent={launchAgentOnDevice}>
     <CollaborationPorts>
     <div className="app-shell">
       {showSplash && (
@@ -781,15 +1059,10 @@ export default function App() {
         onToggleSidebar={sidebar.toggle}
         connectionAction={
           <>
-            <Button
-              variant={showCollaboration ? "secondary" : "ghost"}
-              size="icon-sm"
-              aria-label={t("协作")}
-              title={t("跨设备协作")}
+            <CollaborationTitlebarButton
+              active={showCollaboration}
               onPress={() => { setShowSettings(false); setShowCollaboration((value) => !value); }}
-            >
-              <Network />
-            </Button>
+            />
             <ConnectionPopover
               connection={connection}
               open={showConnect}
@@ -984,15 +1257,20 @@ export default function App() {
                     sessionId={tab.sessionId}
                     tmuxWheel={tab.info.platform !== "windows"}
                     active={!showSettings && !sessionTarget && tab.key === activeKey}
-                    onReady={(termId, sessionId) =>
+                    onReady={(termId, sessionId) => {
+                      const waiting = pendingTabReady.current.get(tab.key);
+                      if (waiting) {
+                        pendingTabReady.current.delete(tab.key);
+                        waiting.resolve(sessionId);
+                      }
                       setTabs((ts) =>
                         ts.map((x) =>
                           x.key === tab.key && x.state === "opening"
                             ? { ...x, state: "open", sessionId, termId }
                             : x,
                         ),
-                      )
-                    }
+                      );
+                    }}
                     onStatus={(s) => setTabState(tab.key, s)}
                     onPromptReady={(ready) => setPromptReady((current) => current[tab.key] === ready ? current : { ...current, [tab.key]: ready })}
                     onOpenPath={(link) => void openFromTerminal(tab, link)}
@@ -1192,5 +1470,23 @@ export default function App() {
     </CollaborationPorts>
     </CollaborationProvider>
     </RemarksProvider>
+  );
+}
+
+function CollaborationTitlebarButton({ active, onPress }: { active: boolean; onPress: () => void }) {
+  const collab = useCollaboration();
+  const count = collab.attentionCount;
+  return (
+    <Button
+      className="collab-titlebar-btn"
+      variant={active ? "secondary" : "ghost"}
+      size="icon-sm"
+      aria-label={t("协作")}
+      title={count > 0 ? t("跨设备协作（{{n}} 项待处理）", { n: count }) : t("跨设备协作")}
+      onPress={onPress}
+    >
+      <Network />
+      {count > 0 && <span className="collab-titlebar-badge" aria-hidden="true">{count > 9 ? "9+" : count}</span>}
+    </Button>
   );
 }

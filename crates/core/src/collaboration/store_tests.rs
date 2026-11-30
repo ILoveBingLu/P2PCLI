@@ -875,6 +875,7 @@ fn late_result_is_historical_and_cannot_replace_new_attempt() {
         fixture.admin(Action::TaskRequeue {
             task_id: running.id.clone(),
             expected_version: cancelled.version,
+            feedback: None,
         }),
         "invalid_state",
     );
@@ -886,6 +887,7 @@ fn late_result_is_historical_and_cannot_replace_new_attempt() {
     let queued = as_task(fixture.admin(Action::TaskRequeue {
         task_id: running.id.clone(),
         expected_version: stopped.version,
+        feedback: None,
     }));
     let new_attempt = as_task(fixture.worker(Action::TaskClaim {
         task_id: running.id.clone(),
@@ -986,4 +988,154 @@ fn roles_tokens_and_remote_project_creation_are_enforced() {
         }),
         "invalid_state",
     );
+}
+
+#[test]
+fn requeue_stores_optional_feedback_and_stays_backwards_compatible() {
+    // 旧版客户端不带 feedback 字段仍可正常反序列化
+    let legacy: Action = serde_json::from_str(r#"{"type":"task_requeue","task_id":"t1","expected_version":2}"#).unwrap();
+    assert_eq!(legacy, Action::TaskRequeue { task_id: "t1".into(), expected_version: 2, feedback: None });
+
+    let fixture = Fixture::new("requeue-feedback");
+    let running = fixture.claim();
+    let ready = as_task(fixture.worker(Action::TaskResult {
+        task_id: running.id.clone(),
+        attempt_id: running.attempts[0].id.clone(),
+        result: result_data(vec![]),
+        expected_version: running.version,
+    }));
+    let requeued = as_task(fixture.admin(Action::TaskRequeue {
+        task_id: ready.id.clone(),
+        expected_version: ready.version,
+        feedback: Some("  请补充边界用例测试  ".into()),
+    }));
+    assert_eq!(requeued.state, TaskState::Queued);
+    assert_eq!(requeued.requeue_note.as_deref(), Some("请补充边界用例测试"));
+}
+
+#[test]
+fn reconcile_received_files_verifies_and_unlocks_acceptance() {
+    let fixture = Fixture::new("auto-artifact");
+    let running = fixture.claim();
+    let bytes = b"deliverable report bytes";
+    let hash = blake3::hash(bytes).to_hex().to_string();
+    let Response::Artifact { artifact } = response(fixture.worker(Action::ArtifactDeclare {
+        task_id: running.id.clone(),
+        attempt_id: running.attempts[0].id.clone(),
+        name: "report.txt".into(),
+        size: bytes.len() as u64,
+        hash,
+    })) else {
+        panic!("expected declared artifact");
+    };
+    let ready = as_task(fixture.worker(Action::TaskResult {
+        task_id: running.id.clone(),
+        attempt_id: running.attempts[0].id.clone(),
+        result: result_data(vec![artifact.id.clone()]),
+        expected_version: running.version,
+    }));
+    // 没签收前验收必须被拒
+    assert_error(
+        fixture.admin(Action::TaskAccept {
+            task_id: ready.id.clone(),
+            expected_version: ready.version,
+        }),
+        "artifact_pending",
+    );
+    // 模拟文件传到收件目录（即使重命名了或放在子目录里，也能靠 provider + size + blake3 精准签收）
+    let inbox_dir = fixture.dir.join("inbox-from-worker");
+    std::fs::create_dir_all(&inbox_dir).unwrap();
+    let received_file = inbox_dir.join("report (1).txt");
+    std::fs::write(&received_file, bytes).unwrap();
+    // 别的设备传来的同名文件不能误签
+    assert_eq!(
+        fixture.store.reconcile_received_files("other-device", &[inbox_dir.to_string_lossy().into_owned()]),
+        0
+    );
+    assert_eq!(
+        fixture.store.reconcile_received_files("worker", &[inbox_dir.to_string_lossy().into_owned()]),
+        1
+    );
+    // 自动签收后可直接验收通过
+    let accepted = as_task(fixture.admin(Action::TaskAccept {
+        task_id: ready.id,
+        expected_version: ready.version,
+    }));
+    assert_eq!(accepted.state, TaskState::Completed);
+}
+
+#[test]
+fn session_remove_blocks_active_tasks_and_allows_cleaning_idle_sessions() {
+    let fixture = Fixture::new("session-remove");
+    // 当前会话有待领取任务，不能删除
+    assert_error(
+        fixture.admin(Action::SessionRemove {
+            session_id: fixture.session.id.clone(),
+        }),
+        "invalid_state",
+    );
+    // 任务取消后即可移除该会话
+    let cancelled = as_task(fixture.admin(Action::TaskCancel {
+        task_id: fixture.task.id.clone(),
+        expected_version: fixture.task.version,
+    }));
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    response(fixture.admin(Action::SessionRemove {
+        session_id: fixture.session.id.clone(),
+    }));
+    let Response::Sessions { sessions } = response(fixture.admin(Action::SessionsList)) else {
+        panic!("expected sessions list");
+    };
+    assert!(!sessions.iter().any(|s| s.id == fixture.session.id));
+}
+
+#[test]
+fn messages_list_is_admin_or_dispatcher_only_and_filters_by_task() {
+    let fixture = Fixture::new("messages-list");
+    let Response::Registered { session: admin_sess, token: admin_tok } = response(fixture.admin(Action::SessionRegister {
+        name: "lead".into(),
+        mode: SessionMode::ManualPull,
+        terminal: None,
+        cwd: None,
+    })) else {
+        panic!("expected admin session");
+    };
+    let admin_auth = SessionAuth { session_id: admin_sess.id.clone(), token: admin_tok };
+    response(fixture.store.process(
+        "admin",
+        &task_request(
+            &fixture.project,
+            Action::MessageSend {
+                to: SessionRef { device_id: "worker".into(), session_id: fixture.session.id.clone() },
+                task_id: Some(fixture.task.id.clone()),
+                body: "请顺便把日志贴出来".into(),
+            },
+            Some(admin_auth.clone()),
+        ),
+    ));
+    response(fixture.store.process(
+        "admin",
+        &task_request(
+            &fixture.project,
+            Action::MessageSend {
+                to: SessionRef { device_id: "worker".into(), session_id: fixture.session.id.clone() },
+                task_id: None,
+                body: "与任务无关的问候".into(),
+            },
+            Some(admin_auth),
+        ),
+    ));
+    // Worker 不能全局列出项目消息
+    assert_error(
+        fixture.worker(Action::MessagesList { task_id: Some(fixture.task.id.clone()) }),
+        "forbidden",
+    );
+    // Admin 可按任务过滤查看 AI 往来留言
+    let Response::Messages { messages } = response(fixture.admin(Action::MessagesList {
+        task_id: Some(fixture.task.id.clone()),
+    })) else {
+        panic!("expected messages");
+    };
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].body, "请顺便把日志贴出来");
 }

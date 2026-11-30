@@ -128,6 +128,7 @@ impl Node {
 
     pub fn activate(self: &Arc<Self>) {
         self.host.set_info(self.me.clone());
+        self.host.set_node(Arc::downgrade(self));
         // 配置写盘成功后才 activate；复用 Host 时也能立即应用，无需重连或重启。
         self.host.terminals.set_agent_commands(self.config.agent_commands.clone());
         if let Some(rdv) = &self.rdv { rdv.activate(); }
