@@ -90,13 +90,13 @@ export function useCollaboration() {
 }
 
 export function CollaborationProvider({
-  overview, terminals, transfers, open, onOpenChange, onPrepare, onBindEndpoint,
+  overview, terminals, transfers, open, paused = false, onOpenChange, onPrepare, onBindEndpoint,
   wakeSession, openSessionTerminal,
   canReachDevice, listInstalledAgents, listDeviceDir, inspectDeviceGit, launchAgent, children,
 }: {
   overview: Overview | null; terminals: CollaborationEndpoint[];
   transfers: Transfer[];
-  open: boolean; onOpenChange: (open: boolean) => void;
+  open: boolean; paused?: boolean; onOpenChange: (open: boolean) => void;
   onPrepare: (drafts: CollaborationDraft[]) => void;
   onBindEndpoint: (draft: CollaborationDraft) => Promise<CollaborationSession | null>;
   wakeSession: (session: CollaborationSession) => Promise<void>;
@@ -125,7 +125,7 @@ export function CollaborationProvider({
   const wires = useCollaborationWires(overview, snapshot.project, snapshot.sessions, snapshot.tasks, transfers);
 
   useEffect(() => {
-    if (!identity) return;
+    if (!identity || paused) return;
     let active = true;
     let reading = false;
     const load = async () => {
@@ -159,7 +159,7 @@ export function CollaborationProvider({
     void load();
     const timer = window.setInterval(() => void load(), 5000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [identity, target, projectId, revision]);
+  }, [identity, paused, target, projectId, revision]);
 
   const run = async <T,>(operation: () => Promise<T>): Promise<T> => {
     if (writing.current) throw new Error(t("上一操作尚未完成"));

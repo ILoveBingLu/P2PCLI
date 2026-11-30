@@ -114,6 +114,10 @@ type DropHint = { name: string } | { blocked: string };
 
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
+  const handleSplashFadeStart = useCallback(() => {
+    if (isTauri()) void invoke("set_window_controls_visible", { visible: true }).catch(() => {});
+  }, []);
+  const handleSplashDone = useCallback(() => setShowSplash(false), []);
   useEffect(() => {
     if (!isTauri()) return;
     void invoke("set_window_controls_visible", { visible: false }).catch(() => {});
@@ -135,14 +139,14 @@ export default function App() {
   const [requests, setRequests] = useState<IncomingRequest[]>([]);
   const [fileRequests, setFileRequests] = useState<FileRequest[]>([]);
   const [screenRequests, setScreenRequests] = useState<ScreenRequest[]>([]);
-  // Mac 第一次打开：远程控制要的录屏、辅助功能权限还没给时，引导一次
+  // Mac 第一次打开：远程控制要的录屏、辅助功能权限还没给时，引导一次（等启动屏播完再查，不抢动画主线程）
   const [permGuide, setPermGuide] = useState<ScreenSettings | null>(null);
   useEffect(() => {
-    if (!isMac) return;
+    if (!isMac || showSplash) return;
     void api.screenSettings().then((s) => {
       if (s.supported && s.enabled && !s.guide_done && (!s.capture_permission || !s.control_permission)) setPermGuide(s);
     }).catch(() => {});
-  }, []);
+  }, [showSplash]);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
   // 认出命令行 AI 时终端下面的输入框：收没收起来记在本机，每个标签的草稿分开存
@@ -278,8 +282,11 @@ export default function App() {
     void api.portForwards().then((list) => setForwards((old) => JSON.stringify(old) === JSON.stringify(list) ? old : list)).catch(() => {});
     void api.reverseForwards().then((list) => setReverses((old) => JSON.stringify(old) === JSON.stringify(list) ? old : list)).catch(() => {});
   }, []);
-  // 打开时先读一次：侧边栏要标出正在借网的设备
-  useEffect(() => { refreshForwards(); }, [refreshForwards]);
+  // 等启动屏结束再读端口转发状态，避免动画高潮期触发无意义整树重渲染
+  useEffect(() => {
+    if (showSplash) return;
+    refreshForwards();
+  }, [showSplash, refreshForwards]);
   useEffect(() => {
     if (!forwards.length && !reverses.length) return;
     const timer = window.setInterval(refreshForwards, 3000);
@@ -1029,6 +1036,7 @@ export default function App() {
   return (
     <RemarksProvider snapshot={ov?.remarks}>
     <CollaborationProvider overview={ov} terminals={collaborationTerminals} transfers={transfers} open={showCollaboration}
+      paused={showSplash && !showCollaboration}
       onOpenChange={setShowCollaboration} onPrepare={prepareCollaboration} onBindEndpoint={bindCollaborationEndpoint}
       wakeSession={wakeCollaborationSession} openSessionTerminal={openCollaborationSessionTerminal}
       canReachDevice={canReachDevice} listInstalledAgents={listInstalledAgents}
@@ -1037,10 +1045,8 @@ export default function App() {
     <div className="app-shell">
       {showSplash && (
         <SplashScreen
-          onFadeStart={() => {
-            if (isTauri()) void invoke("set_window_controls_visible", { visible: true }).catch(() => {});
-          }}
-          onDone={() => setShowSplash(false)}
+          onFadeStart={handleSplashFadeStart}
+          onDone={handleSplashDone}
         />
       )}
       <DynamicIsland updater={updater} transfers={transfers} />

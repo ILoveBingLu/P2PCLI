@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
 interface TrailPoint {
@@ -17,7 +17,8 @@ interface Spark {
   maxLife: number;
   size: number;
   len: number;
-  color: [number, number, number];
+  /** 0 = 白, 1 = 翡翠绿, 2 = 蓝 */
+  colorIdx: 0 | 1 | 2;
 }
 
 interface Dust {
@@ -29,7 +30,8 @@ interface Dust {
   maxLife: number;
   size: number;
   twinkle: number;
-  color: [number, number, number];
+  /** 1 = 翡翠绿, 2 = 蓝 */
+  colorIdx: 1 | 2;
 }
 
 function makeHDRSprite(stops: Array<[number, string]>): HTMLCanvasElement {
@@ -47,6 +49,41 @@ function makeHDRSprite(stops: Array<[number, string]>): HTMLCanvasElement {
   return c;
 }
 
+let cachedSprites: {
+  emerald: HTMLCanvasElement;
+  blue: HTMLCanvasElement;
+  white: HTMLCanvasElement;
+} | null = null;
+
+function getHDRSprites() {
+  if (cachedSprites) return cachedSprites;
+  // 边缘用同色 alpha=0，避免无 mix-blend-mode 时在亮字上方出现暗边
+  cachedSprites = {
+    emerald: makeHDRSprite([
+      [0.00, "rgba(255, 255, 255, 1.0)"],
+      [0.08, "rgba(167, 243, 208, 0.85)"],
+      [0.24, "rgba(52, 211, 153, 0.36)"],
+      [0.58, "rgba(52, 211, 153, 0.06)"],
+      [1.00, "rgba(52, 211, 153, 0.0)"],
+    ]),
+    blue: makeHDRSprite([
+      [0.00, "rgba(255, 255, 255, 1.0)"],
+      [0.08, "rgba(191, 219, 254, 0.88)"],
+      [0.24, "rgba(96, 165, 250, 0.38)"],
+      [0.58, "rgba(96, 165, 250, 0.07)"],
+      [1.00, "rgba(96, 165, 250, 0.0)"],
+    ]),
+    white: makeHDRSprite([
+      [0.00, "rgba(255, 255, 255, 1.0)"],
+      [0.10, "rgba(224, 242, 254, 0.85)"],
+      [0.32, "rgba(125, 211, 252, 0.25)"],
+      [0.70, "rgba(56, 189, 248, 0.04)"],
+      [1.00, "rgba(56, 189, 248, 0.0)"],
+    ]),
+  };
+  return cachedSprites;
+}
+
 function stepSpring(val: number, vel: number, target: number, stiffness: number, damping: number, dt: number): [number, number] {
   const force = -stiffness * (val - target) - damping * vel;
   const nv = vel + force * dt;
@@ -54,12 +91,24 @@ function stepSpring(val: number, vel: number, target: number, stiffness: number,
   return [np, nv];
 }
 
+function isSettled(val: number, vel: number, target: number, eps = 0.05): boolean {
+  return Math.abs(val - target) < eps && Math.abs(vel) < eps;
+}
+
 const STREAM_START = 0.04;
 const IMPACT_T = 0.62;
 const FADE_START_MS = 3050;
 const FADE_DURATION_MS = 420;
+/** 固定时间步长采样流光点，保证 60Hz 与 120Hz 屏幕下的拖尾密度和绘制量一致 */
+const TRAIL_SAMPLE_STEP = 1 / 160;
+const TRAIL_CHUNKS = 8;
+const SPARK_PALETTE: ReadonlyArray<[number, number, number]> = [
+  [255, 255, 255],
+  [52, 211, 153],
+  [96, 165, 250],
+];
 
-export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void; onDone: () => void }) {
+export const SplashScreen = memo(function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void; onDone: () => void }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wordmarkRef = useRef<HTMLHeadingElement>(null);
@@ -102,41 +151,35 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
 
     let W = 0;
     let H = 0;
+    let canvasW = 0;
+    let canvasH = 0;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
     let blastX = 0;
     let blastY = 0;
 
-    const glowEmerald = makeHDRSprite([
-      [0.00, "rgba(255, 255, 255, 1.0)"],
-      [0.08, "rgba(167, 243, 208, 0.85)"],
-      [0.24, "rgba(52, 211, 153, 0.36)"],
-      [0.58, "rgba(52, 211, 153, 0.06)"],
-      [1.00, "rgba(0, 0, 0, 0.0)"],
-    ]);
+    const { emerald: glowEmerald, blue: glowBlue, white: glowWhite } = getHDRSprites();
 
-    const glowBlue = makeHDRSprite([
-      [0.00, "rgba(255, 255, 255, 1.0)"],
-      [0.08, "rgba(191, 219, 254, 0.88)"],
-      [0.24, "rgba(96, 165, 250, 0.38)"],
-      [0.58, "rgba(96, 165, 250, 0.07)"],
-      [1.00, "rgba(0, 0, 0, 0.0)"],
-    ]);
-
-    const glowWhite = makeHDRSprite([
-      [0.00, "rgba(255, 255, 255, 1.0)"],
-      [0.10, "rgba(224, 242, 254, 0.85)"],
-      [0.32, "rgba(125, 211, 252, 0.25)"],
-      [0.70, "rgba(56, 189, 248, 0.04)"],
-      [1.00, "rgba(0, 0, 0, 0.0)"],
-    ]);
+    // 静态 transformOrigin 只设一次，不在每帧重复写入内联样式
+    if (elChevronRef.current) elChevronRef.current.style.transformOrigin = "276px 565px";
+    if (elCursorRef.current) elCursorRef.current.style.transformOrigin = "582px 710px";
+    if (elPointerRef.current) elPointerRef.current.style.transformOrigin = "690px 535px";
+    if (maskCutoutRef.current) maskCutoutRef.current.style.transformOrigin = "690px 535px";
+    if (elRaysRef.current) elRaysRef.current.style.transformOrigin = "586px 416px";
 
     const updateMetrics = () => {
       const rect = stage.getBoundingClientRect();
       dpr = Math.min(window.devicePixelRatio || 1, 2);
       W = Math.max(1, rect.width);
       H = Math.max(1, rect.height);
-      canvas.width = Math.round(W * dpr);
-      canvas.height = Math.round(H * dpr);
+      const nextW = Math.round(W * dpr);
+      const nextH = Math.round(H * dpr);
+      // 尺寸未变时绝不重写 canvas.width/height，避免销毁重建全屏纹理缓冲
+      if (nextW !== canvasW || nextH !== canvasH) {
+        canvasW = nextW;
+        canvasH = nextH;
+        canvas.width = nextW;
+        canvas.height = nextH;
+      }
 
       const wr = wordmark.getBoundingClientRect();
       blastX = wr.left - rect.left + wr.width * 0.5;
@@ -148,54 +191,61 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
     updateMetrics();
 
     const springs = {
-      chevron: { startAt: 1.38, x: -1350, vx: 0, y: 0, vy: 0, s: 0.78, vs: 0, r: -16, vr: 0, op: 0 },
-      cursor: { startAt: 1.60, x: 0, vx: 0, y: 1200, vy: 0, s: 0.78, vs: 0, r: 0, vr: 0, op: 0 },
-      pointer: { startAt: 1.82, x: 1250, vx: 0, y: 1250, vy: 0, s: 0.78, vs: 0, r: 16, vr: 0, op: 0 },
-      rays: { startAt: 2.16, s: 0.04, vs: 0, r: -16, vr: 0, op: 0 },
+      chevron: { startAt: 1.38, x: -1350, vx: 0, y: 0, vy: 0, s: 0.78, vs: 0, r: -16, vr: 0, op: 0, done: false },
+      cursor: { startAt: 1.60, x: 0, vx: 0, y: 1200, vy: 0, s: 0.78, vs: 0, r: 0, vr: 0, op: 0, done: false },
+      pointer: { startAt: 1.82, x: 1250, vx: 0, y: 1250, vy: 0, s: 0.78, vs: 0, r: 16, vr: 0, op: 0, done: false },
+      rays: { startAt: 2.16, s: 0.04, vs: 0, r: -16, vr: 0, op: 0, done: false },
     };
 
-    const applyLogoTransforms = () => {
+    const writeChevron = () => {
       const c = springs.chevron;
-      if (elChevronRef.current) {
-        elChevronRef.current.style.opacity = c.op.toFixed(3);
-        elChevronRef.current.style.transform = `translate(${c.x.toFixed(1)}px, ${c.y.toFixed(1)}px) rotate(${c.r.toFixed(2)}deg) scale(${c.s.toFixed(3)})`;
-        elChevronRef.current.style.transformOrigin = "276px 565px";
-      }
-
+      const el = elChevronRef.current;
+      if (!el) return;
+      el.style.opacity = c.op.toFixed(3);
+      el.style.transform = `translate(${c.x.toFixed(1)}px, ${c.y.toFixed(1)}px) rotate(${c.r.toFixed(2)}deg) scale(${c.s.toFixed(3)})`;
+    };
+    const writeCursor = () => {
       const u = springs.cursor;
-      if (elCursorRef.current) {
-        elCursorRef.current.style.opacity = u.op.toFixed(3);
-        elCursorRef.current.style.transform = `translate(${u.x.toFixed(1)}px, ${u.y.toFixed(1)}px) scale(${u.s.toFixed(3)})`;
-        elCursorRef.current.style.transformOrigin = "582px 710px";
-      }
-
+      const el = elCursorRef.current;
+      if (!el) return;
+      el.style.opacity = u.op.toFixed(3);
+      el.style.transform = `translate(${u.x.toFixed(1)}px, ${u.y.toFixed(1)}px) scale(${u.s.toFixed(3)})`;
+    };
+    let maskVisible = false;
+    const writePointer = (forceMask = false) => {
       const p = springs.pointer;
-      const pTf = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) rotate(${p.r.toFixed(2)}deg) scale(${p.s.toFixed(3)})`;
+      const tf = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) rotate(${p.r.toFixed(2)}deg) scale(${p.s.toFixed(3)})`;
       if (elPointerRef.current) {
         elPointerRef.current.style.opacity = p.op.toFixed(3);
-        elPointerRef.current.style.transform = pTf;
-        elPointerRef.current.style.transformOrigin = "690px 535px";
+        elPointerRef.current.style.transform = tf;
       }
-      if (maskCutoutRef.current) {
-        maskCutoutRef.current.style.opacity = p.op.toFixed(3);
-        maskCutoutRef.current.style.transform = pTf;
-        maskCutoutRef.current.style.transformOrigin = "690px 535px";
-      }
-
-      const y = springs.rays;
-      if (elRaysRef.current) {
-        elRaysRef.current.style.opacity = y.op.toFixed(3);
-        elRaysRef.current.style.transform = `rotate(${y.r.toFixed(2)}deg) scale(${y.s.toFixed(3)})`;
-        elRaysRef.current.style.transformOrigin = "586px 416px";
+      // 仅当指针靠近下划线光标区域时才更新 SVG <mask>，避免远距离飞入阶段每帧触发遮罩重栅化
+      const nearCursor = p.x < 420 && p.y < 420;
+      if (maskCutoutRef.current && (forceMask || nearCursor || maskVisible)) {
+        maskVisible = nearCursor;
+        maskCutoutRef.current.style.opacity = nearCursor ? p.op.toFixed(3) : "0";
+        if (nearCursor) maskCutoutRef.current.style.transform = tf;
       }
     };
+    const writeRays = () => {
+      const y = springs.rays;
+      const el = elRaysRef.current;
+      if (!el) return;
+      el.style.opacity = y.op.toFixed(3);
+      el.style.transform = `rotate(${y.r.toFixed(2)}deg) scale(${y.s.toFixed(3)})`;
+    };
 
-    applyLogoTransforms();
+    // 仅初始化写一次隐藏初始态
+    writeChevron();
+    writeCursor();
+    writePointer(true);
+    writeRays();
 
     const trailA: TrailPoint[] = [];
     const trailB: TrailPoint[] = [];
     const sparks: Spark[] = [];
     const ambientDust: Dust[] = [];
+    let lastSampleT = STREAM_START;
 
     let burstDone = false;
     let settled = false;
@@ -214,8 +264,10 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
       };
     };
 
+    // 按块合并折线绘制（每条流光 3 层 × 8 块 = 24 次 stroke，代替原先每段单独 stroke 的 ~180-360 次）
     const drawStreamTrail = (pts: TrailPoint[], t: number, tailLife: number, rgb: [number, number, number], sprite: HTMLCanvasElement) => {
-      if (pts.length < 2) return;
+      const count = pts.length;
+      if (count < 2) return;
       const [r, g, b] = rgb;
       const fadeOut = t > IMPACT_T ? Math.max(0, 1 - (t - IMPACT_T) / 0.22) : 1;
       if (fadeOut <= 0.01) return;
@@ -229,29 +281,33 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
         { w: 1.8, a: 0.96, white: true },
       ];
 
+      const chunks = Math.min(TRAIL_CHUNKS, count - 1);
       for (const layer of layers) {
-        for (let i = 1; i < pts.length; i++) {
-          const p0 = pts[i - 1];
-          const p1 = pts[i];
-          const age = t - p1.t;
-          const ratio = Math.max(0, 1 - age / tailLife);
+        for (let c = 0; c < chunks; c++) {
+          const i0 = Math.floor((c * (count - 1)) / chunks);
+          const i1 = Math.floor(((c + 1) * (count - 1)) / chunks);
+          if (i1 <= i0) continue;
+          const mid = pts[(i0 + i1) >> 1];
+          const ratio = Math.max(0, 1 - (t - mid.t) / tailLife);
           const ease = ratio * ratio;
           const alpha = ease * layer.a * fadeOut;
-          if (alpha <= 0.005) continue;
+          if (alpha <= 0.006) continue;
 
           ctx.strokeStyle = layer.white
-            ? `rgba(255, 255, 255, ${alpha})`
-            : `rgba(${r}, ${g}, ${b}, ${alpha})`;
+            ? `rgba(255,255,255,${alpha.toFixed(3)})`
+            : `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
           ctx.lineWidth = layer.w * (0.2 + 0.8 * ease);
           ctx.beginPath();
-          ctx.moveTo(p0.x, p0.y);
-          ctx.lineTo(p1.x, p1.y);
+          ctx.moveTo(pts[i0].x, pts[i0].y);
+          for (let i = i0 + 1; i <= i1; i++) {
+            ctx.lineTo(pts[i].x, pts[i].y);
+          }
           ctx.stroke();
         }
       }
 
       if (t <= IMPACT_T) {
-        const head = pts[pts.length - 1];
+        const head = pts[count - 1];
         const u = Math.min(1, (t - STREAM_START) / (IMPACT_T - STREAM_START));
         const hs = 64 + 34 * u;
         ctx.globalAlpha = (0.65 + 0.35 * u) * fadeOut;
@@ -263,18 +319,15 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
     const triggerBurst = () => {
       if (burstDone) return;
       burstDone = true;
-      updateMetrics();
       stage.classList.add("is-burst");
 
-      for (let i = 0; i < 95; i++) {
+      for (let i = 0; i < 88; i++) {
         const angle = Math.random() * Math.PI * 2;
         const spd = 180 + Math.pow(Math.random(), 0.65) * Math.min(W, 1200) * 1.15;
         const vx = Math.cos(angle) * spd * (1 + 0.35 * Math.abs(Math.cos(angle)));
         const vy = Math.sin(angle) * spd * 0.72;
         const isLeft = Math.cos(angle) < 0;
-        const color: [number, number, number] = Math.random() < 0.36
-          ? [255, 255, 255]
-          : (isLeft ? [52, 211, 153] : [96, 165, 250]);
+        const colorIdx: 0 | 1 | 2 = Math.random() < 0.36 ? 0 : (isLeft ? 1 : 2);
 
         sparks.push({
           x: blastX + (Math.random() - 0.5) * 10,
@@ -286,7 +339,7 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
           maxLife: 0.65 + Math.random() * 1.1,
           size: 0.8 + Math.random() * 1.35,
           len: 0.032 + Math.random() * 0.02,
-          color,
+          colorIdx,
         });
       }
 
@@ -303,7 +356,7 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
           maxLife: 2.6 + Math.random() * 2.2,
           size: 0.7 + Math.random() * 1.2,
           twinkle: Math.random() * Math.PI * 2,
-          color: Math.cos(a) < 0 ? [52, 211, 153] : [96, 165, 250],
+          colorIdx: Math.cos(a) < 0 ? 1 : 2,
         });
       }
 
@@ -312,6 +365,12 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
       }, 320));
     };
 
+    // 预分配复用桶：将所有火花按「颜色 × 透明度档位」合并成少量 batch stroke，彻底消除每帧 90+ 次 createLinearGradient
+    const ALPHA_BUCKETS = 4;
+    const sparkTailBuckets: number[][] = Array.from({ length: 3 * ALPHA_BUCKETS }, () => []);
+    const sparkTipBuckets: number[][] = Array.from({ length: ALPHA_BUCKETS }, () => []);
+    const dustBuckets: number[][] = Array.from({ length: 2 * ALPHA_BUCKETS }, () => []);
+
     const render = (now: number) => {
       const dt = Math.min((now - lastTime) / 1000, 1 / 30);
       lastTime = now;
@@ -319,26 +378,30 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.globalCompositeOperation = "source-over";
-      ctx.fillStyle = "#000000";
-      ctx.fillRect(0, 0, W, H);
+      ctx.clearRect(0, 0, W, H);
 
       ctx.globalCompositeOperation = "lighter";
 
       const tailLife = 0.24;
       if (t >= STREAM_START && t <= IMPACT_T + 0.28) {
         if (t <= IMPACT_T) {
-          const subSteps = 4;
-          const t0 = Math.max(STREAM_START, t - dt);
-          for (let s = 1; s <= subSteps; s++) {
-            const st = t0 + ((t - t0) * s) / subSteps;
-            if (st > IMPACT_T) break;
-            const rawU = (st - STREAM_START) / (IMPACT_T - STREAM_START);
+          const targetT = Math.min(t, IMPACT_T);
+          while (lastSampleT + TRAIL_SAMPLE_STEP <= targetT) {
+            lastSampleT += TRAIL_SAMPLE_STEP;
+            const rawU = (lastSampleT - STREAM_START) / (IMPACT_T - STREAM_START);
             const u = Math.pow(rawU, 1.35);
             const pA = getStreamPos(u, "A");
             const pB = getStreamPos(u, "B");
-            trailA.push({ x: pA.x, y: pA.y, t: st });
-            trailB.push({ x: pB.x, y: pB.y, t: st });
+            trailA.push({ x: pA.x, y: pA.y, t: lastSampleT });
+            trailB.push({ x: pB.x, y: pB.y, t: lastSampleT });
           }
+          // 保证头部精准贴合当前时刻
+          const rawU = (targetT - STREAM_START) / (IMPACT_T - STREAM_START);
+          const u = Math.pow(rawU, 1.35);
+          const pA = getStreamPos(u, "A");
+          const pB = getStreamPos(u, "B");
+          trailA.push({ x: pA.x, y: pA.y, t: targetT });
+          trailB.push({ x: pB.x, y: pB.y, t: targetT });
         }
 
         while (trailA.length && t - trailA[0].t > tailLife) trailA.shift();
@@ -366,17 +429,17 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
           const halfW = Math.min(W * 0.48, 480) * (0.35 + 0.65 * (1 - Math.pow(1 - Math.min(1, et / 0.22), 3)));
           const fg = ctx.createLinearGradient(blastX - halfW, blastY, blastX + halfW, blastY);
           fg.addColorStop(0.0, "rgba(52, 211, 153, 0)");
-          fg.addColorStop(0.28, `rgba(52, 211, 153, ${0.28 * alpha})`);
-          fg.addColorStop(0.46, `rgba(224, 242, 254, ${0.82 * alpha})`);
-          fg.addColorStop(0.50, `rgba(255, 255, 255, ${1.0 * alpha})`);
-          fg.addColorStop(0.54, `rgba(191, 219, 254, ${0.82 * alpha})`);
-          fg.addColorStop(0.72, `rgba(96, 165, 250, ${0.28 * alpha})`);
+          fg.addColorStop(0.28, `rgba(52, 211, 153, ${(0.28 * alpha).toFixed(3)})`);
+          fg.addColorStop(0.46, `rgba(224, 242, 254, ${(0.82 * alpha).toFixed(3)})`);
+          fg.addColorStop(0.50, `rgba(255, 255, 255, ${alpha.toFixed(3)})`);
+          fg.addColorStop(0.54, `rgba(191, 219, 254, ${(0.82 * alpha).toFixed(3)})`);
+          fg.addColorStop(0.72, `rgba(96, 165, 250, ${(0.28 * alpha).toFixed(3)})`);
           fg.addColorStop(1.0, "rgba(96, 165, 250, 0)");
           ctx.fillStyle = fg;
           ctx.fillRect(blastX - halfW, blastY - 1.1, halfW * 2, 2.2);
 
           const r = 16 + Math.min(W, H) * 0.34 * (1 - Math.pow(1 - k, 3.2));
-          ctx.strokeStyle = `rgba(224, 242, 254, ${alpha * 0.35})`;
+          ctx.strokeStyle = `rgba(224, 242, 254, ${(alpha * 0.35).toFixed(3)})`;
           ctx.lineWidth = 1.4 * (1 - k * 0.6);
           ctx.beginPath();
           ctx.arc(blastX, blastY, r, 0, Math.PI * 2);
@@ -384,92 +447,155 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
         }
       }
 
-      for (let i = sparks.length - 1; i >= 0; i--) {
-        const s = sparks[i];
-        s.life += dt;
-        if (s.life >= s.maxLife) {
-          sparks.splice(i, 1);
-          continue;
+      if (sparks.length > 0) {
+        for (const b of sparkTailBuckets) b.length = 0;
+        for (const b of sparkTipBuckets) b.length = 0;
+
+        for (let i = sparks.length - 1; i >= 0; i--) {
+          const s = sparks[i];
+          s.life += dt;
+          if (s.life >= s.maxLife) {
+            sparks.splice(i, 1);
+            continue;
+          }
+          const damp = Math.exp(-s.drag * dt);
+          s.vx *= damp;
+          s.vy *= damp;
+          s.x += s.vx * dt;
+          s.y += s.vy * dt;
+
+          const p = s.life / s.maxLife;
+          const a = Math.pow(1 - p, 1.8);
+          const bin = Math.min(ALPHA_BUCKETS - 1, Math.floor(a * ALPHA_BUCKETS));
+          const tx = s.x - s.vx * s.len;
+          const ty = s.y - s.vy * s.len;
+          const mx = tx + (s.x - tx) * 0.62;
+          const my = ty + (s.y - ty) * 0.62;
+
+          sparkTailBuckets[s.colorIdx * ALPHA_BUCKETS + bin].push(tx, ty, s.x, s.y);
+          sparkTipBuckets[bin].push(mx, my, s.x, s.y);
         }
-        const damp = Math.exp(-s.drag * dt);
-        s.vx *= damp;
-        s.vy *= damp;
-        s.x += s.vx * dt;
-        s.y += s.vy * dt;
 
-        const p = s.life / s.maxLife;
-        const a = Math.pow(1 - p, 1.8);
-        const [r, g, b] = s.color;
-        const tx = s.x - s.vx * s.len;
-        const ty = s.y - s.vy * s.len;
-
-        const grad = ctx.createLinearGradient(tx, ty, s.x, s.y);
-        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0)`);
-        grad.addColorStop(0.7, `rgba(${r}, ${g}, ${b}, ${a * 0.8})`);
-        grad.addColorStop(1, `rgba(255, 255, 255, ${a})`);
-
-        ctx.strokeStyle = grad;
-        ctx.lineWidth = s.size * (1 - p * 0.45);
         ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(tx, ty);
-        ctx.lineTo(s.x, s.y);
-        ctx.stroke();
-      }
-
-      for (let i = ambientDust.length - 1; i >= 0; i--) {
-        const d = ambientDust[i];
-        d.life += dt;
-        if (d.life >= d.maxLife) {
-          ambientDust.splice(i, 1);
-          continue;
+        for (let colorIdx = 0; colorIdx < 3; colorIdx++) {
+          const [r, g, b] = SPARK_PALETTE[colorIdx];
+          for (let bin = 0; bin < ALPHA_BUCKETS; bin++) {
+            const coords = sparkTailBuckets[colorIdx * ALPHA_BUCKETS + bin];
+            if (!coords.length) continue;
+            const alpha = ((bin + 0.5) / ALPHA_BUCKETS) * 0.78;
+            ctx.strokeStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+            ctx.lineWidth = 1.15 + bin * 0.22;
+            ctx.beginPath();
+            for (let j = 0; j < coords.length; j += 4) {
+              ctx.moveTo(coords[j], coords[j + 1]);
+              ctx.lineTo(coords[j + 2], coords[j + 3]);
+            }
+            ctx.stroke();
+          }
         }
-        d.x += d.vx * dt;
-        d.y += d.vy * dt;
-        d.vx *= Math.exp(-0.55 * dt);
-        d.vy *= Math.exp(-0.55 * dt);
-
-        const p = d.life / d.maxLife;
-        const a = Math.min(1, p / 0.14) * Math.pow(1 - p, 1.5) * (0.55 + 0.45 * Math.sin(d.twinkle + d.life * 7)) * 0.55;
-        const [r, g, b] = d.color;
-        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${a})`;
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.size, 0, Math.PI * 2);
-        ctx.fill();
+        for (let bin = 0; bin < ALPHA_BUCKETS; bin++) {
+          const coords = sparkTipBuckets[bin];
+          if (!coords.length) continue;
+          const alpha = ((bin + 0.6) / ALPHA_BUCKETS) * 0.95;
+          ctx.strokeStyle = `rgba(255,255,255,${alpha.toFixed(3)})`;
+          ctx.lineWidth = 1.0 + bin * 0.25;
+          ctx.beginPath();
+          for (let j = 0; j < coords.length; j += 4) {
+            ctx.moveTo(coords[j], coords[j + 1]);
+            ctx.lineTo(coords[j + 2], coords[j + 3]);
+          }
+          ctx.stroke();
+        }
       }
 
+      if (ambientDust.length > 0) {
+        for (const b of dustBuckets) b.length = 0;
+        const dustDamp = Math.exp(-0.55 * dt);
+        for (let i = ambientDust.length - 1; i >= 0; i--) {
+          const d = ambientDust[i];
+          d.life += dt;
+          if (d.life >= d.maxLife) {
+            ambientDust.splice(i, 1);
+            continue;
+          }
+          d.x += d.vx * dt;
+          d.y += d.vy * dt;
+          d.vx *= dustDamp;
+          d.vy *= dustDamp;
+
+          const p = d.life / d.maxLife;
+          const a = Math.min(1, p / 0.14) * Math.pow(1 - p, 1.5) * (0.55 + 0.45 * Math.sin(d.twinkle + d.life * 7)) * 0.55;
+          if (a <= 0.01) continue;
+          const bin = Math.min(ALPHA_BUCKETS - 1, Math.floor((a / 0.55) * ALPHA_BUCKETS));
+          dustBuckets[(d.colorIdx - 1) * ALPHA_BUCKETS + bin].push(d.x, d.y, d.size);
+        }
+        for (let c = 0; c < 2; c++) {
+          const [r, g, b] = SPARK_PALETTE[c + 1];
+          for (let bin = 0; bin < ALPHA_BUCKETS; bin++) {
+            const pts = dustBuckets[c * ALPHA_BUCKETS + bin];
+            if (!pts.length) continue;
+            const alpha = ((bin + 0.5) / ALPHA_BUCKETS) * 0.52;
+            ctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+            ctx.beginPath();
+            for (let j = 0; j < pts.length; j += 3) {
+              const x = pts[j];
+              const y = pts[j + 1];
+              const size = pts[j + 2];
+              ctx.moveTo(x + size, y);
+              ctx.arc(x, y, size, 0, Math.PI * 2);
+            }
+            ctx.fill();
+          }
+        }
+      }
+
+      // 仅更新正在运动中的弹簧节点；未出场或已完全静止的节点零 DOM 写入
       const c = springs.chevron;
-      if (t >= c.startAt) {
+      if (!c.done && t >= c.startAt) {
         c.op = Math.min(1, c.op + dt * 5.5);
         [c.x, c.vx] = stepSpring(c.x, c.vx, 0, 210, 14.5, dt);
         [c.s, c.vs] = stepSpring(c.s, c.vs, 1, 260, 12.5, dt);
         [c.r, c.vr] = stepSpring(c.r, c.vr, 0, 210, 13.5, dt);
+        if (c.op >= 1 && isSettled(c.x, c.vx, 0, 0.2) && isSettled(c.s, c.vs, 1, 0.002) && isSettled(c.r, c.vr, 0, 0.05)) {
+          c.x = 0; c.vx = 0; c.s = 1; c.vs = 0; c.r = 0; c.vr = 0; c.done = true;
+        }
+        writeChevron();
       }
 
       const u = springs.cursor;
-      if (t >= u.startAt) {
+      if (!u.done && t >= u.startAt) {
         u.op = Math.min(1, u.op + dt * 5.5);
         [u.y, u.vy] = stepSpring(u.y, u.vy, 0, 210, 14.5, dt);
         [u.s, u.vs] = stepSpring(u.s, u.vs, 1, 260, 12.5, dt);
+        if (u.op >= 1 && isSettled(u.y, u.vy, 0, 0.2) && isSettled(u.s, u.vs, 1, 0.002)) {
+          u.y = 0; u.vy = 0; u.s = 1; u.vs = 0; u.done = true;
+        }
+        writeCursor();
       }
 
       const p = springs.pointer;
-      if (t >= p.startAt) {
+      if (!p.done && t >= p.startAt) {
         p.op = Math.min(1, p.op + dt * 5.5);
         [p.x, p.vx] = stepSpring(p.x, p.vx, 0, 210, 14.5, dt);
         [p.y, p.vy] = stepSpring(p.y, p.vy, 0, 210, 14.5, dt);
         [p.s, p.vs] = stepSpring(p.s, p.vs, 1, 260, 12.5, dt);
         [p.r, p.vr] = stepSpring(p.r, p.vr, 0, 210, 13.5, dt);
+        if (p.op >= 1 && isSettled(p.x, p.vx, 0, 0.2) && isSettled(p.y, p.vy, 0, 0.2) && isSettled(p.s, p.vs, 1, 0.002) && isSettled(p.r, p.vr, 0, 0.05)) {
+          p.x = 0; p.vx = 0; p.y = 0; p.vy = 0; p.s = 1; p.vs = 0; p.r = 0; p.vr = 0; p.done = true;
+        }
+        writePointer();
       }
 
       const y = springs.rays;
-      if (t >= y.startAt) {
+      if (!y.done && t >= y.startAt) {
         y.op = Math.min(1, y.op + dt * 8);
         [y.s, y.vs] = stepSpring(y.s, y.vs, 1, 320, 12.0, dt);
         [y.r, y.vr] = stepSpring(y.r, y.vr, 0, 280, 13.0, dt);
+        if (y.op >= 1 && isSettled(y.s, y.vs, 1, 0.002) && isSettled(y.r, y.vr, 0, 0.05)) {
+          y.s = 1; y.vs = 0; y.r = 0; y.vr = 0; y.done = true;
+        }
+        writeRays();
       }
-
-      applyLogoTransforms();
 
       if (!settled && t >= 2.45) {
         settled = true;
@@ -527,8 +653,9 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
                 id="splash-p2p-pointer"
                 d="M 578.89 424.56 A 11.95 11.95 0 0 1 594.56 408.89 L 858.56 516.89 A 12.00 12.00 0 0 1 856.78 539.66 L 752.41 564.65 A 24.00 24.00 0 0 0 734.65 582.38 L 709.69 686.78 A 12.00 12.00 0 0 1 686.89 688.56 Z"
               />
-              <mask id="splash-p2p-gap" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
-                <rect width="1024" height="1024" fill="#fff" />
+              {/* 遮罩只覆盖下划线光标所在的小区域（324×92），代替整张 1024×1024，光栅化面积缩减 35 倍 */}
+              <mask id="splash-p2p-gap" maskUnits="userSpaceOnUse" x="420" y="664" width="324" height="92">
+                <rect x="420" y="664" width="324" height="92" fill="#fff" />
                 <use ref={maskCutoutRef} href="#splash-p2p-pointer" fill="#000" stroke="#000" strokeWidth={132} strokeLinejoin="round" />
               </mask>
             </defs>
@@ -570,4 +697,4 @@ export function SplashScreen({ onFadeStart, onDone }: { onFadeStart?: () => void
       </div>
     </div>
   );
-}
+});
