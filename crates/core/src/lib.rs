@@ -15,6 +15,7 @@ pub mod exec;
 pub mod files;
 pub mod git_ops;
 pub mod host;
+pub mod http_proxy;
 pub mod identity;
 pub mod lan;
 pub mod lsp;
@@ -48,6 +49,7 @@ pub mod store;
 pub mod sessions;
 mod session_diagnostics;
 pub mod v6;
+pub mod web_ide;
 
 /// 终端连接用的协议号
 pub const ALPN_TERM: &[u8] = b"p2pcli/term/1";

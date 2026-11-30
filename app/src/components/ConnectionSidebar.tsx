@@ -5,6 +5,7 @@ import { api, pathLabel, type DeviceStatus, type ForwardView, type NearbyDevice,
 import { lendProxy } from "../lib/lending";
 import { PortForwardsDialog } from "./PortForwards";
 import { OpenInEditorDialog } from "./OpenInEditorDialog";
+import { OpenWebIdeDialog } from "./OpenWebIdeDialog";
 import { writeClipboardText } from "../lib/clipboard";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -161,10 +162,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         } }]
       : [];
   // 借网、端口转发：要一条连上的连接。没连上就先连，连上以后接着做
-  type DeviceAction = "lend" | "ports" | "editor";
+  type DeviceAction = "lend" | "ports" | "editor" | "webide";
   const pendingAction = useRef<{ endpointId: string; name: string; kind: DeviceAction; at: number } | null>(null);
   const [portsTarget, setPortsTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
   const [editorTarget, setEditorTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
+  const [webIdeTarget, setWebIdeTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
   /** 这台设备已经连上的连接（正在看它的会话页，或者开着的终端标签） */
   const openTarget = (endpointId: string): SessionTarget | undefined =>
     sessionTarget?.info.endpoint_id === endpointId ? sessionTarget : tabs.find((tab) => tab.info.endpoint_id === endpointId && tab.state === "open");
@@ -175,6 +177,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   const runAction = (kind: DeviceAction, target: SessionTarget, name: string) => {
     if (kind === "ports") return setPortsTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     if (kind === "editor") return setEditorTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
+    if (kind === "webide") return setWebIdeTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     void lendProxy(target.connId, name).then(onForwardsChanged);
   };
   useEffect(() => {
@@ -204,9 +207,12 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
           onAction: () => void api.stopReverse(lending.id).then(() => { onForwardsChanged(); toast.success(t("已停止借网")); }) }
         : { id: "lend", label: t("把本机代理借给这台设备"), icon: <Globe className="size-4" />, separated: true, disabled, onAction: () => act("lend") },
       { id: "ports", label: t("端口转发…"), icon: <Cable className="size-4" />, disabled, onAction: () => act("ports") },
-      // 用本机 VS Code / Cursor 经 SSH 打开：只有电脑能开 SSH 服务
+      // 用本机 VS Code / Cursor 经 SSH 打开、或网页版 VS Code：受控机需是电脑端
       ...(["macos", "windows", "linux"].includes(platform)
-        ? [{ id: "editor", label: t("用本机 VS Code 打开…"), icon: <Code2 className="size-4" />, disabled, onAction: () => act("editor") }]
+        ? [
+            { id: "editor", label: t("用本机 VS Code 打开…"), icon: <Code2 className="size-4" />, disabled, onAction: () => act("editor") },
+            { id: "webide", label: t("用网页版 VS Code 打开…"), icon: <Globe className="size-4" />, disabled, onAction: () => act("webide") },
+          ]
         : []),
     ];
   };
@@ -297,6 +303,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
       {editorTarget && (
         <OpenInEditorDialog open onOpenChange={(next) => !next && setEditorTarget(null)}
           connId={editorTarget.connId} endpointId={editorTarget.endpointId} deviceName={editorTarget.name} />
+      )}
+      {webIdeTarget && (
+        <OpenWebIdeDialog open onOpenChange={(next) => !next && setWebIdeTarget(null)}
+          connId={webIdeTarget.connId} endpointId={webIdeTarget.endpointId} deviceName={webIdeTarget.name}
+          onStateChanged={onForwardsChanged} />
       )}
       <div className="connection-sidebar-inner">
         <CollaborationSidebarStatus />

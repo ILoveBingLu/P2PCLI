@@ -29,6 +29,8 @@ pub const GIT_V1: &str = "git_v1";
 pub const REVERSE_FORWARD_V1: &str = "reverse_forward_v1";
 /// SSH：对方给一个能用的 SSH 服务（Mac、Linux 上是 P2PCLI 起的用户态 sshd，免密码；不然是系统的 22 端口）
 pub const SSH_V1: &str = "ssh_v1";
+/// 网页版 IDE（code serve-web）：按需下载官方 CLI 并在受控端托管 Web IDE 服务
+pub const WEB_IDE_V1: &str = "web_ide_v1";
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
 pub const MAX_FRAME: usize = 1 << 20;
@@ -257,6 +259,37 @@ pub enum Msg {
     Exit {
         code: Option<u32>,
     },
+    /// 网页版 IDE：查询状态、启动（流式回传进度，需要代理时协商后继续）、热切换代理、停止。需要 web_ide_v1
+    WebIdeStatus {
+        #[serde(default)]
+        backend: crate::web_ide::WebIdeBackendKind,
+        #[serde(default)]
+        data_mode: crate::web_ide::WebIdeDataMode,
+    },
+    WebIdeStatusReply {
+        status: crate::web_ide::WebIdeStatus,
+    },
+    WebIdeStart {
+        request: crate::web_ide::WebIdeStartRequest,
+    },
+    WebIdeProgress {
+        progress: crate::web_ide::WebIdeProgress,
+    },
+    WebIdeReady {
+        info: crate::web_ide::WebIdeReadyInfo,
+    },
+    WebIdeSetProxy {
+        #[serde(default)]
+        proxy_mode: crate::web_ide::WebIdeProxyMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reverse_proxy_port: Option<u16>,
+    },
+    WebIdeProxyUpdated {
+        proxy_mode: crate::web_ide::WebIdeProxyMode,
+        using_controller_proxy: bool,
+    },
+    WebIdeStop,
+    WebIdeStopped,
     Error {
         message: String,
     },
@@ -403,6 +436,61 @@ mod tests {
         let json = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<Msg>(&json).unwrap(), message);
         assert!(json.contains("\"t\":\"send_agent_message\""));
+    }
+
+    #[test]
+    fn web_ide_messages_round_trip() {
+        use crate::web_ide::*;
+        let msgs = [
+            Msg::WebIdeStatus { backend: WebIdeBackendKind::VscodeServeWeb, data_mode: WebIdeDataMode::Reuse },
+            Msg::WebIdeStart {
+                request: WebIdeStartRequest {
+                    backend: WebIdeBackendKind::VscodeServeWeb,
+                    data_mode: WebIdeDataMode::Isolated,
+                    proxy_mode: WebIdeProxyMode::Auto,
+                    reverse_proxy_port: Some(12345),
+                    force_update: false,
+                    accept_license: true,
+                },
+            },
+            Msg::WebIdeProgress {
+                progress: WebIdeProgress {
+                    stage: WebIdeStage::DownloadingServer,
+                    downloaded_bytes: Some(1024),
+                    total_bytes: Some(2048),
+                    percent: Some(50.0),
+                    speed_bps: Some(512_000),
+                    using_controller_proxy: true,
+                    message: "下载中".into(),
+                },
+            },
+            Msg::WebIdeSetProxy {
+                proxy_mode: WebIdeProxyMode::ControllerProxy,
+                reverse_proxy_port: Some(33333),
+            },
+            Msg::WebIdeProxyUpdated {
+                proxy_mode: WebIdeProxyMode::ControllerProxy,
+                using_controller_proxy: true,
+            },
+            Msg::WebIdeReady {
+                info: WebIdeReadyInfo {
+                    backend: WebIdeBackendKind::VscodeServeWeb,
+                    port: 40001,
+                    token: "deadbeef".into(),
+                    reused: false,
+                    data_mode: WebIdeDataMode::Reuse,
+                    proxy_mode: WebIdeProxyMode::Auto,
+                    using_controller_proxy: true,
+                    commit_id: None,
+                },
+            },
+            Msg::WebIdeStop,
+            Msg::WebIdeStopped,
+        ];
+        for msg in msgs {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<Msg>(&json).unwrap(), msg);
+        }
     }
 
     #[test]

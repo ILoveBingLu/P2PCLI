@@ -4532,6 +4532,7 @@ dependencies = [
  "blake3",
  "bytes",
  "dirs",
+ "flate2",
  "futures-util",
  "ignore",
  "iroh",
@@ -4547,11 +4548,13 @@ dependencies = [
  "portable-pty",
  "rand 0.10.3",
  "regex",
+ "reqwest",
  "rusqlite",
  "rustls",
  "serde",
  "serde_json",
  "sysinfo",
+ "tar",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -4560,6 +4563,7 @@ dependencies = [
  "url",
  "webpki-roots",
  "whoami",
+ "zip",
 ]
 
 [[package]]
@@ -8771,6 +8775,7 @@ checksum = "caa8cd6af31c3b31c6631b8f483848b91589021b28fffe50adada48d4f4d2ed1"
 dependencies = [
  "arbitrary",
  "crc32fast",
+ "flate2",
  "indexmap 2.14.2",
  "memchr",
 ]

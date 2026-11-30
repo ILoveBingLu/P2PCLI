@@ -28,6 +28,9 @@ use crate::proto::{Msg, read_msg, write_msg};
 /// 被连方收到连接以后，等连接方接上的最长时间
 const ACCEPT_WAIT: Duration = Duration::from_secs(15);
 
+/// 反向代理目标设为该值时，不连本机外部端口，直接由连接方内建直出 HTTP/CONNECT 代理转出。
+pub const DIRECT_PROXY_TARGET: &str = "direct";
+
 /// 借给对方的代理是哪种：决定环境变量里写 http:// 还是 socks5h://
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -158,6 +161,12 @@ pub struct ReverseForward {
 }
 
 impl ReverseForward {
+    /// 让对方在它的 127.0.0.1:remote_port（0 是随便挑一个空闲的）上监听，
+    /// 并由连接方内建的直出 HTTP 代理转出（自动走连接方系统 TUN / VPN，无需填写端口）。
+    pub async fn start_direct_proxy(remote: Arc<RemoteHost>, remote_port: u16) -> Result<ReverseForward> {
+        Self::start(remote, remote_port, DIRECT_PROXY_TARGET.to_string(), Some(ProxyKind::Http)).await
+    }
+
     /// 让对方在它的 127.0.0.1:remote_port（0 是随便挑一个空闲的）上监听，连过来的都接到本机的 target。
     /// proxy 有值时 target 是本机的代理，对方给这条连接之后新开的终端加上代理环境变量
     pub async fn start(remote: Arc<RemoteHost>, remote_port: u16, target: String, proxy: Option<ProxyKind>) -> Result<ReverseForward> {
@@ -169,11 +178,17 @@ impl ReverseForward {
         if target.is_empty() {
             bail!("没写本机要接到哪个端口");
         }
-        // 先试连一次本机的目标：没开就直接说
-        timeout(Duration::from_secs(5), TcpStream::connect(&target))
-            .await
-            .map_err(|_| anyhow!("连不上本机的 {target}"))?
-            .with_context(|| format!("连不上本机的 {target}"))?;
+        if target == DIRECT_PROXY_TARGET {
+            if proxy != Some(ProxyKind::Http) {
+                bail!("内建直出代理仅支持 HTTP 代理模式");
+            }
+        } else {
+            // 先试连一次本机的目标：没开就直接说
+            timeout(Duration::from_secs(5), TcpStream::connect(&target))
+                .await
+                .map_err(|_| anyhow!("连不上本机的 {target}"))?
+                .with_context(|| format!("连不上本机的 {target}"))?;
+        }
         // 直连优先：刚连上还在中继上的话先等一会儿直连，等不到就走中继（界面上会提示慢）
         let path = remote.wait_direct(crate::path::DIRECT_WAIT).await;
         if !path.kind.is_direct() {
@@ -236,15 +251,26 @@ async fn run(remote: Arc<RemoteHost>, send: iroh::endpoint::SendStream, mut recv
 }
 
 async fn connect(remote: &RemoteHost, token: u64, id: u64, target: &str) -> Result<()> {
-    let tcp = timeout(Duration::from_secs(5), TcpStream::connect(target)).await.map_err(|_| anyhow!("连本机的目标超时"))??;
-    let _ = tcp.set_nodelay(true);
+    let tcp = if target == DIRECT_PROXY_TARGET {
+        None
+    } else {
+        let stream = timeout(Duration::from_secs(5), TcpStream::connect(target))
+            .await
+            .map_err(|_| anyhow!("连本机的目标超时"))??;
+        let _ = stream.set_nodelay(true);
+        Some(stream)
+    };
     let (send, mut recv) = remote.open_stream(&Msg::ReverseConnect { token, id }).await?;
     match timeout(Duration::from_secs(15), read_msg(&mut recv)).await.map_err(|_| anyhow!("对方没有响应"))?? {
         Msg::PortOpened => {}
         Msg::Error { message } => bail!("{message}"),
         other => bail!("意外的回复：{other:?}"),
     }
-    crate::ports::pipe(tcp, tokio::io::join(recv, send)).await
+    let tunnel = tokio::io::join(recv, send);
+    match tcp {
+        Some(tcp) => crate::ports::pipe(tcp, tunnel).await,
+        None => crate::http_proxy::serve_direct_http_proxy(tunnel).await,
+    }
 }
 
 #[cfg(test)]

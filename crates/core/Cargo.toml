@@ -8,7 +8,7 @@ license.workspace = true
 default = ["host"]
 # 被连的一方：开终端、跑命令、tmux 会话、语言服务、改远程文件、端口列表、移到回收站。
 # 手机端只当连接的一方，关掉它（--no-default-features）就不编这些，也不带它们的依赖
-host = ["dep:portable-pty", "dep:ignore", "dep:regex", "dep:trash", "dep:libc"]
+host = ["dep:portable-pty", "dep:ignore", "dep:regex", "dep:trash", "dep:libc", "dep:reqwest", "dep:zip", "dep:flate2", "dep:tar"]
 
 [dependencies]
 iroh.workspace = true
@@ -50,6 +50,11 @@ ignore = { version = "0.4", optional = true }
 regex = { version = "1", optional = true }
 # 远程编辑删除文件时移到废纸篓/回收站，不直接删掉
 trash = { version = "5", optional = true }
+# Web IDE（code serve-web）托管：仅被连端按需下载并解压官方独立 CLI
+reqwest = { version = "0.13", default-features = false, features = ["stream", "rustls-no-provider"], optional = true }
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # 远程执行的命令超时或被取消时，按进程组结束它和它的子进程

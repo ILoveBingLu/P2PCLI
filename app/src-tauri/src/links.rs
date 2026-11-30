@@ -28,13 +28,27 @@ pub fn open_external(url: &str) -> Result<(), String> {
     launch(url).map_err(|_| "打不开编辑器：确认本机装了 VS Code（或 Cursor）".into())
 }
 
+/// 微软官方许可协议白名单（网页版 VS Code 首次使用知情同意时点击跳转）
+fn microsoft_license_url(which: &str) -> Result<&'static str, String> {
+    match which {
+        "vscode" => Ok("https://code.visualstudio.com/license"),
+        "server" => Ok("https://aka.ms/vscode-server-license"),
+        _ => Err("未知的许可协议链接".into()),
+    }
+}
+
+/// 在系统浏览器中打开微软官方 VS Code / Server 许可协议页面（严格白名单）
+pub fn open_microsoft_license(which: &str) -> Result<(), String> {
+    launch(microsoft_license_url(which)?)
+}
+
 /// 打开本机端口上的网页（端口转发过来的开发服务器）
 pub fn open_localhost(port: u16, path: &str, https: bool) -> Result<(), String> {
     launch(&localhost_url(port, path, https)?)
 }
 
 /// 只认 http://localhost:端口 加一个干净的路径，界面传来的其他东西都不要
-fn localhost_url(port: u16, path: &str, https: bool) -> Result<String, String> {
+pub(crate) fn localhost_url(port: u16, path: &str, https: bool) -> Result<String, String> {
     let path = if path.is_empty() { "/" } else { path };
     let bad = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`');
     if port == 0 || !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || path.chars().any(bad) {
@@ -78,11 +92,24 @@ mod tests {
     fn localhost_urls_only_take_clean_paths() {
         assert_eq!(localhost_url(5173, "", false).unwrap(), "http://localhost:5173/");
         assert_eq!(localhost_url(5173, "/src/main.ts?t=1#x", false).unwrap(), "http://localhost:5173/src/main.ts?t=1#x");
+        assert_eq!(
+            localhost_url(39200, "/?tkn=abc123&folder=/C%3A/Users/a/my%20proj", false).unwrap(),
+            "http://localhost:39200/?tkn=abc123&folder=/C%3A/Users/a/my%20proj"
+        );
         assert_eq!(localhost_url(8443, "/", true).unwrap(), "https://localhost:8443/");
         for bad in ["src", "//evil.com/x", "/a b", "/a\"b", "/a\nb", "/<script>"] {
             assert!(localhost_url(5173, bad, false).is_err(), "{bad}");
         }
         assert!(localhost_url(0, "/", false).is_err());
+    }
+
+    #[test]
+    fn microsoft_license_urls_are_strictly_whitelisted() {
+        assert_eq!(microsoft_license_url("vscode").unwrap(), "https://code.visualstudio.com/license");
+        assert_eq!(microsoft_license_url("server").unwrap(), "https://aka.ms/vscode-server-license");
+        for bad in ["", "evil", "https://example.com", "vscode/.."] {
+            assert!(microsoft_license_url(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
