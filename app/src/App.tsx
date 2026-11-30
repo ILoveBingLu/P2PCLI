@@ -72,6 +72,7 @@ import { SettingsPage } from "./components/SettingsPage";
 import { Welcome } from "./components/Welcome";
 import { Titlebar } from "./components/Titlebar";
 import { SplashScreen } from "./components/SplashScreen";
+import { AppBackdrop } from "./components/AppBackdrop";
 import { CollaborationProvider, useCollaboration, type CollaborationLaunchRequest } from "./components/CollaborationContext";
 import { CollaborationPorts } from "./components/CollaborationPorts";
 import { CollaborationDrawer } from "./components/CollaborationDrawer";
@@ -1043,6 +1044,7 @@ export default function App() {
       listDeviceDir={listDeviceDir} inspectDeviceGit={inspectDeviceGit} launchAgent={launchAgentOnDevice}>
     <CollaborationPorts>
     <div className="app-shell">
+      <AppBackdrop />
       {showSplash && (
         <SplashScreen
           onFadeStart={handleSplashFadeStart}

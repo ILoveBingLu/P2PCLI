@@ -769,6 +769,62 @@
 .settings-content .tabs__panel {
   padding: 0;
 }
+/* 背景图案（lib/backdrop.ts）。图案本身的画法设置页的预览也用。 */
+.backdrop-art {
+  --backdrop-ink: color-mix(in srgb, var(--foreground) 22%, transparent);
+}
+.backdrop-art[data-kind="dots"] {
+  background-image: radial-gradient(circle, var(--backdrop-ink) 1px, transparent 1.6px);
+  background-size: 20px 20px;
+}
+.backdrop-art[data-kind="grid"] {
+  background-image:
+    linear-gradient(var(--backdrop-ink) 1px, transparent 1px),
+    linear-gradient(90deg, var(--backdrop-ink) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+.backdrop-art[data-kind="stripes"] {
+  background-image: repeating-linear-gradient(135deg, var(--backdrop-ink) 0 1px, transparent 1px 12px);
+}
+.backdrop-art[data-kind="glow"] {
+  background-image:
+    radial-gradient(60% 65% at 0% 0%, color-mix(in srgb, var(--accent) 42%, transparent), transparent 70%),
+    radial-gradient(55% 60% at 100% 100%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 70%);
+}
+.backdrop-art[data-kind="image"] {
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+}
+/* 铺在最底下（负层级），页面底色交给 html 画，body 不画，图案才不会被盖住 */
+.app-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+html[data-app-backdrop] {
+  background: var(--background);
+}
+html[data-app-backdrop] body,
+html[data-app-backdrop] .app-titlebar,
+html[data-app-backdrop] .connection-sidebar,
+html[data-app-backdrop] .workspace,
+html[data-app-backdrop] .settings-nav,
+html[data-app-backdrop] .terminal-toolbar,
+html[data-app-backdrop] .terminal-home-tab,
+html[data-app-backdrop] .terminals,
+html[data-app-backdrop] .terminal-home-panel {
+  background: transparent;
+}
+/* 终端不用图案：首页以外的标签页面板自己画终端底色 */
+html[data-app-backdrop] .terminal-panel:not(.terminal-home-panel) {
+  background: var(--terminal);
+}
+html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+
 /* 设置页的主题色块：底色上叠一块卡片色和一块强调色 */
 .theme-swatches {
   display: grid;
@@ -803,6 +859,9 @@
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
 }
+.theme-swatch-preview.backdrop-art {
+  background-color: var(--background);
+}
 .theme-swatch-preview > span {
   position: absolute;
   border-radius: 4px;
@@ -826,6 +885,22 @@
 .theme-swatch-label svg {
   width: 12px;
   height: 12px;
+}
+.backdrop-slider {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 40px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.backdrop-slider input {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.backdrop-slider output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .settings-footer {
   flex: none;

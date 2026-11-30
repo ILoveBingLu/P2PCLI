@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { ArrowDownUp, BookOpen, Bot, Check, Download, FolderOpen, Globe2, Info, Monitor, Network, LoaderCircle, LockKeyhole, RefreshCw, Save, ShieldCheck, SquareTerminal, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowDownUp, BookOpen, ImagePlus, Bot, Check, Download, FolderOpen, Globe2, Info, Monitor, Network, LoaderCircle, LockKeyhole, RefreshCw, Save, ShieldCheck, SquareTerminal, Trash2 } from "lucide-react";
 import { Tabs, Checkbox, Description, Radio, RadioGroup, Switch } from "@heroui/react";
 import { api, platformLabel, type CliStatus, type InstalledAgent, type Overview, type SettingsView, type SystemPermission } from "../api";
 import { AboutPanel } from "./AboutPanel";
@@ -19,6 +19,7 @@ import { type useUpdater } from "./useUpdater";
 import { applyLocaleChoice, intlLocale, storedLocaleChoice, t, tr, type LocaleChoice } from "@/i18n";
 import { isMobile } from "@/lib/platform";
 import { currentTheme, setTheme, THEMES, type ThemeId } from "@/lib/theme";
+import { BACKDROP_KINDS, MAX_BLUR, selectBackdrop, setBackdropImage, updateBackdrop, useBackdrop, useBackdropImage, type BackdropKind } from "@/lib/backdrop";
 
 /** 牵线服务器选“自定义”时的取值，预设项的取值就是它的地址 */
 const CUSTOM_SERVER = "custom";
@@ -95,6 +96,100 @@ function ThemeField() {
         })}
       </div>
       <FieldDescription>{t("都是暗色主题，只换底色色调和强调色；纯黑适合 OLED 屏幕。")}</FieldDescription>
+    </div>
+  );
+}
+
+function backdropLabel(kind: BackdropKind): string {
+  switch (kind) {
+    case "none": return t("无");
+    case "dots": return t("点阵");
+    case "grid": return t("网格");
+    case "stripes": return t("斜纹");
+    case "glow": return t("光晕");
+    case "image": return t("图片");
+  }
+}
+
+/** 背景图案：只铺在主窗口终端以外的地方，立刻生效 */
+function BackdropField() {
+  const { kind, opacity, blur } = useBackdrop();
+  const image = useBackdropImage();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [loading, setLoading] = useState(false);
+  const pickImage = () => fileInput.current?.click();
+  return (
+    <div className="flex flex-col gap-2">
+      <FieldLabel id="backdrop-label">{t("背景图案")}</FieldLabel>
+      <div className="theme-swatches" role="radiogroup" aria-labelledby="backdrop-label">
+        {BACKDROP_KINDS.map((item) => (
+          <button
+            key={item}
+            type="button"
+            role="radio"
+            aria-checked={kind === item}
+            className="theme-swatch"
+            disabled={item === "image" && loading}
+            onClick={() => {
+              if (item === "image" && !image) pickImage();
+              else selectBackdrop(item);
+            }}
+          >
+            <span
+              className="theme-swatch-preview backdrop-art flex items-center justify-center"
+              data-kind={item}
+              style={item === "image" && image ? { backgroundImage: `url("${image}")` } : undefined}
+              aria-hidden="true"
+            >
+              {item === "image" && !image && (loading ? <LoaderCircle className="size-4 animate-spin text-muted-foreground" /> : <ImagePlus className="size-4 text-muted-foreground" />)}
+            </span>
+            <span className="theme-swatch-label">
+              {kind === item && <Check aria-hidden="true" />}
+              {backdropLabel(item)}
+            </span>
+          </button>
+        ))}
+      </div>
+      <input
+        ref={fileInput}
+        type="file"
+        accept="image/*"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (!file) return;
+          setLoading(true);
+          setBackdropImage(file)
+            .catch((err) => toast.error(t("读不了这张图片：{{error}}", { error: String(err) })))
+            .finally(() => setLoading(false));
+        }}
+      />
+      {kind !== "none" && (
+        <div className="flex flex-col gap-2 pt-1">
+          <label className="backdrop-slider">
+            {t("浓淡")}
+            <input type="range" min={5} max={100} value={opacity} onChange={(e) => updateBackdrop({ opacity: Number(e.target.value) })} />
+            <output>{opacity}%</output>
+          </label>
+          {kind === "image" && (
+            <label className="backdrop-slider">
+              {t("模糊")}
+              <input type="range" min={0} max={MAX_BLUR} value={blur} onChange={(e) => updateBackdrop({ blur: Number(e.target.value) })} />
+              <output>{blur}px</output>
+            </label>
+          )}
+          {kind === "image" && (
+            <div>
+              <Button variant="outline" size="sm" onClick={pickImage} disabled={loading}>
+                {loading ? <LoaderCircle className="animate-spin" /> : <ImagePlus />}
+                {t("换一张图片")}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+      <FieldDescription>{t("铺在标题栏、侧边栏、首页和设置页底下，终端里不显示。图案颜色跟着主题走。")}</FieldDescription>
     </div>
   );
 }
@@ -328,6 +423,7 @@ export function SettingsPage({
                   <FieldGroup className="gap-5">
                     <LanguageField />
                     <ThemeField />
+                    {!isMobile && <BackdropField />}
                     <Field data-disabled={saving}>
                       <FieldLabel htmlFor="device-name">{t("设备名称")}</FieldLabel>
                       <Input
