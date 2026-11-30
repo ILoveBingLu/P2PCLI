@@ -218,6 +218,85 @@ export interface ForwardView {
 export type ProxyKind = "http" | "socks5";
 /** 反向端口转发：本机的 target 接到对方电脑的 127.0.0.1:remote_port；proxy 有值时是借网 */
 export interface ReverseView { id: number; conn_id: number; endpoint_id: string; remote_port: number; target: string; proxy: ProxyKind | null; connections: number }
+export type WebIdeBackendKind = "vscode_serve_web";
+export type WebIdeDataMode = "reuse" | "isolated";
+export type WebIdeProxyMode = "auto" | "direct" | "controller_proxy";
+export type WebIdeOpenMode = "app_window" | "browser";
+export type ControllerProxyExit = "direct_exit" | "external_proxy";
+export type WebIdeStage =
+  | "checking"
+  | "downloading_cli"
+  | "extracting_cli"
+  | "starting_server"
+  | "downloading_server"
+  | "need_proxy_fallback"
+  | "switching_proxy"
+  | "ready";
+export interface WebIdeStatus {
+  backend: WebIdeBackendKind;
+  supported: boolean;
+  unsupported_reason?: string | null;
+  os: string;
+  arch: string;
+  cli_installed: boolean;
+  cli_source?: string | null;
+  server_cached: boolean;
+  cached_commit?: string | null;
+  running: boolean;
+  port?: number | null;
+  token?: string | null;
+  data_mode: WebIdeDataMode;
+  proxy_mode: WebIdeProxyMode;
+  using_controller_proxy: boolean;
+  shim_port?: number | null;
+}
+export interface WebIdeStatusView {
+  supported_by_remote: boolean;
+  license_accepted: boolean;
+  app_window_available: boolean;
+  app_window_browser: string | null;
+  configured_proxy: string | null;
+  status: WebIdeStatus | null;
+  local_port: number | null;
+  url: string | null;
+  proxy_exit: ControllerProxyExit;
+}
+export interface WebIdeStartParams {
+  conn_id: number;
+  folder: string | null;
+  open_mode: WebIdeOpenMode;
+  data_mode: WebIdeDataMode;
+  proxy_mode: WebIdeProxyMode;
+  proxy_exit: ControllerProxyExit;
+  external_proxy: string | null;
+  force_update: boolean;
+  accept_license: boolean;
+  allow_relay_download: boolean;
+}
+export interface WebIdeStartedView {
+  url: string;
+  local_port: number;
+  remote_port: number;
+  opened_with: WebIdeOpenMode;
+  reused: boolean;
+  using_controller_proxy: boolean;
+  proxy_mode: WebIdeProxyMode;
+  data_mode: WebIdeDataMode;
+}
+export interface WebIdeProgress {
+  stage: WebIdeStage;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
+  percent?: number | null;
+  speed_bps?: number | null;
+  using_controller_proxy: boolean;
+  message: string;
+}
+export interface WebIdeProgressEvent {
+  conn_id: number;
+  endpoint_id: string;
+  progress: WebIdeProgress;
+}
 export type LspEventView = { kind: "message"; message: string } | { kind: "closed"; reason: string | null };
 
 export interface OpenedTerminal { term_id: number; session_id: string }
@@ -832,6 +911,19 @@ export const api = {
   /** 用本机 VS Code / Cursor（Remote-SSH）打开对方电脑上的文件夹；还没 Include 时报 ssh_include_missing */
   openInEditor: (connId: number, path: string, editor: "vscode" | "cursor") =>
     invoke<{ alias: string; path: string }>("open_in_editor", { connId, path, editor }),
+  /** 网页版 VS Code：查状态、启动并打开、运行中免重启热切代理、停止、打开微软官方许可协议 */
+  webIdeStatus: (connId: number, dataMode?: WebIdeDataMode) =>
+    invoke<WebIdeStatusView>("web_ide_status", { connId, dataMode: dataMode ?? null }),
+  webIdeStart: (params: WebIdeStartParams) => invoke<WebIdeStartedView>("web_ide_start", { params }),
+  webIdeSetProxy: (connId: number, proxyMode: WebIdeProxyMode, proxyExit?: ControllerProxyExit, externalProxy?: string | null) =>
+    invoke<[WebIdeProxyMode, boolean]>("web_ide_set_proxy", {
+      connId,
+      proxyMode,
+      proxyExit: proxyExit ?? null,
+      externalProxy: externalProxy ?? null,
+    }),
+  webIdeStop: (connId: number) => invoke<void>("web_ide_stop", { connId }),
+  webIdeOpenLicense: (which: "vscode" | "server") => invoke<void>("web_ide_open_license", { which }),
   reverseInfo: (connId: number) => invoke<{ supported: boolean; proxy: string | null }>("reverse_info", { connId }),
   reverseForward: (connId: number, target: string, proxy: ProxyKind | null, remotePort?: number) =>
     invoke<ReverseView>("reverse_forward", { connId, target, proxy, remotePort: remotePort ?? null }),

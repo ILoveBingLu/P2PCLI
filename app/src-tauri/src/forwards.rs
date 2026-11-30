@@ -192,6 +192,88 @@ pub(crate) async fn forward_port(
     Ok(out)
 }
 
+/// 为网页版 IDE 确保固定本地端口转发就绪；若旧的同端口非永久转发指向了已重启的新远程端口，则释放后重建。
+#[cfg(desktop)]
+pub(crate) async fn ensure_forward(
+    app: &AppHandle,
+    state: &AppState,
+    remote: Arc<RemoteHost>,
+    remote_port: u16,
+    preferred_local_port: u16,
+) -> Result<u16, String> {
+    let endpoint_id = remote.info.endpoint_id.clone();
+    let stale_ids: Vec<u64> = {
+        let map = state.forwards.lock().unwrap();
+        if let Some((_, existing)) = map.iter().find(|(_, e)| e.endpoint_id == endpoint_id && e.forward.remote_port == remote_port) {
+            return Ok(existing.forward.local_port);
+        }
+        map.iter()
+            .filter(|(_, e)| {
+                e.endpoint_id == endpoint_id
+                    && e.forward.remote_port != remote_port
+                    && e.forward.local_port == preferred_local_port
+                    && !e.saved
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    for id in stale_ids {
+        if let Some(entry) = state.forwards.lock().unwrap().remove(&id) {
+            drop(entry.forward);
+        }
+    }
+
+    let src = source(app.clone(), endpoint_id.clone());
+    let forward = match Forward::start_via(remote.clone(), src.clone(), remote_port, Some(preferred_local_port)).await {
+        Ok(f) => f,
+        Err(_) => Forward::start_via(remote.clone(), src, remote_port, None)
+            .await
+            .map_err(|e| format!("{e:#}"))?,
+    };
+    let local_port = forward.local_port;
+    let id = state.next();
+    state.forwards.lock().unwrap().insert(
+        id,
+        Entry {
+            endpoint_id,
+            name: remote.info.name.clone(),
+            forward,
+            saved: false,
+        },
+    );
+    Ok(local_port)
+}
+
+/// 查找某台设备某远程端口对应的现有本机转发端口
+#[cfg(desktop)]
+pub(crate) fn find_local_port(state: &AppState, endpoint_id: &str, remote_port: u16) -> Option<u16> {
+    state
+        .forwards
+        .lock()
+        .unwrap()
+        .values()
+        .find(|e| e.endpoint_id == endpoint_id && e.forward.remote_port == remote_port)
+        .map(|e| e.forward.local_port)
+}
+
+/// 移除某台设备某个远程端口上的非永久端口转发并释放监听
+#[cfg(desktop)]
+pub(crate) fn remove_unsaved_for_remote_port(state: &AppState, endpoint_id: &str, remote_port: u16) {
+    let ids: Vec<u64> = state
+        .forwards
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| e.endpoint_id == endpoint_id && e.forward.remote_port == remote_port && !e.saved)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        if let Some(entry) = state.forwards.lock().unwrap().remove(&id) {
+            drop(entry.forward);
+        }
+    }
+}
+
 /// 记住（或不再记住）一个转发：记住以后本机端口固定，下次打开软件自动恢复
 #[tauri::command]
 pub(crate) fn keep_forward(state: State<'_, AppState>, id: u64, keep: bool) -> Result<ForwardView, String> {

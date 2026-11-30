@@ -2185,6 +2185,39 @@ async fn reverse_forward_and_proxy() {
     host.shutdown().await;
 }
 
+/// 主控机内建直出 HTTP 代理（无需外部端口）：经真实 QUIC 隧道转出，并强制拦截回环/localhost 防 SSRF
+#[tokio::test]
+async fn reverse_direct_proxy_enforces_ssrf_guard() {
+    use p2pcli_core::reverse::{DIRECT_PROXY_TARGET, ProxyKind, ReverseForward};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (host, _delegate, guest, remote) = paired_pair("rf-direct").await;
+    let forward = ReverseForward::start_direct_proxy(remote.clone(), 0).await.unwrap();
+    assert_eq!(forward.target, DIRECT_PROXY_TARGET);
+    assert_eq!(forward.proxy, Some(ProxyKind::Http));
+    assert_ne!(forward.remote_port, 0);
+
+    for (req, label) in [
+        (b"CONNECT 127.0.0.1:8080 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n".as_slice(), "CONNECT 127.0.0.1"),
+        (b"GET http://localhost:80/ HTTP/1.1\r\nHost: localhost:80\r\n\r\n".as_slice(), "GET localhost"),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", forward.remote_port)).await.unwrap();
+        s.write_all(req).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut resp)).await.unwrap().unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden"), "{label} -> {text}");
+    }
+
+    let port = forward.remote_port;
+    drop(forward);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    remote.close();
+    guest.shutdown().await;
+    host.shutdown().await;
+}
+
 /// 借网：之后新建的后台会话（tmux -e、psmux）里也带上代理
 /// SSH：被连方没有 sshd 程序（Windows）、也没开系统的 SSH 服务时，说清楚怎么开
 #[tokio::test]

@@ -21,7 +21,7 @@ use crate::files::Files;
 use crate::identity::DeviceInfo;
 use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, Frame, write_data};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::sessions::SessionManager;
@@ -32,7 +32,7 @@ use crate::store::{TrustStore, write_private};
 /// 本机能回应对面的哪些能力。手机端（关掉 host）不开终端、不让对面碰本机的文件和程序，只剩 AI 协作消息
 fn serves(capability: &str) -> bool {
     #[cfg(feature = "host")]
-    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SSH_V1);
+    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SSH_V1 | WEB_IDE_V1);
     #[cfg(not(feature = "host"))]
     return capability == COLLABORATION_V1;
 }
@@ -275,6 +275,9 @@ pub struct Host {
     /// 给连过来的设备的 SSH 服务（用户态 sshd）
     #[cfg(feature = "host")]
     sshd: crate::ssh_host::UserSshd,
+    /// 受控端网页版 IDE 托管（code serve-web 与热切换代理垫片）
+    #[cfg(feature = "host")]
+    pub web_ide: crate::web_ide::WebIdeManager,
 }
 
 impl Host {
@@ -310,6 +313,8 @@ impl Host {
             screens: Mutex::new(HashMap::new()),
             #[cfg(feature = "host")]
             sshd: crate::ssh_host::UserSshd::new(data_dir),
+            #[cfg(feature = "host")]
+            web_ide: crate::web_ide::WebIdeManager::new(data_dir),
         }
     }
 
@@ -919,6 +924,27 @@ impl Host {
                     info!(session, "对面接本机的 SSH 服务");
                     write_msg(&mut send, &Msg::PortOpened).await?;
                     crate::ports::pipe(tcp, tokio::io::join(&mut recv, &mut send)).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::WebIdeStatus { data_mode, .. } => {
+                    let status = self.web_ide.status(data_mode);
+                    write_msg(&mut send, &Msg::WebIdeStatusReply { status }).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::WebIdeStart { request } => {
+                    info!(session, ?request.data_mode, ?request.proxy_mode, "对面请求启动本机的网页版 VS Code");
+                    self.web_ide.serve_start(request, &mut recv, &mut send).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::WebIdeSetProxy { proxy_mode, reverse_proxy_port } => {
+                    let (mode, using_controller_proxy) = self.web_ide.set_proxy(proxy_mode, reverse_proxy_port).await?;
+                    write_msg(&mut send, &Msg::WebIdeProxyUpdated { proxy_mode: mode, using_controller_proxy }).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::WebIdeStop => {
+                    info!(session, "对面停止了本机的网页版 VS Code");
+                    self.web_ide.stop().await?;
+                    write_msg(&mut send, &Msg::WebIdeStopped).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::ReverseConnect { token, id } => {

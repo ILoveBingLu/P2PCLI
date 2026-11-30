@@ -10,6 +10,7 @@ mod ssh;
 #[cfg(desktop)]
 mod update;
 mod logging;
+mod web_ide;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -112,9 +113,12 @@ struct Settings {
     /// 隐私屏：谁能开、盖上时显示什么
     #[serde(default)]
     screen_privacy: screen::PrivacySettings,
+    /// 已读并同意网页版 VS Code 微软许可条款
+    #[serde(default)]
+    web_ide_license_accepted: bool,
 }
 
-fn settings_path(dir: &Path) -> PathBuf {
+pub(crate) fn settings_path(dir: &Path) -> PathBuf {
     dir.join("config.json")
 }
 
@@ -1685,6 +1689,7 @@ async fn save_settings(
         inbox_dir: cur.inbox_dir,
         screen_guide_done: cur.screen_guide_done,
         screen_privacy: cur.screen_privacy,
+        web_ide_license_accepted: cur.web_ide_license_accepted,
     };
     if let Some(proxy) = &s.proxy {
         p2pcli_core::proxy::parse_proxy(proxy).map_err(|e| format!("{e:#}"))?;
@@ -2149,6 +2154,11 @@ pub fn run() {
             ssh::ssh_status,
             ssh::ssh_add_include,
             ssh::open_in_editor,
+            web_ide::web_ide_status,
+            web_ide::web_ide_start,
+            web_ide::web_ide_set_proxy,
+            web_ide::web_ide_stop,
+            web_ide::web_ide_open_license,
             kick,
             remove_trusted,
             forget_recent,

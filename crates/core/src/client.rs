@@ -18,7 +18,8 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::{ALPN_TERM, PROTO_VERSION};
@@ -117,7 +118,7 @@ pub async fn handshake(
             password,
             version: me.version.clone(),
             os: me.os.clone(),
-            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), SSH_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
+            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
         },
     )
     .await?;
@@ -634,6 +635,101 @@ impl RemoteHost {
         matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == REVERSE_FORWARD_V1))
     }
 
+    /// 对方支不支持网页版 VS Code（code serve-web 托管）
+    pub fn supports_web_ide(&self) -> bool {
+        match &self.link {
+            Link::Local { .. } => cfg!(feature = "host"),
+            Link::Net { capabilities, .. } => capabilities.iter().any(|c| c == WEB_IDE_V1),
+        }
+    }
+
+    fn require_web_ide(&self) -> Result<()> {
+        if !self.supports_web_ide() {
+            bail!("对方的 P2PCLI 版本较旧，不支持网页版 VS Code，请更新对方的 P2PCLI");
+        }
+        Ok(())
+    }
+
+    pub async fn web_ide_status(&self, backend: WebIdeBackendKind, data_mode: WebIdeDataMode) -> Result<WebIdeStatus> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => Ok(host.web_ide.status(data_mode)),
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_ide()?;
+                match self.session_request(Msg::WebIdeStatus { backend, data_mode }).await? {
+                    Msg::WebIdeStatusReply { status } => Ok(status),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn web_ide_start(&self, request: WebIdeStartRequest) -> Result<WebIdeStartSession> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => {
+                let (client_w, mut host_r) = tokio::io::duplex(LOCAL_PIPE);
+                let (mut host_w, client_r) = tokio::io::duplex(LOCAL_PIPE);
+                let host = host.clone();
+                let task = tokio::spawn(async move {
+                    if let Err(e) = host.web_ide.serve_start(request, &mut host_r, &mut host_w).await {
+                        let _ = write_msg(&mut host_w, &Msg::Error { message: format!("{e:#}") }).await;
+                    }
+                });
+                Ok(WebIdeStartSession {
+                    send: TermWrite::Local(client_w),
+                    recv: TermRead::Local(client_r),
+                    _task: Some(task),
+                })
+            }
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_ide()?;
+                let (send, recv) = self.open_stream(&Msg::WebIdeStart { request }).await?;
+                Ok(WebIdeStartSession {
+                    send: TermWrite::Quic(send),
+                    recv: TermRead::Quic(recv),
+                    _task: None,
+                })
+            }
+        }
+    }
+
+    pub async fn web_ide_set_proxy(&self, proxy_mode: WebIdeProxyMode, reverse_proxy_port: Option<u16>) -> Result<(WebIdeProxyMode, bool)> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => host.web_ide.set_proxy(proxy_mode, reverse_proxy_port).await,
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_ide()?;
+                match self.session_request(Msg::WebIdeSetProxy { proxy_mode, reverse_proxy_port }).await? {
+                    Msg::WebIdeProxyUpdated { proxy_mode, using_controller_proxy } => Ok((proxy_mode, using_controller_proxy)),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn web_ide_stop(&self) -> Result<()> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => host.web_ide.stop().await,
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_ide()?;
+                match self.session_request(Msg::WebIdeStop).await? {
+                    Msg::WebIdeStopped => Ok(()),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
     pub(crate) fn require_reverse_forward(&self) -> Result<()> {
         if !self.supports_reverse_forward() {
             bail!("对方的 P2PCLI 版本较旧，不支持反向端口转发，请更新对方的 P2PCLI");
@@ -941,6 +1037,47 @@ pub enum LspEvent {
     Message(String),
     /// 语言服务退出了，带着原因
     Exited(String),
+}
+
+/// 网页版 IDE 启动流返回事件
+#[derive(Debug, Clone)]
+pub enum WebIdeStartEvent {
+    Progress(WebIdeProgress),
+    Ready(WebIdeReadyInfo),
+}
+
+/// 网页版 IDE 流式启动句柄：实时接收进度，并在 `NeedProxyFallback` 时回送主控机代理端口。
+pub struct WebIdeStartSession {
+    send: TermWrite,
+    recv: TermRead,
+    _task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WebIdeStartSession {
+    pub async fn next(&mut self) -> Result<WebIdeStartEvent> {
+        match read_msg(&mut self.recv).await? {
+            Msg::WebIdeProgress { progress } => Ok(WebIdeStartEvent::Progress(progress)),
+            Msg::WebIdeReady { info } => Ok(WebIdeStartEvent::Ready(info)),
+            Msg::Error { message } => bail!("{message}"),
+            other => bail!("意外的回复：{other:?}"),
+        }
+    }
+
+    pub async fn reply_proxy(&mut self, proxy_mode: WebIdeProxyMode, reverse_proxy_port: Option<u16>) -> Result<()> {
+        write_msg(&mut self.send, &Msg::WebIdeSetProxy { proxy_mode, reverse_proxy_port }).await
+    }
+
+    pub async fn abort(&mut self, message: impl Into<String>) -> Result<()> {
+        write_msg(&mut self.send, &Msg::Error { message: message.into() }).await
+    }
+}
+
+impl Drop for WebIdeStartSession {
+    fn drop(&mut self) {
+        if let Some(task) = self._task.take() {
+            task.abort();
+        }
+    }
 }
 
 /// 收语言服务消息的这一头

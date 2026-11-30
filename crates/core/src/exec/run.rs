@@ -150,7 +150,7 @@ pub(crate) struct Group {
 
 impl Group {
     /// 请它自己退出
-    fn term(&self) {
+    pub(crate) fn term(&self) {
         #[cfg(unix)]
         self.signal(libc::SIGTERM);
         #[cfg(windows)]
