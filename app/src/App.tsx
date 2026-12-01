@@ -11,11 +11,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   FileCode2,
   FileUp,
-  LoaderCircle,
   History,
   House,
+  KeyRound,
+  LoaderCircle,
+  Monitor,
   Network,
   Plus,
+  ShieldCheck,
   X,
 } from "lucide-react";
 import { Tabs } from "@heroui/react";
@@ -24,6 +27,7 @@ import {
   api,
   shellQuote,
   type FileRequest,
+  type RelayEntry,
   type ScreenRequest,
   type ScreenSettings,
   type ForwardView,
@@ -84,7 +88,18 @@ import {
 import { expectCollaboration, type CollaborationSession } from "./lib/collaboration";
 import { rememberRelation } from "./lib/collaborationWires";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { isMobile } from "./lib/platform";
+import { parseRelayLink, relayEntryFromShare, upsertRelayEntry } from "./lib/pairLink";
 import {
   Card,
   CardContent,
@@ -254,6 +269,73 @@ export default function App() {
       unsubs.forEach((p) => p.then((u) => u()));
     };
   }, [refresh]);
+
+  const [pasteRelayImport, setPasteRelayImport] = useState<RelayEntry | null>(null);
+  const [importingPasteRelay, setImportingPasteRelay] = useState(false);
+
+  useEffect(() => {
+    if (isMobile) return;
+    const isEditable = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      if (el.isContentEditable) return true;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    };
+    const onPaste = async (e: ClipboardEvent) => {
+      if (isEditable(e.target)) return;
+      const files = [...(e.clipboardData?.files ?? [])];
+      const img = files.find((f) => f.type.startsWith("image/"));
+      if (img) {
+        try {
+          const buf = await img.arrayBuffer();
+          const decoded = await api.relayDecodeQrBytes(Array.from(new Uint8Array(buf)));
+          const parsed = parseRelayLink(decoded);
+          if (parsed) {
+            e.preventDefault();
+            setPasteRelayImport(relayEntryFromShare(parsed));
+            return;
+          }
+        } catch {
+          // 非中继分享二维码图片，放行给终端/编辑器正常处理
+        }
+      }
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      const parsed = parseRelayLink(text);
+      if (parsed) {
+        e.preventDefault();
+        setPasteRelayImport(relayEntryFromShare(parsed));
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, []);
+
+  const confirmPasteRelayImport = async () => {
+    if (!pasteRelayImport || importingPasteRelay) return;
+    setImportingPasteRelay(true);
+    try {
+      const s = await api.getSettings();
+      const basePool = s.relay_pool ?? { include_official: true, entries: [], device_preferred: {} };
+      const nextPool = { ...basePool, entries: upsertRelayEntry(basePool.entries, pasteRelayImport) };
+      const enabledUrls = nextPool.entries.filter((x) => x.enabled).map((x) => x.url.trim()).filter(Boolean);
+      await api.saveSettings(
+        s.server,
+        s.device_name,
+        enabledUrls.length ? enabledUrls.join(", ") : null,
+        s.proxy,
+        s.lan_visible,
+        s.agent_commands,
+        nextPool,
+      );
+      toast.success(t("已导入中继节点「{{name}}」并生效", { name: pasteRelayImport.name }));
+      setPasteRelayImport(null);
+      refresh();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setImportingPasteRelay(false);
+    }
+  };
 
   const activeTab = tabs.find((tab) => tab.key === activeKey) ?? null;
   /** 终端现在所在的目录（对方 tmux 会话报上来的） */
@@ -1461,6 +1543,49 @@ export default function App() {
           }}
         />
       )}
+      <Dialog open={!!pasteRelayImport} onOpenChange={(open) => !open && !importingPasteRelay && setPasteRelayImport(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("发现中继分享口令，是否导入？")}</DialogTitle>
+            <DialogDescription>
+              {t("确认后将把此中继加入你的节点池并立即生效，直连失败时会自动走它并按设置放行远程画面。")}
+            </DialogDescription>
+          </DialogHeader>
+          {pasteRelayImport && (
+            <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-sm font-medium">{pasteRelayImport.name}</span>
+                <Badge variant={pasteRelayImport.allow_screen ? "success" : "outline"}>
+                  <Monitor className="mr-1 size-3" />
+                  {pasteRelayImport.allow_screen ? t("允许画面") : t("仅终端")}
+                </Badge>
+                {pasteRelayImport.token && (
+                  <Badge variant="outline">
+                    <KeyRound className="mr-1 size-3" />
+                    {t("带 Token")}
+                  </Badge>
+                )}
+                {pasteRelayImport.tls_fingerprint && (
+                  <Badge variant="outline">
+                    <ShieldCheck className="mr-1 size-3" />
+                    {t("TLS 指纹钉选")}
+                  </Badge>
+                )}
+              </div>
+              <div className="font-mono text-muted-foreground break-all">{pasteRelayImport.url}</div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={importingPasteRelay} onClick={() => setPasteRelayImport(null)}>
+              {t("取消")}
+            </Button>
+            <Button type="button" disabled={importingPasteRelay} onClick={() => void confirmPasteRelayImport()}>
+              {importingPasteRelay && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
+              {t("导入并立即生效")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {dropHint && (
         <div className="drop-overlay" data-blocked={"blocked" in dropHint ? "" : undefined} aria-hidden="true">
           <div>

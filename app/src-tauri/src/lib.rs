@@ -5,6 +5,7 @@ mod cli;
 mod links;
 mod permissions;
 mod forwards;
+mod relay;
 mod screen;
 mod ssh;
 #[cfg(desktop)]
@@ -89,6 +90,9 @@ struct Settings {
     device_name: Option<String>,
     #[serde(default)]
     relay: Option<String>,
+    /// 多中继节点池（官方保底＋自建/分享节点＋指纹钉选＋设备偏好）
+    #[serde(default)]
+    relay_pool: Option<p2pcli_core::relay::RelayPoolConfig>,
     /// 不让局域网里的其他设备看到本机；默认看得到
     #[serde(default)]
     lan_hidden: bool,
@@ -164,11 +168,55 @@ fn server_presets() -> Vec<ServerPreset> {
     list
 }
 
-/// 中继同样：环境变量 > 配置文件 > 编译时默认；都没有就用 iroh 公共中继
+fn effective_relay_pool(s: &Settings) -> p2pcli_core::relay::RelayPoolConfig {
+    if let Ok(env) = std::env::var("P2PCLI_RELAY")
+        && !env.trim().is_empty()
+    {
+        let mut p = p2pcli_core::relay::RelayPoolConfig::from_legacy_lossy(&env);
+        p.normalize();
+        return p;
+    }
+    if let Some(pool) = &s.relay_pool {
+        let mut p = pool.clone();
+        p.normalize();
+        return p;
+    }
+    if let Some(raw) = s
+        .relay
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .or_else(|| option_env!("P2PCLI_DEFAULT_RELAY"))
+        .filter(|r| !r.trim().is_empty())
+    {
+        let mut p = p2pcli_core::relay::RelayPoolConfig::from_legacy_lossy(raw);
+        p.normalize();
+        return p;
+    }
+    p2pcli_core::relay::RelayPoolConfig::default()
+}
+
+/// 中继同样：环境变量 > 节点池 / 配置文件 > 编译时默认；都没有就用 iroh 公共中继
 fn effective_relay(s: &Settings) -> Option<String> {
-    std::env::var("P2PCLI_RELAY")
-        .ok()
-        .or_else(|| s.relay.clone())
+    if let Ok(env) = std::env::var("P2PCLI_RELAY")
+        && !env.trim().is_empty()
+    {
+        return Some(env);
+    }
+    if let Some(pool) = &s.relay_pool {
+        let urls: Vec<&str> = pool
+            .entries
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| e.url.trim())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !urls.is_empty() {
+            return Some(urls.join(", "));
+        }
+    }
+    s.relay
+        .clone()
         .or_else(|| option_env!("P2PCLI_DEFAULT_RELAY").map(String::from))
         .filter(|s| !s.trim().is_empty())
 }
@@ -1628,6 +1676,8 @@ struct SettingsView {
     server: Option<String>,
     device_name: Option<String>,
     relay: Option<String>,
+    relay_pool: p2pcli_core::relay::RelayPoolConfig,
+    official_relays: Vec<String>,
     effective_server: Option<String>,
     effective_relay: Option<String>,
     default_server: &'static str,
@@ -1648,6 +1698,8 @@ fn get_settings(state: State<'_, AppState>) -> SettingsView {
         proxy: s.proxy.clone(),
         effective_server: effective_server(&s),
         effective_relay: effective_relay(&s),
+        relay_pool: effective_relay_pool(&s),
+        official_relays: p2pcli_core::relay::official_relay_urls(),
         default_server: default_server(),
         server_presets: server_presets(),
         lan_visible: !s.lan_hidden,
@@ -1661,12 +1713,14 @@ fn get_settings(state: State<'_, AppState>) -> SettingsView {
 }
 
 /// Prepare a new runtime, persist, then atomically swap the active configuration.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn save_settings(
     state: State<'_, AppState>,
     server: Option<String>,
     device_name: Option<String>,
     relay: Option<String>,
+    relay_pool: Option<p2pcli_core::relay::RelayPoolConfig>,
     proxy: Option<String>,
     lan_visible: Option<bool>,
     agent_commands: Option<BTreeMap<String, String>>,
@@ -1676,11 +1730,41 @@ async fn save_settings(
     let agent_commands = p2pcli_core::launchers::normalize_commands(agent_commands.unwrap_or_default()).map_err(|e| format!("{e:#}"))?;
     // 先拷一份再放锁：同一条语句里连着 lock() 会等自己手里的锁，卡死
     let cur = state.settings.lock().unwrap().clone();
+    let cleaned_legacy = clean(relay);
+    let (next_relay, next_pool) = match relay_pool {
+        Some(mut pool) => {
+            pool.validate().map_err(|e| format!("{e:#}"))?;
+            pool.normalize();
+            let urls: Vec<&str> = pool
+                .entries
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| e.url.trim())
+                .filter(|u| !u.is_empty())
+                .collect();
+            let synced_legacy = (!urls.is_empty()).then(|| urls.join(", "));
+            (synced_legacy, Some(pool))
+        }
+        None => {
+            let pool = if cleaned_legacy == cur.relay && cur.relay_pool.is_some() {
+                cur.relay_pool.clone()
+            } else if let Some(ref raw) = cleaned_legacy {
+                let mut migrated = p2pcli_core::relay::RelayPoolConfig::from_legacy_str(raw)
+                    .map_err(|e| format!("{e:#}"))?;
+                migrated.normalize();
+                Some(migrated)
+            } else {
+                None
+            };
+            (cleaned_legacy, pool)
+        }
+    };
     let s = Settings {
         proxy: clean(proxy),
         server: clean(server),
         device_name: clean(device_name),
-        relay: clean(relay),
+        relay: next_relay,
+        relay_pool: next_pool,
         lan_hidden: !lan_visible.unwrap_or(true),
         agent_commands,
         ai_hint_off: cur.ai_hint_off,
@@ -1697,20 +1781,15 @@ async fn save_settings(
     if let Some(srv) = &s.server {
         p2pcli_core::rendezvous::parse_rdv_server(srv).map_err(|e| format!("{e:#}"))?;
     }
-    if let Some(r) = &s.relay {
-        for u in r.split(',') {
-            u.trim()
-                .parse::<iroh::RelayUrl>()
-                .map_err(|e| format!("中继地址格式不对：{u}（{e}）"))?;
-        }
-    }
+    let resolved_pool = effective_relay_pool(&s);
+    resolved_pool.validate().map_err(|e| format!("{e:#}"))?;
     let cfg = NodeConfig {
         data_dir: state.data_dir.clone(),
         session_program: bundled_session_program().map_err(|e| e.to_string())?,
         device_name: s.device_name.clone(),
         server: effective_server(&s),
         proxy: s.proxy.clone(),
-        relays: effective_relay(&s).map(|r| r.split(',').map(|u| u.trim().to_string()).collect()).unwrap_or_default(),
+        relay_pool: Some(resolved_pool),
         lan: true,
         lan_visible: cfg!(desktop) && !s.lan_hidden,
         agent_commands: s.agent_commands.clone(),
@@ -1876,9 +1955,7 @@ pub fn run() {
                 device_name: settings.device_name.clone(),
                 server: effective_server(&settings),
                 proxy: settings.proxy.clone(),
-                relays: effective_relay(&settings)
-                    .map(|r| r.split(',').map(|u| u.trim().to_string()).collect())
-                    .unwrap_or_default(),
+                relay_pool: Some(effective_relay_pool(&settings)),
                 lan: true,
                 // 手机不在局域网里显示自己：它不能被连，显示出来别人点了也连不上
                 lan_visible: cfg!(desktop) && !settings.lan_hidden,
@@ -2207,6 +2284,12 @@ pub fn run() {
             term_close,
             get_settings,
             save_settings,
+            relay::relay_probe_pool,
+            relay::relay_parse_link,
+            relay::relay_build_link,
+            relay::relay_pick_qr_image,
+            relay::relay_decode_qr_bytes,
+            relay::relay_ssh_deploy,
             restart,
             selftest_config,
             selftest_report,

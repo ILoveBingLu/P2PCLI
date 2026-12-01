@@ -1,12 +1,13 @@
 //! 线路：按延迟和丢包打分的选路规则，以及当前连接走的是哪条路。
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use iroh::{Endpoint, TransportAddr, Watcher};
+use iroh::{Endpoint, EndpointId, TransportAddr, Watcher};
 use iroh::endpoint::{Connection, LocalTransportAddr};
 use iroh::endpoint::transports::{
-    AddrKind, FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
+    FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,24 +20,60 @@ const SWITCH_MIN: Duration = Duration::from_millis(10);
 /// 最多记这么多条路的计数，超了丢最久没见的
 const MAX_TRACKED: usize = 256;
 
-/// 选路：每条路算分数 = 延迟 / (1 - 最近丢包率)，选分数最低的。
-///
-/// IPv6、IPv4、自定义传输都算直连，用同一个分数比；有直连时中继不参与比较，
-/// 没有直连才在中继里按同一分数挑。当前路比最佳路高出 10 毫秒以上才换，
-/// 从中继换到直连则立刻换。
-///
-/// 最近丢包率取两次 select 之间的差值。整个 endpoint 共用这一个选择器，
-/// 所以按路记下上一次的发包数和丢包数。iroh 只在新连接、新路接通、旧路断开时调 select。
-///
-/// 名字是早先 IPv6 优先时留下的，现在已经不偏向 IPv6。
+/// 节点池选路偏好：按目标设备指定优先中继，并区分自建/分享中继与官方公共中继。
+#[derive(Debug, Default, Clone)]
+pub struct RelayPreferences {
+    pub device_preferred: HashMap<EndpointId, String>,
+    pub custom_relays: HashSet<String>,
+}
+
+impl RelayPreferences {
+    pub fn from_pool(pool: &crate::relay::RelayPoolConfig) -> Self {
+        Self {
+            device_preferred: pool.device_preferred_map(),
+            custom_relays: pool.custom_relay_keys(),
+        }
+    }
+
+    fn relay_tier(&self, url: &str, endpoint_id: &EndpointId) -> u8 {
+        let key = crate::relay::canonical_relay_key(url);
+        if let Some(pref) = self.device_preferred.get(endpoint_id)
+            && (key.as_deref() == Some(pref.as_str()) || url == pref.as_str())
+        {
+            return 1;
+        }
+        if key.as_ref().is_some_and(|k| self.custom_relays.contains(k))
+            || !crate::relay::is_official_relay(url)
+        {
+            return 2;
+        }
+        3
+    }
+}
+
+/// 选路：直连永远最高优先；无直连时优先走按设备指定的优先中继，其次走自建/分享中继，最后走官方公共中继保底；
+/// 同级内算分数 = 延迟 / (1 - 最近丢包率)，当前路高出 10 毫秒以上才换，升级层级则立刻切换。
 #[derive(Debug, Default)]
 pub struct Ipv6First {
     last: Mutex<Vec<Seen>>,
+    prefs: Option<Arc<RwLock<RelayPreferences>>>,
+}
+
+impl Ipv6First {
+    pub fn with_preferences(prefs: Arc<RwLock<RelayPreferences>>) -> Self {
+        Self {
+            last: Mutex::new(Vec::new()),
+            prefs: Some(prefs),
+        }
+    }
 }
 
 /// node.rs 里按单元结构体写的 `Ipv6First`，靠这个同名常量照样能用；每用一次都是一份空记录
 #[allow(non_upper_case_globals, clippy::declare_interior_mutable_const)]
-pub const Ipv6First: Ipv6First = Ipv6First { last: Mutex::new(Vec::new()) };
+pub const Ipv6First: Ipv6First = Ipv6First {
+    last: Mutex::new(Vec::new()),
+    prefs: None,
+};
 
 /// 一条路上次选路时的累计计数
 #[derive(Debug)]
@@ -52,10 +89,10 @@ struct Counts {
     lost: u64,
 }
 
-/// 参与比较的一条路
+/// 参与比较的一条路（tier: 0 直连，1 设备指定优先中继，2 自建/分享中继，3 官方公共中继）
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
-    direct: bool,
+    tier: u8,
     score: Duration,
 }
 
@@ -78,19 +115,19 @@ fn score(rtt: Duration, loss: f64) -> Duration {
 
 /// 挑要换去的路，返回下标；`None` 表示保持现状。`current` 是当前路在 `cands` 里的位置。
 fn choose(cands: &[Candidate], current: Option<usize>) -> Option<usize> {
-    let has_direct = cands.iter().any(|c| c.direct);
+    let best_tier = cands.iter().map(|c| c.tier).min()?;
     let (best, best_cand) = cands
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.direct == has_direct)
+        .filter(|(_, c)| c.tier == best_tier)
         .min_by_key(|(_, c)| c.score)?;
     let Some(cur) = current else { return Some(best) };
     if cur == best {
         return None;
     }
     let cur_cand = cands[cur];
-    // 从中继换到直连：不等
-    if !cur_cand.direct && best_cand.direct {
+    // 升级到更高优先级层级（如官服中继→自建中继，或中继→直连）：立刻切
+    if best_cand.tier < cur_cand.tier {
         return Some(best);
     }
     (cur_cand.score >= best_cand.score + SWITCH_MIN).then_some(best)
@@ -115,6 +152,11 @@ impl PathSelector for Ipv6First {
             }
         }
 
+        let prefs = self
+            .prefs
+            .as_ref()
+            .map(|p| p.read().unwrap_or_else(PoisonError::into_inner).clone())
+            .unwrap_or_default();
         let now = Instant::now();
         let cands: Vec<Candidate> = {
             let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
@@ -134,8 +176,12 @@ impl PathSelector for Ipv6First {
                             None
                         }
                     };
+                    let tier = match path {
+                        FourTuple::Relay { url, endpoint_id } => prefs.relay_tier(url.as_str(), endpoint_id),
+                        _ => 0,
+                    };
                     Candidate {
-                        direct: !matches!(path.addr_kind(), AddrKind::Relay),
+                        tier,
                         score: score(*rtt, loss_rate(prev, *counts)),
                     }
                 })
@@ -337,11 +383,19 @@ mod tests {
     }
 
     fn direct(rtt: u64, loss: f64) -> Candidate {
-        Candidate { direct: true, score: score(ms(rtt), loss) }
+        Candidate { tier: 0, score: score(ms(rtt), loss) }
+    }
+
+    fn preferred_relay(rtt: u64, loss: f64) -> Candidate {
+        Candidate { tier: 1, score: score(ms(rtt), loss) }
+    }
+
+    fn custom_relay(rtt: u64, loss: f64) -> Candidate {
+        Candidate { tier: 2, score: score(ms(rtt), loss) }
     }
 
     fn relay(rtt: u64, loss: f64) -> Candidate {
-        Candidate { direct: false, score: score(ms(rtt), loss) }
+        Candidate { tier: 3, score: score(ms(rtt), loss) }
     }
 
     fn counts(sent: u64, lost: u64) -> Counts {
@@ -403,5 +457,25 @@ mod tests {
         // 中继之间也一样
         assert_eq!(choose(&[relay(29, 0.0), relay(20, 0.0)], Some(0)), None);
         assert_eq!(choose(&[relay(30, 0.0), relay(20, 0.0)], Some(0)), Some(1));
+    }
+
+    #[test]
+    fn relay_tiers_prefer_device_then_custom_then_official() {
+        // 自建中继即使延迟略高也优先于官方公共中继，且立刻从官服切过去
+        assert_eq!(choose(&[relay(15, 0.0), custom_relay(35, 0.0)], Some(0)), Some(1));
+        // 按设备指定的优先中继优先于其他自建中继
+        assert_eq!(choose(&[custom_relay(15, 0.0), preferred_relay(40, 0.0)], Some(0)), Some(1));
+        // 只要直连出现，仍高于所有中继并立即切过去
+        assert_eq!(choose(&[preferred_relay(5, 0.0), direct(80, 0.0)], Some(0)), Some(1));
+
+        let peer = iroh::SecretKey::generate().public();
+        let other = iroh::SecretKey::generate().public();
+        let mut prefs = RelayPreferences::default();
+        prefs.custom_relays.insert("https://my-relay.example.com:443".into());
+        prefs.device_preferred.insert(peer, "https://my-relay.example.com:443".into());
+
+        assert_eq!(prefs.relay_tier("https://my-relay.example.com", &peer), 1);
+        assert_eq!(prefs.relay_tier("https://my-relay.example.com", &other), 2);
+        assert_eq!(prefs.relay_tier("https://aps1-1.relay.n0.iroh.link.", &other), 3);
     }
 }

@@ -63,8 +63,15 @@ if (s === "unconfigured") {
 // s=lan-empty：局域网里没发现设备
 if (s === "unconfigured" || s === "lan-empty") ov.nearby = [];
 if (s === "offline") ov.server = { state: "offline", error: "无法连接牵线服务器" };
+const previewOfficialRelays = [
+  "https://aps1-1.relay.n0.iroh.link.",
+  "https://euc1-1.relay.n0.iroh.link.",
+  "https://use1-1.relay.n0.iroh.link.",
+];
 const previewSettings: SettingsView = {
   server: null, device_name: null, relay: null, proxy: null,
+  relay_pool: { include_official: true, entries: [], device_preferred: {} },
+  official_relays: previewOfficialRelays,
   effective_relay: null, effective_server: "wss://p2pcli.aiqji.cn",
   default_server: "wss://p2pcli.aiqji.cn",
   lan_visible: true,
@@ -1253,11 +1260,36 @@ mockIPC(
         previewSettings.server = args.server?.trim() || null;
         previewSettings.device_name = args.deviceName?.trim() || null;
         previewSettings.relay = args.relay?.trim() || null;
+        if (args.relayPool) previewSettings.relay_pool = args.relayPool;
         previewSettings.proxy = args.proxy?.trim() || null;
         previewSettings.lan_visible = args.lanVisible ?? true;
         previewSettings.agent_commands = args.agentCommands ?? {};
         ov.name = previewSettings.device_name ?? "我的 MacBook Pro";
         return null;
+      case "relay_probe_pool": {
+        const pool = args.pool ?? previewSettings.relay_pool;
+        const custom = (pool.entries ?? []).map((e: any, i: number) => ({
+          id: e.id, name: e.name, url: e.url, official: false, enabled: e.enabled, allow_screen: e.allow_screen,
+          online: true, rtt_ms: 18 + i * 7, home: i === 0, auth_ok: true, error: null,
+        }));
+        const official = pool.include_official ? previewOfficialRelays.map((u, i) => ({
+          id: u, name: u.replace(/^https:\/\//, "").replace(/\.$/, ""), url: u, official: true, enabled: true, allow_screen: false,
+          online: true, rtt_ms: 95 + i * 35, home: custom.length === 0 && i === 0, auth_ok: null, error: null,
+        })) : [];
+        return [...custom, ...official];
+      }
+      case "relay_parse_link": {
+        const parsed = (await import("./lib/pairLink")).parseRelayLink(String(args.text ?? ""));
+        if (!parsed) throw "中继分享口令格式不对";
+        return { id: parsed.url, name: parsed.name || parsed.url, url: parsed.url, token: parsed.token ?? null, tls_fingerprint: parsed.tls_fingerprint ?? null, enabled: true, allow_screen: parsed.allow_screen ?? true, max_screen_mbps: parsed.max_screen_mbps ?? null, quic_port: parsed.quic_port ?? null };
+      }
+      case "relay_build_link":
+        return (await import("./lib/pairLink")).buildRelayLink(args.entry);
+      case "relay_pick_qr_image":
+      case "relay_decode_qr_bytes":
+        return "p2pcli://relay?url=https%3A%2F%2F1.2.3.4%3A8443&token=rly_demo&screen=1&name=%E9%A2%84%E8%A7%88%E8%8A%82%E7%82%B9";
+      case "relay_ssh_deploy":
+        return { share_link: "p2pcli://relay?url=https%3A%2F%2F1.2.3.4%3A8443&token=rly_demo&screen=1", entry: null, log: "预览模式：未连接真实 SSH 服务器" };
       case "restart":
         return null;
       case "transfers":

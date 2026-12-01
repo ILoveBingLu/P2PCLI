@@ -63,6 +63,7 @@ pub struct RemoteInfo {
 pub struct RemoteHost {
     link: Link,
     pub info: RemoteInfo,
+    relay_policy: Arc<std::sync::RwLock<crate::relay::ScreenRelayPolicy>>,
 }
 
 enum Link {
@@ -146,6 +147,7 @@ pub async fn handshake(
                 multiplexer,
             },
             link: Link::Net { conn, _control: send, capabilities },
+            relay_policy: Arc::new(std::sync::RwLock::new(crate::relay::ScreenRelayPolicy::default())),
         }),
         Msg::Reject { code } => {
             conn.close(0u32.into(), b"rejected");
@@ -181,8 +183,13 @@ impl RemoteHost {
                 os: me.os.clone(),
                 multiplexer,
             },
-            link: Link::Local { host, owner: endpoint_id },
+            link: Link::Local { host: host.clone(), owner: endpoint_id },
+            relay_policy: host.relay_policy_handle(),
         }
+    }
+
+    pub fn set_relay_policy(&mut self, policy: Arc<std::sync::RwLock<crate::relay::ScreenRelayPolicy>>) {
+        self.relay_policy = policy;
     }
 
     /// 是本机自己，不是远程设备
@@ -617,7 +624,7 @@ impl RemoteHost {
         if !self.supports_screen() {
             bail!("对方的 P2PCLI 版本较旧或系统不支持远程画面，请更新对方的 P2PCLI");
         }
-        crate::screen::check_path(&self.path())?;
+        crate::screen::check_path_with_policy(&self.path(), &self.relay_policy.read().unwrap())?;
         let (send, mut recv) = self.open_stream(&Msg::ScreenOpen { open }).await?;
         // 对方可能要弹窗等主人点
         match timeout(APPROVE_TIMEOUT + Duration::from_secs(15), read_msg(&mut recv)).await.map_err(|_| anyhow!("对方一直没有响应"))?? {
