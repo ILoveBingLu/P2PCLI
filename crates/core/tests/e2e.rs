@@ -1169,7 +1169,7 @@ async fn pull_and_put_files_to_explicit_dirs() {
     let dest = temp_dir("pullput-dest").join("新目录/再一层");
     let paths = vec![src.join("a.txt"), src.join("proj")];
     let id = guest.files.begin(&host.id(), "被连机", &paths);
-    let t = guest.files.run_put(&id, &remote, &guest.me, paths.clone(), dest.display().to_string()).await;
+    let t = guest.files.run_put(&id, &remote, &guest.me, paths.clone(), dest.display().to_string(), true).await;
     assert_eq!(t.state, TransferState::Done, "{:?}", t.error);
     assert_eq!(t.paths, [dest.join("a.txt").display().to_string(), dest.join("proj").display().to_string()]);
     assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "第二版，更长一点");
@@ -1181,7 +1181,7 @@ async fn pull_and_put_files_to_explicit_dirs() {
     // 再推：同名盖掉
     std::fs::write(src.join("a.txt"), "第三版").unwrap();
     let id = guest.files.begin(&host.id(), "被连机", &paths);
-    let t = guest.files.run_put(&id, &remote, &guest.me, paths, dest.display().to_string()).await;
+    let t = guest.files.run_put(&id, &remote, &guest.me, paths, dest.display().to_string(), true).await;
     assert_eq!(t.state, TransferState::Done, "{:?}", t.error);
     assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "第三版");
     assert!(!dest.join("a (1).txt").exists());

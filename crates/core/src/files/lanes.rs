@@ -511,10 +511,11 @@ impl Files {
     }
 
     /// 收的一方：对面想并发分段发，本机也开着。备好半截文件、告诉对方哪些段已经有了，
-    /// 等车道把所有段收齐、对面说发完了，核对后放到收件目录
+    /// 等车道把所有段收齐、对面说发完了，核对后放到目标位置
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn receive_lanes(
         &self,
+        tid: Option<&str>,
         remote: EndpointId,
         offer_id: String,
         name: &str,
@@ -524,6 +525,7 @@ impl Files {
         feedback: bool,
         send: &mut SendStream,
         recv: &mut RecvStream,
+        target: Target,
     ) -> Result<(String, Vec<String>)> {
         let name = clean_name(name);
         let total: u64 = entries.iter().map(|e| e.size).sum();
@@ -597,26 +599,43 @@ impl Files {
         }
         let _registered = Registered { map: &self.lane_sessions, key };
 
-        let id = new_id();
-        self.track(Transfer {
-            id: id.clone(),
-            direction: Direction::Receive,
-            peer: remote.to_string(),
-            peer_name: name.clone(),
-            label: label(&tops),
-            files: entries.len(),
-            total,
-            done: resumed,
-            state: TransferState::Running,
-            error: None,
-            dir: None,
-            paths: Vec::new(),
-            started_at: now_secs(),
-            finished_at: None,
-            lanes,
-            diag: String::new(),
-            relay: false,
-        });
+        let own = tid.is_none();
+        let id = match tid {
+            Some(id) => {
+                self.update(id, |t| {
+                    t.label = label(&tops);
+                    t.files = entries.len();
+                    t.total = total;
+                    t.done = resumed;
+                    t.state = TransferState::Running;
+                    t.lanes = lanes;
+                });
+                id.to_string()
+            }
+            None => {
+                let id = new_id();
+                self.track(Transfer {
+                    id: id.clone(),
+                    direction: Direction::Receive,
+                    peer: remote.to_string(),
+                    peer_name: name.clone(),
+                    label: label(&tops),
+                    files: entries.len(),
+                    total,
+                    done: resumed,
+                    state: TransferState::Running,
+                    error: None,
+                    dir: None,
+                    paths: Vec::new(),
+                    started_at: now_secs(),
+                    finished_at: None,
+                    lanes,
+                    diag: String::new(),
+                    relay: false,
+                });
+                id
+            }
+        };
         info!(remote = %remote.fmt_short(), %name, files = entries.len(), total, lanes, resumed, "开始并发分段收文件");
 
         let result: Result<(String, Vec<String>)> = async {
@@ -626,11 +645,14 @@ impl Files {
             if missing > 0 {
                 bail!("还有 {missing} 段没收到");
             }
-            let dest = root.join(safe_component(&name).unwrap_or_else(|| "未命名设备".into()));
+            let (dest, overwrite) = match &target {
+                Target::Inbox => (root.join(safe_component(&name).unwrap_or_else(|| "未命名设备".into())), false),
+                Target::Dir { dir, overwrite, .. } => (dir.clone(), *overwrite),
+            };
             let shown = dest.display().to_string();
             let (entries, keys) = (entries.clone(), keys.clone());
             let placed = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-                let placed = place(&dest, &partial_dir, &plan, &keys, &entries, false)?;
+                let placed = place(&dest, &partial_dir, &plan, &keys, &entries, overwrite)?;
                 // 收齐放好了，进度文件不再需要
                 for p in &paths {
                     let _ = std::fs::remove_file(sidecar_path(p));
@@ -641,7 +663,7 @@ impl Files {
             Ok((shown, placed))
         }
         .await;
-        self.conclude(&id, true, remote, name, entries.len(), total, Target::Inbox, result, send).await
+        self.conclude(&id, own, remote, name, entries.len(), total, target, result, send).await
     }
 
     /// 等车道把所有段收齐：对面在控制流上说发完了，并且每一段都校验通过才算。

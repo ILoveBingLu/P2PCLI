@@ -116,6 +116,15 @@ struct Settings {
     /// 已读并同意网页版 VS Code 微软许可条款
     #[serde(default)]
     web_ide_license_accepted: bool,
+    /// 关掉伴随双活牵线服务器，只连主选中的这一台
+    #[serde(default)]
+    dual_rendezvous_off: bool,
+    /// 关掉 Windows 远程剪贴板粘贴兼容模式（CF_HDROP 智能落地）
+    #[serde(default)]
+    screen_clip_hdrop_off: bool,
+    /// Windows 远程剪贴板 CF_HDROP 临时落地大小上限（MB）
+    #[serde(default)]
+    screen_clip_hdrop_max_mb: Option<u32>,
 }
 
 pub(crate) fn settings_path(dir: &Path) -> PathBuf {
@@ -142,6 +151,16 @@ fn effective_server(s: &Settings) -> Option<String> {
         .or_else(|| s.server.clone())
         .or_else(|| Some(default_server().to_string()))
         .filter(|s| !s.trim().is_empty())
+}
+
+/// 伴随双活牵线服务器：环境变量强制单台或设置里关闭时为空，其余按主选的内置服务器自动搭配同组伴随节点
+fn effective_extra_servers(s: &Settings) -> Vec<String> {
+    if s.dual_rendezvous_off || std::env::var("P2PCLI_SERVER").ok().is_some_and(|v| !v.trim().is_empty()) {
+        return Vec::new();
+    }
+    effective_server(s)
+        .map(|p| p2pcli_core::rendezvous::companion_presets(&p))
+        .unwrap_or_default()
 }
 
 #[derive(Serialize)]
@@ -404,6 +423,8 @@ struct Overview {
     password_fixed: bool,
     /// none 表示没配牵线服务器
     server: serde_json::Value,
+    /// 各牵线服务器的逐台登记状态（双活时有多条）
+    servers: Vec<p2pcli_core::rendezvous::RdvServerState>,
     sessions: Vec<SessionSummary>,
     recent: Vec<RecentDevice>,
     remarks: std::collections::BTreeMap<String, p2pcli_core::store::Remarks>,
@@ -500,6 +521,7 @@ fn overview(state: State<'_, AppState>) -> Overview {
         password: node.host.password(),
         password_fixed: node.host.password_fixed(),
         server,
+        servers: node.rdv.as_ref().map(|r| r.servers()).unwrap_or_default(),
         sessions: node.host.sessions(),
         screen_viewers: node.host.screen_viewers(),
         recent: node.recent.list(),
@@ -655,6 +677,199 @@ async fn send_files(state: State<'_, AppState>, target: String, paths: Vec<Strin
 #[tauri::command]
 fn transfers(state: State<'_, AppState>) -> Vec<Transfer> {
     state.node().files.transfers()
+}
+
+/// 生成自包含连接票据（不依赖牵线服务器，可贴给对方直接连）
+#[tauri::command]
+async fn connect_ticket(state: State<'_, AppState>, include_password: Option<bool>) -> Result<String, String> {
+    state
+        .node()
+        .connect_ticket(include_password.unwrap_or(false))
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 选一个本地文件夹用来存放拉回来的文件
+#[cfg(desktop)]
+#[tauri::command]
+async fn pick_local_dir(app: AppHandle, title: Option<String>) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = oneshot::channel();
+    let heading = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("选存到本地哪个文件夹");
+    app.dialog().file().set_title(heading).pick_folder(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(picked) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let dir = picked.into_path().map_err(|e| e.to_string())?;
+    Ok(Some(dir.display().to_string()))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn pick_local_dir() -> Result<Option<String>, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+/// 从已连上的远程设备拉取选中的文件或目录到本地 `local_dir`
+#[tauri::command]
+async fn pull_files(state: State<'_, AppState>, conn_id: u64, remote_paths: Vec<String>, local_dir: String) -> Result<String, String> {
+    let remote = state.remote(conn_id)?;
+    let dir = local_dir.trim();
+    if dir.is_empty() {
+        return Err("没选本地保存目录".into());
+    }
+    state
+        .node()
+        .start_pull_with_remote(remote, remote_paths, PathBuf::from(dir))
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 通过当前连接把本地文件或目录推到远程设备的 `remote_dir`
+#[tauri::command]
+async fn put_files(
+    state: State<'_, AppState>,
+    conn_id: u64,
+    local_paths: Vec<String>,
+    remote_dir: String,
+    overwrite: Option<bool>,
+) -> Result<String, String> {
+    let remote = state.remote(conn_id)?;
+    let dest = remote_dir.trim().to_string();
+    if dest.is_empty() {
+        return Err("没写要放到远程哪个目录".into());
+    }
+    state
+        .node()
+        .start_put_with_remote(
+            remote,
+            local_paths.into_iter().map(PathBuf::from).collect(),
+            dest,
+            overwrite.unwrap_or(true),
+        )
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Serialize)]
+struct ScreenDropResult {
+    transfer_id: String,
+    conn_id: Option<u64>,
+    mode: String,
+    target: String,
+    source: Option<p2pcli_core::drop_target::DropTargetSource>,
+    clipboard_will_set: bool,
+}
+
+fn active_remote_for(state: &AppState, endpoint_id: &str, conn_id: Option<u64>) -> Option<(u64, Arc<RemoteHost>)> {
+    let remotes = state.remotes.lock().unwrap();
+    if let Some(cid) = conn_id
+        && let Some(r) = remotes.get(&cid)
+        && !r.is_closed()
+        && !r.is_local()
+        && r.info.endpoint_id == endpoint_id
+    {
+        return Some((cid, r.clone()));
+    }
+    remotes
+        .iter()
+        .filter(|(_, r)| !r.is_closed() && !r.is_local() && r.info.endpoint_id == endpoint_id)
+        .max_by_key(|(cid, _)| *cid)
+        .map(|(cid, r)| (*cid, r.clone()))
+}
+
+/// 远程画面窗口拖放文件：`mode = "inbox"` 进收件夹；`mode = "focus"` 时尽量直达对方焦点文件夹/桌面，
+/// 不覆盖重名文件，并在传完后把保存路径写入对方剪贴板（旧版本或未建立终端连接时自动回退收件夹）
+#[tauri::command]
+async fn screen_drop_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    conn_id: Option<u64>,
+    paths: Vec<String>,
+    mode: String,
+) -> Result<ScreenDropResult, String> {
+    if paths.is_empty() {
+        return Err("没有可发送的文件".into());
+    }
+    let node = state.node();
+    if mode.trim().eq_ignore_ascii_case("focus")
+        && let Some((cid, remote)) = active_remote_for(&state, &endpoint_id, conn_id)
+        && remote.supports_smart_drop()
+        && let Ok((dest, source)) = remote.resolve_drop_target().await
+    {
+        let transfer_id = node
+            .start_put_with_remote(
+                remote.clone(),
+                paths.iter().map(PathBuf::from).collect(),
+                dest.clone(),
+                false,
+            )
+            .map_err(|e| format!("{e:#}"))?;
+        let watch_node = node.clone();
+        let watch_remote = remote.clone();
+        let watch_id = transfer_id.clone();
+        let watch_dest = dest.clone();
+        let watch_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(150));
+            for _ in 0..12_000 {
+                tick.tick().await;
+                let Some(t) = watch_node.files.transfer(&watch_id) else {
+                    break;
+                };
+                if t.finished() {
+                    if t.state == p2pcli_core::files::TransferState::Done && !t.paths.is_empty() {
+                        let count = t.paths.len();
+                        let (ok, err) = match watch_remote.set_clipboard_files(t.paths).await {
+                            Ok((ok, err)) => (ok, err),
+                            Err(e) => (false, Some(format!("{e:#}"))),
+                        };
+                        let _ = watch_app.emit(
+                            "screen-drop-clipboard",
+                            serde_json::json!({
+                                "transfer_id": watch_id,
+                                "conn_id": cid,
+                                "ok": ok,
+                                "count": count,
+                                "target": watch_dest,
+                                "source": source,
+                                "error": err,
+                            }),
+                        );
+                    }
+                    break;
+                }
+                if watch_remote.is_closed() {
+                    break;
+                }
+            }
+        });
+        return Ok(ScreenDropResult {
+            transfer_id,
+            conn_id: Some(cid),
+            mode: "focus".into(),
+            target: dest,
+            source: Some(source),
+            clipboard_will_set: true,
+        });
+    }
+    let device = node.find_device(&endpoint_id).map_err(|e| format!("{e:#}"))?;
+    let transfer_id = node
+        .start_send(&device, paths.into_iter().map(PathBuf::from).collect())
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(ScreenDropResult {
+        transfer_id,
+        conn_id: None,
+        mode: "inbox".into(),
+        target: String::new(),
+        source: None,
+        clipboard_will_set: false,
+    })
 }
 
 /// 手机上选好要发的文件：界面把文件内容整个传过来（文件名放在 x-file-name 头里，URL 编码），
@@ -983,24 +1198,29 @@ async fn connect(
     mutual: Option<bool>,
 ) -> Result<Connected, ConnectFail> {
     let password = password.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
-    let code = normalize_code(&target);
-    let res = match &code {
-        Some(c) => state.node().connect_code(c, password).await,
-        // 局域网设备，或者在局域网在线的历史设备：按公钥连，不经过牵线服务器
-        None if !target.contains('@') && target.trim().parse::<iroh::EndpointId>().is_ok() => {
-            let id = target.trim().parse::<iroh::EndpointId>().expect("上面刚检查过");
-            state.node().connect_endpoint(id, password).await
-        }
-        // 开发测试：直接填 公钥@地址
-        None => match parse_server(&target) {
-            Ok(addr) => state.node().connect_addr(addr, password).await,
-            Err(_) => {
-                return Err(ConnectFail {
-                    reject: None,
-                    message: "设备码是 9 位数字".into(),
-                });
+    let ticket = p2pcli_core::ticket::is_connect_ticket(&target);
+    let code = if ticket { None } else { normalize_code(&target) };
+    let res = if ticket {
+        state.node().connect_ticket_str(&target, password).await
+    } else {
+        match &code {
+            Some(c) => state.node().connect_code(c, password).await,
+            // 局域网设备，或者在局域网在线的历史设备：按公钥连，不经过牵线服务器
+            None if !target.contains('@') && target.trim().parse::<iroh::EndpointId>().is_ok() => {
+                let id = target.trim().parse::<iroh::EndpointId>().expect("上面刚检查过");
+                state.node().connect_endpoint(id, password).await
             }
-        },
+            // 开发测试：直接填 公钥@地址
+            None => match parse_server(&target) {
+                Ok(addr) => state.node().connect_addr(addr, password).await,
+                Err(_) => {
+                    return Err(ConnectFail {
+                        reject: None,
+                        message: "设备码是 9 位数字".into(),
+                    });
+                }
+            },
+        }
     };
     let remote = match res {
         Ok(r) => Arc::new(r),
@@ -1639,6 +1859,10 @@ struct SettingsView {
     inbox_dir: String,
     /// 收件目录是自己选的，不是默认的
     inbox_custom: bool,
+    /// 是否启用伴随双活牵线服务器（内置预设互通，默认开启）
+    dual_rendezvous: bool,
+    /// 当前主牵线服务器是否支持自动搭配内置双活
+    dual_rendezvous_available: bool,
 }
 
 #[tauri::command]
@@ -1654,6 +1878,9 @@ fn get_settings(state: State<'_, AppState>) -> SettingsView {
         agent_commands: s.agent_commands.clone(),
         inbox_dir: state.node().files.inbox_root().display().to_string(),
         inbox_custom: s.inbox_dir.is_some(),
+        dual_rendezvous: !s.dual_rendezvous_off,
+        dual_rendezvous_available: effective_server(&s)
+            .is_some_and(|p| !p2pcli_core::rendezvous::companion_presets(&p).is_empty()),
         server: s.server,
         device_name: s.device_name,
         relay: s.relay,
@@ -1661,6 +1888,7 @@ fn get_settings(state: State<'_, AppState>) -> SettingsView {
 }
 
 /// Prepare a new runtime, persist, then atomically swap the active configuration.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn save_settings(
     state: State<'_, AppState>,
@@ -1670,6 +1898,7 @@ async fn save_settings(
     proxy: Option<String>,
     lan_visible: Option<bool>,
     agent_commands: Option<BTreeMap<String, String>>,
+    dual_rendezvous: Option<bool>,
 ) -> Result<(), String> {
     let _gate = state.config_gate.lock().await;
     let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -1690,6 +1919,9 @@ async fn save_settings(
         screen_guide_done: cur.screen_guide_done,
         screen_privacy: cur.screen_privacy,
         web_ide_license_accepted: cur.web_ide_license_accepted,
+        dual_rendezvous_off: !dual_rendezvous.unwrap_or(!cur.dual_rendezvous_off),
+        screen_clip_hdrop_off: cur.screen_clip_hdrop_off,
+        screen_clip_hdrop_max_mb: cur.screen_clip_hdrop_max_mb,
     };
     if let Some(proxy) = &s.proxy {
         p2pcli_core::proxy::parse_proxy(proxy).map_err(|e| format!("{e:#}"))?;
@@ -1709,6 +1941,7 @@ async fn save_settings(
         session_program: bundled_session_program().map_err(|e| e.to_string())?,
         device_name: s.device_name.clone(),
         server: effective_server(&s),
+        extra_servers: effective_extra_servers(&s),
         proxy: s.proxy.clone(),
         relays: effective_relay(&s).map(|r| r.split(',').map(|u| u.trim().to_string()).collect()).unwrap_or_default(),
         lan: true,
@@ -1875,6 +2108,7 @@ pub fn run() {
                 session_program: bundled_session_program()?,
                 device_name: settings.device_name.clone(),
                 server: effective_server(&settings),
+                extra_servers: effective_extra_servers(&settings),
                 proxy: settings.proxy.clone(),
                 relays: effective_relay(&settings)
                     .map(|r| r.split(',').map(|u| u.trim().to_string()).collect())
@@ -1891,7 +2125,10 @@ pub fn run() {
             info!(id = %node.id(), "P2PCLI 已启动");
             // 远程画面的硬件实现挂到被连方上；换网络配置时 Host 沿用同一个，挂一次就够
             #[cfg(desktop)]
-            screen::attach_backend(&node);
+            {
+                screen::attach_backend(&node);
+                screen::apply_win_clip_config(&settings);
+            }
 
             app.manage(AppState {
                 node: RwLock::new(node),
@@ -1993,7 +2230,7 @@ pub fn run() {
                 loop {
                     tick.tick().await;
                     let node = handle.state::<AppState>().node();
-                    let current = serde_json::json!({ "status": node.rdv.as_ref().map(|r| r.status()), "code": node.rdv.as_ref().and_then(|r| r.code()), "name": node.me.name, "lan": node.nearby(), "devices": node.devices() });
+                    let current = serde_json::json!({ "status": node.rdv.as_ref().map(|r| r.status()), "servers": node.rdv.as_ref().map(|r| r.servers()).unwrap_or_default(), "code": node.rdv.as_ref().and_then(|r| r.code()), "name": node.me.name, "lan": node.nearby(), "devices": node.devices() });
                     if current != previous { let _ = handle.emit("server-status", &current); previous = current; }
                 }
             });
@@ -2101,6 +2338,7 @@ pub fn run() {
             screen::stop_screen_share,
             screen::screen_settings,
             screen::set_screen_settings,
+            screen::set_screen_clip_settings,
             screen::set_screen_privacy,
             screen::screen_privacy_pick_image,
             screen::screen_privacy_preview,
@@ -2140,6 +2378,11 @@ pub fn run() {
             respond_files,
             send_files,
             transfers,
+            connect_ticket,
+            pick_local_dir,
+            pull_files,
+            put_files,
+            screen_drop_files,
             pick_paths,
             set_inbox_dir,
             stage_file,

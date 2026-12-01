@@ -229,6 +229,54 @@ fn write_main(_mtm: MainThreadMarker, source: Arc<dyn ClipSource>) -> Result<()>
     })
 }
 
+/// 将本机已有文件路径直接写入 macOS 剪贴板（用于远控拖放后直接 Cmd+V）
+pub fn write_local_files(paths: &[PathBuf]) -> Result<()> {
+    let valid: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+    if valid.is_empty() {
+        bail!("没有可写入剪贴板的有效文件");
+    }
+    if let Some(mtm) = MainThreadMarker::new() {
+        return write_local_files_main(mtm, &valid);
+    }
+    let mut result = Err(anyhow!("主线程没有响应"));
+    dispatch2::DispatchQueue::main().exec_sync(|| {
+        result = write_local_files_main(MainThreadMarker::new().expect("主线程"), &valid);
+    });
+    result
+}
+
+fn write_local_files_main(_mtm: MainThreadMarker, paths: &[PathBuf]) -> Result<()> {
+    autoreleasepool(|_| {
+        let mut items: Vec<Retained<NSPasteboardItem>> = Vec::with_capacity(paths.len());
+        let file_url_ty = NSString::from_str(FILE_URL);
+        let text_ty = NSString::from_str(TEXT);
+        for p in paths {
+            let Some(url_str) = NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy())).absoluteString() else {
+                continue;
+            };
+            let item = NSPasteboardItem::new();
+            item.setString_forType(&url_str, &file_url_ty);
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                item.setString_forType(&NSString::from_str(name), &text_ty);
+            }
+            items.push(item);
+        }
+        if items.is_empty() {
+            bail!("没有可写入剪贴板的有效文件");
+        }
+        let pb = general();
+        pb.clearContents();
+        let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+            items.into_iter().map(ProtocolObject::from_retained).collect();
+        if !pb.writeObjects(&NSArray::from_retained_slice(&objects)) {
+            bail!("放不进剪贴板");
+        }
+        OURS.store(pb.changeCount() as i64, Ordering::SeqCst);
+        PROVIDERS.with(|p| p.borrow_mut().clear());
+        Ok(())
+    })
+}
+
 struct Ivars {
     source: Arc<dyn ClipSource>,
     /// 文件项：第几个

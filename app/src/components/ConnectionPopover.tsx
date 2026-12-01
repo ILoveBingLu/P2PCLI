@@ -1,5 +1,5 @@
 import { Checkbox, Description, InputOTP, Popover, REGEXP_ONLY_DIGITS } from "@heroui/react";
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import { ArrowUpRight, Check, Link, LoaderCircle, LockKeyhole } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -7,6 +7,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { PlatformIcon } from "./PlatformIcon";
 import type { useConnection } from "./useConnection";
+import { isConnectTicket, normalizeConnectTicket, parseConnectTicketPreview } from "@/lib/connectTicket";
 import { t } from "@/i18n";
 
 // Let the popover paint before OTP focus/selection initialization runs.
@@ -32,8 +33,11 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
   connection: ReturnType<typeof useConnection>;
 }) {
   const { target, setTarget, password, setPassword, mutual, setMutual, busy, error, setError, pwRef, doConnect, lanTarget, setLanTarget } = connection;
+  const [ticketMode, setTicketMode] = useState(false);
+  const usingTicket = ticketMode || isConnectTicket(target);
+  const ticketPreview = usingTicket ? parseConnectTicketPreview(target) : null;
   const isDeviceCodeComplete = /^\d{9}$/.test(target);
-  const canSubmit = lanTarget !== null || isDeviceCodeComplete;
+  const canSubmit = lanTarget !== null || (usingTicket ? ticketPreview !== null : isDeviceCodeComplete);
 
   return (
     <Popover isOpen={open} onOpenChange={onOpenChange}>
@@ -79,9 +83,55 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
                       </Button>
                     </div>
                   </Field>
+                ) : usingTicket ? (
+                  <Field data-disabled={busy}>
+                    <div className="flex items-center justify-between gap-2">
+                      <FieldLabel htmlFor="remote-ticket">{t("连接票据")}</FieldLabel>
+                      <Button
+                        variant="link"
+                        size="sm"
+                        className="h-auto p-0 text-xs"
+                        disabled={busy}
+                        onPress={() => { setTicketMode(false); setTarget(""); setError(null); }}
+                      >
+                        {t("改用设备码")}
+                      </Button>
+                    </div>
+                    <Input
+                      id="remote-ticket"
+                      variant="secondary"
+                      value={target}
+                      placeholder="p2pcli://connect?id=..."
+                      onChange={(e) => setTarget(e.target.value)}
+                      disabled={busy}
+                      spellCheck={false}
+                      autoComplete="off"
+                      autoFocus
+                    />
+                    {ticketPreview ? (
+                      <Description className="text-xs text-muted-foreground">
+                        {t("已识别直连票据（含 {{count}} 条地址，可脱离牵线服务器直连）", { count: ticketPreview.hintsCount })}
+                      </Description>
+                    ) : target.trim() ? (
+                      <Description className="text-xs text-danger">
+                        {t("票据格式无效，请粘贴完整的 p2pcli://connect?... 文本")}
+                      </Description>
+                    ) : null}
+                  </Field>
                 ) : (
                   <Field data-disabled={busy}>
-                    <FieldLabel htmlFor="remote-code">{t("设备码")}</FieldLabel>
+                    <div className="flex items-center justify-between gap-2">
+                      <FieldLabel htmlFor="remote-code">{t("设备码")}</FieldLabel>
+                      <Button
+                        variant="link"
+                        size="sm"
+                        className="h-auto p-0 text-xs"
+                        disabled={busy}
+                        onPress={() => { setTicketMode(true); setTarget(""); setError(null); }}
+                      >
+                        {t("粘贴连接票据")}
+                      </Button>
+                    </div>
                     <InputOTP
                       id="remote-code"
                       className="gap-2"
@@ -96,6 +146,14 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
                       inputMode="numeric"
                       value={target}
                       onChange={setTarget}
+                      onPaste={(e) => {
+                        const text = e.clipboardData?.getData("text") ?? "";
+                        if (isConnectTicket(text)) {
+                          e.preventDefault();
+                          setTicketMode(true);
+                          setTarget(normalizeConnectTicket(text));
+                        }
+                      }}
                       pasteTransformer={(text) => text.replace(/[\s-]/g, "")}
                       isDisabled={busy}
                       spellCheck={false}
@@ -105,7 +163,7 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
                         <Fragment key={start}>
                           {start > 0 && (
                             <InputOTP.Separator aria-hidden="true" className="bg-muted-foreground/60" />
-                        )}
+                          )}
                         <InputOTP.Group className="flex-1">
                           {[0, 1, 2].map((offset) => (
                             <InputOTP.Slot key={offset} index={start + offset} />

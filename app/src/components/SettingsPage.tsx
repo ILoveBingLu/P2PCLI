@@ -5,6 +5,7 @@ import { api, platformLabel, type CliStatus, type InstalledAgent, type Overview,
 import { AboutPanel } from "./AboutPanel";
 import { AiHintSettings } from "./AiHintSettings";
 import { ScreenSettings } from "./ScreenSettings";
+import { RendezvousDualSection } from "./RendezvousDualSection";
 import { AgentIcon } from "./Agent";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "@/components/ui/toast";
@@ -261,6 +262,7 @@ export function SettingsPage({
   const [relay, setRelay] = useState("");
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const [lanVisible, setLanVisible] = useState(true);
+  const [dualRendezvous, setDualRendezvous] = useState(true);
   const [proxy, setProxy] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -334,6 +336,7 @@ export function SettingsPage({
       setName(value.device_name ?? "");
       setProxyEnabled(!!value.proxy);
       setLanVisible(value.lan_visible);
+      setDualRendezvous(value.dual_rendezvous ?? true);
       setProxy(value.proxy ?? "");
     } catch (e) {
       setError(String(e));
@@ -377,7 +380,7 @@ export function SettingsPage({
       const server = serverChoice === CUSTOM_SERVER
         ? customServer
         : serverChoice === settings.default_server ? null : serverChoice;
-      await api.saveSettings(server, name, relay, proxyEnabled ? proxy : null, lanVisible, agentCommands);
+      await api.saveSettings(server, name, relay, proxyEnabled ? proxy : null, lanVisible, agentCommands, dualRendezvous);
       onChanged();
       toast.success(t("设置已保存并立即应用"));
     } catch (e) {
@@ -503,6 +506,15 @@ export function SettingsPage({
                         </Description>
                       </Radio>
                     </RadioGroup>
+                    <RendezvousDualSection
+                      visible={
+                        serverChoice !== CUSTOM_SERVER &&
+                        /^wss:\/\/p2pcli\.(aiqji|yscopy)\.cn\/?$/i.test(serverChoice)
+                      }
+                      enabled={dualRendezvous}
+                      disabled={saving}
+                      onChange={setDualRendezvous}
+                    />
                     {serverChoice === CUSTOM_SERVER && (
                       <Field data-disabled={saving} className="-mt-2 pl-7">
                         <Input

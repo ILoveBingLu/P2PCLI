@@ -21,7 +21,7 @@ use crate::files::Files;
 use crate::identity::DeviceInfo;
 use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::sessions::SessionManager;
@@ -32,7 +32,7 @@ use crate::store::{TrustStore, write_private};
 /// 本机能回应对面的哪些能力。手机端（关掉 host）不开终端、不让对面碰本机的文件和程序，只剩 AI 协作消息
 fn serves(capability: &str) -> bool {
     #[cfg(feature = "host")]
-    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SSH_V1 | WEB_IDE_V1);
+    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SMART_DROP_V1 | SSH_V1 | WEB_IDE_V1);
     #[cfg(not(feature = "host"))]
     return capability == COLLABORATION_V1;
 }
@@ -764,8 +764,6 @@ impl Host {
             crate::screen_audio::handle_stream(conn.remote_id(), token, send).await;
             return;
         }
-        #[cfg(not(feature = "host"))]
-        let _ = conn;
         let result: Result<()> = async {
             match request {
                 Msg::CollabRequest { request } => {
@@ -969,12 +967,49 @@ impl Host {
                     let peer_name = self.sessions.lock().unwrap().get(&session).map(|e| e.summary.name.clone()).unwrap_or_default();
                     let me = self.me.read().unwrap().clone();
                     info!(session, count = paths.len(), "对面要拉走本机的文件");
-                    self.files()?.serve_get(&peer, &peer_name, &mut send, &mut recv, &me, paths).await?;
+                    self.files()?.serve_get(&peer, &peer_name, &conn, &mut send, &mut recv, &me, paths).await?;
                 }
-                Msg::PutFiles { dest } => {
+                Msg::PutFiles { dest, overwrite } => {
                     let peer: EndpointId = owner.parse()?;
                     info!(session, "对面要把文件推到本机指定目录");
-                    self.files()?.serve_put(&peer, &mut send, &mut recv, dest).await?;
+                    self.files()?.serve_put(&peer, &conn, &mut send, &mut recv, dest, overwrite).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::ResolveDropTarget => {
+                    let backend = self.screen_backend();
+                    let explorer = match backend {
+                        Some(b) => tokio::task::spawn_blocking(move || b.focused_explorer_dir())
+                            .await
+                            .unwrap_or(None),
+                        None => None,
+                    };
+                    let desktop = dirs::desktop_dir();
+                    let inbox = self.files()?.inbox_root();
+                    let resolved = crate::drop_target::resolve_with(explorer, desktop, inbox);
+                    write_msg(
+                        &mut send,
+                        &Msg::DropTargetResolved {
+                            dir: resolved.dir.display().to_string(),
+                            source: resolved.source,
+                        },
+                    )
+                    .await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::SetClipboardFiles { paths } => {
+                    let valid = crate::drop_target::validate_clipboard_paths(&paths);
+                    let (ok, note) = if valid.is_empty() {
+                        (false, Some("没有找到可写入剪贴板的已落地文件".into()))
+                    } else if let Some(backend) = self.screen_backend() {
+                        match tokio::task::spawn_blocking(move || backend.set_clipboard_files(&valid)).await {
+                            Ok(Ok(())) => (true, None),
+                            Ok(Err(e)) => (false, Some(format!("{e:#}"))),
+                            Err(e) => (false, Some(format!("剪贴板任务出错：{e}"))),
+                        }
+                    } else {
+                        (false, Some("当前环境不支持直接写入系统剪贴板".into()))
+                    };
+                    write_msg(&mut send, &Msg::ClipboardFilesSet { ok, note }).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::Open { cols, rows, session_id, persistent, control } => {

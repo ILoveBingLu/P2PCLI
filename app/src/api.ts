@@ -346,6 +346,13 @@ export type ServerState =
   | { state: "online" }
   | { state: "offline"; error: string };
 
+export interface RdvServerState {
+  address: string;
+  primary: boolean;
+  status: ServerState;
+  code: string | null;
+}
+
 export interface Overview {
   /** 本机自己：常驻的一条连接，侧边栏的“本机”用它开本地终端、读会话 */
   local?: { conn_id: number; info: RemoteInfo } | null;
@@ -357,6 +364,8 @@ export interface Overview {
   /** 配对密码固定了，重启也不变 */
   password_fixed: boolean;
   server: ServerState;
+  /** 各牵线服务器的逐台登记状态（内置双活启用时有多条） */
+  servers?: RdvServerState[];
   sessions: SessionSummary[];
   recent: RecentDevice[];
   remarks: Record<string, { device: string; sessions: Record<string, string> }>;
@@ -426,6 +435,31 @@ export interface ScreenSettings {
   capture_needs_restart: boolean;
   /** 第一次打开时的权限引导点过“以后再说”或“完成” */
   guide_done: boolean;
+  /** Windows 远程剪贴板 CF_HDROP 实体文件落地兼容（仅 Windows 显示） */
+  clip_hdrop_supported?: boolean;
+  clip_hdrop_enabled?: boolean;
+  clip_hdrop_max_mb?: number;
+}
+
+export type DropTargetSource = "explorer" | "desktop" | "inbox";
+
+export interface ScreenDropResult {
+  transfer_id: string;
+  conn_id: number | null;
+  mode: "inbox" | "focus";
+  target: string;
+  source: DropTargetSource | null;
+  clipboard_will_set: boolean;
+}
+
+export interface ScreenDropClipboardEvent {
+  transfer_id: string;
+  conn_id: number;
+  ok: boolean;
+  count: number;
+  target: string;
+  source: DropTargetSource;
+  error: string | null;
 }
 
 export type ScreenQuality = "sharp" | "balanced" | "smooth";
@@ -680,6 +714,10 @@ export interface SettingsView {
   inbox_dir: string;
   /** 收件目录是自己选的，不是默认的；手机上没有 */
   inbox_custom?: boolean;
+  /** 是否开启内置双活牵线（主选内置节点时同时并连另一台内置节点） */
+  dual_rendezvous?: boolean;
+  /** 当前主选服务器是否支持伴随双活 */
+  dual_rendezvous_available?: boolean;
 }
 
 export type SystemPermissionStatus = "granted" | "denied" | "unknown";
@@ -808,6 +846,19 @@ export const api = {
   /** 在后台发文件，返回传输编号；target 是设备公钥、设备码或名字 */
   sendFiles: (target: string, paths: string[]) => invoke<string>("send_files", { target, paths }),
   transfers: () => invoke<Transfer[]>("transfers"),
+  /** 生成不依赖单个牵线服务器的自包含连接票据 */
+  connectTicket: (includePassword = false) => invoke<string>("connect_ticket", { includePassword }),
+  /** 选择一个本地保存目录 */
+  pickLocalDir: (title?: string) => invoke<string | null>("pick_local_dir", { title: title ?? null }),
+  /** 从当前连接拉取远程文件/文件夹到本地目录 */
+  pullFiles: (connId: number, remotePaths: string[], localDir: string) =>
+    invoke<string>("pull_files", { connId, remotePaths, localDir }),
+  /** 通过当前连接把本地文件/文件夹推到远程指定目录 */
+  putFiles: (connId: number, localPaths: string[], remoteDir: string, overwrite = true) =>
+    invoke<string>("put_files", { connId, localPaths, remoteDir, overwrite }),
+  /** 远程画面拖放：left = inbox，right = focus（自动解析焦点目录并写入对方剪贴板） */
+  screenDropFiles: (endpointId: string, connId: number | null, paths: string[], mode: "inbox" | "focus") =>
+    invoke<ScreenDropResult>("screen_drop_files", { endpointId, connId, paths, mode }),
   /** 系统选择框，没选返回空。手机上选的文件先存进缓存目录，返回的是存好的路径；手机不能选文件夹 */
   pickPaths: async (folders: boolean): Promise<string[]> => {
     if (!isMobile) return invoke<string[]>("pick_paths", { folders });
@@ -939,6 +990,7 @@ export const api = {
   /** 远程画面：本机被看时的设置 */
   screenSettings: () => invoke<ScreenSettings>("screen_settings"),
   setScreenSettings: (enabled: boolean, viewOnly: boolean) => invoke<ScreenSettings>("set_screen_settings", { enabled, viewOnly }),
+  setScreenClipSettings: (enabled: boolean, maxMb: number) => invoke<ScreenSettings>("set_screen_clip_settings", { enabled, maxMb }),
   setScreenPrivacy: (privacy: PrivacySettings) => invoke<ScreenSettings>("set_screen_privacy", { privacy }),
   /** 弹选择框选背景图片；没选是 null */
   screenPrivacyPickImage: () => invoke<ScreenSettings | null>("screen_privacy_pick_image"),
@@ -999,8 +1051,15 @@ export const api = {
   systemPermissions: () => invoke<SystemPermission[]>("system_permissions"),
   requestSystemPermission: (permission: string) => invoke<SystemPermission[]>("request_system_permission", { permission }),
   openSystemSettings: (permission: string) => invoke<void>("open_system_settings", { permission }),
-  saveSettings: (server: string | null, deviceName: string | null, relay: string | null, proxy: string | null, lanVisible: boolean, agentCommands: Record<string, string>) =>
-    invoke("save_settings", { server, deviceName, relay, proxy, lanVisible, agentCommands }),
+  saveSettings: (
+    server: string | null,
+    deviceName: string | null,
+    relay: string | null,
+    proxy: string | null,
+    lanVisible: boolean,
+    agentCommands: Record<string, string>,
+    dualRendezvous?: boolean,
+  ) => invoke("save_settings", { server, deviceName, relay, proxy, lanVisible, agentCommands, dualRendezvous: dualRendezvous ?? null }),
   restart: () => invoke("restart"),
 };
 

@@ -2583,6 +2583,32 @@ img.agent-icon {
 }
 .remote-editor-node:hover { background: color-mix(in srgb, var(--foreground) 5%, transparent); }
 .remote-editor-node.is-active { background: color-mix(in srgb, var(--foreground) 9%, transparent); }
+.remote-editor-node.is-selected { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.remote-editor-node.is-drop-target {
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.remote-editor-tree.is-drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.editor-transfers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.editor-transfers-head {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
 .remote-editor-node.is-hidden { color: var(--muted-foreground); }
 .remote-editor-node svg {
   width: 14px;
@@ -3327,8 +3353,36 @@ html[data-mobile] [role="dialog"] {
   cursor: pointer;
 }
 .screen-audio-hint > svg { width: 14px; height: 14px; }
-/* 拖文件进画面窗口时的提示：不挡拖放 */
-.screen-drop-hint { pointer-events: none; z-index: 15; border: 2px dashed var(--accent); }
+/* 拖文件进画面窗口时的提示：不挡拖放，分左右两区 */
+.screen-drop-hint { pointer-events: none; z-index: 15; padding: 24px; }
+.screen-drop-zones {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  width: min(760px, 100%);
+  height: min(320px, 72%);
+}
+.screen-drop-zone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
+  border: 2px dashed rgb(255 255 255 / 0.28);
+  border-radius: 14px;
+  background: rgb(0 0 0 / 0.35);
+  text-align: center;
+  transition: border-color 120ms ease, background 120ms ease, transform 120ms ease;
+}
+.screen-drop-zone > svg { width: 28px; height: 28px; color: var(--muted); }
+.screen-drop-zone.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, rgb(0 0 0 / 0.55));
+  transform: scale(1.015);
+}
+.screen-drop-zone.is-active > svg { color: var(--accent); }
+.screen-drop-zone-title { margin: 0; font-size: 15px; font-weight: 600; }
 /* 送文字的小框：浮在画面右上角，打字用本机输入法，回车发过去 */
 .screen-text-panel {
   position: absolute;

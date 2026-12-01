@@ -15,6 +15,11 @@ use p2pcli_core::screen::ScreenBackend;
 mod awake;
 #[cfg(any(target_os = "macos", windows))]
 mod privacy;
+pub mod clip_policy;
+pub use clip_policy::{
+    DEFAULT_WIN_HDROP_MAX_MB, MAX_WIN_HDROP_MAX_MB, WinClipHdropConfig, set_win_clip_hdrop_config,
+    win_clip_hdrop_config,
+};
 pub mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;

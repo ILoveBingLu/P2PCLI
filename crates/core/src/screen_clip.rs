@@ -46,6 +46,12 @@ pub struct ClipOffer {
     /// 复制的文件和文件夹（最上层的那几项）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ClipFile>,
+    /// 复制文件的总大小（字节）；快速扫描成功且未超限时提供（旧版本为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_total_bytes: Option<u64>,
+    /// 复制的文件数量（展开文件夹后的普通文件数）；快速扫描未超限时提供
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_count: Option<u32>,
 }
 
 impl ClipOffer {
@@ -144,6 +150,14 @@ pub trait ClipSource: Send + Sync {
     fn open_file(&self, index: usize) -> Result<Box<dyn Read + Send>>;
     /// 把文件全部传到 dir 下（已经传过就直接用），返回最上层各项的路径。macOS 粘贴文件时用
     fn download(&self) -> Result<Vec<PathBuf>>;
+    /// 仅在文件清单总大小不超过 `max_bytes` 时落地临时目录，防止大文件撑爆缓存
+    fn download_within(&self, max_bytes: u64) -> Result<Vec<PathBuf>> {
+        let total: u64 = self.file_list()?.iter().map(|e| e.size).sum();
+        if total > max_bytes {
+            bail!("剪贴板文件总大小（{total} 字节）超过临时缓存上限（{max_bytes} 字节）");
+        }
+        self.download()
+    }
 }
 
 /// 向对方要内容：观看方开 Get 流；被连方发 ClipWant，等观看方开 Put 流送来
@@ -214,12 +228,23 @@ impl ClipSync {
             .zip(&content.files)
             .map(|(name, p)| ClipFile { name, dir: p.is_dir() })
             .collect();
+        let (files_total_bytes, files_count) = if content.files.is_empty() {
+            (None, None)
+        } else {
+            estimate_files_size(&content.files, 512 << 20, 2000)
+        };
         let mut mine = self.mine.lock().unwrap();
         mine.push_back(Mine { id, change, paths: content.files, list: None });
         while mine.len() > KEEP_MINE {
             mine.pop_front();
         }
-        Ok(Some(ClipOffer { id, formats, files }))
+        Ok(Some(ClipOffer {
+            id,
+            formats,
+            files,
+            files_total_bytes,
+            files_count,
+        }))
     }
 
     /// 把对方的清单放进本机剪贴板（会碰剪贴板，别在异步任务里调）
@@ -356,6 +381,83 @@ fn walk(paths: &[PathBuf]) -> Result<Vec<(ClipEntry, PathBuf)>> {
     Ok(out)
 }
 
+/// 有上限地快速统计待同步文件总字节数与文件数（用于 Windows CF_HDROP 混合决策，不阻塞剪贴板轮询）
+pub fn estimate_files_size(paths: &[PathBuf], byte_cap: u64, count_cap: usize) -> (Option<u64>, Option<u32>) {
+    fn visit(
+        path: &Path,
+        top: bool,
+        byte_cap: u64,
+        count_cap: usize,
+        total: &mut u64,
+        count: &mut usize,
+    ) -> std::result::Result<(), ()> {
+        let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        let is_link = link_meta.file_type().is_symlink();
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Ok(());
+        };
+        if meta.is_dir() {
+            if is_link && !top {
+                return Ok(());
+            }
+            let Ok(children) = std::fs::read_dir(path) else {
+                return Ok(());
+            };
+            for c in children.flatten() {
+                visit(&c.path(), false, byte_cap, count_cap, total, count)?;
+            }
+        } else {
+            *count += 1;
+            *total = total.saturating_add(meta.len());
+            if *total > byte_cap || *count > count_cap {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    let mut total = 0u64;
+    let mut count = 0usize;
+    for p in paths {
+        if visit(p, true, byte_cap, count_cap, &mut total, &mut count).is_err() {
+            return (Some(total.max(byte_cap.saturating_add(1))), u32::try_from(count).ok());
+        }
+    }
+    (Some(total), u32::try_from(count).ok())
+}
+
+/// 清理为 Windows 安全路径段（测试和 Windows 落地共用）
+pub fn sanitize_windows_component(part: &str) -> Result<String> {
+    if part.is_empty() || part == "." || part == ".." || part.contains('\\') || part.contains('\0') {
+        bail!("文件路径不对：{part}");
+    }
+    let mut out: String = part
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    out = out.trim_end_matches(['.', ' ']).to_string();
+    if out.is_empty() {
+        bail!("文件路径不合法：{part}");
+    }
+    let stem = out.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if device {
+        out.insert(0, '_');
+    }
+    Ok(out)
+}
+
 /// 对方路径里的一段段，去掉 ..、空的，免得写到别处去
 pub fn safe_rel(path: &str) -> Result<PathBuf> {
     let mut out = PathBuf::new();
@@ -371,18 +473,47 @@ pub fn safe_rel(path: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// 落地临时文件夹前的安全相对路径：Windows 下替换非法字符与设备保留字
+pub fn sanitize_rel_for_os(path: &str) -> Result<PathBuf> {
+    if !cfg!(windows) {
+        return safe_rel(path);
+    }
+    let mut out = PathBuf::new();
+    for part in path.split('/') {
+        out.push(sanitize_windows_component(part)?);
+    }
+    if out.as_os_str().is_empty() {
+        bail!("文件路径是空的");
+    }
+    Ok(out)
+}
+
 /// 从对方剪贴板粘贴文件时先传到这里
 pub fn staging_root() -> PathBuf {
     std::env::temp_dir().join("P2PCLI-clipboard")
 }
 
-/// 删掉一天以前粘贴过的临时文件
+/// 删掉一天以前粘贴过的临时文件，并限制总目录数防止反复粘贴小文件无限堆积
 fn clean_staging() {
     let Ok(dir) = std::fs::read_dir(staging_root()) else { return };
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for e in dir.flatten() {
-        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
+        let modified = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let old = modified.elapsed().ok().is_some_and(|age| age > Duration::from_secs(24 * 3600));
         if old {
             let _ = std::fs::remove_dir_all(e.path());
+        } else {
+            entries.push((modified, e.path()));
+        }
+    }
+    const MAX_STAGING_DIRS: usize = 16;
+    if entries.len() > MAX_STAGING_DIRS {
+        entries.sort_by_key(|(t, _)| *t);
+        for (_, p) in entries.iter().take(entries.len() - MAX_STAGING_DIRS) {
+            let _ = std::fs::remove_dir_all(p);
         }
     }
 }
@@ -525,12 +656,13 @@ impl ClipSource for RemoteSource {
             return Ok(p.clone());
         }
         let list = self.file_list()?;
+        clean_staging();
         let dir = staging_root().join(format!("{}-{:08x}", self.offer.id, rand::random::<u32>()));
         std::fs::create_dir_all(&dir).with_context(|| format!("建不了临时文件夹 {}", dir.display()))?;
         let total: u64 = list.iter().map(|e| e.size).sum();
         info!(files = list.len(), bytes = total, dir = %dir.display(), "粘贴对方剪贴板里的文件");
         for (i, e) in list.iter().enumerate() {
-            let p = dir.join(safe_rel(&e.path)?);
+            let p = dir.join(sanitize_rel_for_os(&e.path)?);
             if e.dir {
                 std::fs::create_dir_all(&p)?;
                 continue;
@@ -541,7 +673,12 @@ impl ClipSource for RemoteSource {
             let mut f = std::fs::File::create(&p).with_context(|| format!("写不了 {}", p.display()))?;
             std::io::copy(&mut self.open_file(i)?, &mut f).with_context(|| format!("传 {} 失败", e.path))?;
         }
-        let paths: Vec<PathBuf> = self.offer.files.iter().map(|f| dir.join(&f.name)).collect();
+        let paths: Vec<PathBuf> = self
+            .offer
+            .files
+            .iter()
+            .map(|f| Ok(dir.join(sanitize_rel_for_os(&f.name)?)))
+            .collect::<Result<Vec<_>>>()?;
         *staged = Some(paths.clone());
         Ok(paths)
     }
@@ -818,10 +955,38 @@ mod tests {
                 ClipFormat { key: "png".into(), size: 9_000_000, data: None },
             ],
             files: vec![],
+            files_total_bytes: None,
+            files_count: None,
         };
         let s = serde_json::to_string(&o).unwrap();
         assert!(s.contains("\"aGk=\""));
+        assert!(!s.contains("files_total_bytes"));
         assert_eq!(serde_json::from_str::<ClipOffer>(&s).unwrap(), o);
         assert!(o.has_lazy());
+
+        let legacy: ClipOffer = serde_json::from_str(r#"{"id":1,"formats":[],"files":[{"name":"a.png","dir":false}]}"#).unwrap();
+        assert!(legacy.files_total_bytes.is_none());
+        assert!(legacy.files_count.is_none());
+    }
+
+    #[test]
+    fn estimate_and_sanitize_windows() {
+        let dir = std::env::temp_dir().join(format!("p2pcli-clip-est-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), vec![b'x'; 120]).unwrap();
+        std::fs::write(dir.join("sub/b.bin"), vec![b'y'; 80]).unwrap();
+
+        let (bytes, count) = estimate_files_size(std::slice::from_ref(&dir), 1024, 100);
+        assert_eq!(bytes, Some(200));
+        assert_eq!(count, Some(2));
+
+        let (capped_bytes, _) = estimate_files_size(std::slice::from_ref(&dir), 150, 100);
+        assert!(capped_bytes.unwrap() > 150);
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(sanitize_windows_component("a:b?.txt").unwrap(), "a_b_.txt");
+        assert_eq!(sanitize_windows_component("CON.txt").unwrap(), "_CON.txt");
+        assert!(sanitize_windows_component("..").is_err());
     }
 }

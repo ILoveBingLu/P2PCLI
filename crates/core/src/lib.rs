@@ -11,6 +11,7 @@ pub mod collaboration;
 pub mod control;
 pub mod diag;
 pub mod dirs;
+pub mod drop_target;
 pub mod exec;
 pub mod files;
 pub mod git_ops;
@@ -48,6 +49,7 @@ pub mod screen_keys;
 pub mod store;
 pub mod sessions;
 mod session_diagnostics;
+pub mod ticket;
 pub mod v6;
 pub mod web_ide;
 

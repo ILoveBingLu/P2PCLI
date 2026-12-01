@@ -5,6 +5,7 @@ import { api, type PrivacyAllow, type PrivacySettings, type ScreenSettings as Sc
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MacScreenPermissions, isMac } from "./ScreenPermissions";
+import { WinClipSettings } from "./WinClipSettings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { toast } from "@/components/ui/toast";
@@ -75,6 +76,8 @@ export function ScreenSettings() {
           {t("关掉以后别的设备只能看，不能点也不能打字。")}
         </Description>
       </Checkbox>
+
+      <WinClipSettings s={s} onChange={setS} />
 
       {s.privacy_supported && <PrivacySection s={s} onChange={setS} />}
 
