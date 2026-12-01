@@ -29,6 +29,8 @@ use p2pcli_core::store::now_secs;
 use rusqlite::{Connection as Db, OptionalExtension, params};
 use tracing::{debug, info, warn};
 
+pub mod relay;
+
 /// 每台设备每分钟最多查几次设备码（含请求发包），防被人挨个试
 const LOOKUPS_PER_MINUTE: usize = 20;
 /// 转给被连方的地址最多几个

@@ -38,6 +38,7 @@ pub mod pty;
 #[cfg(feature = "host")]
 pub mod tmux_control;
 pub mod rdv_ws;
+pub mod relay;
 pub mod rendezvous;
 pub mod reverse;
 pub mod router_oui;

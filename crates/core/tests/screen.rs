@@ -73,6 +73,10 @@ struct Fake {
     virtuals: Mutex<Vec<String>>,
     /// 开过抓屏的屏幕，按先后
     captured: Mutex<Vec<String>>,
+    /// 前台场景（一般 / 终端 / IDE）
+    scene: Mutex<p2pcli_core::screen_keys::FrontmostScene>,
+    /// 本机锁定键状态
+    locks: Mutex<Option<p2pcli_core::screen::LockKeys>>,
 }
 
 const FHD: DisplayMode = DisplayMode { width: 1920, height: 1080, hidpi: false };
@@ -214,6 +218,29 @@ impl ScreenBackend for FakeBackend {
             self.0.order.lock().unwrap().push(format!("key:{code}"));
         }
         Ok(())
+    }
+    fn frontmost_scene(&self) -> p2pcli_core::screen_keys::FrontmostScene {
+        *self.0.scene.lock().unwrap()
+    }
+    fn lock_keys(&self) -> Option<p2pcli_core::screen::LockKeys> {
+        *self.0.locks.lock().unwrap()
+    }
+    fn sync_lock_keys(&self, want: p2pcli_core::screen::LockKeys) -> Result<p2pcli_core::screen::LockKeys> {
+        let mut cur = self.0.locks.lock().unwrap();
+        if let Some(c) = cur.as_mut() {
+            if let Some(v) = want.caps {
+                c.caps = Some(v);
+            }
+            if let Some(v) = want.num {
+                c.num = Some(v);
+            }
+            if let Some(v) = want.scroll {
+                c.scroll = Some(v);
+            }
+            Ok(*c)
+        } else {
+            Ok(p2pcli_core::screen::LockKeys::default())
+        }
     }
     fn clipboard(&self) -> Option<Arc<dyn ClipPlatform>> {
         self.0.clip.clone().map(|c| c as Arc<dyn ClipPlatform>)
@@ -1060,5 +1087,114 @@ async fn display_modes_and_virtual_displays() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(fake.virtuals.lock().unwrap().is_empty());
     assert!(fake.main_mode.lock().unwrap().is_none());
+    n.shutdown().await;
+}
+
+/// 动态切换快捷键场景（KeyConfig）、防抢键替代映射与菜单直发系统组合键（SendChord）
+#[tokio::test(flavor = "multi_thread")]
+async fn key_config_and_send_chord_work_end_to_end() {
+    use p2pcli_core::screen_keys::{FrontmostScene, KeyProfile, KeyboardKind};
+    let host = KeyboardKind::local();
+    let fake = Arc::new(Fake::default());
+    *fake.scene.lock().unwrap() = FrontmostScene::Ide;
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    // 同系统开 alt_shortcuts：Win/⌘ + CapsLock 也走替代映射
+    let (started, mut input, _output) = n
+        .remote
+        .open_screen(ScreenOpen {
+            control: true,
+            keyboard: Some(host),
+            translate_keys: true,
+            key_profile: Some(KeyProfile::Auto),
+            alt_shortcuts: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(started.key_config);
+
+    let key = |code: &str, down: bool| InputEvent::Key { code: code.into(), down };
+    let injected = |fake: &Fake| fake.inputs.lock().unwrap().iter().map(|(_, ev)| ev.clone()).collect::<Vec<_>>();
+    // 1. SendChord 绕过 KeyTranslator 直接按下再逆序松开
+    input.send(&ViewerMsg::SendChord { codes: vec!["ControlLeft".into(), "AltLeft".into(), "Delete".into()] }).await.unwrap();
+    let want_chord = vec![
+        key("ControlLeft", true),
+        key("AltLeft", true),
+        key("Delete", true),
+        key("Delete", false),
+        key("AltLeft", false),
+        key("ControlLeft", false),
+    ];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while injected(&fake) != want_chord && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(injected(&fake), want_chord);
+
+    // 2. 切到 Raw 后不再转换
+    fake.inputs.lock().unwrap().clear();
+    input.send(&ViewerMsg::KeyConfig { profile: KeyProfile::Raw, alt_shortcuts: false }).await.unwrap();
+    input.send(&ViewerMsg::Input { ev: key("MetaLeft", true) }).await.unwrap();
+    input.send(&ViewerMsg::Input { ev: key("CapsLock", true) }).await.unwrap();
+    input.send(&ViewerMsg::Input { ev: key("CapsLock", false) }).await.unwrap();
+    input.send(&ViewerMsg::Input { ev: key("MetaLeft", false) }).await.unwrap();
+    let want_raw = vec![
+        InputEvent::ReleaseAll,
+        key("MetaLeft", true),
+        key("CapsLock", true),
+        key("CapsLock", false),
+        key("MetaLeft", false),
+    ];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while injected(&fake) != want_raw && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(injected(&fake), want_raw);
+    n.shutdown().await;
+}
+
+/// 双向锁定键（CapsLock / NumLock / ScrollLock）初始回传、主动对齐与远端变更推播
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_keys_sync_and_poll() {
+    use p2pcli_core::screen::LockKeys;
+    let initial = LockKeys { caps: Some(false), num: Some(true), scroll: Some(false) };
+    let fake = Arc::new(Fake { locks: Mutex::new(Some(initial)), ..Default::default() });
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    let (started, mut input, mut output) = n
+        .remote
+        .open_screen(ScreenOpen { control: true, lock_sync: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(started.lock_keys, Some(initial));
+
+    // 请求把 CapsLock 对齐到 true
+    let want = LockKeys { caps: Some(true), num: None, scroll: None };
+    input.send(&ViewerMsg::SyncLockKeys { state: want }).await.unwrap();
+    let got = loop {
+        match timeout(Duration::from_secs(5), output.next()).await.unwrap().unwrap().unwrap() {
+            ScreenEvent::Host(HostMsg::LockKeys { state }) => break state,
+            ScreenEvent::Frame { seq, .. } => input.send(&ViewerMsg::Ack { seq }).await.unwrap(),
+            _ => {}
+        }
+    };
+    assert_eq!(got, LockKeys { caps: Some(true), num: Some(true), scroll: Some(false) });
+
+    // 被连方本机自己按了 CapsLock：500ms 轮询后自动推回观看方
+    *fake.locks.lock().unwrap() = Some(LockKeys { caps: Some(false), num: Some(true), scroll: Some(false) });
+    let pushed = loop {
+        match timeout(Duration::from_secs(5), output.next()).await.unwrap().unwrap().unwrap() {
+            ScreenEvent::Host(HostMsg::LockKeys { state }) => break state,
+            ScreenEvent::Frame { seq, .. } => input.send(&ViewerMsg::Ack { seq }).await.unwrap(),
+            _ => {}
+        }
+    };
+    assert_eq!(pushed.caps, Some(false));
+    n.shutdown().await;
+
+    // 没请求 lock_sync（老版本）：不带 lock_keys
+    let fake = Arc::new(Fake { locks: Mutex::new(Some(initial)), ..Default::default() });
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake)).await;
+    let (started, _input, _output) = n.remote.open_screen(ScreenOpen { control: true, ..Default::default() }).await.unwrap();
+    assert_eq!(started.lock_keys, None);
     n.shutdown().await;
 }
