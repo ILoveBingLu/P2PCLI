@@ -250,10 +250,12 @@ export function SettingsPage({
   ov,
   onChanged,
   updater,
+  onOpenDiag,
 }: {
   ov: Overview;
   onChanged: () => void;
   updater: ReturnType<typeof useUpdater>;
+  onOpenDiag?: () => void;
 }) {
   const [tab, setTab] = useState("general");
   const [settings, setSettings] = useState<SettingsView | null>(null);
@@ -573,6 +575,20 @@ export function SettingsPage({
                         disabled={saving || !proxyEnabled} spellCheck={false} autoComplete="off" />
                       <FieldDescription>{t("填写 HTTP 或混合代理端口，使用 http:// 开头；暂不支持 SOCKS5 和账号密码认证。关闭后直接连接。")}</FieldDescription>
                     </Field>
+                    {onOpenDiag && (
+                      <div className="rounded-lg border p-3.5 flex flex-wrap items-center justify-between gap-3 bg-muted-surface/60">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium">{t("IPv6 唤醒体检与直连加速")}</div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {t("一键排查代理 TUN 吞噬 IPv6、绑定物理网卡绕过代理、信任 Tailscale/EasyTier 虚拟网卡或打开路由器 3 步开启指南。")}
+                          </p>
+                        </div>
+                        <Button variant="outline" size="sm" onClick={onOpenDiag}>
+                          <Network data-icon="inline-start" />
+                          {t("打开网络体检向导")}
+                        </Button>
+                      </div>
+                    )}
                   </FieldGroup>
                 )}
               </Tabs.Panel>

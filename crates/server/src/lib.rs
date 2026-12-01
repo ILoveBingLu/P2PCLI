@@ -4,8 +4,10 @@
 //! 同时开两个入口：UDP（iroh）和 WebSocket（见 p2pcli_core::rdv_ws），
 //! 两边登记的设备在同一张表里，能互相查到。
 
+pub mod stun;
+
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,7 +40,11 @@ const MAX_PUNCH_ADDRS: usize = 6;
 #[derive(Clone)]
 enum Peer {
     Quic(Connection),
-    Ws { id: u64, tx: mpsc::UnboundedSender<String> },
+    Ws {
+        id: u64,
+        tx: mpsc::UnboundedSender<String>,
+        peer_addr: Option<SocketAddr>,
+    },
 }
 
 impl Peer {
@@ -202,18 +208,35 @@ pub async fn serve_ws(listener: TcpListener, state: Arc<State>) {
     }
 }
 
+fn forwarded_client_ip(req: &Request) -> Option<IpAddr> {
+    if let Some(cf) = req.headers().get("cf-connecting-ip").and_then(|v| v.to_str().ok())
+        && let Ok(ip) = cf.trim().parse::<IpAddr>()
+    {
+        return Some(ip);
+    }
+    let xff = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok())?;
+    xff.split(',').next()?.trim().parse::<IpAddr>().ok()
+}
+
 // 握手回调的错误类型是 WebSocket 库定的，大小改不了
 #[allow(clippy::result_large_err)]
 async fn serve_ws_device(state: Arc<State>, tcp: tokio::net::TcpStream) -> Result<()> {
-    let authed: Arc<Mutex<Option<EndpointId>>> = Arc::default();
+    let tcp_peer = tcp.peer_addr().ok();
+    let authed: Arc<Mutex<Option<(EndpointId, Option<SocketAddr>)>>> = Arc::default();
     let slot = authed.clone();
     let check = move |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
         let header = req.headers().get(AUTH_HEADER).and_then(|v| v.to_str().ok());
         let host = req.headers().get("host").and_then(|v| v.to_str().ok());
+        let client_ip = forwarded_client_ip(req);
         match (header, host) {
             (Some(h), Some(host)) => match verify_auth(h, host, now_secs()) {
                 Ok(id) => {
-                    *slot.lock().unwrap() = Some(id);
+                    let effective = match (client_ip, tcp_peer) {
+                        (Some(ip), Some(tp)) => Some(SocketAddr::new(ip, tp.port())),
+                        (Some(ip), None) => Some(SocketAddr::new(ip, 0)),
+                        (None, tp) => tp,
+                    };
+                    *slot.lock().unwrap() = Some((id, effective));
                     Ok(resp)
                 }
                 Err(e) => Err(reject(&format!("{e}"))),
@@ -222,12 +245,16 @@ async fn serve_ws_device(state: Arc<State>, tcp: tokio::net::TcpStream) -> Resul
         }
     };
     let ws = tokio_tungstenite::accept_hdr_async(tcp, check).await?;
-    let remote = authed.lock().unwrap().ok_or_else(|| anyhow::anyhow!("没通过鉴权"))?;
+    let (remote, peer_addr) = authed
+        .lock()
+        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("没通过鉴权"))?;
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let me = Peer::Ws {
         id: NEXT_WS_ID.fetch_add(1, Ordering::Relaxed),
         tx: tx.clone(),
+        peer_addr,
     };
     debug!(remote = %remote.fmt_short(), "设备连上（WebSocket）");
     let writer = tokio::spawn(async move {
@@ -359,6 +386,39 @@ async fn handle(state: &State, remote: EndpointId, me: &Peer, req: RdvRequest) -
             debug!(from = %remote.fmt_short(), to = %target.fmt_short(), ok = matches!(sent, Ok(Ok(()))), "转达发包请求");
             Ok(RdvResponse::Ok)
         }
+        RdvRequest::Reflect => match me {
+            Peer::Quic(conn) => {
+                let paths = conn.paths();
+                let addr = paths
+                    .iter()
+                    .filter(|p| p.is_selected())
+                    .find_map(|p| match p.remote_addr() {
+                        iroh::TransportAddr::Ip(a) => Some(SocketAddr::new(a.ip(), a.port())),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        paths.iter().find_map(|p| match p.remote_addr() {
+                            iroh::TransportAddr::Ip(a) => Some(SocketAddr::new(a.ip(), a.port())),
+                            _ => None,
+                        })
+                    });
+                match addr {
+                    Some(addr) => Ok(RdvResponse::Reflected { addr }),
+                    None => Ok(RdvResponse::Error {
+                        message: "当前通过中继连接服务器，无法直接观测直连外网地址".into(),
+                    }),
+                }
+            }
+            Peer::Ws {
+                peer_addr: Some(addr),
+                ..
+            } => Ok(RdvResponse::Reflected { addr: *addr }),
+            Peer::Ws {
+                peer_addr: None, ..
+            } => Ok(RdvResponse::Error {
+                message: "无法获取客户端外网地址".into(),
+            }),
+        },
     }
 }
 

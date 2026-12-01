@@ -10,10 +10,22 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use iroh::{Endpoint, EndpointId, Watcher};
+
+static TRUST_OVERLAY_NICS: AtomicBool = AtomicBool::new(false);
+
+/// 控制是否将 Tailscale / EasyTier / WireGuard / ZeroTier 等覆盖组网虚拟网卡纳入直连候选
+pub fn set_trust_overlay_nics(enabled: bool) {
+    TRUST_OVERLAY_NICS.store(enabled, Ordering::Relaxed);
+}
+
+pub fn trust_overlay_nics() -> bool {
+    TRUST_OVERLAY_NICS.load(Ordering::Relaxed)
+}
 
 /// 一次最多报几个地址（隐私扩展会给一块网卡好几个临时地址）
 pub const MAX_CANDIDATES: usize = 6;
@@ -54,11 +66,20 @@ fn allow_ula() -> bool {
     std::env::var_os("P2PCLI_IPV6_ULA").is_some()
 }
 
-pub fn usable(addr: &SocketAddr) -> bool {
+pub fn usable_with_overlay(addr: &SocketAddr, trust_overlay: bool) -> bool {
     match addr.ip() {
-        IpAddr::V6(ip) => ip.to_ipv4_mapped().is_none() && (is_global(&ip) || (allow_ula() && is_ula(&ip))),
+        IpAddr::V6(ip) => {
+            ip.to_ipv4_mapped().is_none()
+                && (is_global(&ip)
+                    || (allow_ula() && is_ula(&ip))
+                    || (trust_overlay && crate::net_env::is_tailscale_v6(ip)))
+        }
         IpAddr::V4(_) => false,
     }
+}
+
+pub fn usable(addr: &SocketAddr) -> bool {
+    usable_with_overlay(addr, trust_overlay_nics())
 }
 
 /// 从一组地址里挑出能用来 IPv6 直连的
@@ -71,9 +92,13 @@ pub fn pick<'a>(addrs: impl IntoIterator<Item = &'a SocketAddr>) -> Vec<SocketAd
 }
 
 /// 挑出网卡上可用作直连或诊断的 IPv6 地址（跳过未就绪、冲突、已过期的地址），
-/// 返回 `(地址, 是否临时隐私地址)`
-fn usable_interface_v6(iface: &netdev::Interface) -> Vec<(Ipv6Addr, bool)> {
-    if !iface.is_up() || iface.is_loopback() || iface.is_tun() {
+/// 返回 `(地址, 是否临时隐私地址, 是否覆盖组网网卡)`
+fn usable_interface_v6_with(iface: &netdev::Interface, trust_overlay: bool) -> Vec<(Ipv6Addr, bool, bool)> {
+    if !iface.is_up() || iface.is_loopback() {
+        return Vec::new();
+    }
+    let overlay = crate::net_env::classify_overlay_interface(iface).is_some();
+    if iface.is_tun() && !(trust_overlay && overlay) {
         return Vec::new();
     }
     iface
@@ -86,22 +111,61 @@ fn usable_interface_v6(iface: &netdev::Interface) -> Vec<(Ipv6Addr, bool)> {
                 return None;
             }
             let ip = net.addr();
-            (is_global(&ip) || is_ula(&ip)).then_some((ip, flags.temporary))
+            (is_global(&ip) || is_ula(&ip)).then_some((ip, flags.temporary, overlay))
         })
         .collect()
 }
 
-/// 网卡上的 IPv6 地址（不算本地链接 fe80、不算隧道网卡、不算过期/未就绪地址）：(网卡名, 地址)，诊断时逐个列出来
+/// 网卡上的 IPv6 地址（跳过未就绪/过期地址与代理 TUN；开启覆盖组网信任时包含对应虚拟网卡）：(网卡名, 地址)
 pub fn interface_addrs() -> Vec<(String, Ipv6Addr)> {
+    let trust = trust_overlay_nics();
     netdev::get_interfaces()
         .iter()
         .flat_map(|i| {
             let name = i.friendly_name.clone().unwrap_or_else(|| i.name.clone());
-            usable_interface_v6(i)
+            usable_interface_v6_with(i, trust)
                 .into_iter()
-                .map(move |(ip, _)| (name.clone(), ip))
+                .map(move |(ip, _, _)| (name.clone(), ip))
         })
         .collect()
+}
+
+/// 提取已启用覆盖组网网卡（Tailscale / EasyTier / WireGuard / ZeroTier）的可直连 IPv4/IPv6 地址，
+/// 用于注册到 `Endpoint::add_external_addr`
+pub fn overlay_direct_addrs(
+    ifaces: &[netdev::Interface],
+    v4_port: Option<u16>,
+    v6_port: Option<u16>,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if crate::net_env::classify_overlay_interface(iface).is_none() {
+            continue;
+        }
+        if let Some(p4) = v4_port {
+            for net in &iface.ipv4 {
+                let ip = net.addr();
+                if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast() {
+                    out.push(SocketAddr::new(IpAddr::V4(ip), p4));
+                }
+            }
+        }
+        if let Some(p6) = v6_port {
+            for (idx, net) in iface.ipv6.iter().enumerate() {
+                let flags = iface.ipv6_addr_flags.get(idx).copied().unwrap_or_default();
+                if flags.tentative || flags.duplicated || flags.deprecated {
+                    continue;
+                }
+                let ip = net.addr();
+                if is_global(&ip) || is_ula(&ip) {
+                    out.push(SocketAddr::new(IpAddr::V6(ip), p6));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn bound_v6_port(endpoint: &Endpoint) -> Option<u16> {
@@ -203,13 +267,25 @@ pub fn local_candidates(endpoint: &Endpoint) -> Vec<SocketAddr> {
     nat66_outbound(endpoint).into_iter().collect()
 }
 
-fn pick_interface_candidates(ifaces: &[netdev::Interface], port: u16) -> Vec<SocketAddr> {
+pub fn pick_interface_candidates_with(
+    ifaces: &[netdev::Interface],
+    port: u16,
+    trust_overlay: bool,
+) -> Vec<SocketAddr> {
     let mut stable = Vec::new();
     let mut temp = Vec::new();
+    let mut overlay = Vec::new();
+    let ula_ok = allow_ula();
     for iface in ifaces {
-        for (ip, is_temp) in usable_interface_v6(iface) {
+        for (ip, is_temp, is_overlay) in usable_interface_v6_with(iface, trust_overlay) {
             let sock = SocketAddr::new(IpAddr::V6(ip), port);
-            if usable(&sock) {
+            if is_overlay {
+                if trust_overlay && (is_global(&ip) || is_ula(&ip)) {
+                    overlay.push(sock);
+                }
+                continue;
+            }
+            if is_global(&ip) || (ula_ok && is_ula(&ip)) {
                 if is_temp {
                     temp.push(sock);
                 } else {
@@ -222,13 +298,19 @@ fn pick_interface_candidates(ifaces: &[netdev::Interface], port: u16) -> Vec<Soc
     stable.dedup();
     temp.sort();
     temp.dedup();
-    for addr in temp {
+    overlay.sort();
+    overlay.dedup();
+    for addr in temp.into_iter().chain(overlay) {
         if !stable.contains(&addr) {
             stable.push(addr);
         }
     }
     stable.truncate(MAX_CANDIDATES);
     stable
+}
+
+fn pick_interface_candidates(ifaces: &[netdev::Interface], port: u16) -> Vec<SocketAddr> {
+    pick_interface_candidates_with(ifaces, port, trust_overlay_nics())
 }
 
 fn interface_candidates(endpoint: &Endpoint) -> Vec<SocketAddr> {
@@ -247,17 +329,59 @@ mod tests {
     fn classify() {
         let g: SocketAddr = "[240e:3b4:1::5]:7788".parse().unwrap();
         let ula: SocketAddr = "[fd00::1]:7788".parse().unwrap();
+        let ts: SocketAddr = "[fd7a:115c:a1e0::1]:7788".parse().unwrap();
         let ll: SocketAddr = "[fe80::1]:7788".parse().unwrap();
         let mapped: SocketAddr = "[::ffff:1.2.3.4]:7788".parse().unwrap();
         let v4: SocketAddr = "1.2.3.4:7788".parse().unwrap();
-        assert!(usable(&g));
-        assert!(!usable(&ll));
-        assert!(!usable(&mapped));
-        assert!(!usable(&v4));
+        assert!(usable_with_overlay(&g, false));
+        assert!(!usable_with_overlay(&ll, true));
+        assert!(!usable_with_overlay(&mapped, true));
+        assert!(!usable_with_overlay(&v4, true));
         if !allow_ula() {
-            assert!(!usable(&ula));
+            assert!(!usable_with_overlay(&ula, false));
+            assert!(!usable_with_overlay(&ula, true));
         }
+        assert!(!usable_with_overlay(&ts, false));
+        assert!(usable_with_overlay(&ts, true));
         assert_eq!(pick([&v4, &g, &g, &ll]), vec![g]);
+    }
+
+    #[test]
+    fn overlay_nic_candidates_require_explicit_trust_and_still_reject_proxy_tun() {
+        use netdev::interface::flags::{IFF_BROADCAST, IFF_MULTICAST, IFF_POINTOPOINT, IFF_UP};
+        use netdev::ipnet::{Ipv4Net, Ipv6Net};
+
+        let mut phys = netdev::Interface::dummy();
+        phys.flags = (IFF_UP | IFF_BROADCAST | IFF_MULTICAST) as u32;
+        phys.name = "en0".into();
+        // 普通物理网卡只有家用 ULA（非公网 IPv6）时，不得误当成公网直连候选（保留给 NAT66 逻辑）
+        phys.ipv6.push(Ipv6Net::new("fd00::20".parse().unwrap(), 64).unwrap());
+
+        let mut ts = netdev::Interface::dummy();
+        ts.flags = (IFF_UP | IFF_POINTOPOINT | IFF_MULTICAST) as u32;
+        ts.name = "utun5".into();
+        ts.friendly_name = Some("Tailscale".into());
+        ts.ipv4.push(Ipv4Net::new("100.100.2.3".parse().unwrap(), 32).unwrap());
+        ts.ipv6.push(Ipv6Net::new("fd7a:115c:a1e0::99".parse().unwrap(), 128).unwrap());
+
+        let mut clash = netdev::Interface::dummy();
+        clash.flags = (IFF_UP | IFF_POINTOPOINT | IFF_MULTICAST) as u32;
+        clash.name = "utun4".into();
+        clash.friendly_name = Some("Meta".into());
+        clash.ipv4.push(Ipv4Net::new("198.18.0.1".parse().unwrap(), 16).unwrap());
+        clash.ipv6.push(Ipv6Net::new("fd00:198::1".parse().unwrap(), 64).unwrap());
+
+        let ifaces = [phys, ts, clash];
+        assert!(pick_interface_candidates_with(&ifaces, 7788, false).is_empty());
+
+        let trusted = pick_interface_candidates_with(&ifaces, 7788, true);
+        assert_eq!(trusted, vec!["[fd7a:115c:a1e0::99]:7788".parse().unwrap()]);
+        assert!(!trusted.contains(&"[fd00:198::1]:7788".parse().unwrap()));
+
+        let overlay_addrs = overlay_direct_addrs(&ifaces, Some(7788), Some(7789));
+        assert!(overlay_addrs.contains(&"100.100.2.3:7788".parse().unwrap()));
+        assert!(overlay_addrs.contains(&"[fd7a:115c:a1e0::99]:7789".parse().unwrap()));
+        assert!(!overlay_addrs.iter().any(|a| a.ip().to_string().starts_with("198.18.")));
     }
 
     #[test]

@@ -31,6 +31,9 @@ struct Args {
     /// 同时开 WebSocket 入口的 TCP 端口（明文 ws，对外的 TLS 交给反向代理）
     #[arg(long)]
     ws_port: Option<u16>,
+    /// 可选同时开启极简双栈 UDP STUN 反射端口（如 3478）
+    #[arg(long)]
+    stun_port: Option<u16>,
     /// 对外地址（公网 IP），用于打印客户端配置与生成自签 IP 证书 SAN
     #[arg(long)]
     public_ip: Option<String>,
@@ -297,6 +300,11 @@ async fn main() -> Result<()> {
             .with_context(|| format!("WebSocket 端口 {port} 绑不上"))?;
         info!("WebSocket 入口：ws://<地址>:{port}/v1/ws（对外用 wss:// 时在前面加反向代理）");
         tokio::spawn(p2pcli_server::serve_ws(listener, state.clone()));
+    }
+    if let Some(stun_port) = args.stun_port {
+        for sock in p2pcli_server::stun::bind_stun_dual(stun_port).await? {
+            tokio::spawn(p2pcli_server::stun::serve_stun(sock));
+        }
     }
 
     let started_relay = if with_relay {
