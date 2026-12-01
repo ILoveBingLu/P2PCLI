@@ -1248,9 +1248,13 @@ mockIPC(
         return true;
       // 画面窗口（preview.html?window=screen）：只看工具栏和全屏的样子，不真的出画面
       case "screen_window_info":
-        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows" };
+        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows", display: null, display_name: null };
       case "screen_set_fullscreen":
         return (args as { on: boolean }).on;
+      case "screen_set_key_grab":
+        return { active: false, supported: false, degraded_reason: "preview_mode" };
+      case "screen_local_lock_keys":
+        return { caps: false, num: true, scroll: false };
       case "system_permissions":
       case "request_system_permission":
         return previewPermissions;

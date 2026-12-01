@@ -29,6 +29,7 @@ use tracing::{debug, info, warn};
 use crate::path::PathKind;
 use crate::path;
 use crate::relay::{ScreenPathAllowance, ScreenRelayPolicy};
+pub use crate::screen_keys::LockKeys;
 
 /// 能力名：两边都有才显示远程画面的按钮
 pub const SCREEN_V1: &str = "screen_v1";
@@ -326,6 +327,22 @@ pub trait ScreenBackend: Send + Sync + 'static {
     fn frontmost_terminal(&self) -> bool {
         false
     }
+    /// 前台程序属于哪种交互场景（一般 / 终端 / IDE）。默认沿用 frontmost_terminal()
+    fn frontmost_scene(&self) -> crate::screen_keys::FrontmostScene {
+        if self.frontmost_terminal() {
+            crate::screen_keys::FrontmostScene::Terminal
+        } else {
+            crate::screen_keys::FrontmostScene::General
+        }
+    }
+    /// 读取本机锁定键（CapsLock / NumLock / ScrollLock）当前状态；不支持就是空
+    fn lock_keys(&self) -> Option<LockKeys> {
+        None
+    }
+    /// 把本机锁定键对齐到 want，返回调整后的实际状态
+    fn sync_lock_keys(&self, _want: LockKeys) -> Result<LockKeys> {
+        Ok(LockKeys::default())
+    }
     /// 认得 [`InputEvent`] 里后加的几种：送文字、相对移动、原地按键和滚轮。认得才告诉观看方，观看方才发
     /// （老版本的被连方读到认不得的事件会断开画面）
     fn input_v2(&self) -> bool {
@@ -533,6 +550,15 @@ pub struct ScreenOpen {
     /// 一开始要不要转换快捷键（画面窗口里的开关）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub translate_keys: bool,
+    /// 快捷键场景档位（Auto / General / Terminal / Ide / Raw）；不带时按 translate_keys 决定
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_profile: Option<crate::screen_keys::KeyProfile>,
+    /// 启用防系统抢键替代映射（Win/⌘+CapsLock、Ctrl+\ 等）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alt_shortcuts: bool,
+    /// 会话开始与失焦恢复时双向同步 CapsLock / NumLock / ScrollLock
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_sync: bool,
     /// 观看方能放声音（认得 [`crate::screen_audio`] 的 Opus 流）。老版本不带，就不传声音
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio: bool,
@@ -570,6 +596,12 @@ pub struct ScreenStarted {
     /// 被连方在转换快捷键（观看方带了键盘习惯、能操作）：观看方发原样的键，开关用 [`ViewerMsg::TranslateKeys`]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub translate_keys: bool,
+    /// 被连方支持动态切换快捷键场景（KeyConfig）和直发系统组合键（SendChord）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_config: bool,
+    /// 会话开始时被连方的锁定键状态；支持且请求了 lock_sync 时带上
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_keys: Option<LockKeys>,
     /// 被连方能传声音：观看方开一条 [`crate::proto::Msg::ScreenAudio`] 流带上这个号来收。0 是没有声音
     #[serde(default, skip_serializing_if = "is_zero")]
     pub audio_token: u64,
@@ -604,6 +636,16 @@ pub enum ViewerMsg {
     ClipOffer { offer: crate::screen_clip::ClipOffer },
     /// 打开、关掉快捷键转换。只在 [`ScreenStarted::translate_keys`] 为真时发
     TranslateKeys { on: bool },
+    /// 动态切换快捷键场景档位和防抢键替代映射
+    KeyConfig {
+        profile: crate::screen_keys::KeyProfile,
+        #[serde(default)]
+        alt_shortcuts: bool,
+    },
+    /// 原样按下再松开一组物理按键（菜单里的系统组合键，绕过 KeyTranslator 直接注入）
+    SendChord { codes: Vec<String> },
+    /// 请求把被连方的锁定键（CapsLock / NumLock / ScrollLock）对齐到 state
+    SyncLockKeys { state: LockKeys },
     /// 打开、关掉隐私屏。只在 [`ScreenStarted::privacy`] 为真时发；被连方回 [`HostMsg::Privacy`]
     Privacy { on: bool },
     /// 把一块屏幕换成这个分辨率。只在 [`ScreenStarted::display_modes`] 为真时发；被连方回 [`HostMsg::Displays`]
@@ -658,6 +700,8 @@ pub enum HostMsg {
     ClipOffer { offer: crate::screen_clip::ClipOffer },
     /// 被连方这边有程序要粘贴观看方剪贴板里的内容：观看方开一条 Put 流送来
     ClipWant { req: u64, offer: u64, what: crate::screen_clip::ClipWhat },
+    /// 被连方的锁定键状态（对齐后或本机按键变化时推回观看方）
+    LockKeys { state: LockKeys },
     /// 隐私屏现在盖没盖着。观看方开关以后回，画面暂停时被连方自己撤掉、恢复后盖回去时也发。
     /// note 是没开成或者被撤掉的原因
     Privacy {
@@ -1263,9 +1307,15 @@ where
     };
     rate.set_fps(running.fps);
 
-    // 能操作时带上能选的分辨率
+    // 能操作时带上能选的分辨率与锁定键初始状态
     let shown = blocking(&backend, move |b| describe(b, control)).await.unwrap_or_else(|_| displays.clone());
     let display_modes = control && (shown.iter().any(|d| !d.modes.is_empty()) || backend.virtual_displays_supported());
+    let initial_locks = if control && open.lock_sync { blocking(&backend, |b| Ok(b.lock_keys())).await.ok().flatten() } else { None };
+    let initial_profile = open.key_profile.unwrap_or(if open.translate_keys {
+        crate::screen_keys::KeyProfile::Auto
+    } else {
+        crate::screen_keys::KeyProfile::Raw
+    });
     // 第一条用普通的控制消息格式回，观看方的 open_stream 按普通消息读
     crate::proto::write_msg(
         &mut send,
@@ -1279,6 +1329,8 @@ where
                 clip_token: clip.as_ref().map_or(0, |c| c.token()),
                 input_v2: control && backend.input_v2(),
                 translate_keys: control && open.keyboard.is_some(),
+                key_config: control && open.keyboard.is_some(),
+                lock_keys: initial_locks,
                 audio_token: host_audio.as_ref().map_or(0, |a| a.token()),
                 privacy: privacy.is_some(),
                 display_modes,
@@ -1299,11 +1351,15 @@ where
         let backend = backend.clone();
         let current_display = current_display.clone();
         let clip = clip.clone();
-        // 快捷键转换：观看方报了键盘习惯才做，两边同一种系统时它什么都不换
-        let mut keys = open
-            .keyboard
-            .filter(|_| control)
-            .map(|kind| crate::screen_keys::KeyTranslator::new(kind, crate::screen_keys::KeyboardKind::local(), open.translate_keys));
+        // 快捷键转换：观看方报了键盘习惯才做，同系统开了替代映射也会处理
+        let mut keys = open.keyboard.filter(|_| control).map(|kind| {
+            crate::screen_keys::KeyTranslator::with_options(
+                kind,
+                crate::screen_keys::KeyboardKind::local(),
+                initial_profile,
+                open.alt_shortcuts,
+            )
+        });
         tokio::spawn(async move {
             loop {
                 match read_json::<_, ViewerMsg>(&mut recv).await {
@@ -1328,7 +1384,7 @@ where
                         }
                         let display = current_display.lock().unwrap().clone();
                         let events = match keys.as_mut() {
-                            Some(keys) => keys.feed(ev, || backend.frontmost_terminal()),
+                            Some(keys) => keys.feed_scene(ev, || backend.frontmost_scene()),
                             None => vec![ev],
                         };
                         for ev in &events {
@@ -1342,6 +1398,37 @@ where
                         let display = current_display.lock().unwrap().clone();
                         for ev in keys.set_enabled(on) {
                             let _ = backend.inject(&display, &ev);
+                        }
+                    }
+                    Ok(Some(ViewerMsg::KeyConfig { profile, alt_shortcuts })) => {
+                        let Some(keys) = keys.as_mut() else { continue };
+                        let display = current_display.lock().unwrap().clone();
+                        for ev in keys.set_config(profile, alt_shortcuts) {
+                            let _ = backend.inject(&display, &ev);
+                        }
+                    }
+                    Ok(Some(ViewerMsg::SendChord { codes })) => {
+                        if !control {
+                            continue;
+                        }
+                        let display = current_display.lock().unwrap().clone();
+                        if let Some(keys) = keys.as_mut() {
+                            for ev in keys.release_pending() {
+                                if let Err(e) = backend.inject(&display, &ev) {
+                                    debug!("注入键鼠事件失败：{e:#}");
+                                }
+                            }
+                        }
+                        let limited: Vec<&str> = codes.iter().take(8).map(|s| s.as_str()).collect();
+                        for code in &limited {
+                            if let Err(e) = backend.inject(&display, &InputEvent::Key { code: (*code).to_string(), down: true }) {
+                                debug!("注入组合键按下失败：{e:#}");
+                            }
+                        }
+                        for code in limited.iter().rev() {
+                            if let Err(e) = backend.inject(&display, &InputEvent::Key { code: (*code).to_string(), down: false }) {
+                                debug!("注入组合键松开失败：{e:#}");
+                            }
                         }
                     }
                     Ok(Some(msg)) => {
@@ -1421,6 +1508,8 @@ where
     let mut last_capture: Option<CaptureStats> = None;
     let mut slowest_us = 0u64;
     let mut diag = HostDiag::new(&conn);
+    let mut last_locks: Option<LockKeys> = initial_locks;
+    let mut lock_ticks: u32 = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1654,10 +1743,35 @@ where
                         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
                     }
                 }
-                Some(ViewerMsg::Input { .. } | ViewerMsg::ClipOffer { .. } | ViewerMsg::TranslateKeys { .. }) => {}
+                Some(ViewerMsg::SyncLockKeys { state: want }) => {
+                    if !control {
+                        continue;
+                    }
+                    if let Ok(actual) = blocking(&backend, move |b| b.sync_lock_keys(want)).await {
+                        last_locks = Some(actual);
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::LockKeys { state: actual } })).await;
+                    }
+                }
+                Some(
+                    ViewerMsg::Input { .. }
+                    | ViewerMsg::ClipOffer { .. }
+                    | ViewerMsg::TranslateKeys { .. }
+                    | ViewerMsg::KeyConfig { .. }
+                    | ViewerMsg::SendChord { .. },
+                ) => {}
                 None => break Ok(()),
             },
             _ = tick.tick() => {
+                lock_ticks = lock_ticks.wrapping_add(1);
+                if open.lock_sync
+                    && control
+                    && lock_ticks % 2 == 0
+                    && let Ok(Some(now_locks)) = blocking(&backend, |b| Ok(b.lock_keys())).await
+                    && last_locks != Some(now_locks)
+                {
+                    last_locks = Some(now_locks);
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::LockKeys { state: now_locks } })).await;
+                }
                 // 路：官方公共中继或禁用画面的中继暂停；直连或自建/授权中继放行并按上限调整码率
                 let eval = policy.read().unwrap().check(&path::current(&conn));
                 let (now_path, next_relay_cap) = match eval {
