@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-use p2pcli_core::screen::{CaptureOptions, DisplayInfo, InputEvent, ScreenBackend, ScreenCapture};
+use p2pcli_core::screen::{CaptureOptions, DisplayInfo, InputEvent, LockKeys, ScreenBackend, ScreenCapture};
+use p2pcli_core::screen_keys::FrontmostScene;
 
 mod audio;
 pub(crate) mod blackout;
@@ -18,7 +19,8 @@ mod virtual_display;
 mod cursor;
 pub mod encode;
 mod flow;
-mod input;
+pub(crate) mod input;
+pub(crate) mod key_grab;
 /// Metal 把彩色画面转成 NV12：只给测试造画面用
 #[cfg(test)]
 mod pack;
@@ -54,8 +56,8 @@ fn prompt_accessibility() -> bool {
 pub struct MacBackend {
     input: Mutex<input::Injector>,
     cursor: cursor::CursorReader,
-    /// 上次看的前台程序是不是终端、什么时候看的：一串快捷键里只问一次系统
-    terminal: Mutex<Option<(std::time::Instant, bool)>>,
+    /// 上次看的前台程序场景、什么时候看的：一串快捷键里只问一次系统
+    scene: Mutex<Option<(std::time::Instant, FrontmostScene)>>,
     /// 虚拟屏：一块显示器都没有时自己建的，和远程建的
     virtuals: virtual_display::Virtuals,
 }
@@ -65,7 +67,7 @@ impl MacBackend {
         MacBackend {
             input: Mutex::new(input::Injector::new()),
             cursor: cursor::CursorReader::default(),
-            terminal: Mutex::new(None),
+            scene: Mutex::new(None),
             virtuals: virtual_display::Virtuals::default(),
         }
     }
@@ -87,9 +89,34 @@ const TERMINALS: &[&str] = &[
     "com.raphaelamorim.rio",
 ];
 
+/// 常见 IDE / 编辑器的包名
+const IDES: &[&str] = &[
+    "com.microsoft.VSCode",
+    "com.microsoft.VSCodeInsiders",
+    "com.todesktop.230313mzl4w4u92",
+    "dev.zed.Zed",
+    "dev.zed.Zed-Preview",
+    "com.apple.dt.Xcode",
+    "com.sublimetext.4",
+    "com.sublimetext.3",
+    "com.exafunction.windsurf",
+    "com.google.antigravity",
+    "com.trae.app",
+];
+
 fn frontmost_bundle() -> Option<String> {
     let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
     Some(app.bundleIdentifier()?.to_string())
+}
+
+fn classify_bundle(bundle: &str) -> FrontmostScene {
+    if TERMINALS.contains(&bundle) {
+        FrontmostScene::Terminal
+    } else if IDES.contains(&bundle) || bundle.starts_with("com.jetbrains.") {
+        FrontmostScene::Ide
+    } else {
+        FrontmostScene::General
+    }
 }
 
 impl ScreenBackend for MacBackend {
@@ -153,15 +180,27 @@ impl ScreenBackend for MacBackend {
     }
 
     fn frontmost_terminal(&self) -> bool {
-        let mut cache = self.terminal.lock().unwrap();
-        if let Some((at, yes)) = *cache
+        self.frontmost_scene() == FrontmostScene::Terminal
+    }
+
+    fn frontmost_scene(&self) -> FrontmostScene {
+        let mut cache = self.scene.lock().unwrap();
+        if let Some((at, scene)) = *cache
             && at.elapsed() < std::time::Duration::from_millis(300)
         {
-            return yes;
+            return scene;
         }
-        let yes = frontmost_bundle().is_some_and(|id| TERMINALS.contains(&id.as_str()));
-        *cache = Some((std::time::Instant::now(), yes));
-        yes
+        let scene = frontmost_bundle().map_or(FrontmostScene::General, |id| classify_bundle(&id));
+        *cache = Some((std::time::Instant::now(), scene));
+        scene
+    }
+
+    fn lock_keys(&self) -> Option<LockKeys> {
+        Some(input::lock_keys())
+    }
+
+    fn sync_lock_keys(&self, want: LockKeys) -> Result<LockKeys> {
+        Ok(self.input.lock().unwrap().sync_lock_keys(want))
     }
 
     fn cursor(&self, display: &str) -> Option<p2pcli_core::screen::CursorInfo> {

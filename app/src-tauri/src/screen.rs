@@ -459,6 +459,8 @@ pub(crate) struct ScreenWindow {
     endpoint_id: String,
     device_name: String,
     platform: String,
+    display: Option<String>,
+    display_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -467,31 +469,71 @@ pub(crate) struct ScreenWindowInfo {
     device_name: String,
     /// 对方的系统：两边不一样时对调 ⌘ 和 Ctrl
     platform: String,
+    /// 若从多屏分窗打开，指定初始锁定的显示器编号与名称
+    display: Option<String>,
+    display_name: Option<String>,
 }
 
 #[cfg(desktop)]
-fn screen_label(endpoint_id: &str) -> String {
-    let id: String = endpoint_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
-    format!("screen-{id}")
+fn fnv1a_32(input: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
-/// 打开（或叫到前面）某台设备的远程画面窗口。每台设备一个。
+#[cfg(desktop)]
+fn screen_label(endpoint_id: &str, display: Option<&str>) -> String {
+    let id: String = endpoint_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
+    match display.map(str::trim).filter(|d| !d.is_empty()) {
+        None => format!("screen-{id}"),
+        Some(d) => format!("screen-{id}-d-{:08x}", fnv1a_32(d)),
+    }
+}
+
+/// 打开（或叫到前面）某台设备的远程画面窗口。支持按显示器编号拆开成多个独立窗口。
 /// 必须是 async 命令：Windows 上在同步命令里建窗口会死锁（WebView2 的限制），新窗口卡住、关不掉
 #[cfg(desktop)]
 #[tauri::command]
-pub(crate) async fn open_screen_window(app: AppHandle, state: State<'_, AppState>, endpoint_id: String, device_name: String, platform: String) -> Result<(), String> {
-    let label = screen_label(&endpoint_id);
+pub(crate) async fn open_screen_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    device_name: String,
+    platform: String,
+    display: Option<String>,
+    display_name: Option<String>,
+) -> Result<(), String> {
+    let display = display.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let display_name = display_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let label = screen_label(&endpoint_id, display.as_deref());
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
         return Ok(());
     }
-    state.screen_windows.lock().unwrap().insert(label.clone(), ScreenWindow { endpoint_id, device_name: device_name.clone(), platform });
+    state.screen_windows.lock().unwrap().insert(
+        label.clone(),
+        ScreenWindow {
+            endpoint_id,
+            device_name: device_name.clone(),
+            platform,
+            display,
+            display_name: display_name.clone(),
+        },
+    );
+    let title = match &display_name {
+        Some(dn) => format!("{device_name} · {dn} — 远程画面"),
+        None => format!("{device_name} — 远程画面"),
+    };
     let builder = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html?window=screen".into()))
-        .title(format!("{device_name} — 远程画面"))
+        .title(title)
         .inner_size(1280.0, 800.0)
-        .min_inner_size(480.0, 320.0);
+        .min_inner_size(480.0, 320.0)
+        .zoom_hotkeys_enabled(false);
     // 标题栏和主窗口一样自己画（工具栏就是标题栏），窗口按钮用系统原生的：
     // macOS 留着红绿灯，Windows 由 window-controls 插件画原生的最小化、最大化、关闭
     #[cfg(target_os = "macos")]
@@ -509,11 +551,29 @@ pub(crate) async fn open_screen_window(app: AppHandle, state: State<'_, AppState
         Some(dir) => builder.data_directory(dir),
         None => builder,
     };
-    let built = builder.build();
-    if let Err(e) = built {
-        state.screen_windows.lock().unwrap().remove(&label);
-        return Err(format!("打不开远程画面窗口：{e}"));
+    let win = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            state.screen_windows.lock().unwrap().remove(&label);
+            return Err(format!("打不开远程画面窗口：{e}"));
+        }
+    };
+    // 关闭 WebView2 内置浏览器热键（Ctrl+W / Ctrl+R / F5 / F12 等），让远程画面接管键盘
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_webview(|wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+            use windows_core::Interface;
+            if let Ok(core) = wv.controller().CoreWebView2()
+                && let Ok(settings) = core.Settings()
+                && let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>()
+            {
+                let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
+        });
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = win;
     Ok(())
 }
 
@@ -566,7 +626,234 @@ pub(crate) fn open_screen_window() -> Result<(), String> {
 pub(crate) fn screen_window_info(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<ScreenWindowInfo, String> {
     let windows = state.screen_windows.lock().unwrap();
     let w = windows.get(window.label()).ok_or("这个画面窗口没有登记")?;
-    Ok(ScreenWindowInfo { endpoint_id: w.endpoint_id.clone(), device_name: w.device_name.clone(), platform: w.platform.clone() })
+    Ok(ScreenWindowInfo {
+        endpoint_id: w.endpoint_id.clone(),
+        device_name: w.device_name.clone(),
+        platform: w.platform.clone(),
+        display: w.display.clone(),
+        display_name: w.display_name.clone(),
+    })
+}
+
+/// 观看端低阶系统键拦截状态
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) struct KeyGrabStatusView {
+    active: bool,
+    supported: bool,
+    degraded_reason: Option<String>,
+}
+
+#[cfg(desktop)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum KeyGrabPayload {
+    Key {
+        code: String,
+        down: bool,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+    },
+    Escaped,
+}
+
+#[cfg(desktop)]
+#[derive(Default, Clone, Copy)]
+struct GrabWindowState {
+    enabled: bool,
+    paused: bool,
+}
+
+#[cfg(desktop)]
+struct KeyGrabInner {
+    windows: std::collections::HashMap<String, GrabWindowState>,
+    focused: Option<String>,
+    handle: Option<p2pcli_screen::key_grab::KeyGrabHandle>,
+    active: bool,
+    supported: bool,
+    degraded_reason: Option<String>,
+}
+
+#[cfg(desktop)]
+pub(crate) struct KeyGrabManager {
+    inner: Arc<std::sync::Mutex<KeyGrabInner>>,
+}
+
+#[cfg(desktop)]
+impl Default for KeyGrabManager {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(KeyGrabInner {
+                windows: std::collections::HashMap::new(),
+                focused: None,
+                handle: None,
+                active: false,
+                supported: matches!(
+                    p2pcli_screen::key_grab::GrabPlatform::current(),
+                    p2pcli_screen::key_grab::GrabPlatform::Windows | p2pcli_screen::key_grab::GrabPlatform::Macos
+                ),
+                degraded_reason: None,
+            })),
+        }
+    }
+}
+
+#[cfg(desktop)]
+impl KeyGrabManager {
+    fn sync_active(inner: &mut KeyGrabInner) {
+        let want = inner
+            .focused
+            .as_deref()
+            .and_then(|f| inner.windows.get(f))
+            .is_some_and(|w| w.enabled && !w.paused)
+            && inner.supported
+            && inner.handle.is_some();
+        if want != inner.active {
+            inner.active = want;
+            if let Some(handle) = &inner.handle {
+                handle.set_active(want);
+            }
+        }
+    }
+
+    pub(crate) fn set_focused(&self, label: &str, focused: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if focused {
+            if inner.windows.contains_key(label) {
+                inner.focused = Some(label.to_string());
+            }
+        } else if inner.focused.as_deref() == Some(label) {
+            inner.focused = None;
+        }
+        Self::sync_active(&mut inner);
+    }
+
+    pub(crate) fn remove_window(&self, label: &str) {
+        let retired = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.windows.remove(label);
+            if inner.focused.as_deref() == Some(label) {
+                inner.focused = None;
+            }
+            Self::sync_active(&mut inner);
+            if inner.windows.values().all(|w| !w.enabled) {
+                inner.active = false;
+                inner.handle.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+    }
+
+    pub(crate) fn set_window(&self, app: &AppHandle, label: &str, enabled: bool, paused: bool) -> KeyGrabStatusView {
+        let need_start = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.windows.insert(label.to_string(), GrabWindowState { enabled, paused });
+            let retry_ax = enabled && inner.degraded_reason.as_deref() == Some("accessibility_required");
+            enabled && inner.handle.is_none() && (inner.degraded_reason.is_none() || retry_ax)
+        };
+        if need_start {
+            let app_cb = app.clone();
+            let inner_cb = self.inner.clone();
+            let cb: p2pcli_screen::key_grab::GrabCallback = Arc::new(move |ev| match ev {
+                p2pcli_screen::key_grab::KeyGrabEvent::Key { code, down, mods } => {
+                    let target = inner_cb.lock().unwrap().focused.clone();
+                    if let Some(target) = target {
+                        let _ = app_cb.emit_to(
+                            &target,
+                            "screen-grab-event",
+                            KeyGrabPayload::Key {
+                                code,
+                                down,
+                                shift: mods.shift,
+                                ctrl: mods.ctrl,
+                                alt: mods.alt,
+                                meta: mods.meta,
+                            },
+                        );
+                    }
+                }
+                p2pcli_screen::key_grab::KeyGrabEvent::Escaped => {
+                    let target = {
+                        let mut guard = inner_cb.lock().unwrap();
+                        guard.active = false;
+                        let target = guard.focused.clone();
+                        if let Some(t) = &target
+                            && let Some(w) = guard.windows.get_mut(t)
+                        {
+                            w.enabled = false;
+                        }
+                        target
+                    };
+                    if let Some(target) = target {
+                        let _ = app_cb.emit_to(&target, "screen-grab-event", KeyGrabPayload::Escaped);
+                    }
+                }
+            });
+            let handle = p2pcli_screen::key_grab::KeyGrabHandle::start(cb);
+            let mut inner = self.inner.lock().unwrap();
+            inner.supported = handle.is_supported();
+            inner.degraded_reason = handle.degraded_reason().map(str::to_string);
+            if handle.is_supported() {
+                inner.handle = Some(handle);
+            }
+        }
+        let retired = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::sync_active(&mut inner);
+            if inner.windows.values().all(|w| !w.enabled) {
+                inner.active = false;
+                inner.handle.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+        let inner = self.inner.lock().unwrap();
+        KeyGrabStatusView {
+            active: inner.active && inner.focused.as_deref() == Some(label),
+            supported: inner.supported,
+            degraded_reason: inner.degraded_reason.clone(),
+        }
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn screen_set_key_grab(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: bool,
+    paused: Option<bool>,
+) -> Result<KeyGrabStatusView, String> {
+    let label = window.label().to_string();
+    if window.is_focused().unwrap_or(false) {
+        state.key_grab.set_focused(&label, true);
+    }
+    Ok(state.key_grab.set_window(&app, &label, enabled, paused.unwrap_or(false)))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_set_key_grab() -> Result<KeyGrabStatusView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[tauri::command]
+pub(crate) fn screen_local_lock_keys() -> Option<p2pcli_core::screen::LockKeys> {
+    #[cfg(desktop)]
+    return p2pcli_screen::local_lock_keys();
+    #[cfg(mobile)]
+    None
+}
+
+#[cfg(desktop)]
+pub(crate) fn window_focused(state: &AppState, label: &str, focused: bool) {
+    state.key_grab.set_focused(label, focused);
 }
 
 #[derive(Serialize)]
@@ -600,6 +887,9 @@ pub(crate) async fn screen_open(
     refresh_hz: Option<u32>,
     keyboard: Option<p2pcli_core::screen_keys::KeyboardKind>,
     translate_keys: Option<bool>,
+    key_profile: Option<p2pcli_core::screen_keys::KeyProfile>,
+    alt_shortcuts: Option<bool>,
+    lock_sync: Option<bool>,
     audio_on: Option<bool>,
     events: Channel<InvokeResponseBody>,
 ) -> Result<ScreenOpened, String> {
@@ -616,6 +906,9 @@ pub(crate) async fn screen_open(
         refresh_hz: refresh_hz.unwrap_or(0),
         keyboard,
         translate_keys: translate_keys.unwrap_or(false),
+        key_profile,
+        alt_shortcuts: alt_shortcuts.unwrap_or(false),
+        lock_sync: lock_sync.unwrap_or(false),
         // Opus 用纯 Rust 解，哪个平台都能放
         audio: true,
     };
@@ -980,6 +1273,8 @@ pub(crate) type ScreenSenders = std::collections::HashMap<u64, ScreenEntry>;
 pub(crate) fn window_closed(state: &AppState, label: &str) {
     state.screen_windows.lock().unwrap().remove(label);
     state.screens.lock().unwrap().retain(|_, e| e.window != label);
+    #[cfg(desktop)]
+    state.key_grab.remove_window(label);
 }
 
 /// 这条连接上有没有正在看的画面。主窗口要断开时画面还在用就先不断，等画面关了再断：

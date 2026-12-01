@@ -9,7 +9,8 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit,
 };
-use p2pcli_core::screen::{InputEvent, MouseButton};
+use p2pcli_core::screen::{InputEvent, LockKeys, MouseButton};
+use p2pcli_core::screen_keys::lock_key_toggles;
 
 /// 双击判定：间隔和距离
 const MULTI_CLICK: Duration = Duration::from_millis(500);
@@ -46,6 +47,48 @@ fn modifier(vk: u16) -> Option<CGEventFlags> {
         0x37 | 0x36 => CGEventFlags::MaskCommand,
         _ => return None,
     })
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn IOServiceMatching(name: *const std::ffi::c_char) -> *const std::ffi::c_void;
+    fn IOServiceGetMatchingService(main_port: u32, matching: *const std::ffi::c_void) -> u32;
+    fn IOServiceOpen(service: u32, owning_task: u32, conn_type: u32, connect: *mut u32) -> i32;
+    fn IOServiceClose(connect: u32) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+}
+
+fn alpha_shift_flag() -> u64 {
+    CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0 & CGEventFlags::MaskAlphaShift.0
+}
+
+/// 读取本机 CapsLock 状态（macOS 无 NumLock / ScrollLock）
+pub fn lock_keys() -> LockKeys {
+    LockKeys { caps: Some(alpha_shift_flag() != 0), num: None, scroll: None }
+}
+
+fn set_macos_caps_lock(state: bool) -> bool {
+    unsafe {
+        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+        if matching.is_null() {
+            return false;
+        }
+        let service = IOServiceGetMatchingService(0, matching);
+        if service == 0 {
+            return false;
+        }
+        let mut conn: u32 = 0;
+        let kr = IOServiceOpen(service, mach_task_self_, 1, &mut conn);
+        let _ = IOObjectRelease(service);
+        if kr != 0 || conn == 0 {
+            return false;
+        }
+        let ok = IOHIDSetModifierLockState(conn, 1, state) == 0;
+        let _ = IOServiceClose(conn);
+        ok
+    }
 }
 
 /// 方向键、翻页这些键真实键盘发出来时带 Fn 和小键盘标记，有的程序认这个
@@ -127,9 +170,29 @@ impl Injector {
         }
         let ev = CGEvent::new_keyboard_event(self.source.as_deref(), vk, down);
         if let Some(ev) = ev {
-            CGEvent::set_flags(Some(&ev), CGEventFlags(self.flags.0 | extra_flags(vk).0));
+            // 保留系统当前的 CapsLock 状态，避免注入常规按键时被覆盖为小写
+            let alpha = if vk == 0x39 { 0 } else { alpha_shift_flag() };
+            CGEvent::set_flags(Some(&ev), CGEventFlags(self.flags.0 | alpha | extra_flags(vk).0));
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
         }
+    }
+
+    pub fn sync_lock_keys(&mut self, want: LockKeys) -> LockKeys {
+        let current = lock_keys();
+        if !lock_key_toggles(current, want).is_empty()
+            && let Some(want_caps) = want.caps
+        {
+            if !set_macos_caps_lock(want_caps) {
+                self.key(0x39, true);
+                self.key(0x39, false);
+            }
+            if want_caps {
+                self.flags.0 |= CGEventFlags::MaskAlphaShift.0;
+            } else {
+                self.flags.0 &= !CGEventFlags::MaskAlphaShift.0;
+            }
+        }
+        lock_keys()
     }
 
     pub fn inject(&mut self, display: &str, ev: &InputEvent) -> Result<()> {

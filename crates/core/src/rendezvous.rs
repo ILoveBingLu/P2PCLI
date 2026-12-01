@@ -50,6 +50,8 @@ pub enum RdvRequest {
     Lookup { code: String },
     /// 请服务器叫对方马上往这些 IPv6 地址发包（见 v6 模块）
     Punch { code: String, addrs: Vec<SocketAddr> },
+    /// 请求服务器原样反射本机看到的外网 SocketAddr（用于国内低延迟双栈 NAT66 补充探测）
+    Reflect,
 }
 
 /// 服务器主动推给设备的消息，走服务器开的单向流
@@ -75,6 +77,9 @@ pub enum RdvResponse {
         addr: Option<EndpointAddr>,
     },
     NotFound,
+    Reflected {
+        addr: SocketAddr,
+    },
     Error {
         message: String,
     },
@@ -477,6 +482,17 @@ impl RdvSlot {
             other => bail!("服务器没转达：{other:?}"),
         }
     }
+
+    /// 请求牵线服务器反射本机当前连接呈现的外网地址及 RTT（毫秒）
+    async fn reflect(&self) -> Result<(SocketAddr, u64)> {
+        let link = self.current_link(true).await?;
+        let started = tokio::time::Instant::now();
+        match link.request(&RdvRequest::Reflect).await? {
+            RdvResponse::Reflected { addr } => Ok((addr, started.elapsed().as_millis() as u64)),
+            RdvResponse::Error { message } => bail!("{message}"),
+            other => bail!("牵线服务器不支持地址反射：{other:?}"),
+        }
+    }
 }
 
 pub struct RdvClient {
@@ -837,6 +853,32 @@ impl RdvClient {
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("牵线服务器没转达")))
+    }
+
+    /// 请求已在线（或首选）的牵线服务器反射本机外网地址及 RTT（毫秒）
+    pub async fn reflect(&self) -> Result<(SocketAddr, u64)> {
+        if self.slots.is_empty() {
+            bail!("没有配置牵线服务器");
+        }
+        let mut order: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s.status(), RdvStatus::Online).then_some(i))
+            .collect();
+        for i in 0..self.slots.len() {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+        let mut last_err = None;
+        for idx in order {
+            match self.slots[idx].reflect().await {
+                Ok(v) => return Ok(v),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("牵线服务器反射失败")))
     }
 }
 

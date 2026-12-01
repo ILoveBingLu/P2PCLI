@@ -25,7 +25,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
-use crate::path::{self, PathKind};
+#[cfg(test)]
+use crate::path::PathKind;
+use crate::path;
+use crate::relay::{ScreenPathAllowance, ScreenRelayPolicy};
+pub use crate::screen_keys::LockKeys;
 
 /// 能力名：两边都有才显示远程画面的按钮
 pub const SCREEN_V1: &str = "screen_v1";
@@ -323,6 +327,22 @@ pub trait ScreenBackend: Send + Sync + 'static {
     fn frontmost_terminal(&self) -> bool {
         false
     }
+    /// 前台程序属于哪种交互场景（一般 / 终端 / IDE）。默认沿用 frontmost_terminal()
+    fn frontmost_scene(&self) -> crate::screen_keys::FrontmostScene {
+        if self.frontmost_terminal() {
+            crate::screen_keys::FrontmostScene::Terminal
+        } else {
+            crate::screen_keys::FrontmostScene::General
+        }
+    }
+    /// 读取本机锁定键（CapsLock / NumLock / ScrollLock）当前状态；不支持就是空
+    fn lock_keys(&self) -> Option<LockKeys> {
+        None
+    }
+    /// 把本机锁定键对齐到 want，返回调整后的实际状态
+    fn sync_lock_keys(&self, _want: LockKeys) -> Result<LockKeys> {
+        Ok(LockKeys::default())
+    }
     /// 认得 [`InputEvent`] 里后加的几种：送文字、相对移动、原地按键和滚轮。认得才告诉观看方，观看方才发
     /// （老版本的被连方读到认不得的事件会断开画面）
     fn input_v2(&self) -> bool {
@@ -538,6 +558,15 @@ pub struct ScreenOpen {
     /// 一开始要不要转换快捷键（画面窗口里的开关）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub translate_keys: bool,
+    /// 快捷键场景档位（Auto / General / Terminal / Ide / Raw）；不带时按 translate_keys 决定
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_profile: Option<crate::screen_keys::KeyProfile>,
+    /// 启用防系统抢键替代映射（Win/⌘+CapsLock、Ctrl+\ 等）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alt_shortcuts: bool,
+    /// 会话开始与失焦恢复时双向同步 CapsLock / NumLock / ScrollLock
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_sync: bool,
     /// 观看方能放声音（认得 [`crate::screen_audio`] 的 Opus 流）。老版本不带，就不传声音
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio: bool,
@@ -575,6 +604,12 @@ pub struct ScreenStarted {
     /// 被连方在转换快捷键（观看方带了键盘习惯、能操作）：观看方发原样的键，开关用 [`ViewerMsg::TranslateKeys`]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub translate_keys: bool,
+    /// 被连方支持动态切换快捷键场景（KeyConfig）和直发系统组合键（SendChord）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_config: bool,
+    /// 会话开始时被连方的锁定键状态；支持且请求了 lock_sync 时带上
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_keys: Option<LockKeys>,
     /// 被连方能传声音：观看方开一条 [`crate::proto::Msg::ScreenAudio`] 流带上这个号来收。0 是没有声音
     #[serde(default, skip_serializing_if = "is_zero")]
     pub audio_token: u64,
@@ -609,6 +644,16 @@ pub enum ViewerMsg {
     ClipOffer { offer: crate::screen_clip::ClipOffer },
     /// 打开、关掉快捷键转换。只在 [`ScreenStarted::translate_keys`] 为真时发
     TranslateKeys { on: bool },
+    /// 动态切换快捷键场景档位和防抢键替代映射
+    KeyConfig {
+        profile: crate::screen_keys::KeyProfile,
+        #[serde(default)]
+        alt_shortcuts: bool,
+    },
+    /// 原样按下再松开一组物理按键（菜单里的系统组合键，绕过 KeyTranslator 直接注入）
+    SendChord { codes: Vec<String> },
+    /// 请求把被连方的锁定键（CapsLock / NumLock / ScrollLock）对齐到 state
+    SyncLockKeys { state: LockKeys },
     /// 打开、关掉隐私屏。只在 [`ScreenStarted::privacy`] 为真时发；被连方回 [`HostMsg::Privacy`]
     Privacy { on: bool },
     /// 把一块屏幕换成这个分辨率。只在 [`ScreenStarted::display_modes`] 为真时发；被连方回 [`HostMsg::Displays`]
@@ -663,6 +708,8 @@ pub enum HostMsg {
     ClipOffer { offer: crate::screen_clip::ClipOffer },
     /// 被连方这边有程序要粘贴观看方剪贴板里的内容：观看方开一条 Put 流送来
     ClipWant { req: u64, offer: u64, what: crate::screen_clip::ClipWhat },
+    /// 被连方的锁定键状态（对齐后或本机按键变化时推回观看方）
+    LockKeys { state: LockKeys },
     /// 隐私屏现在盖没盖着。观看方开关以后回，画面暂停时被连方自己撤掉、恢复后盖回去时也发。
     /// note 是没开成或者被撤掉的原因
     Privacy {
@@ -732,7 +779,8 @@ async fn read_json<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> Resu
     }
 }
 
-/// 画面能不能走这条路：只认直连
+/// 画面能不能走这条路：直连总是放行；中继仅按策略在非官服/授权节点上放行
+#[cfg(test)]
 fn direct(kind: PathKind) -> Result<(), PauseReason> {
     match kind {
         PathKind::Ipv4 | PathKind::Ipv6 => Ok(()),
@@ -741,12 +789,19 @@ fn direct(kind: PathKind) -> Result<(), PauseReason> {
     }
 }
 
-/// 观看方先查一下：走中继就不开
-pub fn check_path(info: &path::PathInfo) -> Result<()> {
-    match direct(info.kind) {
-        Err(PauseReason::Relay) => bail!("relay: 现在这条连接走的是中继，远程画面只走直连。终端照常能用；直连接通后再打开画面"),
+/// 观看方先查一下：官方公共中继或已关闭画面权限的中继就不开；自建/授权中继放行
+pub fn check_path_with_policy(info: &path::PathInfo, policy: &ScreenRelayPolicy) -> Result<()> {
+    match policy.check(info) {
+        Err(PauseReason::Relay) => bail!(
+            "relay: 当前连接走的是官方公共中继（或未允许画面的中继），为保护公共带宽远程画面已暂停。可等待直连接通，或在 设置 → 连接设置 中添加自建/分享中继并开启「允许画面」"
+        ),
         _ => Ok(()),
     }
+}
+
+/// 兼容旧调用的默认检查（无自定义节点池上下文时）
+pub fn check_path(info: &path::PathInfo) -> Result<()> {
+    check_path_with_policy(info, &ScreenRelayPolicy::default())
 }
 
 // ---------------------------------------------------------------- 被连方
@@ -774,6 +829,7 @@ pub struct ScreenViewerSummary {
 struct RateControl {
     bitrate: u32,
     max: u32,
+    relay_cap: Option<u32>,
     min_delay: Duration,
     /// QUIC 量到的最小往返：一帧的确认不可能比这还快
     floor: Duration,
@@ -795,6 +851,7 @@ impl RateControl {
         RateControl {
             bitrate: quality.start_bitrate(),
             max: quality.max_bitrate(),
+            relay_cap: None,
             min_delay: rtt,
             floor: Duration::ZERO,
             link_bps: 0,
@@ -807,11 +864,26 @@ impl RateControl {
         }
     }
 
+    fn effective_max(&self) -> u32 {
+        self.relay_cap.map_or(self.max, |cap| self.max.min(cap))
+    }
+
+    fn set_relay_cap(&mut self, cap: Option<u32>) -> Option<u32> {
+        self.relay_cap = cap;
+        let clamped = self.bitrate.min(self.effective_max());
+        if clamped != self.bitrate {
+            self.bitrate = clamped;
+            Some(clamped)
+        } else {
+            None
+        }
+    }
+
     /// 码率上限：4:4:4 的颜色多一倍数据，放宽一半，但不超过 80 Mbps（家用宽带的直连一般就这么多）；帧率高于 60 再同比放大
     fn set_max(&mut self, quality: Quality, yuv444: bool) {
         let base = if yuv444 { (quality.max_bitrate() / 2 * 3).min(80_000_000).max(quality.max_bitrate()) } else { quality.max_bitrate() };
         self.max = scaled_bitrate(base, self.fps);
-        self.bitrate = self.bitrate.min(self.max);
+        self.bitrate = self.bitrate.min(self.effective_max());
     }
 
     /// 换了帧率（开始抓、换屏、换档以后按新的屏幕算）：码率上限跟着按新帧率放大或缩回
@@ -819,13 +891,14 @@ impl RateControl {
         let base = self.max as u64 * DEFAULT_REFRESH_HZ as u64 / self.fps.max(DEFAULT_REFRESH_HZ) as u64;
         self.fps = fps;
         self.max = scaled_bitrate(base as u32, fps);
-        self.bitrate = self.bitrate.min(self.max);
+        self.bitrate = self.bitrate.min(self.effective_max());
     }
 
     fn set_quality(&mut self, quality: Quality) {
         self.max = scaled_bitrate(quality.max_bitrate(), self.fps);
-        // 切到清晰档马上拉满；切到别的档不超过它的上限
-        self.bitrate = if quality == Quality::Sharp { quality.start_bitrate() } else { self.bitrate.min(self.max) };
+        // 切到清晰档马上拉满（仍受中继上限约束）；切到别的档不超过它的上限
+        let cap = self.effective_max();
+        self.bitrate = if quality == Quality::Sharp { quality.start_bitrate().min(cap) } else { self.bitrate.min(cap) };
     }
 
     /// QUIC 那边的链路情况：最小往返、拥塞窗口能撑起的速度
@@ -879,9 +952,10 @@ impl RateControl {
             }
             return None;
         }
-        if now - self.last_congested >= INCREASE_AFTER && self.bitrate < self.max {
+        let cap = self.effective_max();
+        if now - self.last_congested >= INCREASE_AFTER && self.bitrate < cap {
             // 每个周期加 15%，从最低涨到均衡档的最高大概十几秒
-            self.bitrate = (((self.bitrate as f64) * 1.15) as u32).min(self.max);
+            self.bitrate = (((self.bitrate as f64) * 1.15) as u32).min(cap);
             self.last_congested = now - INCREASE_AFTER + Duration::from_millis(500);
             return Some(self.bitrate);
         }
@@ -1164,6 +1238,7 @@ pub async fn serve<S, R>(
     mut send: S,
     mut recv: R,
     stop: Arc<Notify>,
+    policy: Arc<std::sync::RwLock<ScreenRelayPolicy>>,
 ) -> Result<()>
 where
     S: AsyncWrite + Unpin + Send + 'static,
@@ -1178,11 +1253,28 @@ where
         .or(displays.first())
         .map(|d| d.id.clone())
         .ok_or_else(|| anyhow!("对方电脑现在没有可用的显示器（没接显示器，或者显示器都关了），看不了画面"))?;
-    let mut quality = open.quality;
+
+    let initial_eval = policy.read().unwrap().check(&path::current(&conn));
+    let mut current_relay_cap = match initial_eval {
+        Ok(ScreenPathAllowance::Relay { max_bitrate_bps }) => Some(max_bitrate_bps),
+        _ => None,
+    };
+    let mut quality = match (open.quality, current_relay_cap) {
+        (Quality::Sharp, Some(cap)) if cap <= 4_000_000 => Quality::Smooth,
+        (Quality::Sharp, Some(_)) => Quality::Balanced,
+        (q, _) => q,
+    };
 
     // 先把抓屏开起来，开不起来就按普通错误回给观看方，让它看到原因
     let rtt = Duration::from_millis(path::current(&conn).rtt_ms.unwrap_or(50));
     let mut rate = RateControl::new(quality, rtt);
+    if let Some(cap) = current_relay_cap {
+        rate.set_relay_cap(Some(cap));
+        let initial_bps = (cap / 2).clamp(MIN_BITRATE, rate.effective_max());
+        if rate.bitrate > initial_bps {
+            rate.bitrate = initial_bps;
+        }
+    }
     // 观看方能硬件解码 H.265 就请编码器用 H.265（这台编不了时实现自己退回 H.264）
     let codec = if open.codecs.contains(&VideoCodec::H265) { VideoCodec::H265 } else { VideoCodec::H264 };
     // 观看方认得颜色标记才用全范围、广色域；老观看方一律按视频范围、sRGB 解
@@ -1223,9 +1315,15 @@ where
     };
     rate.set_fps(running.fps);
 
-    // 能操作时带上能选的分辨率
+    // 能操作时带上能选的分辨率与锁定键初始状态
     let shown = blocking(&backend, move |b| describe(b, control)).await.unwrap_or_else(|_| displays.clone());
     let display_modes = control && (shown.iter().any(|d| !d.modes.is_empty()) || backend.virtual_displays_supported());
+    let initial_locks = if control && open.lock_sync { blocking(&backend, |b| Ok(b.lock_keys())).await.ok().flatten() } else { None };
+    let initial_profile = open.key_profile.unwrap_or(if open.translate_keys {
+        crate::screen_keys::KeyProfile::Auto
+    } else {
+        crate::screen_keys::KeyProfile::Raw
+    });
     // 第一条用普通的控制消息格式回，观看方的 open_stream 按普通消息读
     crate::proto::write_msg(
         &mut send,
@@ -1239,6 +1337,8 @@ where
                 clip_token: clip.as_ref().map_or(0, |c| c.token()),
                 input_v2: control && backend.input_v2(),
                 translate_keys: control && open.keyboard.is_some(),
+                key_config: control && open.keyboard.is_some(),
+                lock_keys: initial_locks,
                 audio_token: host_audio.as_ref().map_or(0, |a| a.token()),
                 privacy: privacy.is_some(),
                 display_modes,
@@ -1259,11 +1359,15 @@ where
         let backend = backend.clone();
         let current_display = current_display.clone();
         let clip = clip.clone();
-        // 快捷键转换：观看方报了键盘习惯才做，两边同一种系统时它什么都不换
-        let mut keys = open
-            .keyboard
-            .filter(|_| control)
-            .map(|kind| crate::screen_keys::KeyTranslator::new(kind, crate::screen_keys::KeyboardKind::local(), open.translate_keys));
+        // 快捷键转换：观看方报了键盘习惯才做，同系统开了替代映射也会处理
+        let mut keys = open.keyboard.filter(|_| control).map(|kind| {
+            crate::screen_keys::KeyTranslator::with_options(
+                kind,
+                crate::screen_keys::KeyboardKind::local(),
+                initial_profile,
+                open.alt_shortcuts,
+            )
+        });
         tokio::spawn(async move {
             loop {
                 match read_json::<_, ViewerMsg>(&mut recv).await {
@@ -1288,7 +1392,7 @@ where
                         }
                         let display = current_display.lock().unwrap().clone();
                         let events = match keys.as_mut() {
-                            Some(keys) => keys.feed(ev, || backend.frontmost_terminal()),
+                            Some(keys) => keys.feed_scene(ev, || backend.frontmost_scene()),
                             None => vec![ev],
                         };
                         for ev in &events {
@@ -1302,6 +1406,37 @@ where
                         let display = current_display.lock().unwrap().clone();
                         for ev in keys.set_enabled(on) {
                             let _ = backend.inject(&display, &ev);
+                        }
+                    }
+                    Ok(Some(ViewerMsg::KeyConfig { profile, alt_shortcuts })) => {
+                        let Some(keys) = keys.as_mut() else { continue };
+                        let display = current_display.lock().unwrap().clone();
+                        for ev in keys.set_config(profile, alt_shortcuts) {
+                            let _ = backend.inject(&display, &ev);
+                        }
+                    }
+                    Ok(Some(ViewerMsg::SendChord { codes })) => {
+                        if !control {
+                            continue;
+                        }
+                        let display = current_display.lock().unwrap().clone();
+                        if let Some(keys) = keys.as_mut() {
+                            for ev in keys.release_pending() {
+                                if let Err(e) = backend.inject(&display, &ev) {
+                                    debug!("注入键鼠事件失败：{e:#}");
+                                }
+                            }
+                        }
+                        let limited: Vec<&str> = codes.iter().take(8).map(|s| s.as_str()).collect();
+                        for code in &limited {
+                            if let Err(e) = backend.inject(&display, &InputEvent::Key { code: (*code).to_string(), down: true }) {
+                                debug!("注入组合键按下失败：{e:#}");
+                            }
+                        }
+                        for code in limited.iter().rev() {
+                            if let Err(e) = backend.inject(&display, &InputEvent::Key { code: (*code).to_string(), down: false }) {
+                                debug!("注入组合键松开失败：{e:#}");
+                            }
                         }
                     }
                     Ok(Some(msg)) => {
@@ -1325,12 +1460,15 @@ where
     };
 
     // 发：单独的任务，写满时只卡它自己
-    // 写之前再看一眼线路：已经排着的画面在切到中继以后也不发（恢复直连时主循环会从关键帧重新开始）
+    // 写之前再看一眼线路：已经排着的画面在切到受限中继以后也不发（恢复可用线路时主循环会从关键帧重新开始）
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4);
     let writer_conn = conn.clone();
+    let writer_policy = policy.clone();
     let writer = tokio::spawn(async move {
         while let Some(buf) = out_rx.recv().await {
-            if buf.first() == Some(&KIND_VIDEO) && direct(path::current(&writer_conn).kind).is_err() {
+            if buf.first() == Some(&KIND_VIDEO)
+                && writer_policy.read().unwrap().check(&path::current(&writer_conn)).is_err()
+            {
                 continue;
             }
             if send.write_all(&buf).await.is_err() {
@@ -1378,6 +1516,8 @@ where
     let mut last_capture: Option<CaptureStats> = None;
     let mut slowest_us = 0u64;
     let mut diag = HostDiag::new(&conn);
+    let mut last_locks: Option<LockKeys> = initial_locks;
+    let mut lock_ticks: u32 = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1394,7 +1534,7 @@ where
     let json = |w: &Wire| encode(KIND_MSG, &[&serde_json::to_vec(w).unwrap_or_default()]);
 
     // 一开始就看一眼路
-    if let Err(reason) = direct(path::current(&conn).kind) {
+    if let Err(reason) = initial_eval {
         paused = Some(reason);
         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Paused { reason } })).await;
     }
@@ -1611,20 +1751,57 @@ where
                         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
                     }
                 }
-                Some(ViewerMsg::Input { .. } | ViewerMsg::ClipOffer { .. } | ViewerMsg::TranslateKeys { .. }) => {}
+                Some(ViewerMsg::SyncLockKeys { state: want }) => {
+                    if !control {
+                        continue;
+                    }
+                    if let Ok(actual) = blocking(&backend, move |b| b.sync_lock_keys(want)).await {
+                        last_locks = Some(actual);
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::LockKeys { state: actual } })).await;
+                    }
+                }
+                Some(
+                    ViewerMsg::Input { .. }
+                    | ViewerMsg::ClipOffer { .. }
+                    | ViewerMsg::TranslateKeys { .. }
+                    | ViewerMsg::KeyConfig { .. }
+                    | ViewerMsg::SendChord { .. },
+                ) => {}
                 None => break Ok(()),
             },
             _ = tick.tick() => {
-                // 路：落到中继就暂停
-                let now_path = direct(path::current(&conn).kind).err();
+                lock_ticks = lock_ticks.wrapping_add(1);
+                if open.lock_sync
+                    && control
+                    && lock_ticks % 2 == 0
+                    && let Ok(Some(now_locks)) = blocking(&backend, |b| Ok(b.lock_keys())).await
+                    && last_locks != Some(now_locks)
+                {
+                    last_locks = Some(now_locks);
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::LockKeys { state: now_locks } })).await;
+                }
+                // 路：官方公共中继或禁用画面的中继暂停；直连或自建/授权中继放行并按上限调整码率
+                let eval = policy.read().unwrap().check(&path::current(&conn));
+                let (now_path, next_relay_cap) = match eval {
+                    Ok(ScreenPathAllowance::Direct) => (None, None),
+                    Ok(ScreenPathAllowance::Relay { max_bitrate_bps }) => (None, Some(max_bitrate_bps)),
+                    Err(reason) => (Some(reason), None),
+                };
+                if next_relay_cap != current_relay_cap {
+                    current_relay_cap = next_relay_cap;
+                    if let Some(b) = rate.set_relay_cap(next_relay_cap) {
+                        debug!(bitrate = b, ?next_relay_cap, "按中继上限调整画面码率");
+                        running.capture.set_bitrate(b);
+                    }
+                }
                 if now_path != paused {
                     match now_path {
                         Some(reason) => {
-                            info!(?reason, "远程画面暂停：现在不是直连");
+                            info!(?reason, "远程画面暂停：当前线路不允许画面串流");
                             let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Paused { reason } })).await;
                         }
                         None => {
-                            info!("远程画面恢复：直连已接通");
+                            info!("远程画面恢复：可用线路已接通");
                             need_key = true;
                             inflight.clear();
                             let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Resumed })).await;
@@ -2015,11 +2192,32 @@ mod tests {
     }
 
     #[test]
-    fn only_direct_paths_carry_video() {
+    fn only_direct_or_authorized_relays_carry_video() {
         assert!(direct(PathKind::Ipv4).is_ok());
         assert!(direct(PathKind::Ipv6).is_ok());
         assert_eq!(direct(PathKind::Relay), Err(PauseReason::Relay));
         assert!(check_path(&path::PathInfo { kind: PathKind::Relay, rtt_ms: None, remote: None }).is_err());
+
+        let policy = ScreenRelayPolicy::default();
+        assert!(check_path_with_policy(&path::PathInfo {
+            kind: PathKind::Relay,
+            rtt_ms: Some(40),
+            remote: Some("https://aps1-1.relay.n0.iroh.link.".into()),
+        }, &policy).is_err());
+        assert!(check_path_with_policy(&path::PathInfo {
+            kind: PathKind::Relay,
+            rtt_ms: Some(25),
+            remote: Some("https://self-relay.example.com".into()),
+        }, &policy).is_ok());
+
+        let mut rate = RateControl::new(Quality::Sharp, Duration::from_millis(20));
+        assert!(rate.bitrate > 12_000_000);
+        assert_eq!(rate.set_relay_cap(Some(8_000_000)), Some(8_000_000));
+        assert_eq!(rate.bitrate, 8_000_000);
+        rate.last_congested = Instant::now() - INCREASE_AFTER;
+        assert!(rate.tick(None).is_none(), "中继码率不应突破中继上限");
+        assert_eq!(rate.set_relay_cap(None), None);
+        assert_eq!(rate.effective_max(), Quality::Sharp.max_bitrate());
     }
 
     #[test]

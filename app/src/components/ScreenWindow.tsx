@@ -2,19 +2,55 @@
 // 画面在对方电脑上用硬件编码（H.264），这里用 WebCodecs 交给显卡解码，解出来的帧直接画到 canvas 上。
 // 键盘按物理位置（KeyboardEvent.code）发过去，对方按它自己的键盘布局出字；鼠标坐标按画面的 0~1 发。
 // 画面只走直连：连接落到中继上时对方暂停发画面，终端照常能用，直连恢复后自动接着放。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Description, Dropdown, Header, Label } from "@heroui/react";
-import { Check, ChevronDown, ClipboardCopy, Crosshair, Expand, Keyboard, LoaderCircle, Monitor, MousePointer2, MousePointerClick, RefreshCw, Send, Shield, ShieldCheck, Shrink, Type, Upload, Volume2, VolumeX, X } from "lucide-react";
+import {
+  AppWindow,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardCopy,
+  Command,
+  Crosshair,
+  Expand,
+  Keyboard,
+  LayoutGrid,
+  LoaderCircle,
+  Lock,
+  Monitor,
+  MousePointer2,
+  MousePointerClick,
+  RefreshCw,
+  Search,
+  Send,
+  Shield,
+  ShieldCheck,
+  Shrink,
+  SlidersHorizontal,
+  SquareArrowOutUpRight,
+  TriangleAlert,
+  Type,
+  Unlock,
+  Upload,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
 import { PcmPlayer } from "./audioPlayer";
 import {
   api,
+  type KeyGrabEventPayload,
+  type KeyGrabStatusView,
   type ScreenDisplay,
   type ScreenDisplayMode,
   type ScreenInput,
+  type ScreenKeyProfile,
+  type ScreenLockKeys,
   type PathInfo,
   type RemoteInfo,
   type ScreenCodec,
@@ -28,6 +64,33 @@ import {
   type ScreenVideoConfig,
   type ScreenViewerMsg,
 } from "../api";
+import {
+  DEFAULT_SCREEN_PREFS,
+  loadScreenPrefs,
+  saveScreenPrefs,
+  transformWheelDelta,
+  type ScreenDevicePrefs,
+} from "@/lib/screenPrefs";
+import {
+  buildChordEvents,
+  filterPaletteCommands,
+  shortcutsForPlatform,
+  type PaletteItem,
+  type SystemShortcutAction,
+} from "@/lib/screenShortcuts";
+import {
+  INITIAL_VIEWPORT,
+  SpacePanMachine,
+  applyPinchZoom,
+  clampPan,
+  clientToRemote,
+  computeContentRect,
+  computeEdgePanDelta,
+  remoteToStage,
+  type Size2D,
+  type ViewportState,
+} from "@/lib/screenViewport";
+import { ScreenImeController } from "@/lib/screenIme";
 import { Button } from "@/components/ui/button";
 import { Toaster, toast } from "@/components/ui/toast";
 import { ConnectionCard, Row, Section } from "./ConnectionCard";
@@ -61,8 +124,41 @@ const sameMode = (a?: ScreenDisplayMode, b?: ScreenDisplayMode) =>
 const VIRTUAL_HIDPI: ScreenDisplayMode = { width: 1920, height: 1080, hidpi: true };
 const VIRTUAL_PLAIN: ScreenDisplayMode = { width: 1920, height: 1080 };
 
-/** 工具栏的屏幕菜单：切屏幕、换当前屏幕的分辨率、建删虚拟屏 */
-function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove }: {
+function shortcutLabel(item: SystemShortcutAction): string {
+  switch (item.id) {
+    case "win-ctrl-alt-del": return t("发送 Ctrl+Alt+Del");
+    case "win-alt-tab": return t("切换窗口 (Alt+Tab)");
+    case "win-alt-shift-tab": return t("反向切换窗口 (Alt+Shift+Tab)");
+    case "win-tab": return t("任务视图 (Win+Tab)");
+    case "win-d": return t("显示桌面 (Win+D)");
+    case "win-l": return t("锁定电脑 (Win+L)");
+    case "win-ctrl-shift-esc": return t("任务管理器 (Ctrl+Shift+Esc)");
+    case "win-e": return t("文件资源管理器 (Win+E)");
+    case "win-r": return t("运行对话框 (Win+R)");
+    case "win-v": return t("剪贴板历史 (Win+V)");
+    case "win-space": return t("切换输入法 (Win+Space)");
+    case "win-alt-f4": return t("关闭当前窗口 (Alt+F4)");
+    case "mac-spotlight": return t("聚焦搜索 (⌘+Space)");
+    case "mac-cmd-tab": return t("切换应用 (⌘+Tab)");
+    case "mac-mission-control": return t("调度中心 (⌃+↑)");
+    case "mac-space-left": return t("上一个桌面 (⌃+←)");
+    case "mac-space-right": return t("下一个桌面 (⌃+→)");
+    case "mac-force-quit": return t("强制退出应用 (⌘+⌥+Esc)");
+    case "mac-hide": return t("隐藏当前应用 (⌘+H)");
+    case "mac-lock": return t("锁定屏幕 (⌃+⌘+Q)");
+    case "all-esc": return t("发送 Esc");
+    case "all-ctrl-c": return t("终端中断 (Ctrl+C)");
+    default: return item.label;
+  }
+}
+
+function shortcutNote(item: SystemShortcutAction): string | undefined {
+  if (item.id === "win-ctrl-alt-del") return t("安全桌面需高权限服务");
+  return item.note;
+}
+
+/** 工具栏的屏幕菜单：切屏幕、分屏独立窗口、换分辨率、建删虚拟屏 */
+function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove, onOpenNewWindow, onExpandAll }: {
   started: ScreenStarted;
   display: string | null;
   busy: boolean;
@@ -70,6 +166,8 @@ function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove
   onMode: (d: ScreenDisplay, mode: ScreenDisplayMode) => void;
   onAdd: (mode: ScreenDisplayMode) => void;
   onRemove: (d: ScreenDisplay) => void;
+  onOpenNewWindow: (d: ScreenDisplay) => void;
+  onExpandAll: () => void;
 }) {
   const displays = started.displays;
   const cur = displays.find((d) => d.id === display);
@@ -77,10 +175,16 @@ function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove
   // 外接显示器系统不给 HiDPI 档：提示用虚拟屏
   const noHidpi = !!cur && !cur.virtual && modes.length > 0 && !modes.some((m) => m.hidpi) && started.virtual_displays;
   const act = (key: string) => {
-    const [kind, arg] = [key.slice(0, key.indexOf(":")), key.slice(key.indexOf(":") + 1)];
+    const sep = key.indexOf(":");
+    const [kind, arg] = sep >= 0 ? [key.slice(0, sep), key.slice(sep + 1)] : [key, ""];
     if (kind === "d") {
       const d = displays.find((x) => x.id === arg);
       if (d) onSwitch(d);
+    } else if (kind === "win") {
+      const d = displays.find((x) => x.id === arg);
+      if (d) onOpenNewWindow(d);
+    } else if (kind === "expand") {
+      onExpandAll();
     } else if (kind === "m" && cur) {
       const m = modes[Number(arg)];
       if (m && !sameMode(m, cur.mode)) onMode(cur, m);
@@ -108,6 +212,21 @@ function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove
               </Dropdown.Item>
             ))}
           </Dropdown.Section>
+          {displays.length > 1 ? (
+            <Dropdown.Section>
+              <Header>{t("独立窗口")}</Header>
+              {displays.map((d) => (
+                <Dropdown.Item key={`win:${d.id}`} id={`win:${d.id}`} textValue={t("独立窗口打开 {{name}}", { name: d.name })}>
+                  <SquareArrowOutUpRight className="size-3.5 shrink-0" aria-hidden="true" />
+                  <Label>{t("独立窗口打开 {{name}}", { name: d.name })}</Label>
+                </Dropdown.Item>
+              ))}
+              <Dropdown.Item key="expand:all" id="expand:all" textValue={t("在独立窗口展开全部屏幕")}>
+                <AppWindow className="size-3.5 shrink-0" aria-hidden="true" />
+                <Label>{t("在独立窗口展开全部屏幕")}</Label>
+              </Dropdown.Item>
+            </Dropdown.Section>
+          ) : null}
           {modes.length > 0 ? (
             <Dropdown.Section>
               <Header>{t("分辨率")}</Header>
@@ -258,11 +377,25 @@ function loadAudioOn() {
 }
 
 export default function ScreenWindow() {
-  const [device, setDevice] = useState<{ endpointId: string; name: string; platform: string } | null>(null);
+  const [device, setDevice] = useState<{
+    endpointId: string;
+    name: string;
+    platform: string;
+    display?: string | null;
+    displayName?: string | null;
+  } | null>(null);
+  const [prefs, setPrefs] = useState<ScreenDevicePrefs>(() => ({ ...DEFAULT_SCREEN_PREFS }));
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
   const [connId, setConnId] = useState<number | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: "waiting" });
   const [started, setStarted] = useState<ScreenStarted | null>(null);
+  const startedRef = useRef(started);
+  startedRef.current = started;
   const [display, setDisplay] = useState<string | null>(null);
+  const displayRef = useRef(display);
+  displayRef.current = display;
+  const openDisplayRef = useRef<string | null>(null);
   const [paused, setPaused] = useState<"relay" | "connecting" | null>(null);
   /** 隐私屏：对方说现在盖没盖着；想不想盖（重连以后照着它再盖上）；等对方回话 */
   const [privacy, setPrivacy] = useState(false);
@@ -299,12 +432,54 @@ export default function ScreenWindow() {
   const remoteCursorRef = useRef(remoteCursor);
   remoteCursorRef.current = remoteCursor;
   const insideRef = useRef(false);
-  // 窗口大小变了，只看时画的对方指针要跟着挪
-  const [, setLayoutTick] = useState(0);
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const imeInputRef = useRef<HTMLInputElement>(null);
+  const imeCtrl = useRef(new ScreenImeController());
+  const [imeText, setImeText] = useState("");
+  const [stageSize, setStageSize] = useState<Size2D>({ width: 0, height: 0 });
+  const [frameSize, setFrameSize] = useState<Size2D>({ width: 0, height: 0 });
+  const [viewport, setViewport] = useState<ViewportState>(INITIAL_VIEWPORT);
+  const stageSizeRef = useRef(stageSize);
+  stageSizeRef.current = stageSize;
+  const frameSizeRef = useRef(frameSize);
+  frameSizeRef.current = frameSize;
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  const contentRect = computeContentRect(viewport, stageSize, frameSize, dpr);
+  const contentRectRef = useRef(contentRect);
+  contentRectRef.current = contentRect;
+  const spacePanRef = useRef(new SpacePanMachine());
+  const [spaceHolding, setSpaceHolding] = useState(false);
+  const panDragRef = useRef<{ mode: "space" | "middle"; moved: boolean; startX: number; startY: number; lastX: number; lastY: number } | null>(null);
+  const edgeCursorRef = useRef<{ x: number; y: number } | null>(null);
+  const physicalCtrlRef = useRef(false);
+  const touchSwipeRef = useRef<{ fingers: number; startX: number; startY: number; handled: boolean } | null>(null);
+
+  const [grabEnabled, setGrabEnabled] = useState(false);
+  const [grabStatus, setGrabStatus] = useState<KeyGrabStatusView>({ active: false, supported: false, degraded_reason: null });
+  const [remoteLocks, setRemoteLocks] = useState<ScreenLockKeys | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteIndex, setPaletteIndex] = useState(0);
+  const [desktopStripOpen, setDesktopStripOpen] = useState(false);
+  const modalOpenRef = useRef(false);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
-    const onResize = () => setLayoutTick((n) => n + 1);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    const stage = stageRef.current;
+    if (!stage) return;
+    const update = () => setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
+    update();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", update);
+      return () => window.removeEventListener("resize", update);
+    }
+    const ro = new ResizeObserver(update);
+    ro.observe(stage);
+    return () => ro.disconnect();
   }, []);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -324,6 +499,7 @@ export default function ScreenWindow() {
   /** 送文字的小框 */
   const [textOpen, setTextOpen] = useState(false);
   const [textValue, setTextValue] = useState("");
+  modalOpenRef.current = textOpen || paletteOpen || menuOpen;
   /** 拖着文件进窗口时亮起的分区 */
   const [dropZone, setDropZone] = useState<ScreenDropZone | null>(null);
   // 延迟和首帧：收到每帧的时间（按序号），本机从收到到画出来的平均耗时，对方同意以后多久出第一帧
@@ -350,9 +526,31 @@ export default function ScreenWindow() {
   /** 下一次发消息前先把本机剪贴板发过去 */
   const syncClipboard = useRef(false);
 
-  // 自己是哪台设备的
+  // 自己是哪台设备的（以及分屏窗口锁定的显示器 & 本设备交互偏好）
   useEffect(() => {
-    void api.screenWindowInfo().then((info) => setDevice({ endpointId: info.endpoint_id, name: info.device_name, platform: info.platform })).catch(() => {});
+    void api.screenWindowInfo().then((info) => {
+      const loaded = loadScreenPrefs(info.endpoint_id);
+      prefsRef.current = loaded;
+      setPrefs(loaded);
+      const translateOn = loaded.keyProfile !== "raw";
+      setSwapMeta(translateOn);
+      swapRef.current = translateOn;
+      if (info.display) {
+        openDisplayRef.current = info.display;
+        setDisplay(info.display);
+        displayRef.current = info.display;
+        // 分屏辅窗口默认静音，避免多个窗口同时播放双倍声音
+        setAudioOn(false);
+        audioOnRef.current = false;
+      }
+      setDevice({
+        endpointId: info.endpoint_id,
+        name: info.device_name,
+        platform: info.platform,
+        display: info.display ?? null,
+        displayName: info.display_name ?? null,
+      });
+    }).catch(() => {});
   }, []);
 
   // 这台设备现在用哪条连接
@@ -384,7 +582,10 @@ export default function ScreenWindow() {
 
   useEffect(() => {
     if (!device) return;
-    void getCurrentWindow().setTitle(t("{{device}} — 远程画面", { device: device.name })).catch(() => {});
+    const title = device.displayName
+      ? t("{{device}} · {{display}} — 远程画面", { device: device.name, display: device.displayName })
+      : t("{{device}} — 远程画面", { device: device.name });
+    void getCurrentWindow().setTitle(title).catch(() => {});
   }, [device]);
 
   // ---------------------------------------------------------------- 发消息：鼠标移动和滚轮按帧合并，其他的按顺序马上发
@@ -420,6 +621,108 @@ export default function ScreenWindow() {
       window.setTimeout(flush, Math.max(0, INPUT_FLUSH_MS - (performance.now() - lastFlush.current)));
     }
   }, [flush]);
+
+  const deviceRef = useRef(device);
+  deviceRef.current = device;
+  const canExtraInput = phase.kind === "live" && control && !!started?.control && !!started?.input_v2;
+  const canExtraInputRef = useRef(canExtraInput);
+  canExtraInputRef.current = canExtraInput;
+
+  const focusRemoteInput = useCallback(() => {
+    if (modalOpenRef.current) return;
+    if (canExtraInputRef.current && prefsRef.current.inlineIme && imeInputRef.current) {
+      imeInputRef.current.focus({ preventScroll: true });
+    } else {
+      canvasRef.current?.focus({ preventScroll: true });
+    }
+  }, []);
+
+  const isInputFocused = useCallback(() => {
+    const el = document.activeElement;
+    return el === canvasRef.current || (imeInputRef.current != null && el === imeInputRef.current);
+  }, []);
+
+  const updatePrefs = useCallback((patch: Partial<ScreenDevicePrefs>) => {
+    const id = deviceRef.current?.endpointId ?? "";
+    const next = saveScreenPrefs(id, patch);
+    prefsRef.current = next;
+    setPrefs(next);
+    if (patch.keyProfile !== undefined || patch.altShortcuts !== undefined) {
+      const translateOn = next.keyProfile !== "raw";
+      setSwapMeta(translateOn);
+      swapRef.current = translateOn;
+      if (screenId.current != null) {
+        if (startedRef.current?.key_config) {
+          send({ t: "key_config", profile: next.keyProfile, alt_shortcuts: next.altShortcuts });
+        } else if (startedRef.current?.translate_keys && patch.keyProfile !== undefined) {
+          send({ t: "translate_keys", on: translateOn });
+        }
+      }
+    }
+    if (patch.inlineIme !== undefined) {
+      imeCtrl.current.reset();
+      setImeText("");
+      requestAnimationFrame(focusRemoteInput);
+    }
+  }, [focusRemoteInput, send]);
+
+  const sendChord = useCallback((codes: readonly string[]) => {
+    if (!controlRef.current || screenId.current == null || codes.length === 0) return;
+    if (startedRef.current?.key_config) {
+      send({ t: "send_chord", codes: [...codes] });
+    } else {
+      for (const ev of buildChordEvents(codes)) {
+        send({ t: "input", ev });
+      }
+    }
+  }, [send]);
+
+  const syncLocalLocks = useCallback(async (forceCaps?: boolean) => {
+    if (!controlRef.current || screenId.current == null) return;
+    const base = await api.screenLocalLockKeys().catch(() => null);
+    const state = forceCaps !== undefined ? { ...(base ?? {}), caps: forceCaps } : base;
+    if (state && screenId.current != null) {
+      send({ t: "sync_lock_keys", state });
+    }
+  }, [send]);
+
+  const toggleViewportMode = useCallback(() => {
+    setViewport((v) => {
+      if (v.mode === "native" || v.zoom > 1.02) return INITIAL_VIEWPORT;
+      return clampPan({ mode: "native", zoom: 1, panX: 0, panY: 0 }, stageSizeRef.current, frameSizeRef.current, window.devicePixelRatio || 1);
+    });
+    requestAnimationFrame(focusRemoteInput);
+  }, [focusRemoteInput]);
+
+  const openDisplayWindow = useCallback((d: ScreenDisplay) => {
+    const dev = deviceRef.current;
+    if (!dev) return;
+    void api.openScreenWindow(dev.endpointId, dev.name, dev.platform, d.id, d.name).catch((e) => toast.error(String(e)));
+  }, []);
+
+  const expandAllDisplays = useCallback(() => {
+    const dev = deviceRef.current;
+    const all = startedRef.current?.displays ?? [];
+    if (!dev || all.length <= 1) return;
+    let opened = 0;
+    for (const d of all) {
+      if (d.id === displayRef.current) continue;
+      opened += 1;
+      void api.openScreenWindow(dev.endpointId, dev.name, dev.platform, d.id, d.name).catch((e) => toast.error(String(e)));
+    }
+    if (opened > 0) {
+      toast.notice(t("已在独立窗口打开其余 {{count}} 块屏幕", { count: opened }));
+    }
+  }, []);
+
+  const triggerDesktopAction = useCallback((dir: "prev" | "overview" | "next") => {
+    const remoteMac = deviceRef.current?.platform === "macos";
+    const codes = remoteMac
+      ? (dir === "prev" ? ["ControlLeft", "ArrowLeft"] : dir === "next" ? ["ControlLeft", "ArrowRight"] : ["ControlLeft", "ArrowUp"])
+      : (dir === "prev" ? ["ControlLeft", "MetaLeft", "ArrowLeft"] : dir === "next" ? ["ControlLeft", "MetaLeft", "ArrowRight"] : ["MetaLeft", "Tab"]);
+    sendChord(codes);
+    requestAnimationFrame(focusRemoteInput);
+  }, [focusRemoteInput, sendChord]);
 
   // ---------------------------------------------------------------- 解码
 
@@ -496,6 +799,7 @@ export default function ScreenWindow() {
       if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
         canvas.width = frame.displayWidth;
         canvas.height = frame.displayHeight;
+        setFrameSize({ width: frame.displayWidth, height: frame.displayHeight });
       }
       // 画布按屏幕的色域开：广色域屏幕上 P3 的画面不会被压回 sRGB；sRGB 的画面浏览器自己换算
       canvas.getContext("2d", { colorSpace: WIDE_GAMUT ? "display-p3" : "srgb" })?.drawImage(frame, 0, 0);
@@ -641,6 +945,7 @@ export default function ScreenWindow() {
         else if (ev.msg.t === "stats") setStats({ fps: ev.msg.fps, bitrate: ev.msg.bitrate, target: ev.msg.target_fps, encoder: ev.msg.encoder, encodeMs: ev.msg.encode_us ? ev.msg.encode_us / 1000 : undefined });
         else if (ev.msg.t === "cursor") setRemoteCursor({ x: ev.msg.x, y: ev.msg.y, visible: ev.msg.visible });
         else if (ev.msg.t === "cursor_shape") setLook(cursorLook(ev.msg.shape));
+        else if (ev.msg.t === "lock_keys") setRemoteLocks(ev.msg.state);
         else if (ev.msg.t === "privacy") {
           setPrivacy(ev.msg.on);
           setPrivacyBusy(false);
@@ -662,6 +967,7 @@ export default function ScreenWindow() {
         resetDecoder();
         setStats(null);
         setRecv(null);
+        setRemoteLocks(null);
         setPhase({ kind: "ended", message: ev.reason ? readable(ev.reason) : null });
         return;
     }
@@ -687,12 +993,35 @@ export default function ScreenWindow() {
       try {
         const [codecs, chroma444] = await Promise.all([supportedCodecs(), supportsHevc444()]);
         if (cancelled) return;
-        const opened = await api.screenOpen(connId, quality, true, display, codecs, chroma444, isMac ? "mac" : "pc", swapRef.current, audioOnRef.current, onEvent);
+        const opened = await api.screenOpen(
+          connId,
+          quality,
+          true,
+          displayRef.current ?? openDisplayRef.current,
+          codecs,
+          chroma444,
+          isMac ? "mac" : "pc",
+          prefsRef.current.keyProfile !== "raw",
+          prefsRef.current.keyProfile,
+          prefsRef.current.altShortcuts,
+          true,
+          audioOnRef.current,
+          onEvent,
+        );
         if (cancelled) { void api.screenClose(opened.screen_id); return; }
         screenId.current = opened.screen_id;
         setStarted(opened.started);
+        setRemoteLocks(opened.started.lock_keys ?? null);
         setDisplayBusy(false);
         setDisplay(opened.started.display);
+        displayRef.current = opened.started.display;
+        if (opened.started.control) {
+          void api.screenLocalLockKeys().then((local) => {
+            if (local && screenId.current === opened.screen_id) {
+              send({ t: "sync_lock_keys", state: local });
+            }
+          }).catch(() => {});
+        }
         // 重连以后对方那边的隐私屏已经撤了：之前开着就再盖上
         setPrivacy(false);
         setPrivacyBusy(false);
@@ -710,7 +1039,7 @@ export default function ScreenWindow() {
         recvAt.current.clear();
         setPhase({ kind: "live" });
         // 画面拿到焦点，直接就能打字
-        requestAnimationFrame(() => canvasRef.current?.focus());
+        requestAnimationFrame(focusRemoteInput);
       } catch (e) {
         if (!cancelled) setPhase({ kind: "error", message: readable(String(e)) });
       }
@@ -732,49 +1061,70 @@ export default function ScreenWindow() {
     return () => window.removeEventListener("beforeunload", stop);
   }, []);
 
-  // ---------------------------------------------------------------- 键鼠
+  // ---------------------------------------------------------------- 键鼠、视口与系统键接管
 
-  /** 鼠标在画面上的位置（0~1）；画面按比例缩放居中，四周黑边外的不算 */
+  /** 鼠标在画面上的位置（0~1）；按适应 / 1:1 / 捏合缩放后的实际内容矩形换算 */
   const pos = useCallback((e: { clientX: number; clientY: number }) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !canvas.width) return null;
-    const r = canvas.getBoundingClientRect();
-    const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
-    const w = canvas.width * scale, h = canvas.height * scale;
-    const left = r.left + (r.width - w) / 2, top = r.top + (r.height - h) / 2;
-    const x = (e.clientX - left) / w, y = (e.clientY - top) / h;
-    return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
+    const stage = stageRef.current;
+    const rect = contentRectRef.current;
+    if (!stage || rect.width <= 0 || rect.height <= 0) return null;
+    return clientToRemote(e.clientX, e.clientY, stage.getBoundingClientRect(), rect);
   }, []);
 
-  /** 画面上的本机指针：操作时换成对方指针的样子（跟手，零延迟）；对方藏起指针时也藏；
-   * 对方是老版本（指针画在画面里）就藏起本机的，免得两个指针；在四周黑边上、只看时用普通箭头 */
+  /** 画面上的本机指针：操作时换成对方指针的样子（跟手，零延迟）；拖拽平移时用 grab/grabbing */
   const applyCursor = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     let css = "default";
-    if (controlRef.current && insideRef.current) {
+    if (panDragRef.current?.moved) css = "grabbing";
+    else if (spaceHolding && contentRectRef.current.scrollable) css = "grab";
+    else if (controlRef.current && insideRef.current) {
       const remote = remoteCursorRef.current;
-      if (!remote) css = "none";
-      else if (!remote.visible) css = "none";
+      if (!remote || !remote.visible) css = "none";
       else css = lookRef.current?.css ?? "default";
     }
     if (canvas.style.cursor !== css) canvas.style.cursor = css;
-  }, []);
-  // 换了画布（切到 4:4:4 时整块换掉）也要重新设
-  useEffect(applyCursor, [applyCursor, look, remoteCursor?.visible, control, started]);
+  }, [spaceHolding]);
+  // 换了画布或视口变化时同步光标样式
+  useEffect(applyCursor, [applyCursor, look, remoteCursor?.visible, control, started, spaceHolding, viewport]);
 
-  /** 锁定鼠标时一个 CSS 像素算对方屏幕上几个像素：按画面显示的大小和对方屏幕的实际像素换算 */
+  /** 锁定鼠标时一个 CSS 像素算对方屏幕上几个像素 */
   const remotePerCss = () => {
-    const canvas = canvasRef.current;
     const d = started?.displays.find((x) => x.id === display);
-    if (!canvas || !canvas.width) return 1;
-    const r = canvas.getBoundingClientRect();
-    const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
-    const shownWidth = canvas.width * scale;
-    return shownWidth > 0 ? (d?.width ?? canvas.width) / shownWidth : 1;
+    const shownWidth = contentRectRef.current.width;
+    const frameW = frameSizeRef.current.width;
+    return shownWidth > 0 ? (d?.width ?? (frameW || 1)) / shownWidth : 1;
   };
 
+  const panBy = useCallback((dx: number, dy: number) => {
+    setViewport((v) =>
+      clampPan(
+        { ...v, panX: v.panX + dx, panY: v.panY + dy },
+        stageSizeRef.current,
+        frameSizeRef.current,
+        window.devicePixelRatio || 1,
+      ),
+    );
+  }, []);
+
   const onPointerMove = (e: React.PointerEvent) => {
+    if (!lockedRef.current && stageRef.current) {
+      const sr = stageRef.current.getBoundingClientRect();
+      edgeCursorRef.current = { x: e.clientX - sr.left, y: e.clientY - sr.top };
+    }
+    const drag = panDragRef.current;
+    if (drag) {
+      const dx = e.clientX - drag.lastX;
+      const dy = e.clientY - drag.lastY;
+      drag.lastX = e.clientX;
+      drag.lastY = e.clientY;
+      if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) > 4) {
+        drag.moved = true;
+        applyCursor();
+      }
+      if (drag.moved && (dx !== 0 || dy !== 0)) panBy(dx, dy);
+      return;
+    }
     if (lockedRef.current) {
       if (!controlRef.current) return;
       const k = remotePerCss();
@@ -793,7 +1143,40 @@ export default function ScreenWindow() {
     pendingMove.current = { k: "move", x: p.x, y: p.y };
     send({ t: "input", ev: pendingMove.current }, true);
   };
+
   const onPointerButton = (e: React.PointerEvent, down: boolean) => {
+    if (down) {
+      if (e.button === 0 && !lockedRef.current && spacePanRef.current.onPointerDragStart()) {
+        panDragRef.current = { mode: "space", moved: true, startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY };
+        (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+        focusRemoteInput();
+        applyCursor();
+        e.preventDefault();
+        return;
+      }
+      if (e.button === 1 && !lockedRef.current && contentRectRef.current.scrollable) {
+        panDragRef.current = { mode: "middle", moved: false, startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY };
+        (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+        focusRemoteInput();
+        e.preventDefault();
+        return;
+      }
+    } else if (panDragRef.current) {
+      const drag = panDragRef.current;
+      if ((drag.mode === "space" && e.button === 0) || (drag.mode === "middle" && e.button === 1)) {
+        panDragRef.current = null;
+        applyCursor();
+        e.preventDefault();
+        if (!drag.moved && drag.mode === "middle" && controlRef.current) {
+          const p = pos(e);
+          if (p && p.inside) {
+            send({ t: "input", ev: { k: "button", button: "middle", down: true, x: p.x, y: p.y } });
+            send({ t: "input", ev: { k: "button", button: "middle", down: false, x: p.x, y: p.y } });
+          }
+        }
+        return;
+      }
+    }
     if (!controlRef.current) return;
     if (lockedRef.current) {
       const button = BUTTONS[e.button];
@@ -807,21 +1190,55 @@ export default function ScreenWindow() {
     const button = BUTTONS[e.button];
     if (!button) return;
     e.preventDefault();
-    if (down) { (e.target as HTMLElement).setPointerCapture?.(e.pointerId); canvasRef.current?.focus(); }
+    if (down) { (e.target as HTMLElement).setPointerCapture?.(e.pointerId); focusRemoteInput(); }
     send({ t: "input", ev: { k: "button", button, down, x: p.x, y: p.y } });
   };
 
-  // 滚轮要用非被动监听才能拦住本窗口自己滚动
+  // 1:1 或放大模式下贴近画面边缘平滑平移视角
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (phase.kind !== "live" || locked || !prefs.edgePanInNativeZoom || !contentRect.scrollable) return;
+    let raf = 0;
+    const step = () => {
+      const cur = edgeCursorRef.current;
+      if (cur && insideRef.current && !panDragRef.current) {
+        const { dx, dy } = computeEdgePanDelta(cur.x, cur.y, stageSizeRef.current);
+        if (dx !== 0 || dy !== 0) panBy(dx, dy);
+      }
+      raf = window.requestAnimationFrame(step);
+    };
+    raf = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(raf);
+  }, [phase.kind, locked, prefs.edgePanInNativeZoom, contentRect.scrollable, panBy]);
+
+  // 滚轮与触控板双指捏合缩放：用非被动监听拦截页面滚动
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
     const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey && !physicalCtrlRef.current && !lockedRef.current && frameSizeRef.current.width > 0) {
+        e.preventDefault();
+        const r = stage.getBoundingClientRect();
+        const factor = Math.exp(-e.deltaY * 0.01);
+        setViewport((v) =>
+          applyPinchZoom(
+            v,
+            stageSizeRef.current,
+            frameSizeRef.current,
+            window.devicePixelRatio || 1,
+            factor,
+            e.clientX - r.left,
+            e.clientY - r.top,
+          ),
+        );
+        return;
+      }
       if (!controlRef.current) return;
       e.preventDefault();
-      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? stage.clientHeight : 1;
+      const scaled = transformWheelDelta(e.deltaX * unit, e.deltaY * unit, prefsRef.current);
       if (lockedRef.current) {
         const w = pendingWheelHere.current ?? { dx: 0, dy: 0 };
-        w.dx += e.deltaX * unit; w.dy += e.deltaY * unit;
+        w.dx += scaled.dx; w.dy += scaled.dy;
         pendingWheelHere.current = w;
         send({ t: "input", ev: { k: "wheel_here", ...w } }, true);
         return;
@@ -829,34 +1246,181 @@ export default function ScreenWindow() {
       const p = pos(e);
       if (!p) return;
       const w = pendingWheel.current ?? { dx: 0, dy: 0, x: p.x, y: p.y };
-      w.dx += e.deltaX * unit; w.dy += e.deltaY * unit; w.x = p.x; w.y = p.y;
+      w.dx += scaled.dx; w.dy += scaled.dy; w.x = p.x; w.y = p.y;
       pendingWheel.current = w;
       send({ t: "input", ev: { k: "wheel", ...w } }, true);
     };
-    canvas.addEventListener("wheel", onWheel, { passive: false });
-    return () => canvas.removeEventListener("wheel", onWheel);
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", onWheel);
   }, [pos, send, phase.kind]);
+
+  // 三指触屏轻扫切换远端虚拟桌面 / Space
+  const onStageTouchStart = (e: React.TouchEvent) => {
+    if (!controlRef.current || lockedRef.current) return;
+    if (e.touches.length === 3) {
+      const avgX = (e.touches[0].clientX + e.touches[1].clientX + e.touches[2].clientX) / 3;
+      const avgY = (e.touches[0].clientY + e.touches[1].clientY + e.touches[2].clientY) / 3;
+      touchSwipeRef.current = { fingers: 3, startX: avgX, startY: avgY, handled: false };
+    } else {
+      touchSwipeRef.current = null;
+    }
+  };
+  const onStageTouchMove = (e: React.TouchEvent) => {
+    const sw = touchSwipeRef.current;
+    if (!sw || sw.handled || e.touches.length !== 3) return;
+    const avgX = (e.touches[0].clientX + e.touches[1].clientX + e.touches[2].clientX) / 3;
+    const avgY = (e.touches[0].clientY + e.touches[1].clientY + e.touches[2].clientY) / 3;
+    const dx = avgX - sw.startX;
+    const dy = avgY - sw.startY;
+    if (Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      sw.handled = true;
+      triggerDesktopAction(dx < 0 ? "next" : "prev");
+    } else if (dy < -64 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+      sw.handled = true;
+      triggerDesktopAction("overview");
+    }
+  };
+  const onStageTouchEnd = (e: React.TouchEvent) => {
+    if (e.touches.length < 3) touchSwipeRef.current = null;
+  };
 
   /** 发出去按下、还没发抬起的键 */
   const pressed = useRef(new Set<string>());
   /** 窗口或画面失焦、切到只看时：对面按着的键和鼠标全松开 */
   const releaseAll = useCallback(() => {
     pressed.current.clear();
+    spacePanRef.current.reset();
+    panDragRef.current = null;
+    physicalCtrlRef.current = false;
+    setSpaceHolding(false);
+    imeCtrl.current.reset();
+    setImeText("");
+    if (imeInputRef.current) imeInputRef.current.value = "";
     if (screenId.current != null) send({ t: "input", ev: { k: "release_all" } });
   }, [send]);
 
-  const toggleRef = useRef<() => Promise<void>>(async () => {});
-  // 键盘：画面获得焦点时所有键都发过去（包括 Tab、退格），本窗口不处理
+  const mapKeyCode = useCallback((code: string) => {
+    const remoteMac = deviceRef.current?.platform === "macos";
+    if (translateRef.current || !swapRef.current || isMac === remoteMac) return code;
+    const swap: Record<string, string> = { MetaLeft: "ControlLeft", MetaRight: "ControlRight", ControlLeft: "MetaLeft", ControlRight: "MetaRight" };
+    return swap[code] ?? code;
+  }, []);
+
+  const autoGrabRef = useRef(false);
   useEffect(() => {
-    const remoteMac = device?.platform === "macos";
-    const mapCode = (code: string) => {
-      // 两边系统不同时，⌘ 和 Ctrl 对调：在 Mac 上按 ⌘C 到 Windows 上就是 Ctrl+C，反过来也一样
-      if (translateRef.current || !swapRef.current || isMac === remoteMac) return code;
-      const swap: Record<string, string> = { MetaLeft: "ControlLeft", MetaRight: "ControlRight", ControlLeft: "MetaLeft", ControlRight: "MetaRight" };
-      return swap[code] ?? code;
+    if (fullscreen && prefs.grabOnFullscreen && phase.kind === "live" && control && !!started?.control) {
+      autoGrabRef.current = true;
+      setGrabEnabled(true);
+    } else if (!fullscreen && autoGrabRef.current) {
+      autoGrabRef.current = false;
+      setGrabEnabled(false);
+    }
+  }, [fullscreen, prefs.grabOnFullscreen, phase.kind, control, started?.control]);
+
+  const modalPaused = textOpen || paletteOpen || menuOpen;
+  const wantGrab = phase.kind === "live" && control && !!started?.control && grabEnabled;
+  useEffect(() => {
+    if (isTauri()) {
+      void api.screenSetKeyGrab(wantGrab, modalPaused).then(setGrabStatus).catch(() => {});
+    }
+    const kb = (navigator as Navigator & { keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void } }).keyboard;
+    if (kb) {
+      if (fullscreen && wantGrab && !modalPaused) {
+        try { void kb.lock?.(["Escape", "MetaLeft", "MetaRight", "AltLeft", "AltRight", "Tab"])?.catch(() => {}); } catch { /* 忽略不支持的宿主 */ }
+      } else {
+        try { kb.unlock?.(); } catch { /* 忽略 */ }
+      }
+    }
+  }, [wantGrab, modalPaused, fullscreen]);
+
+  useEffect(() => () => {
+    if (isTauri()) void api.screenSetKeyGrab(false, false).catch(() => {});
+    const kb = (navigator as Navigator & { keyboard?: { unlock?: () => void } }).keyboard;
+    try { kb?.unlock?.(); } catch { /* 忽略 */ }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let alive = true;
+    const unlisten = listen<KeyGrabEventPayload>("screen-grab-event", (event) => {
+      if (!alive) return;
+      const p = event.payload;
+      if (p.kind === "escaped") {
+        autoGrabRef.current = false;
+        setGrabEnabled(false);
+        setGrabStatus((s) => ({ ...s, active: false }));
+        releaseAll();
+        toast.notice(t("已释放系统键锁定，本地快捷键已恢复"));
+        return;
+      }
+      if (!controlRef.current || screenId.current == null || modalOpenRef.current) return;
+      const mapped = mapKeyCode(p.code);
+      if (p.down) {
+        const ensureMod = (active: boolean, leftRaw: string, rightRaw: string) => {
+          if (!active) return;
+          const ml = mapKeyCode(leftRaw);
+          const mr = mapKeyCode(rightRaw);
+          if (mapped === ml || mapped === mr) return;
+          if (!pressed.current.has(ml) && !pressed.current.has(mr)) {
+            pressed.current.add(ml);
+            send({ t: "input", ev: { k: "key", code: ml, down: true } });
+          }
+        };
+        ensureMod(p.shift, "ShiftLeft", "ShiftRight");
+        ensureMod(p.ctrl, "ControlLeft", "ControlRight");
+        ensureMod(p.alt, "AltLeft", "AltRight");
+        ensureMod(p.meta, "MetaLeft", "MetaRight");
+        pressed.current.add(mapped);
+        send({ t: "input", ev: { k: "key", code: mapped, down: true } });
+      } else if (pressed.current.delete(mapped)) {
+        send({ t: "input", ev: { k: "key", code: mapped, down: false } });
+      }
+    });
+    return () => { alive = false; void unlisten.then((f) => f()); };
+  }, [mapKeyCode, releaseAll, send]);
+
+  // 回到远控窗口焦点时重新对齐锁定键状态
+  useEffect(() => {
+    const onFocus = () => {
+      if (phase.kind === "live" && controlRef.current) {
+        void syncLocalLocks();
+        if (!modalOpenRef.current) requestAnimationFrame(focusRemoteInput);
+      }
     };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [phase.kind, syncLocalLocks, focusRemoteInput]);
+
+  // 点击外部关闭“快捷键与输入”弹出面板
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => window.removeEventListener("pointerdown", onDown, true);
+  }, [menuOpen]);
+
+  const toggleRef = useRef<() => Promise<void>>(async () => {});
+  // 键盘：支持指令面板热键、全屏热键、空格拖动画布、内嵌 IME 组字透传与物理按键发送
+  useEffect(() => {
     const onKey = (e: KeyboardEvent, down: boolean) => {
+      if (e.code === "ControlLeft" || e.code === "ControlRight") {
+        physicalCtrlRef.current = down;
+      }
       if (!e.code || e.code === "Unidentified") return;
+      // 快捷指令面板：Cmd/Ctrl + Shift + K
+      if (down && !e.repeat && (isMac ? e.metaKey : e.ctrlKey) && e.shiftKey && e.code === "KeyK") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMenuOpen(false);
+        setPaletteOpen((v) => !v);
+        setPaletteQuery("");
+        setPaletteIndex(0);
+        return;
+      }
       // 进出全屏的快捷键本机自己处理，不发给对方：macOS ⌃⌘F，别的系统 F11
       if (isMac ? e.code === "KeyF" && e.metaKey && e.ctrlKey : e.code === "F11") {
         e.preventDefault();
@@ -864,13 +1428,58 @@ export default function ScreenWindow() {
         if (down && !e.repeat) void toggleRef.current();
         return;
       }
-      const code = mapCode(e.code);
+      if (down && modalOpenRef.current) {
+        if (e.code === "Escape" && menuOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          setMenuOpen(false);
+          requestAnimationFrame(focusRemoteInput);
+        }
+        return;
+      }
+      const code = mapKeyCode(e.code);
       if (down) {
-        if (!controlRef.current || document.activeElement !== canvasRef.current) return;
+        if (!controlRef.current || !isInputFocused()) return;
+        const imePassthrough = imeCtrl.current.shouldLetImeHandleKeyDown(
+          { key: e.key, code: e.code, keyCode: e.keyCode, isComposing: e.isComposing, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey },
+          canExtraInputRef.current && prefsRef.current.inlineIme,
+        );
+        if (imePassthrough) return;
+        const sp = spacePanRef.current.onKeyDown(e.code, {
+          scrollable: contentRectRef.current.scrollable && !lockedRef.current,
+          repeat: e.repeat,
+          hasModifiers: e.ctrlKey || e.altKey || e.metaKey,
+        });
+        setSpaceHolding(spacePanRef.current.isHolding);
+        if (sp.kind === "consume") {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (sp.kind === "flush_down_then_pass") {
+          pressed.current.add("Space");
+          send({ t: "input", ev: { k: "key", code: "Space", down: true } });
+        }
         pressed.current.add(code);
         // 粘贴键（Ctrl/⌘+V、Shift+Insert）：马上看一眼本机剪贴板，刚复制的先过去，对方读到的就是它
         if (clipboardRef.current && (e.code === "KeyV" || e.code === "Insert")) syncClipboard.current = true;
       } else {
+        const sp = spacePanRef.current.onKeyUp(e.code);
+        setSpaceHolding(spacePanRef.current.isHolding);
+        if (sp.kind === "consume") {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (sp.kind === "tap_space") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (controlRef.current && isInputFocused()) {
+            send({ t: "input", ev: { k: "key", code: "Space", down: true } });
+            send({ t: "input", ev: { k: "key", code: "Space", down: false } });
+          }
+          return;
+        }
         // 抬起只要按下时发过就一定发，焦点挪走了也发，免得对面一直按着
         if (!pressed.current.delete(code)) return;
         // macOS 上按着 ⌘ 时其它键抬起收不到：松开 ⌘ 时把一起按着的键都松开
@@ -893,14 +1502,17 @@ export default function ScreenWindow() {
     window.addEventListener("keyup", ku, true);
     window.addEventListener("blur", releaseAll);
     const canvas = canvasRef.current;
+    const ime = imeInputRef.current;
     canvas?.addEventListener("blur", releaseAll);
+    ime?.addEventListener("blur", releaseAll);
     return () => {
       window.removeEventListener("keydown", kd, true);
       window.removeEventListener("keyup", ku, true);
       window.removeEventListener("blur", releaseAll);
       canvas?.removeEventListener("blur", releaseAll);
+      ime?.removeEventListener("blur", releaseAll);
     };
-  }, [device, send, releaseAll]);
+  }, [device, send, releaseAll, mapKeyCode, isInputFocused, focusRemoteInput, menuOpen]);
 
   // 浏览器要用户点过、按过键才让出声：窗口里随便点一下就开
   useEffect(() => {
@@ -949,7 +1561,6 @@ export default function ScreenWindow() {
       document.removeEventListener("pointerlockerror", onError);
     };
   }, []);
-  const canExtraInput = phase.kind === "live" && control && !!started?.control && !!started?.input_v2;
   // 不能操作了（切到只看、对方断了）就解锁
   useEffect(() => {
     if (!canExtraInput && document.pointerLockElement) document.exitPointerLock();
@@ -974,12 +1585,9 @@ export default function ScreenWindow() {
     send({ t: "input", ev: { k: "text", text } });
     setTextValue("");
     setTextOpen(false);
-    requestAnimationFrame(() => canvasRef.current?.focus());
+    requestAnimationFrame(focusRemoteInput);
   };
-
   // 拖文件进画面窗口：左侧进收件夹，右侧尝试直达对方焦点文件夹/桌面并写入剪贴板
-  const deviceRef = useRef(device);
-  deviceRef.current = device;
   const connIdRef = useRef(connId);
   connIdRef.current = connId;
   useEffect(() => {
@@ -1139,6 +1747,128 @@ export default function ScreenWindow() {
   const live = phase.kind === "live";
   const canControl = !!started?.control;
   const latency = stats?.encodeMs != null && path?.rtt_ms != null && decodeShown != null ? stats.encodeMs + path.rtt_ms / 2 + decodeShown : null;
+  const platformShortcuts = useMemo(() => shortcutsForPlatform(device?.platform), [device?.platform]);
+
+  const paletteItems = useMemo(() => {
+    type Entry = PaletteItem & { run: () => void };
+    const entries: Entry[] = platformShortcuts.map((s) => ({
+      id: `sc:${s.id}`,
+      group: "shortcut",
+      label: shortcutLabel(s),
+      shortcut: s.keys,
+      description: shortcutNote(s),
+      keywords: s.keywords,
+      run: () => sendChord(s.codes),
+    }));
+    entries.push({
+      id: "act:viewport",
+      group: "action",
+      label: viewport.mode === "native" || viewport.zoom > 1.02 ? t("恢复适应窗口大小") : t("切换到 1:1 原始像素"),
+      description: t("高清屏逐像素显示，支持按住空格拖动或贴近边缘平移"),
+      keywords: "1:1 zoom native fit 缩放 像素",
+      run: toggleViewportMode,
+    });
+    if (canControl && control && grabStatus.supported) {
+      entries.push({
+        id: "act:grab",
+        group: "action",
+        label: grabEnabled ? t("释放系统键锁定") : t("锁定系统快捷键"),
+        shortcut: "Ctrl×2 / Ctrl+Alt+Shift+E",
+        description: t("接管 Alt+Tab / Win / ⌘+Tab 等系统保留热键"),
+        keywords: "grab lock key 系统键 接管 逃生",
+        run: () => { autoGrabRef.current = false; setGrabEnabled((v) => !v); },
+      });
+    }
+    entries.push({
+      id: "act:fullscreen",
+      group: "action",
+      label: fullscreen ? t("退出全屏") : t("全屏"),
+      shortcut: isMac ? "⌃⌘F" : "F11",
+      keywords: "fullscreen 全屏",
+      run: () => { void toggleFullscreen(); },
+    });
+    if (canControl && control) {
+      entries.push({
+        id: "act:sync-locks",
+        group: "action",
+        label: t("同步锁定键（Caps / Num / Scroll）"),
+        keywords: "capslock numlock scrolllock 锁定键 大写",
+        run: () => { void syncLocalLocks(); },
+      });
+    }
+    if (canExtraInput) {
+      entries.push({
+        id: "act:send-text",
+        group: "action",
+        label: t("送文字输入框"),
+        keywords: "text ime 文字 输入法",
+        run: () => setTextOpen(true),
+      });
+    }
+    if (canControl && started?.privacy) {
+      entries.push({
+        id: "act:privacy",
+        group: "action",
+        label: privacy ? t("撤掉隐私屏") : t("开启隐私屏"),
+        keywords: "privacy blackout 隐私屏",
+        run: () => {
+          const on = !privacy;
+          privacyWant.current = on;
+          setPrivacyBusy(true);
+          send({ t: "privacy", on });
+        },
+      });
+    }
+    if (started && started.displays.length > 1) {
+      entries.push({
+        id: "act:expand-displays",
+        group: "action",
+        label: t("在独立窗口展开全部屏幕"),
+        keywords: "display monitor multi 多屏 分屏 独立窗口",
+        run: expandAllDisplays,
+      });
+    }
+    entries.push({
+      id: "act:wheel-reset",
+      group: "action",
+      label: t("重置滚轮倍速与滚动方向"),
+      keywords: "scroll wheel natural 自然滚动 滚轮",
+      run: () => updatePrefs({ wheelSpeed: 1, naturalScrollInvert: false }),
+    });
+    return entries;
+  }, [platformShortcuts, viewport.mode, viewport.zoom, toggleViewportMode, canControl, control, grabStatus.supported, grabEnabled, fullscreen, toggleFullscreen, syncLocalLocks, canExtraInput, started, privacy, send, expandAllDisplays, updatePrefs]);
+
+  const filteredPalette = useMemo(() => filterPaletteCommands(paletteItems, paletteQuery), [paletteItems, paletteQuery]);
+  const safePaletteIndex = filteredPalette.length === 0 ? 0 : Math.min(paletteIndex, filteredPalette.length - 1);
+
+  const canvasStyle: React.CSSProperties =
+    frameSize.width > 0 && stageSize.width > 0
+      ? {
+          left: `${contentRect.left}px`,
+          top: `${contentRect.top}px`,
+          width: `${contentRect.width}px`,
+          height: `${contentRect.height}px`,
+        }
+      : { inset: 0, width: "100%", height: "100%", objectFit: "contain" };
+
+  const imePillPos = useMemo(() => {
+    if (!imeText) return null;
+    if (remoteCursor?.visible && frameSize.width > 0 && stageSize.width > 0) {
+      const pt = remoteToStage(remoteCursor.x, remoteCursor.y, contentRect);
+      return {
+        left: Math.min(Math.max(12, pt.left + 12), Math.max(12, stageSize.width - 260)),
+        top: Math.min(Math.max(12, pt.top + 22), Math.max(12, stageSize.height - 54)),
+      };
+    }
+    return null;
+  }, [imeText, remoteCursor, frameSize.width, stageSize.width, stageSize.height, contentRect]);
+
+  const handleImeCommit = (commit: string | null, clearInput: boolean) => {
+    if (clearInput && imeInputRef.current) imeInputRef.current.value = "";
+    if (commit && canExtraInput) {
+      send({ t: "input", ev: { k: "text", text: commit } });
+    }
+  };
 
   return (
     <div className="screen-window" data-fullscreen={fullscreen ? "" : undefined} data-toolbar-shown={toolbarShown ? "" : undefined}>
@@ -1148,8 +1878,31 @@ export default function ScreenWindow() {
         onPointerLeave={() => { if (fullscreen) scheduleHide(600); }}>
         <div className="screen-toolbar-title" data-tauri-drag-region={fullscreen ? undefined : true}>
           <Monitor />
-          <span className="truncate">{device?.name ?? ""}</span>
+          <span className="truncate">{device?.displayName ? `${device.name} · ${device.displayName}` : (device?.name ?? "")}</span>
         </div>
+        {live && canControl && control && (grabStatus.supported || grabStatus.degraded_reason === "accessibility_required") && (
+          grabStatus.degraded_reason === "accessibility_required" ? (
+            <button type="button" className="screen-grab-pill is-warn"
+              title={t("未授予辅助功能权限，系统热键由本机处理。点击打开系统设置授权后重试")}
+              onClick={() => void api.screenOpenPermissionSettings(false).catch(() => {})}>
+              <TriangleAlert />
+              <span>{t("辅助功能未授权")}</span>
+            </button>
+          ) : (
+            <button type="button" className={`screen-grab-pill${grabStatus.active ? " is-active" : ""}`}
+              title={grabStatus.active
+                ? t("系统键已锁定（Alt+Tab / Win / ⌘+Tab 将发往远端）。双击右 Ctrl 或长按 Ctrl+Alt+Shift+E 可随时释放")
+                : t("锁定系统快捷键（让 Alt+Tab / Win / ⌘+Tab / Ctrl+方向 直接发往远端）")}
+              onClick={() => {
+                autoGrabRef.current = false;
+                setGrabEnabled((v) => !v);
+                requestAnimationFrame(focusRemoteInput);
+              }}>
+              {grabStatus.active ? <Lock /> : <Unlock />}
+              <span>{grabStatus.active ? t("系统键已锁定") : t("锁定系统键")}</span>
+            </button>
+          )
+        )}
         {live && recv && !paused && (
           <span className="screen-stats" title={t("每秒收到的帧数 · 画面实际传输速率")}>
             {t("{{fps}} 帧/秒", { fps: recv.fps })} · {formatMbps(recv.mbps)}
@@ -1183,15 +1936,24 @@ export default function ScreenWindow() {
             onSwitch={changeDisplay}
             onMode={(d, mode) => displayAction({ t: "set_mode", display: d.id, mode })}
             onAdd={(mode) => displayAction({ t: "add_virtual", mode })}
-            onRemove={(d) => displayAction({ t: "remove_virtual", display: d.id })} />
+            onRemove={(d) => displayAction({ t: "remove_virtual", display: d.id })}
+            onOpenNewWindow={openDisplayWindow}
+            onExpandAll={expandAllDisplays} />
         )}
         {live && started && !(canControl && (started.display_modes || started.virtual_displays)) && started.displays.length > 1 && (
-          <div className="screen-segment" role="group" aria-label={t("屏幕")}>
-            {started.displays.map((d) => (
-              <button key={d.id} type="button" data-active={d.id === display ? "" : undefined} onClick={() => changeDisplay(d)}
-                title={`${d.name} · ${d.width}×${d.height}`}>{d.name}</button>
-            ))}
-          </div>
+          <>
+            <div className="screen-segment" role="group" aria-label={t("屏幕")}>
+              {started.displays.map((d) => (
+                <button key={d.id} type="button" data-active={d.id === display ? "" : undefined} onClick={() => changeDisplay(d)}
+                  title={`${d.name} · ${d.width}×${d.height}`}>{d.name}</button>
+              ))}
+            </div>
+            <Button variant="ghost" size="icon-sm" className="screen-tool"
+              title={t("在独立窗口展开全部屏幕")} aria-label={t("在独立窗口展开全部屏幕")}
+              onPress={expandAllDisplays}>
+              <AppWindow />
+            </Button>
+          </>
         )}
         {live && (
           <div className="screen-segment" role="group" aria-label={t("画质")}>
@@ -1201,6 +1963,19 @@ export default function ScreenWindow() {
           </div>
         )}
         {live && (
+          <Button variant="ghost" size="icon-sm" className="screen-tool screen-zoom-btn"
+            data-active={viewport.mode === "native" || viewport.zoom > 1.02 ? "" : undefined}
+            title={viewport.mode === "native" || viewport.zoom > 1.02
+              ? t("点击恢复适应窗口（当前可按住空格拖动或贴近边缘平移）")
+              : t("切换到 1:1 原始像素（支持触控板双指捏合放大）")}
+            aria-label={t("缩放视图")}
+            onPress={toggleViewportMode}>
+            <span className="screen-zoom-label">
+              {viewport.mode === "native" ? "1:1" : viewport.zoom > 1.02 ? `${Math.round(viewport.zoom * 100)}%` : t("适应")}
+            </span>
+          </Button>
+        )}
+        {live && (
           <Button variant="ghost" size="icon-sm" className="screen-tool"
             disabled={!canControl}
             title={!canControl ? (started?.control_note ?? t("对方只允许查看")) : control ? t("正在操作对方电脑，点一下改成只看") : t("只看不操作，点一下开始操作")}
@@ -1208,6 +1983,105 @@ export default function ScreenWindow() {
             onPress={() => setControl((c) => !c)}>
             {control && canControl ? <MousePointerClick /> : <MousePointer2 />}
           </Button>
+        )}
+        {live && canControl && control && (
+          <div ref={popoverRef} className="screen-popover-wrap">
+            <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={menuOpen ? "" : undefined}
+              title={t("快捷键与输入设置")}
+              aria-label={t("快捷键与输入设置")}
+              onPress={() => setMenuOpen((v) => !v)}>
+              <SlidersHorizontal />
+            </Button>
+            {menuOpen && (
+              <div className="screen-menu-popover" role="dialog" aria-label={t("快捷键与输入设置")}>
+                <div className="screen-menu-head">
+                  <span>{t("快捷键与输入")}</span>
+                  <button type="button" className="screen-menu-palette-btn" onClick={() => { setMenuOpen(false); setPaletteOpen(true); setPaletteQuery(""); setPaletteIndex(0); }}>
+                    <Command />
+                    <span>{t("指令面板")}</span>
+                    <kbd>{isMac ? "⌘⇧K" : "Ctrl+⇧K"}</kbd>
+                  </button>
+                </div>
+                <div className="screen-menu-section">
+                  <div className="screen-menu-section-title">{t("发送系统快捷键")}</div>
+                  <div className="screen-shortcut-grid">
+                    {platformShortcuts.slice(0, 12).map((s) => (
+                      <button key={s.id} type="button" className="screen-shortcut-item" title={shortcutNote(s)}
+                        onClick={() => { sendChord(s.codes); setMenuOpen(false); requestAnimationFrame(focusRemoteInput); }}>
+                        <span className="truncate">{shortcutLabel(s)}</span>
+                        <kbd>{s.keys}</kbd>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="screen-menu-section">
+                  <div className="screen-menu-section-title">{t("快捷键场景档位")}</div>
+                  <div className="screen-profile-row" role="group" aria-label={t("快捷键场景档位")}>
+                    {([
+                      ["auto", t("自动")],
+                      ["general", t("通用")],
+                      ["terminal", t("终端")],
+                      ["ide", "IDE"],
+                      ["raw", t("原样")],
+                    ] as [ScreenKeyProfile, string][]).map(([p, label]) => (
+                      <button key={p} type="button" className="screen-profile-btn"
+                        data-active={prefs.keyProfile === p ? "" : undefined}
+                        onClick={() => updatePrefs({ keyProfile: p })}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="screen-menu-section">
+                  <div className="screen-menu-section-title">{t("交互偏好（按设备记忆）")}</div>
+                  <label className="screen-menu-toggle">
+                    <input type="checkbox" checked={prefs.altShortcuts}
+                      onChange={(e) => updatePrefs({ altShortcuts: e.target.checked })} />
+                    <span>{t("防抢键替代映射（Win/⌘+CapsLock、Ctrl+\\）")}</span>
+                  </label>
+                  <label className="screen-menu-toggle">
+                    <input type="checkbox" checked={prefs.naturalScrollInvert}
+                      onChange={(e) => updatePrefs({ naturalScrollInvert: e.target.checked })} />
+                    <span>{t("反转滚轮方向（自然滚动互换）")}</span>
+                  </label>
+                  <label className="screen-menu-toggle">
+                    <input type="checkbox" checked={prefs.inlineIme}
+                      onChange={(e) => updatePrefs({ inlineIme: e.target.checked })} />
+                    <span>{t("随打随出透明内嵌输入法")}</span>
+                  </label>
+                  <label className="screen-menu-toggle">
+                    <input type="checkbox" checked={prefs.grabOnFullscreen}
+                      onChange={(e) => updatePrefs({ grabOnFullscreen: e.target.checked })} />
+                    <span>{t("全屏时自动锁定系统快捷键")}</span>
+                  </label>
+                  <label className="screen-menu-toggle">
+                    <input type="checkbox" checked={prefs.edgePanInNativeZoom}
+                      onChange={(e) => updatePrefs({ edgePanInNativeZoom: e.target.checked })} />
+                    <span>{t("1:1 放大时允许鼠标贴边平移")}</span>
+                  </label>
+                  <div className="screen-speed-row">
+                    <span>{t("滚轮速度")}</span>
+                    <div className="screen-speed-ctrl">
+                      <button type="button" onClick={() => updatePrefs({ wheelSpeed: prefs.wheelSpeed - 0.25 })}>−</button>
+                      <span>{prefs.wheelSpeed.toFixed(2)}×</span>
+                      <button type="button" onClick={() => updatePrefs({ wheelSpeed: prefs.wheelSpeed + 0.25 })}>+</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {live && canControl && control && remoteLocks?.caps != null && (
+          <button type="button" className={`screen-caps-pill${remoteLocks.caps ? " is-on" : ""}`}
+            title={t("远端 CapsLock：{{caps}}{{num}}{{scroll}}（点击切换远端大写锁定）", {
+              caps: remoteLocks.caps ? "ON" : "OFF",
+              num: remoteLocks.num == null ? "" : ` · Num ${remoteLocks.num ? "ON" : "OFF"}`,
+              scroll: remoteLocks.scroll == null ? "" : ` · Scroll ${remoteLocks.scroll ? "ON" : "OFF"}`,
+            })}
+            onClick={() => { void syncLocalLocks(!remoteLocks.caps); requestAnimationFrame(focusRemoteInput); }}>
+            CAPS
+          </button>
         )}
         {live && canControl && platformsDiffer && (
           <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={swapMeta ? "" : undefined}
@@ -1219,8 +2093,7 @@ export default function ScreenWindow() {
             aria-label={started?.translate_keys ? t("按本机习惯用快捷键") : t("对调 ⌘ 和 Ctrl")}
             onPress={() => {
               const on = !swapMeta;
-              setSwapMeta(on);
-              if (started?.translate_keys) send({ t: "translate_keys", on });
+              updatePrefs({ keyProfile: on ? "auto" : "raw" });
             }}>
             <Keyboard />
           </Button>
@@ -1283,38 +2156,137 @@ export default function ScreenWindow() {
           <ChevronDown />
         </button>
       )}
-      <div className="screen-stage">
+      <div ref={stageRef} className="screen-stage"
+        onTouchStart={onStageTouchStart}
+        onTouchMove={onStageTouchMove}
+        onTouchEnd={onStageTouchEnd}>
+        <input ref={imeInputRef} className="screen-ime-proxy" type="text"
+          aria-label={t("远程输入法代理")}
+          autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+          onCompositionStart={(e) => {
+            const res = imeCtrl.current.onCompositionStart(e.data);
+            setImeText(res.text);
+          }}
+          onCompositionUpdate={(e) => {
+            const res = imeCtrl.current.onCompositionUpdate(e.data);
+            setImeText(res.text);
+          }}
+          onCompositionEnd={(e) => {
+            const res = imeCtrl.current.onCompositionEnd(e.data, imeInputRef.current?.value ?? "");
+            setImeText(res.text);
+            handleImeCommit(res.commit, res.clearInput);
+          }}
+          onInput={(e) => {
+            const ne = e.nativeEvent as InputEvent;
+            const res = imeCtrl.current.onInput({
+              data: ne.data ?? null,
+              value: e.currentTarget.value,
+              isComposing: ne.isComposing,
+              inputType: ne.inputType,
+            });
+            setImeText(res.composing ? res.text : "");
+            handleImeCommit(res.commit, res.clearInput);
+          }} />
         <canvas ref={canvasRef} className="screen-canvas" tabIndex={0}
+          style={canvasStyle}
           data-control={live && control && canControl ? "" : undefined}
           onPointerMove={onPointerMove}
           onPointerDown={(e) => onPointerButton(e, true)}
           onPointerUp={(e) => onPointerButton(e, false)}
-          onPointerLeave={() => { insideRef.current = false; applyCursor(); }}
+          onPointerLeave={() => { insideRef.current = false; edgeCursorRef.current = null; applyCursor(); }}
           onContextMenu={(e) => e.preventDefault()} />
-        {live && (!(control && canControl) || locked) && look && remoteCursor?.visible && (() => {
-          // 只看时按对方报来的位置画它的指针（画面按比例缩放、四周有黑边，要换算）
-          const canvas = canvasRef.current;
-          if (!canvas || !canvas.width) return null;
-          const r = canvas.getBoundingClientRect();
-          const stage = canvas.parentElement!.getBoundingClientRect();
-          const scale = Math.min(r.width / canvas.width, r.height / canvas.height);
-          const w = canvas.width * scale, h = canvas.height * scale;
-          const left = r.left - stage.left + (r.width - w) / 2 + remoteCursor.x * w - look.hotX;
-          const top = r.top - stage.top + (r.height - h) / 2 + remoteCursor.y * h - look.hotY;
-          return <img className="screen-remote-cursor" src={look.url} alt="" width={look.width} height={look.height} style={{ left, top }} />;
+        {live && (!(control && canControl) || locked) && look && remoteCursor?.visible && frameSize.width > 0 && (() => {
+          const pt = remoteToStage(remoteCursor.x, remoteCursor.y, contentRect);
+          return <img className="screen-remote-cursor" src={look.url} alt="" width={look.width} height={look.height} style={{ left: pt.left - look.hotX, top: pt.top - look.hotY }} />;
         })()}
+        {live && imeText && (
+          <div className="screen-ime-pill" style={imePillPos ?? undefined}>
+            {imeText}
+          </div>
+        )}
+        {live && canControl && control && !locked && (
+          <div className="screen-desktop-trigger"
+            onPointerEnter={() => setDesktopStripOpen(true)}
+            onPointerLeave={() => setDesktopStripOpen(false)}>
+            {desktopStripOpen && (
+              <div className="screen-desktop-strip" role="toolbar" aria-label={t("虚拟桌面切换")}>
+                <button type="button" title={t("上一个桌面")} onClick={() => triggerDesktopAction("prev")}>
+                  <ChevronLeft />
+                  <span>{t("上一桌面")}</span>
+                </button>
+                <button type="button" title={t("任务视图 / 调度中心")} onClick={() => triggerDesktopAction("overview")}>
+                  <LayoutGrid />
+                  <span>{t("总览")}</span>
+                </button>
+                <button type="button" title={t("下一个桌面")} onClick={() => triggerDesktopAction("next")}>
+                  <span>{t("下一桌面")}</span>
+                  <ChevronRight />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         {textOpen && canExtraInput && (
           <div className="screen-text-panel" role="dialog" aria-label={t("送文字")}>
             <textarea autoFocus value={textValue} maxLength={10000}
               placeholder={t("在这里打字（可以用本机的输入法），回车发送，Shift + 回车换行")}
               onChange={(e) => setTextValue(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Escape") { e.preventDefault(); setTextOpen(false); canvasRef.current?.focus(); }
+                if (e.key === "Escape") { e.preventDefault(); setTextOpen(false); requestAnimationFrame(focusRemoteInput); }
                 else if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); sendText(); }
               }} />
             <div className="screen-text-actions">
-              <Button variant="ghost" size="icon-sm" aria-label={t("关闭")} title={t("关闭")} onPress={() => setTextOpen(false)}><X /></Button>
+              <Button variant="ghost" size="icon-sm" aria-label={t("关闭")} title={t("关闭")} onPress={() => { setTextOpen(false); requestAnimationFrame(focusRemoteInput); }}><X /></Button>
               <Button size="sm" isDisabled={!textValue} onPress={sendText}><Send data-icon="inline-start" />{t("发送")}</Button>
+            </div>
+          </div>
+        )}
+        {paletteOpen && (
+          <div className="screen-palette-backdrop" onClick={() => { setPaletteOpen(false); requestAnimationFrame(focusRemoteInput); }}>
+            <div className="screen-palette" role="dialog" aria-label={t("快捷指令面板")} onClick={(e) => e.stopPropagation()}>
+              <div className="screen-palette-search">
+                <Search aria-hidden="true" />
+                <input autoFocus value={paletteQuery} placeholder={t("搜索系统快捷键、视图与远程操作…")}
+                  onChange={(e) => { setPaletteQuery(e.target.value); setPaletteIndex(0); }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setPaletteOpen(false);
+                      requestAnimationFrame(focusRemoteInput);
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setPaletteIndex((i) => (filteredPalette.length ? (i + 1) % filteredPalette.length : 0));
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setPaletteIndex((i) => (filteredPalette.length ? (i - 1 + filteredPalette.length) % filteredPalette.length : 0));
+                    } else if (e.key === "Enter" && filteredPalette[safePaletteIndex]) {
+                      e.preventDefault();
+                      filteredPalette[safePaletteIndex].run();
+                      setPaletteOpen(false);
+                      requestAnimationFrame(focusRemoteInput);
+                    }
+                  }} />
+              </div>
+              <div className="screen-palette-list">
+                {filteredPalette.length === 0 ? (
+                  <div className="screen-palette-empty">{t("没有匹配的快捷指令")}</div>
+                ) : filteredPalette.map((item, idx) => (
+                  <button key={item.id} type="button"
+                    className={`screen-palette-item${idx === safePaletteIndex ? " is-selected" : ""}`}
+                    onMouseEnter={() => setPaletteIndex(idx)}
+                    onClick={() => {
+                      item.run();
+                      setPaletteOpen(false);
+                      requestAnimationFrame(focusRemoteInput);
+                    }}>
+                    <div className="min-w-0 flex-1 text-left">
+                      <div className="truncate font-medium">{item.label}</div>
+                      {item.description ? <div className="truncate text-xs opacity-65">{item.description}</div> : null}
+                    </div>
+                    {item.shortcut ? <kbd className="screen-palette-kbd">{item.shortcut}</kbd> : null}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         )}

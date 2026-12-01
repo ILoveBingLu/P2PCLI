@@ -1,0 +1,49 @@
+services:
+  p2pcli-server:
+    build:
+      context: ../..
+      dockerfile: crates/server/Dockerfile
+    container_name: p2pcli-server
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    # host 网络最省事：公网 IPv4 / IPv6 与 QUIC UDP 探测端口零 NAT 损耗
+    network_mode: host
+    # 方案 A（推荐无公网 80/443 或纯 IP 部署，带 SHA-256 指纹钉选，开机即打印 p2pcli://relay?... 口令与二维码）：
+    command:
+      - --data-dir
+      - /data
+      - --port
+      - "7788"
+      - --public-ip
+      - "${PUBLIC_IP:-127.0.0.1}"
+      - --with-relay
+      - --relay-tls
+      - self-signed
+      - --relay-https-port
+      - "8443"
+      - --relay-http-port
+      - "0"
+      - --relay-quic-port
+      - "7842"
+      - --relay-max-conns
+      - "64"
+    # 方案 B（自有域名或 <dashed-ip>.sslip.io + Let's Encrypt 自动签发，需放行 TCP 80/443 与 UDP 7788/7842）：
+    # command:
+    #   - --data-dir
+    #   - /data
+    #   - --port
+    #   - "7788"
+    #   - --public-ip
+    #   - "${PUBLIC_IP}"
+    #   - --with-relay
+    #   - --relay-tls
+    #   - acme
+    #   - --relay-domain
+    #   - "${RELAY_DOMAIN}"
+    #   - --relay-https-port
+    #   - "443"
+    #   - --relay-http-port
+    #   - "80"
+    #   - --relay-quic-port
+    #   - "7842"

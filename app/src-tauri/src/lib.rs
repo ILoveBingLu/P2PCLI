@@ -5,11 +5,13 @@ mod cli;
 mod links;
 mod permissions;
 mod forwards;
+mod relay;
 mod screen;
 mod ssh;
 #[cfg(desktop)]
 mod update;
 mod logging;
+mod net_fix;
 mod web_ide;
 
 use std::collections::{BTreeMap, HashMap};
@@ -89,6 +91,9 @@ struct Settings {
     device_name: Option<String>,
     #[serde(default)]
     relay: Option<String>,
+    /// 多中继节点池（官方保底＋自建/分享节点＋指纹钉选＋设备偏好）
+    #[serde(default)]
+    relay_pool: Option<p2pcli_core::relay::RelayPoolConfig>,
     /// 不让局域网里的其他设备看到本机；默认看得到
     #[serde(default)]
     lan_hidden: bool,
@@ -125,6 +130,12 @@ struct Settings {
     /// Windows 远程剪贴板 CF_HDROP 临时落地大小上限（MB）
     #[serde(default)]
     screen_clip_hdrop_max_mb: Option<u32>,
+    /// 直连流量自动绑定物理网卡绕过代理 TUN
+    #[serde(default)]
+    bind_physical_nic: bool,
+    /// 将 Tailscale / EasyTier / WireGuard 等覆盖组网虚拟网卡纳入直连候选
+    #[serde(default)]
+    trust_overlay_nics: bool,
 }
 
 pub(crate) fn settings_path(dir: &Path) -> PathBuf {
@@ -183,11 +194,55 @@ fn server_presets() -> Vec<ServerPreset> {
     list
 }
 
-/// 中继同样：环境变量 > 配置文件 > 编译时默认；都没有就用 iroh 公共中继
+fn effective_relay_pool(s: &Settings) -> p2pcli_core::relay::RelayPoolConfig {
+    if let Ok(env) = std::env::var("P2PCLI_RELAY")
+        && !env.trim().is_empty()
+    {
+        let mut p = p2pcli_core::relay::RelayPoolConfig::from_legacy_lossy(&env);
+        p.normalize();
+        return p;
+    }
+    if let Some(pool) = &s.relay_pool {
+        let mut p = pool.clone();
+        p.normalize();
+        return p;
+    }
+    if let Some(raw) = s
+        .relay
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .or_else(|| option_env!("P2PCLI_DEFAULT_RELAY"))
+        .filter(|r| !r.trim().is_empty())
+    {
+        let mut p = p2pcli_core::relay::RelayPoolConfig::from_legacy_lossy(raw);
+        p.normalize();
+        return p;
+    }
+    p2pcli_core::relay::RelayPoolConfig::default()
+}
+
+/// 中继同样：环境变量 > 节点池 / 配置文件 > 编译时默认；都没有就用 iroh 公共中继
 fn effective_relay(s: &Settings) -> Option<String> {
-    std::env::var("P2PCLI_RELAY")
-        .ok()
-        .or_else(|| s.relay.clone())
+    if let Ok(env) = std::env::var("P2PCLI_RELAY")
+        && !env.trim().is_empty()
+    {
+        return Some(env);
+    }
+    if let Some(pool) = &s.relay_pool {
+        let urls: Vec<&str> = pool
+            .entries
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| e.url.trim())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !urls.is_empty() {
+            return Some(urls.join(", "));
+        }
+    }
+    s.relay
+        .clone()
         .or_else(|| option_env!("P2PCLI_DEFAULT_RELAY").map(String::from))
         .filter(|s| !s.trim().is_empty())
 }
@@ -350,6 +405,8 @@ struct AppState {
     screens: Mutex<screen::ScreenSenders>,
     /// 远程画面窗口：窗口标签 → 哪台设备
     screen_windows: Mutex<screen::ScreenWindows>,
+    #[cfg(desktop)]
+    key_grab: screen::KeyGrabManager,
     /// 主窗口已经不要、但画面、端口转发、反向转发还在用的连接：都不用了再断（见 release_if_unused）
     held: Mutex<std::collections::HashSet<u64>>,
     next: AtomicU64,
@@ -586,7 +643,88 @@ fn open_system_settings(permission: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn diagnose(state: State<'_, AppState>) -> Result<p2pcli_core::diag::Diagnosis, String> {
-    Ok(p2pcli_core::diag::diagnose(&state.node()).await)
+    let mut d = p2pcli_core::diag::diagnose(&state.node()).await;
+    d.os_ipv6 = net_fix::inspect_os_ipv6(&d.interfaces).await;
+    p2pcli_core::diag::recompute_checkup(&mut d);
+    Ok(d)
+}
+
+#[tauri::command]
+async fn repair_os_ipv6() -> Result<net_fix::OsFixResult, String> {
+    net_fix::repair_os_ipv6().await
+}
+
+#[tauri::command]
+fn open_router_admin(url: String) -> Result<(), String> {
+    links::open_router_admin(&url)
+}
+
+#[derive(Serialize)]
+struct NetworkBoostSettings {
+    bind_physical_nic: bool,
+    trust_overlay_nics: bool,
+}
+
+#[tauri::command]
+fn get_network_boost(state: State<'_, AppState>) -> NetworkBoostSettings {
+    let s = state.settings.lock().unwrap();
+    NetworkBoostSettings {
+        bind_physical_nic: s.bind_physical_nic,
+        trust_overlay_nics: s.trust_overlay_nics,
+    }
+}
+
+#[tauri::command]
+async fn set_network_boost(
+    state: State<'_, AppState>,
+    bind_physical_nic: bool,
+    trust_overlay_nics: bool,
+) -> Result<NetworkBoostSettings, String> {
+    let _gate = state.config_gate.lock().await;
+    let mut s = state.settings.lock().unwrap().clone();
+    s.bind_physical_nic = bind_physical_nic;
+    s.trust_overlay_nics = trust_overlay_nics;
+    let cfg = NodeConfig {
+        data_dir: state.data_dir.clone(),
+        session_program: bundled_session_program().map_err(|e| e.to_string())?,
+        device_name: s.device_name.clone(),
+        server: effective_server(&s),
+        extra_servers: effective_extra_servers(&s),
+        proxy: s.proxy.clone(),
+        bind_physical_nic: s.bind_physical_nic,
+        trust_overlay_nics: s.trust_overlay_nics,
+        relay_pool: Some(effective_relay_pool(&s)),
+        lan: true,
+        lan_visible: cfg!(desktop) && !s.lan_hidden,
+        agent_commands: s.agent_commands.clone(),
+        app_version: APP_VERSION.get().cloned(),
+        inbox_dir: s.inbox_dir.as_ref().map(PathBuf::from),
+        ..Default::default()
+    };
+    let old = state.node();
+    let transport_changed = old.transport_changed(&cfg);
+    let next = old
+        .prepare_update(cfg, state.delegate.clone())
+        .await
+        .map_err(|e| format!("应用直连加速设置失败：{e:#}"))?;
+    let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+    if let Err(e) = p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes) {
+        if transport_changed {
+            next.endpoint.close().await;
+        }
+        return Err(format!("保存设置失败，当前配置未更改：{e:#}"));
+    }
+    old.stop_rendezvous().await;
+    next.activate();
+    *state.node.write().unwrap() = next;
+    *state.settings.lock().unwrap() = s;
+    if transport_changed {
+        old.endpoint.close().await;
+    }
+    Ok(NetworkBoostSettings {
+        bind_physical_nic,
+        trust_overlay_nics,
+    })
 }
 
 #[tauri::command]
@@ -1848,6 +1986,8 @@ struct SettingsView {
     server: Option<String>,
     device_name: Option<String>,
     relay: Option<String>,
+    relay_pool: p2pcli_core::relay::RelayPoolConfig,
+    official_relays: Vec<String>,
     effective_server: Option<String>,
     effective_relay: Option<String>,
     default_server: &'static str,
@@ -1872,6 +2012,8 @@ fn get_settings(state: State<'_, AppState>) -> SettingsView {
         proxy: s.proxy.clone(),
         effective_server: effective_server(&s),
         effective_relay: effective_relay(&s),
+        relay_pool: effective_relay_pool(&s),
+        official_relays: p2pcli_core::relay::official_relay_urls(),
         default_server: default_server(),
         server_presets: server_presets(),
         lan_visible: !s.lan_hidden,
@@ -1895,6 +2037,7 @@ async fn save_settings(
     server: Option<String>,
     device_name: Option<String>,
     relay: Option<String>,
+    relay_pool: Option<p2pcli_core::relay::RelayPoolConfig>,
     proxy: Option<String>,
     lan_visible: Option<bool>,
     agent_commands: Option<BTreeMap<String, String>>,
@@ -1905,11 +2048,41 @@ async fn save_settings(
     let agent_commands = p2pcli_core::launchers::normalize_commands(agent_commands.unwrap_or_default()).map_err(|e| format!("{e:#}"))?;
     // 先拷一份再放锁：同一条语句里连着 lock() 会等自己手里的锁，卡死
     let cur = state.settings.lock().unwrap().clone();
+    let cleaned_legacy = clean(relay);
+    let (next_relay, next_pool) = match relay_pool {
+        Some(mut pool) => {
+            pool.validate().map_err(|e| format!("{e:#}"))?;
+            pool.normalize();
+            let urls: Vec<&str> = pool
+                .entries
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| e.url.trim())
+                .filter(|u| !u.is_empty())
+                .collect();
+            let synced_legacy = (!urls.is_empty()).then(|| urls.join(", "));
+            (synced_legacy, Some(pool))
+        }
+        None => {
+            let pool = if cleaned_legacy == cur.relay && cur.relay_pool.is_some() {
+                cur.relay_pool.clone()
+            } else if let Some(ref raw) = cleaned_legacy {
+                let mut migrated = p2pcli_core::relay::RelayPoolConfig::from_legacy_str(raw)
+                    .map_err(|e| format!("{e:#}"))?;
+                migrated.normalize();
+                Some(migrated)
+            } else {
+                None
+            };
+            (cleaned_legacy, pool)
+        }
+    };
     let s = Settings {
         proxy: clean(proxy),
         server: clean(server),
         device_name: clean(device_name),
-        relay: clean(relay),
+        relay: next_relay,
+        relay_pool: next_pool,
         lan_hidden: !lan_visible.unwrap_or(true),
         agent_commands,
         ai_hint_off: cur.ai_hint_off,
@@ -1922,6 +2095,8 @@ async fn save_settings(
         dual_rendezvous_off: !dual_rendezvous.unwrap_or(!cur.dual_rendezvous_off),
         screen_clip_hdrop_off: cur.screen_clip_hdrop_off,
         screen_clip_hdrop_max_mb: cur.screen_clip_hdrop_max_mb,
+        bind_physical_nic: cur.bind_physical_nic,
+        trust_overlay_nics: cur.trust_overlay_nics,
     };
     if let Some(proxy) = &s.proxy {
         p2pcli_core::proxy::parse_proxy(proxy).map_err(|e| format!("{e:#}"))?;
@@ -1929,13 +2104,8 @@ async fn save_settings(
     if let Some(srv) = &s.server {
         p2pcli_core::rendezvous::parse_rdv_server(srv).map_err(|e| format!("{e:#}"))?;
     }
-    if let Some(r) = &s.relay {
-        for u in r.split(',') {
-            u.trim()
-                .parse::<iroh::RelayUrl>()
-                .map_err(|e| format!("中继地址格式不对：{u}（{e}）"))?;
-        }
-    }
+    let resolved_pool = effective_relay_pool(&s);
+    resolved_pool.validate().map_err(|e| format!("{e:#}"))?;
     let cfg = NodeConfig {
         data_dir: state.data_dir.clone(),
         session_program: bundled_session_program().map_err(|e| e.to_string())?,
@@ -1943,7 +2113,9 @@ async fn save_settings(
         server: effective_server(&s),
         extra_servers: effective_extra_servers(&s),
         proxy: s.proxy.clone(),
-        relays: effective_relay(&s).map(|r| r.split(',').map(|u| u.trim().to_string()).collect()).unwrap_or_default(),
+        bind_physical_nic: s.bind_physical_nic,
+        trust_overlay_nics: s.trust_overlay_nics,
+        relay_pool: Some(resolved_pool),
         lan: true,
         lan_visible: cfg!(desktop) && !s.lan_hidden,
         agent_commands: s.agent_commands.clone(),
@@ -2110,9 +2282,9 @@ pub fn run() {
                 server: effective_server(&settings),
                 extra_servers: effective_extra_servers(&settings),
                 proxy: settings.proxy.clone(),
-                relays: effective_relay(&settings)
-                    .map(|r| r.split(',').map(|u| u.trim().to_string()).collect())
-                    .unwrap_or_default(),
+                bind_physical_nic: settings.bind_physical_nic,
+                trust_overlay_nics: settings.trust_overlay_nics,
+                relay_pool: Some(effective_relay_pool(&settings)),
                 lan: true,
                 // 手机不在局域网里显示自己：它不能被连，显示出来别人点了也连不上
                 lan_visible: cfg!(desktop) && !settings.lan_hidden,
@@ -2144,6 +2316,8 @@ pub fn run() {
                 editor_windows: Mutex::new(HashMap::new()),
                 screens: Mutex::new(HashMap::new()),
                 screen_windows: Mutex::new(HashMap::new()),
+                #[cfg(desktop)]
+                key_grab: screen::KeyGrabManager::default(),
                 held: Mutex::new(Default::default()),
                 next: AtomicU64::new(1),
                 local_conn: AtomicU64::new(0),
@@ -2314,9 +2488,16 @@ pub fn run() {
         .on_window_event(|window, event| {
             // 编辑器窗口照常关；关掉以后它排队的请求也不要了
             if window.label() != "main" {
-                if let WindowEvent::Destroyed = event {
-                    window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
-                    screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
+                match event {
+                    WindowEvent::Destroyed => {
+                        window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
+                        screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
+                    }
+                    #[cfg(desktop)]
+                    WindowEvent::Focused(focused) => {
+                        screen::window_focused(&window.app_handle().state::<AppState>(), window.label(), *focused);
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -2349,6 +2530,8 @@ pub fn run() {
             screen::remote_supports_screen,
             screen::open_screen_window,
             screen::screen_window_info,
+            screen::screen_set_key_grab,
+            screen::screen_local_lock_keys,
             screen::screen_set_fullscreen,
             screen::screen_open,
             screen::screen_send,
@@ -2367,6 +2550,10 @@ pub fn run() {
             notify,
             scan_nearby,
             diagnose,
+            repair_os_ipv6,
+            open_router_admin,
+            get_network_boost,
+            set_network_boost,
             show_logs,
             refresh_password,
             remove_paired,
@@ -2450,6 +2637,12 @@ pub fn run() {
             term_close,
             get_settings,
             save_settings,
+            relay::relay_probe_pool,
+            relay::relay_parse_link,
+            relay::relay_build_link,
+            relay::relay_pick_qr_image,
+            relay::relay_decode_qr_bytes,
+            relay::relay_ssh_deploy,
             restart,
             selftest_config,
             selftest_report,

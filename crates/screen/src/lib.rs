@@ -20,6 +20,7 @@ pub use clip_policy::{
     DEFAULT_WIN_HDROP_MAX_MB, MAX_WIN_HDROP_MAX_MB, WinClipHdropConfig, set_win_clip_hdrop_config,
     win_clip_hdrop_config,
 };
+pub mod key_grab;
 pub mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -106,6 +107,16 @@ pub fn permissions() -> Permissions {
     return mac::permissions();
     #[allow(unreachable_code)]
     Permissions { capture: true, control: true }
+}
+
+/// 读取本机锁定键状态（CapsLock / NumLock / ScrollLock）；不支持的系统返回 None
+pub fn local_lock_keys() -> Option<p2pcli_core::screen::LockKeys> {
+    #[cfg(target_os = "macos")]
+    return Some(mac::input::lock_keys());
+    #[cfg(windows)]
+    return Some(win::input::lock_keys());
+    #[allow(unreachable_code)]
+    None
 }
 
 /// 弹系统的授权提示（macOS）。capture 为真问录屏，否则问辅助功能

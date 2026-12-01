@@ -1,13 +1,14 @@
 //! 一台设备上的总入口：既能被连，也能去连别人。
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::endpoint::{Connection, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr, Watcher};
+use iroh::endpoint::{BindOpts, Connection, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -18,9 +19,10 @@ use crate::files::{Files, Transfer, default_inbox_dir};
 use crate::host::{Host, HostDelegate};
 use crate::identity::{DeviceInfo, load_or_create_key};
 use crate::lan::{Lan, NearbyDevice};
-use crate::path::PathInfo;
+use crate::path::{PathInfo, RelayPreferences};
 use crate::presence::{DeviceStatus, PresenceState, Prober};
 use crate::proto::RejectCode;
+use crate::relay::{RelayPoolConfig, RelayProbeResult, ScreenRelayPolicy, parse_relay_entry_str, probe_pool};
 use crate::rendezvous::{RdvClient, RdvPush, RdvResponse, normalize_code, parse_rdv_server};
 use crate::store::{RecentDevice, RecentStore, now_secs};
 use crate::{ALPN_FILE, ALPN_PRESENCE, ALPN_PUNCH, ALPN_TERM, v6};
@@ -48,8 +50,14 @@ pub struct NodeConfig {
     pub relay_only: bool,
     /// 测试打洞用：只绑这个本机地址（比如绕开隧道网卡）
     pub bind_ip: Option<std::net::IpAddr>,
-    /// 自建中继地址；空着就用 iroh 官方的公共中继
+    /// 直连流量自动绑定到物理网卡 IP，绕开 Clash / Mihomo / Surge 等代理 TUN
+    pub bind_physical_nic: bool,
+    /// 将 Tailscale / EasyTier / WireGuard / ZeroTier 等已有覆盖组网虚拟网卡纳入直连候选
+    pub trust_overlay_nics: bool,
+    /// 自建中继地址（旧版兼容，命令行和手机配置可用）；当 `relay_pool` 为空且此处非空时生效
     pub relays: Vec<String>,
+    /// 多中继节点池（官方保底＋多个自建/分享节点＋TLS 指纹＋按设备指定优先中继）
+    pub relay_pool: Option<RelayPoolConfig>,
     /// 测试用：不连 iroh 的公共地址查询和中继，只用明确给出的地址，结果不受外网影响
     pub offline: bool,
     /// 局域网发现：看到同一网络里的 P2PCLI 设备，按公钥直接连，不经过牵线服务器
@@ -104,38 +112,112 @@ pub struct Node {
     pub files: Arc<Files>,
     /// 配合对方 IPv6 直连发过几次包，排查和测试用
     pub punches: Arc<std::sync::atomic::AtomicU64>,
+    /// 动态中继选路偏好（热更新按设备指定中继时直接生效，不必重建 Endpoint）
+    relay_prefs: Arc<std::sync::RwLock<RelayPreferences>>,
     /// 命令行（跑命令、拉文件、推到指定目录）用的认证连接，连上一次留着复用
     remotes: std::sync::Mutex<HashMap<EndpointId, Arc<RemoteHost>>>,
     /// 同一时间只建一个这样的连接，免得并发的命令把对方的同意弹窗弹好几遍
     connecting: tokio::sync::Mutex<()>,
+    /// 当前自动直绑的物理网卡与 IP（开启 `bind_physical_nic` 时记录）
+    bound_physical: Option<crate::net_env::PhysicalNicBinding>,
+}
+
+fn effective_pool_checked(cfg: &NodeConfig) -> Result<RelayPoolConfig> {
+    if let Some(pool) = &cfg.relay_pool {
+        pool.validate()?;
+        let mut p = pool.clone();
+        p.normalize();
+        return Ok(p);
+    }
+    if !cfg.relays.is_empty() {
+        let mut entries = Vec::new();
+        for raw in &cfg.relays {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            entries.push(parse_relay_entry_str(trimmed)?);
+        }
+        let mut p = RelayPoolConfig {
+            include_official: false,
+            entries,
+            device_preferred: BTreeMap::new(),
+        };
+        p.normalize();
+        return Ok(p);
+    }
+    Ok(RelayPoolConfig::default())
+}
+
+fn effective_pool(cfg: &NodeConfig) -> RelayPoolConfig {
+    effective_pool_checked(cfg).unwrap_or_default()
 }
 
 impl Node {
     pub async fn start(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let node = Self::prepare(cfg, delegate, None, None, None, None, None).await?;
+        let node = Self::prepare(cfg, delegate, None, None, None, None, None, None).await?;
         node.activate();
         Ok(node)
     }
 
     pub fn transport_changed(&self, cfg: &NodeConfig) -> bool {
-        self.config.proxy != cfg.proxy || self.config.relays != cfg.relays ||
-        self.config.bind_ip != cfg.bind_ip || self.config.offline != cfg.offline || self.config.relay_only != cfg.relay_only ||
+        let cur_sig = effective_pool_checked(&self.config).map(|p| p.transport_signature());
+        let next_sig = effective_pool_checked(cfg).map(|p| p.transport_signature());
+        let pool_changed = match (cur_sig, next_sig) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        };
+        self.config.proxy != cfg.proxy || pool_changed ||
+        self.config.bind_ip != cfg.bind_ip || self.config.bind_physical_nic != cfg.bind_physical_nic ||
+        self.config.trust_overlay_nics != cfg.trust_overlay_nics ||
+        self.config.offline != cfg.offline || self.config.relay_only != cfg.relay_only ||
         self.config.lan != cfg.lan || self.config.lan_visible != cfg.lan_visible
     }
 
     pub async fn prepare_update(&self, cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let (endpoint, lan) = if self.transport_changed(&cfg) { (None, None) } else { (Some(self.endpoint.clone()), self.lan.clone()) };
-        Self::prepare(cfg, delegate, Some(self.host.clone()), endpoint, lan, Some(self.recent.clone()), Some(self.files.clone())).await
+        let (endpoint, lan, relay_prefs) = if self.transport_changed(&cfg) {
+            (None, None, None)
+        } else {
+            (Some(self.endpoint.clone()), self.lan.clone(), Some(self.relay_prefs.clone()))
+        };
+        Self::prepare(cfg, delegate, Some(self.host.clone()), endpoint, lan, Some(self.recent.clone()), Some(self.files.clone()), relay_prefs).await
     }
 
     pub fn activate(self: &Arc<Self>) {
+        let pool = self.relay_pool();
         self.host.set_info(self.me.clone());
         self.host.set_node(Arc::downgrade(self));
+        self.host.set_relay_policy(ScreenRelayPolicy::from_pool(&pool));
+        *self.relay_prefs.write().unwrap() = RelayPreferences::from_pool(&pool);
         // 配置写盘成功后才 activate；复用 Host 时也能立即应用，无需重连或重启。
         self.host.terminals.set_agent_commands(self.config.agent_commands.clone());
         if let Some(rdv) = &self.rdv { rdv.activate(); }
         if !self.config.offline { self.prober.start(); }
         crate::collaboration::delivery::start(self);
+    }
+
+    pub fn relay_pool(&self) -> RelayPoolConfig {
+        effective_pool(&self.config)
+    }
+
+    pub async fn probe_relays(&self, override_pool: Option<&RelayPoolConfig>) -> Vec<RelayProbeResult> {
+        let pool = override_pool.cloned().unwrap_or_else(|| self.relay_pool());
+        let proxy = self
+            .config
+            .proxy
+            .as_deref()
+            .and_then(|p| crate::proxy::parse_proxy(p).ok());
+        probe_pool(&pool, Some(&self.endpoint), proxy.as_ref()).await
+    }
+
+    fn apply_device_preferred_relay(&self, mut addr: EndpointAddr) -> EndpointAddr {
+        let pool = self.relay_pool();
+        if let Some(pref_url) = pool.preferred_relay_url_for(&addr.id.to_string())
+            && !addr.relay_urls().any(|u| u == &pref_url)
+        {
+            addr = addr.with_relay_url(pref_url);
+        }
+        addr
     }
 
     /// 停掉后台任务：牵线、在线探测。换配置时旧的那份要先停
@@ -146,9 +228,10 @@ impl Node {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>) -> Result<Arc<Self>> {
+    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>, existing_relay_prefs: Option<Arc<std::sync::RwLock<RelayPreferences>>>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("建数据目录失败：{}", cfg.data_dir.display()))?;
+        v6::set_trust_overlay_nics(cfg.trust_overlay_nics);
         let mut rdv_servers = Vec::new();
         if let Some(raw) = cfg.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             rdv_servers.push((raw.to_string(), parse_rdv_server(raw)?));
@@ -165,10 +248,12 @@ impl Node {
         let key = load_or_create_key(&cfg.data_dir)?;
         let local_device = key.public().to_string();
         let proxy = cfg.proxy.as_deref().map(crate::proxy::parse_proxy).transpose()?;
+        let pool = effective_pool_checked(&cfg)?;
+        let relay_prefs = existing_relay_prefs.unwrap_or_else(|| Arc::new(std::sync::RwLock::new(RelayPreferences::from_pool(&pool))));
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(key)
             .alpns(vec![ALPN_TERM.to_vec(), ALPN_PRESENCE.to_vec(), ALPN_FILE.to_vec()])
-            .path_selector(std::sync::Arc::new(crate::path::Ipv6First))
+            .path_selector(std::sync::Arc::new(crate::path::Ipv6First::with_preferences(relay_prefs.clone())))
             .transport_config(crate::quic::transport_config());
         if let Some(proxy) = &proxy {
             builder = builder.proxy_url(proxy.clone());
@@ -179,23 +264,53 @@ impl Node {
         if let Some(transport) = &cfg.custom_transport {
             builder = builder.add_custom_transport(transport.clone());
         }
-        let relays = cfg
-            .relays
-            .iter()
-            .map(|u| u.trim())
-            .filter(|u| !u.is_empty())
-            .map(|u| u.parse::<RelayUrl>().map_err(|e| anyhow!("中继地址格式不对：{u}（{e}）")))
-            .collect::<Result<Vec<_>>>()?;
-        if !relays.is_empty() {
-            builder = builder.relay_mode(RelayMode::custom(relays));
-        }
-        if cfg.offline {
+        if cfg.offline && pool.entries.is_empty() {
             builder = builder.clear_address_lookup().relay_mode(RelayMode::Disabled);
+        } else {
+            let mut ep_pool = pool.clone();
+            if cfg.offline {
+                builder = builder.clear_address_lookup();
+                ep_pool.include_official = false;
+            }
+            let relay_map = ep_pool.build_relay_map()?;
+            if relay_map.is_empty() {
+                builder = builder.relay_mode(RelayMode::Disabled);
+            } else {
+                builder = builder.relay_mode(RelayMode::Custom(relay_map));
+            }
+            let pins = ep_pool.tls_pins()?;
+            if !pins.is_empty() {
+                builder = builder.ca_tls_config(crate::relay::build_ca_tls_config(&pins));
+            }
         }
+        let mut bound_physical = None;
         if let Some(ip) = cfg.bind_ip {
             builder = builder
-                .bind_addr(std::net::SocketAddr::new(ip, 0))
+                .bind_addr(SocketAddr::new(ip, 0))
                 .map_err(|e| anyhow!("绑定地址不对：{e}"))?;
+        } else if cfg.bind_physical_nic && !cfg.relay_only && !cfg.offline {
+            let ifaces = netdev::get_interfaces();
+            let def = netdev::get_default_interface().ok();
+            if let Some(phys) = crate::net_env::select_physical_nic(&ifaces, def.as_ref()) {
+                builder = builder.clear_ip_transports();
+                if let Some(v4) = phys.ipv4 {
+                    builder = builder
+                        .bind_addr(SocketAddr::new(IpAddr::V4(v4), 0))
+                        .map_err(|e| anyhow!("绑定物理网卡 IPv4 失败：{e}"))?;
+                }
+                if let Some(v6) = phys.ipv6 {
+                    builder = builder
+                        .bind_addr_with_opts(
+                            SocketAddr::new(IpAddr::V6(v6), 0),
+                            BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(|e| anyhow!("绑定物理网卡 IPv6 失败：{e}"))?;
+                }
+                info!(iface = %phys.iface_name, v4 = ?phys.ipv4, v6 = ?phys.ipv6, "直连流量已绑定物理网卡绕过代理");
+                bound_physical = Some(phys);
+            } else {
+                warn!("已开启直连绑定物理网卡，但未检测到可用物理网卡地址，回退默认绑定");
+            }
         }
         let collaboration = match &shared_host {
             Some(host) => host.collaboration.clone(),
@@ -211,6 +326,14 @@ impl Node {
             Some(endpoint) => endpoint,
             None => builder.bind().await.context("启动网络失败")?,
         };
+        if cfg.trust_overlay_nics && !cfg.offline && !cfg.relay_only {
+            let bound = endpoint.bound_sockets();
+            let p4 = bound.iter().find(|s| s.is_ipv4()).map(|s| s.port());
+            let p6 = bound.iter().find(|s| s.is_ipv6()).map(|s| s.port());
+            for addr in v6::overlay_direct_addrs(&netdev::get_interfaces(), p4, p6) {
+                endpoint.add_external_addr(addr).await;
+            }
+        }
         let mut me = DeviceInfo::local(cfg.device_name.clone());
         me.version = cfg.app_version.clone();
         if let Some(p) = cfg.platform.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -340,8 +463,10 @@ impl Node {
             files,
             config: cfg,
             punches,
+            relay_prefs,
             remotes: Default::default(),
             connecting: Default::default(),
+            bound_physical,
         }))
     }
 
@@ -355,6 +480,26 @@ impl Node {
 
     pub(crate) fn is_relay_only(&self) -> bool {
         self.config.relay_only
+    }
+
+    pub(crate) fn configured_server(&self) -> Option<&str> {
+        self.config.server.as_deref()
+    }
+
+    pub(crate) fn configured_relays(&self) -> &[String] {
+        &self.config.relays
+    }
+
+    pub(crate) fn bind_physical_nic_enabled(&self) -> bool {
+        self.config.bind_physical_nic
+    }
+
+    pub(crate) fn trust_overlay_nics_enabled(&self) -> bool {
+        self.config.trust_overlay_nics
+    }
+
+    pub(crate) fn bound_physical_nic(&self) -> Option<&crate::net_env::PhysicalNicBinding> {
+        self.bound_physical.as_ref()
     }
 
     /// 输设备码连
@@ -398,12 +543,13 @@ impl Node {
         if !online {
             return Err(anyhow!("对方设备不在线").into());
         }
-        let addr = addr.filter(|a| a.id == id).unwrap_or_else(|| EndpointAddr::new(id));
+        let addr = self.apply_device_preferred_relay(addr.filter(|a| a.id == id).unwrap_or_else(|| EndpointAddr::new(id)));
         debug!(?addr, "按设备码查到对方地址");
         let conn = self.dial(Some((rdv, &code)), addr).await?;
-        let remote = self
+        let mut remote = self
             .with_saved_password(id, password, |pw| client::handshake(conn, &self.me, pw))
             .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
         if let Err(e) = self.recent.upsert(RecentDevice {
             code,
@@ -427,12 +573,13 @@ impl Node {
             return Err(anyhow!("这是本机的连接票据").into());
         }
         let id = ticket.endpoint_id;
-        let addr = ticket.to_endpoint_addr();
+        let addr = self.apply_device_preferred_relay(ticket.to_endpoint_addr());
         let conn = self.dial(None, addr).await?;
         let given_pw = password.or(ticket.password);
-        let remote = self
+        let mut remote = self
             .with_saved_password(id, given_pw, |pw| client::handshake(conn, &self.me, pw))
             .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
         if let Err(e) = self.recent.touch(&id.to_string(), &remote.info.name, &remote.info.platform) {
             warn!("更新连接历史失败：{e:#}");
@@ -594,9 +741,9 @@ impl Node {
             && endpoint_id == id
             && addr.id == id
         {
-            return addr;
+            return self.apply_device_preferred_relay(addr);
         }
-        EndpointAddr::new(id)
+        self.apply_device_preferred_relay(EndpointAddr::new(id))
     }
 
     /// 在后台给一台设备发文件，马上返回传输编号，进度在 files.transfers() 里看
@@ -756,9 +903,11 @@ impl Node {
         if id == self.id() {
             return Err(anyhow!("这是本机").into());
         }
-        let remote = self
-            .with_saved_password(id, password, |pw| client::connect(&self.endpoint, EndpointAddr::new(id), &self.me, pw))
+        let addr = self.apply_device_preferred_relay(EndpointAddr::new(id));
+        let mut remote = self
+            .with_saved_password(id, password, |pw| client::connect(&self.endpoint, addr, &self.me, pw))
             .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
         // 只更新已有的历史记录：局域网广播里的信息没法核实，不拿它新建记录
         if let Err(e) = self.recent.touch(&id.to_string(), &remote.info.name, &remote.info.platform) {
@@ -801,7 +950,9 @@ impl Node {
 
     /// 直接用对方公钥（加可选地址）连，开发和测试用
     pub async fn connect_addr(&self, addr: EndpointAddr, password: Option<String>) -> Result<RemoteHost, ConnectError> {
-        let remote = client::connect(&self.endpoint, addr, &self.me, password).await?;
+        let addr = self.apply_device_preferred_relay(addr);
+        let mut remote = client::connect(&self.endpoint, addr, &self.me, password).await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(remote.peer_id(), &remote);
         Ok(remote)
     }
