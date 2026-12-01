@@ -4,12 +4,14 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use p2pcli_core::screen::{InputEvent, MouseButton};
+use p2pcli_core::screen::{InputEvent, LockKeys, MouseButton};
+use p2pcli_core::screen_keys::lock_key_toggles;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL,
+    VK_NUMLOCK, VK_SCROLL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -43,6 +45,31 @@ fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: TAG } },
+    }
+}
+
+/// 读取本机锁定键（CapsLock / NumLock / ScrollLock）状态
+pub fn lock_keys() -> LockKeys {
+    unsafe {
+        LockKeys {
+            caps: Some(GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0),
+            num: Some(GetKeyState(VK_NUMLOCK.0 as i32) & 1 != 0),
+            scroll: Some(GetKeyState(VK_SCROLL.0 as i32) & 1 != 0),
+        }
+    }
+}
+
+fn vk_key(vk: VIRTUAL_KEY, scan: u16, extended: bool, down: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: TAG } },
     }
 }
 
@@ -230,6 +257,26 @@ impl Injector {
             }
         }
         Ok(())
+    }
+
+    pub fn sync_lock_keys(&mut self, want: LockKeys) -> LockKeys {
+        let current = lock_keys();
+        let toggles = lock_key_toggles(current, want);
+        if !toggles.is_empty() {
+            let mut inputs = Vec::with_capacity(toggles.len() * 2);
+            for name in &toggles {
+                let (vk, scan, ext) = match *name {
+                    "CapsLock" => (VK_CAPITAL, 0x3A, false),
+                    "NumLock" => (VK_NUMLOCK, 0x45, true),
+                    _ => (VK_SCROLL, 0x46, false),
+                };
+                inputs.push(vk_key(vk, scan, ext, true));
+                inputs.push(vk_key(vk, scan, ext, false));
+            }
+            send(&inputs);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        lock_keys()
     }
 }
 

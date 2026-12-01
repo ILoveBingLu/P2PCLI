@@ -455,6 +455,32 @@ export interface ScreenDisplayMode {
   hidpi?: boolean;
 }
 
+export type ScreenKeyProfile = "auto" | "general" | "terminal" | "ide" | "raw";
+
+export interface ScreenLockKeys {
+  caps?: boolean;
+  num?: boolean;
+  scroll?: boolean;
+}
+
+export interface KeyGrabStatusView {
+  active: boolean;
+  supported: boolean;
+  degraded_reason: string | null;
+}
+
+export type KeyGrabEventPayload =
+  | {
+      kind: "key";
+      code: string;
+      down: boolean;
+      shift: boolean;
+      ctrl: boolean;
+      alt: boolean;
+      meta: boolean;
+    }
+  | { kind: "escaped" };
+
 export interface ScreenStarted {
   displays: ScreenDisplay[];
   display: string;
@@ -466,6 +492,10 @@ export interface ScreenStarted {
   input_v2?: boolean;
   /** 对方替我们转换快捷键（⌘ 和 Ctrl、行首行尾这些）：发原样的键；老版本没有这项，那时自己对调 ⌘ 和 Ctrl */
   translate_keys?: boolean;
+  /** 对方支持动态切换快捷键场景与直发组合键 */
+  key_config?: boolean;
+  /** 会话开始时被连方的锁定键状态 */
+  lock_keys?: ScreenLockKeys;
   /** 对方能传声音；0 或者没有是不能（老版本、系统不支持） */
   audio_token?: number;
   /** 能让对方盖上隐私屏；老版本没有这项 */
@@ -516,6 +546,12 @@ export type ScreenViewerMsg =
   | { t: "input"; ev: ScreenInput }
   /** 只在对方 ScreenStarted.translate_keys 为真时发 */
   | { t: "translate_keys"; on: boolean }
+  /** 只在对方 ScreenStarted.key_config 为真时发 */
+  | { t: "key_config"; profile: ScreenKeyProfile; alt_shortcuts: boolean }
+  /** 只在对方 ScreenStarted.key_config 为真时发 */
+  | { t: "send_chord"; codes: string[] }
+  /** 同步锁定键状态到被连方 */
+  | { t: "sync_lock_keys"; state: ScreenLockKeys }
   /** 只在对方 ScreenStarted.privacy 为真时发 */
   | { t: "privacy"; on: boolean }
   /** 只在 ScreenStarted.display_modes 为真时发 */
@@ -531,6 +567,8 @@ export type ScreenHostMsg =
   | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number }
   | { t: "cursor"; x: number; y: number; visible: boolean }
   | { t: "cursor_shape"; shape: ScreenCursorShape }
+  /** 被连方的锁定键状态变化 */
+  | { t: "lock_keys"; state: ScreenLockKeys }
   /** 隐私屏现在盖没盖着；note 是没盖成或被撤掉的原因 */
   | { t: "privacy"; on: boolean; note?: string }
   /** 屏幕列表变了（换了分辨率、建了或删了虚拟屏）；note 是没办成的原因 */
@@ -954,15 +992,33 @@ export const api = {
   stopScreenShare: (id?: number) => invoke<void>("stop_screen_share", { id: id ?? null }),
   /** 远程画面：看别的设备 */
   remoteSupportsScreen: (connId: number) => invoke<boolean>("remote_supports_screen", { connId }),
-  openScreenWindow: (endpointId: string, deviceName: string, platform: string) => invoke<void>("open_screen_window", { endpointId, deviceName, platform }),
+  openScreenWindow: (endpointId: string, deviceName: string, platform: string, display?: string | null, displayName?: string | null) =>
+    invoke<void>("open_screen_window", { endpointId, deviceName, platform, display: display ?? null, displayName: displayName ?? null }),
   /** 画面窗口用哪条连接：在用的那条还活着就一直用它，断了才换成这台设备最新的一条 */
   screenConnection: (endpointId: string, current: number | null) => invoke<number | null>("screen_connection", { endpointId, current }),
   /** 画面窗口进出全屏，返回现在是不是全屏（macOS 用简单全屏，藏掉菜单栏） */
   screenSetFullscreen: (on: boolean) => invoke<boolean>("screen_set_fullscreen", { on }),
-  screenWindowInfo: () => invoke<{ endpoint_id: string; device_name: string; platform: string }>("screen_window_info"),
+  screenSetKeyGrab: (enabled: boolean, paused = false) => invoke<KeyGrabStatusView>("screen_set_key_grab", { enabled, paused }),
+  screenLocalLockKeys: () => invoke<ScreenLockKeys | null>("screen_local_lock_keys"),
+  screenWindowInfo: () =>
+    invoke<{ endpoint_id: string; device_name: string; platform: string; display?: string | null; display_name?: string | null }>("screen_window_info"),
   /** 对方点了同意才返回；画面和状态从 onEvent 送来 */
   /** keyboard：本机键盘是 Mac 的还是 PC 的；translateKeys：一开始要不要让对方转换快捷键 */
-  screenOpen: (connId: number, quality: ScreenQuality, control: boolean, display: string | null, codecs: ScreenCodec[], chroma444: boolean, keyboard: "mac" | "pc", translateKeys: boolean, audioOn: boolean, onEvent: (ev: ScreenStreamEvent) => void) => {
+  screenOpen: (
+    connId: number,
+    quality: ScreenQuality,
+    control: boolean,
+    display: string | null,
+    codecs: ScreenCodec[],
+    chroma444: boolean,
+    keyboard: "mac" | "pc",
+    translateKeys: boolean,
+    keyProfile: ScreenKeyProfile,
+    altShortcuts: boolean,
+    lockSync: boolean,
+    audioOn: boolean,
+    onEvent: (ev: ScreenStreamEvent) => void,
+  ) => {
     const events = new Channel<ArrayBuffer>();
     const decoder = new TextDecoder();
     events.onmessage = (raw) => {
@@ -984,7 +1040,25 @@ export const api = {
     // 认得解码配置里的范围、色域标记；屏幕是广色域就请对方按 P3 传
     const wideGamut = typeof matchMedia === "function" && matchMedia("(color-gamut: p3)").matches && supportsP3Video();
     return displayRefreshHz().then((refreshHz) =>
-      invoke<{ screen_id: number; started: ScreenStarted }>("screen_open", { connId, quality, control, display, codecs, colorTags: true, wideGamut, chroma444, clipboard: true, refreshHz, keyboard, translateKeys, audioOn, events }));
+      invoke<{ screen_id: number; started: ScreenStarted }>("screen_open", {
+        connId,
+        quality,
+        control,
+        display,
+        codecs,
+        colorTags: true,
+        wideGamut,
+        chroma444,
+        clipboard: true,
+        refreshHz,
+        keyboard,
+        translateKeys,
+        keyProfile,
+        altShortcuts,
+        lockSync,
+        audioOn,
+        events,
+      }));
   },
   /** clipboard：先看一眼本机剪贴板，变了就先把清单发过去，再发这批消息 */
   screenSend: (screenId: number, msgs: ScreenViewerMsg[], clipboard = false) => invoke<void>("screen_send", { screenId, msgs, clipboard }),

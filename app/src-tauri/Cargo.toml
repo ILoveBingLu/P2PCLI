@@ -41,6 +41,8 @@ tauri-plugin-updater = "2.14.0"
 
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-window-controls = "=0.2.1"
+webview2-com = "0.39.1"
+windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
