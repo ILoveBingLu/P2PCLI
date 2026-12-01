@@ -331,6 +331,8 @@ struct AppState {
     screens: Mutex<screen::ScreenSenders>,
     /// 远程画面窗口：窗口标签 → 哪台设备
     screen_windows: Mutex<screen::ScreenWindows>,
+    #[cfg(desktop)]
+    key_grab: screen::KeyGrabManager,
     /// 主窗口已经不要、但画面、端口转发、反向转发还在用的连接：都不用了再断（见 release_if_unused）
     held: Mutex<std::collections::HashSet<u64>>,
     next: AtomicU64,
@@ -1907,6 +1909,8 @@ pub fn run() {
                 editor_windows: Mutex::new(HashMap::new()),
                 screens: Mutex::new(HashMap::new()),
                 screen_windows: Mutex::new(HashMap::new()),
+                #[cfg(desktop)]
+                key_grab: screen::KeyGrabManager::default(),
                 held: Mutex::new(Default::default()),
                 next: AtomicU64::new(1),
                 local_conn: AtomicU64::new(0),
@@ -2077,9 +2081,16 @@ pub fn run() {
         .on_window_event(|window, event| {
             // 编辑器窗口照常关；关掉以后它排队的请求也不要了
             if window.label() != "main" {
-                if let WindowEvent::Destroyed = event {
-                    window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
-                    screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
+                match event {
+                    WindowEvent::Destroyed => {
+                        window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
+                        screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
+                    }
+                    #[cfg(desktop)]
+                    WindowEvent::Focused(focused) => {
+                        screen::window_focused(&window.app_handle().state::<AppState>(), window.label(), *focused);
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -2111,6 +2122,8 @@ pub fn run() {
             screen::remote_supports_screen,
             screen::open_screen_window,
             screen::screen_window_info,
+            screen::screen_set_key_grab,
+            screen::screen_local_lock_keys,
             screen::screen_set_fullscreen,
             screen::screen_open,
             screen::screen_send,

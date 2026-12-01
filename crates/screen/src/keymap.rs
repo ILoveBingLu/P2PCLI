@@ -51,6 +51,48 @@ pub fn windows(code: &str) -> Option<(u16, bool)> {
     TABLE.iter().find(|(c, ..)| *c == code).map(|&(_, _, w)| (w & 0xFF, w & 0xFF00 == 0xE000))
 }
 
+/// macOS 虚拟键码 → 标准 KeyboardEvent.code
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn from_mac(vk: u16) -> Option<&'static str> {
+    TABLE.iter().find(|&&(_, m, _)| m != 0xFFFF && m == vk).map(|&(c, ..)| c)
+}
+
+/// Windows 扫描码 → 标准 KeyboardEvent.code
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn from_windows(scan: u16, extended: bool) -> Option<&'static str> {
+    let want = (scan & 0xFF) | if extended { 0xE000 } else { 0 };
+    TABLE.iter().find(|&&(_, _, w)| w == want).map(|&(c, ..)| c)
+}
+
+/// Windows WH_KEYBOARD_LL（KBDLLHOOKSTRUCT）的 vkCode / scanCode / extended → 标准 KeyboardEvent.code。
+/// 优先识别明确的虚拟键码（左右修饰键、Tab、Esc、Space、锁定键、F4），其余回退到物理扫描码查表。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn from_windows_ll(vk_code: u32, scan_code: u32, extended: bool) -> Option<&'static str> {
+    match vk_code {
+        0xA0 => Some("ShiftLeft"),
+        0xA1 => Some("ShiftRight"),
+        0xA2 => Some("ControlLeft"),
+        0xA3 => Some("ControlRight"),
+        0xA4 => Some("AltLeft"),
+        0xA5 => Some("AltRight"),
+        0x5B => Some("MetaLeft"),
+        0x5C => Some("MetaRight"),
+        0x09 => Some("Tab"),
+        0x1B => Some("Escape"),
+        0x20 => Some("Space"),
+        0x14 => Some("CapsLock"),
+        0x90 => Some("NumLock"),
+        0x91 => Some("ScrollLock"),
+        0x73 => Some("F4"),
+        _ => from_windows(scan_code as u16, extended).or(match vk_code {
+            0x10 => Some("ShiftLeft"),
+            0x11 => Some("ControlLeft"),
+            0x12 => Some("AltLeft"),
+            _ => None,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +110,36 @@ mod tests {
         let n = codes.len();
         codes.dedup();
         assert_eq!(codes.len(), n);
+    }
+
+    #[test]
+    fn reverse_lookup() {
+        // macOS 虚拟键码无重复（忽略 0xFFFF）
+        let mut mac_vks: Vec<u16> = TABLE.iter().filter_map(|&(_, m, _)| (m != 0xFFFF).then_some(m)).collect();
+        mac_vks.sort();
+        let count = mac_vks.len();
+        mac_vks.dedup();
+        assert_eq!(mac_vks.len(), count);
+
+        for &(code, m, _) in TABLE {
+            if m != 0xFFFF {
+                assert_eq!(from_mac(m), Some(code), "mac round-trip failed for {code}");
+            }
+        }
+        assert_eq!(from_windows(0x48, true), Some("ArrowUp"));
+        assert_eq!(from_windows(0x1E, false), Some("KeyA"));
+        assert_eq!(from_windows_ll(0x5B, 0x5B, true), Some("MetaLeft"));
+        assert_eq!(from_windows_ll(0x5C, 0x5C, true), Some("MetaRight"));
+        assert_eq!(from_windows_ll(0xA4, 0x38, false), Some("AltLeft"));
+        assert_eq!(from_windows_ll(0xA5, 0x38, true), Some("AltRight"));
+        assert_eq!(from_windows_ll(0xA3, 0x1D, true), Some("ControlRight"));
+        assert_eq!(from_windows_ll(0x09, 0x0F, false), Some("Tab"));
+        assert_eq!(from_windows_ll(0x1B, 0x01, false), Some("Escape"));
+        assert_eq!(from_windows_ll(0x20, 0x39, false), Some("Space"));
+        assert_eq!(from_windows_ll(0x14, 0x3A, false), Some("CapsLock"));
+        assert_eq!(from_windows_ll(0x90, 0x45, true), Some("NumLock"));
+        assert_eq!(from_windows_ll(0x91, 0x46, false), Some("ScrollLock"));
+        assert_eq!(from_windows_ll(0x73, 0x3E, false), Some("F4"));
+        assert_eq!(from_windows_ll(0x44, 0x20, false), Some("KeyD"));
     }
 }
