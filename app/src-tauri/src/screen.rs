@@ -144,6 +144,21 @@ pub(crate) fn stop_screen_share(state: State<'_, AppState>, id: Option<u64>) {
     state.node().host.stop_screen(id);
 }
 
+const DEFAULT_CLIP_HDROP_MAX_MB: u32 = 100;
+const MAX_CLIP_HDROP_MAX_MB: u32 = 512;
+
+#[cfg(desktop)]
+pub(crate) fn apply_win_clip_config(s: &crate::Settings) {
+    let mb = s
+        .screen_clip_hdrop_max_mb
+        .unwrap_or(DEFAULT_CLIP_HDROP_MAX_MB)
+        .clamp(1, MAX_CLIP_HDROP_MAX_MB);
+    p2pcli_screen::set_win_clip_hdrop_config(p2pcli_screen::WinClipHdropConfig::from_settings(
+        !s.screen_clip_hdrop_off,
+        mb,
+    ));
+}
+
 #[derive(Serialize)]
 pub(crate) struct ScreenSettingsView {
     /// 这个系统能不能让别人看画面
@@ -164,6 +179,10 @@ pub(crate) struct ScreenSettingsView {
     capture_needs_restart: bool,
     /// 用户在第一次打开时的权限引导里点过“以后再说”或“完成”，不再自动弹
     guide_done: bool,
+    /// 是否支持 Windows 远程剪贴板 CF_HDROP 实体文件落地兼容（仅 Windows 显示开关）
+    clip_hdrop_supported: bool,
+    clip_hdrop_enabled: bool,
+    clip_hdrop_max_mb: u32,
 }
 
 /// 打开 P2PCLI 时有没有录屏权限。录屏权限要重开才生效，拿它判断现在是不是该提示重开
@@ -201,6 +220,12 @@ fn screen_settings_view(state: &AppState) -> ScreenSettingsView {
         control_permission,
         capture_needs_restart,
         guide_done: s.screen_guide_done,
+        clip_hdrop_supported: cfg!(target_os = "windows"),
+        clip_hdrop_enabled: !s.screen_clip_hdrop_off,
+        clip_hdrop_max_mb: s
+            .screen_clip_hdrop_max_mb
+            .unwrap_or(DEFAULT_CLIP_HDROP_MAX_MB)
+            .clamp(1, MAX_CLIP_HDROP_MAX_MB),
     }
 }
 
@@ -230,6 +255,22 @@ pub(crate) async fn set_screen_settings(state: State<'_, AppState>, enabled: boo
             host.stop_screen(Some(v.id));
         }
     }
+    Ok(screen_settings_view(&state))
+}
+
+/// 改 Windows 远程剪贴板粘贴兼容策略（CF_HDROP 小文件落地开关和上限）
+#[tauri::command]
+pub(crate) async fn set_screen_clip_settings(state: State<'_, AppState>, enabled: bool, max_mb: u32) -> Result<ScreenSettingsView, String> {
+    let _gate = state.config_gate.lock().await;
+    let clamped = max_mb.clamp(1, MAX_CLIP_HDROP_MAX_MB);
+    let mut s = state.settings.lock().unwrap().clone();
+    s.screen_clip_hdrop_off = !enabled;
+    s.screen_clip_hdrop_max_mb = Some(clamped);
+    #[cfg(desktop)]
+    let applied = s.clone();
+    save_settings(&state, s)?;
+    #[cfg(desktop)]
+    apply_win_clip_config(&applied);
     Ok(screen_settings_view(&state))
 }
 

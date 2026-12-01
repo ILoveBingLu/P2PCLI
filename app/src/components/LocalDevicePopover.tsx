@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Laptop,
+  Link,
   LoaderCircle,
   Lock,
   LockOpen,
@@ -28,15 +29,38 @@ function ServerStatus({ ov }: { ov: Overview | null }) {
     online: t("在线"),
     offline: t("离线"),
   };
+  const servers = ov?.servers ?? [];
+  const multi = servers.length > 1;
+  const onlineCount = servers.filter((s) => s.status.state === "online").length;
+  const text = multi && state === "online"
+    ? `${label.online} (${onlineCount}/${servers.length})`
+    : state
+      ? label[state]
+      : t("加载中");
   const status = (
     <span
       className="server-status"
       data-state={state ?? "loading"}
     >
       <span className="status-dot" />
-      {state ? label[state] : t("加载中")}
+      {text}
     </span>
   );
+  if (multi) {
+    const details = servers
+      .map((s) => {
+        const host = s.address.replace(/^wss?:\/\//, "").split("/")[0];
+        const st = label[s.status.state];
+        const extra = s.status.state === "offline" && s.status.error ? `: ${s.status.error}` : "";
+        return `${host} · ${st}${extra}`;
+      })
+      .join("\n");
+    return (
+      <Tooltip content={details}>
+        <TooltipTrigger role="group" aria-label={t("各牵线服务器状态")}>{status}</TooltipTrigger>
+      </Tooltip>
+    );
+  }
   if (ov?.server.state !== "offline" || !ov.server.error) return status;
 
   return (
@@ -61,19 +85,39 @@ export function LocalDevicePopover({
   const [locking, setLocking] = useState(false);
   const fixed = !!ov?.password_fixed;
   const [showPassword, setShowPassword] = useState(false);
-  const [copied, setCopied] = useState<"code" | "password" | null>(null);
+  const [copied, setCopied] = useState<"code" | "password" | "ticket" | null>(null);
+  const [ticketBusy, setTicketBusy] = useState(false);
 
-  const copy = async (text: string, id: "code" | "password") => {
+  const copy = async (text: string, id: "code" | "password" | "ticket") => {
     try {
       await writeClipboardText(text);
       setCopied(id);
-      toast.success(id === "code" ? t("设备码已复制") : t("配对密码已复制"));
+      toast.success(
+        id === "code"
+          ? t("设备码已复制")
+          : id === "password"
+            ? t("配对密码已复制")
+            : t("连接票据已复制（可脱离牵线服务器直连）"),
+      );
       window.setTimeout(
         () => setCopied((value) => (value === id ? null : value)),
         1800,
       );
     } catch {
       toast.error(t("复制失败，请手动选择并复制"));
+    }
+  };
+
+  const copyTicket = async () => {
+    if (ticketBusy) return;
+    setTicketBusy(true);
+    try {
+      const ticket = await api.connectTicket(false);
+      await copy(ticket, "ticket");
+    } catch (e) {
+      toast.error(t("生成连接票据失败：{{e}}", { e: String(e) }));
+    } finally {
+      setTicketBusy(false);
     }
   };
 
@@ -210,10 +254,29 @@ export function LocalDevicePopover({
               </div>
             </div>
           </div>
-          <div className="device-caption">
-            <Laptop />
-            <span className="truncate">{ov?.name ?? t("正在读取本机信息")}</span>
-            {ov && <PlatformIcon platform={ov.platform} />}
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="device-caption min-w-0 flex-1">
+              <Laptop />
+              <span className="truncate">{ov?.name ?? t("正在读取本机信息")}</span>
+              {ov && <PlatformIcon platform={ov.platform} />}
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 px-2 text-xs"
+              disabled={!ov || ticketBusy}
+              title={t("复制包含直连地址的票据，牵线服务器不可用时也能让对方直连本机")}
+              onClick={() => void copyTicket()}
+            >
+              {ticketBusy ? (
+                <LoaderCircle className="size-3 animate-spin" />
+              ) : copied === "ticket" ? (
+                <Check className="size-3" />
+              ) : (
+                <Link className="size-3" />
+              )}
+              {t("复制连接票据")}
+            </Button>
           </div>
         </Popover.Dialog>
       </Popover.Content>

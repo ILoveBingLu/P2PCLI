@@ -197,6 +197,8 @@ pub struct Files {
     lanes_max: u32,
     /// 正在并发分段收的传输，各条车道按编号找到它
     lane_sessions: Mutex<HashMap<String, Arc<lanes::LaneSession>>>,
+    /// 已经在监听单向车道的连接（按连接标识去重，避免重复起 accept_uni）
+    uni_pumps: Mutex<HashSet<usize>>,
 }
 
 /// 默认最多开几条并发流
@@ -221,6 +223,7 @@ impl Files {
             receiving: Default::default(),
             lanes_max,
             lane_sessions: Default::default(),
+            uni_pumps: Default::default(),
         });
         // 被连方收“推到指定目录”、发“被拉走的文件”时要用到这里
         linked.attach_files(&files);
@@ -381,15 +384,15 @@ impl Files {
         }
     }
 
-    /// 把本机的文件推到对方电脑上指定的目录（目录在对方电脑上，不存在会建，同名文件会被盖掉）。
+    /// 把本机的文件推到对方电脑上指定的目录（目录在对方电脑上，不存在会建；`overwrite` 为 `false` 时同名自动改名不覆盖）。
     /// 走已经认证过的终端连接，所以只有密码对了、对方点过同意或者勾了受信的设备才能用。
-    pub async fn run_put(&self, id: &str, remote: &RemoteHost, me: &DeviceInfo, paths: Vec<PathBuf>, dest: String) -> Transfer {
+    pub async fn run_put(&self, id: &str, remote: &RemoteHost, me: &DeviceInfo, paths: Vec<PathBuf>, dest: String, overwrite: bool) -> Transfer {
         let result = async {
             let list = self.list_for(id, paths).await?;
             // 直连优先：刚连上还在中继上的话先等一会儿直连
             self.note_path(id, remote.wait_direct(crate::path::DIRECT_WAIT).await.kind);
-            let (mut send, mut recv) = remote.open_stream(&Msg::PutFiles { dest }).await?;
-            let batch = self.send_batch(id, &mut send, &mut recv, me, list, None);
+            let (mut send, mut recv) = remote.open_stream(&Msg::PutFiles { dest, overwrite }).await?;
+            let batch = self.send_batch(id, &mut send, &mut recv, me, list, remote.conn().ok());
             self.watch_path(id, || remote.path().kind, batch).await
         }
         .await;
@@ -484,7 +487,8 @@ impl Files {
 
     /// 被连方：对面要拉走这些文件（路径在本机，`~` 开头从用户目录算，相对路径也从用户目录算起）。
     /// 调用前对面已经通过终端连接的认证。
-    pub async fn serve_get(&self, peer: &EndpointId, peer_name: &str, send: &mut SendStream, recv: &mut RecvStream, me: &DeviceInfo, paths: Vec<String>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn serve_get(&self, peer: &EndpointId, peer_name: &str, conn: &Connection, send: &mut SendStream, recv: &mut RecvStream, me: &DeviceInfo, paths: Vec<String>) -> Result<()> {
         let paths: Vec<PathBuf> = paths.iter().map(|p| resolve_path(p)).collect();
         let id = self.begin(peer, peer_name, &paths);
         let result = async {
@@ -492,7 +496,7 @@ impl Files {
                 bail!("没写要拉哪些文件");
             }
             let list = self.list_for(&id, paths).await?;
-            self.send_batch(&id, send, recv, me, list, None).await
+            self.send_batch(&id, send, recv, me, list, Some(conn)).await
         }
         .await;
         if let Err(e) = &result {
@@ -504,7 +508,7 @@ impl Files {
     }
 
     /// 本机去拉对方电脑上的文件，放进本机的 `to` 目录（不存在会建，同名文件会被盖掉）。
-    pub async fn run_pull(&self, id: &str, remote: &RemoteHost, paths: Vec<String>, to: PathBuf) -> Transfer {
+    pub async fn run_pull(self: &Arc<Self>, id: &str, remote: &RemoteHost, paths: Vec<String>, to: PathBuf) -> Transfer {
         let result = self.pull_inner(id, remote, paths, to).await;
         if let Err(e) = &result {
             info!(id, "拉文件失败：{e:#}");
@@ -512,28 +516,34 @@ impl Files {
         self.end(id, result).unwrap_or_else(|| panic!("传输记录 {id} 不见了"))
     }
 
-    async fn pull_inner(&self, id: &str, remote: &RemoteHost, paths: Vec<String>, to: PathBuf) -> Result<(String, Vec<String>)> {
+    async fn pull_inner(self: &Arc<Self>, id: &str, remote: &RemoteHost, paths: Vec<String>, to: PathBuf) -> Result<(String, Vec<String>)> {
         // 直连优先：刚连上还在中继上的话先等一会儿直连
         self.note_path(id, remote.wait_direct(crate::path::DIRECT_WAIT).await.kind);
         let pull = self.pull_batch(id, remote, paths, to);
         self.watch_path(id, || remote.path().kind, pull).await
     }
 
-    async fn pull_batch(&self, id: &str, remote: &RemoteHost, paths: Vec<String>, to: PathBuf) -> Result<(String, Vec<String>)> {
+    async fn pull_batch(self: &Arc<Self>, id: &str, remote: &RemoteHost, paths: Vec<String>, to: PathBuf) -> Result<(String, Vec<String>)> {
         let (mut send, mut recv) = remote.open_stream(&Msg::GetFiles { paths }).await?;
         // 对方要先把文件夹走一遍列出清单，文件多时要等一会儿
         let first = timeout(Duration::from_secs(120), read_json::<_, FileMsg>(&mut recv))
             .await
             .map_err(|_| anyhow!("对方一直没有回应"))?
             .map_err(|e| anyhow!("对方没有回应，它的 P2PCLI 可能版本太旧、还不支持拉文件，请更新（{e:#}）"))?;
-        let entries = match first {
-            FileMsg::Offer { entries, .. } => entries,
+        let (offer_id, entries, lanes, progress) = match first {
+            FileMsg::Offer { id, entries, lanes, progress, .. } => (id, entries, lanes, progress),
             FileMsg::Error { message } => bail!("对方出错：{message}"),
             other => bail!("对方回了意外的消息：{other:?}"),
         };
         let plan = Plan::new(&entries)?;
-        let target = Target::Dir { dir: to, notify: false };
-        self.receive_batch(Some(id), remote.peer_id(), &remote.info.name, plan, entries, &mut send, &mut recv, target).await
+        let target = Target::Dir { dir: to, notify: false, overwrite: true };
+        match lanes.filter(|n| *n > 0 && self.lanes_max > 0).and_then(|n| remote.conn().ok().map(|c| (n, c))) {
+            Some((offered, conn)) => {
+                self.ensure_uni_pump(conn);
+                self.receive_lanes(Some(id), remote.peer_id(), offer_id, &remote.info.name, plan, entries, offered, progress, &mut send, &mut recv, target).await
+            }
+            None => self.receive_batch(Some(id), remote.peer_id(), &remote.info.name, plan, entries, &mut send, &mut recv, target).await,
+        }
     }
 
     /// 发一个文件：对方已经有的前 offset 字节只算哈希不再发，返回整个文件的哈希
@@ -646,7 +656,7 @@ impl Files {
         match lanes.filter(|n| *n > 0 && self.lanes_max > 0) {
             // 对方想并发分段，本机也开着：多条流一起收
             Some(offered) => {
-                let _ = self.receive_lanes(remote, offer_id, &name, plan, entries, offered, progress, &mut send, &mut recv).await;
+                let _ = self.receive_lanes(None, remote, offer_id, &name, plan, entries, offered, progress, &mut send, &mut recv, Target::Inbox).await;
             }
             None => {
                 let _ = self.receive_batch(None, remote, &name, plan, entries, &mut send, &mut recv, Target::Inbox).await;
@@ -655,10 +665,36 @@ impl Files {
         Ok(())
     }
 
-    /// 被连方：对面要把文件推到本机指定的目录（`~` 开头从用户目录算，相对路径也从用户目录算起，同名文件会被盖掉）。
+    /// 在已经建好的连接（比如 `ALPN_TERM`）上启动单向流接收循环，接并发分段的车道；
+    /// 同一条连接只起一个后台任务，连接关掉后自动退出。
+    fn ensure_uni_pump(self: &Arc<Self>, conn: &Connection) {
+        let key = conn.stable_id();
+        if !self.uni_pumps.lock().unwrap().insert(key) {
+            return;
+        }
+        let this = Arc::clone(self);
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok(recv) = conn.accept_uni().await else {
+                    break;
+                };
+                let files = Arc::clone(&this);
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = files.receive_lane(&conn, recv).await {
+                        debug!(remote = %conn.remote_id().fmt_short(), "收车道失败：{e:#}");
+                    }
+                });
+            }
+            this.uni_pumps.lock().unwrap().remove(&key);
+        });
+    }
+
+    /// 被连方：对面要把文件推到本机指定的目录（`~` 开头从用户目录算，相对路径也从用户目录算起；`overwrite` 为 `false` 时同名自动改名）。
     /// 调用前对面已经通过终端连接的认证，所以不再弹窗问。
-    pub async fn serve_put(&self, peer: &EndpointId, send: &mut SendStream, recv: &mut RecvStream, dest: String) -> Result<()> {
-        let FileMsg::Offer { name, entries, .. } = timeout(Duration::from_secs(10), read_json(recv)).await?? else {
+    pub async fn serve_put(self: &Arc<Self>, peer: &EndpointId, conn: &Connection, send: &mut SendStream, recv: &mut RecvStream, dest: String, overwrite: bool) -> Result<()> {
+        let FileMsg::Offer { id: offer_id, name, entries, lanes, progress, .. } = timeout(Duration::from_secs(10), read_json(recv)).await?? else {
             bail!("开场消息不对");
         };
         if dest.trim().is_empty() {
@@ -668,8 +704,16 @@ impl Files {
             Ok(plan) => plan,
             Err(e) => return reply(send, FileMsg::Reject { message: format!("{e:#}") }).await,
         };
-        let target = Target::Dir { dir: resolve_path(&dest), notify: true };
-        let _ = self.receive_batch(None, *peer, &name, plan, entries, send, recv, target).await;
+        let target = Target::Dir { dir: resolve_path(&dest), notify: true, overwrite };
+        match lanes.filter(|n| *n > 0 && self.lanes_max > 0) {
+            Some(offered) => {
+                self.ensure_uni_pump(conn);
+                let _ = self.receive_lanes(None, *peer, offer_id, &name, plan, entries, offered, progress, send, recv, target).await;
+            }
+            None => {
+                let _ = self.receive_batch(None, *peer, &name, plan, entries, send, recv, target).await;
+            }
+        }
         Ok(())
     }
 
@@ -761,7 +805,7 @@ impl Files {
 
         let (dest, overwrite) = match &target {
             Target::Inbox => (root.join(safe_component(&name).unwrap_or_else(|| "未命名设备".into())), false),
-            Target::Dir { dir, .. } => (dir.clone(), true),
+            Target::Dir { dir, overwrite, .. } => (dir.clone(), *overwrite),
         };
         let result: Result<(String, Vec<String>)> = async {
             write_json(send, &FileMsg::Accept { offsets: offsets.clone() }).await?;
@@ -990,8 +1034,8 @@ fn clean_partials(dir: &Path, busy: &HashSet<String>) {
 enum Target {
     /// 收件目录里按发送设备分文件夹，重名自动加编号，不盖已有的
     Inbox,
-    /// 明确指定的目录，同名文件盖掉（和 scp、rsync 一样）
-    Dir { dir: PathBuf, notify: bool },
+    /// 明确指定的目录，`overwrite` 为 `true` 时同名覆盖（`false` 时重名自动加编号）
+    Dir { dir: PathBuf, notify: bool, overwrite: bool },
 }
 
 /// 对方（或命令行）给的路径换成本机的：`~` 开头从用户目录算，相对路径也从用户目录算起

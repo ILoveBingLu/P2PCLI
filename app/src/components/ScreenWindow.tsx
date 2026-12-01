@@ -55,6 +55,7 @@ import {
   type RemoteInfo,
   type ScreenCodec,
   type ScreenCursorShape,
+  type ScreenDropClipboardEvent,
   type ScreenEncoderInfo,
   type ScreenMouseButton,
   type ScreenQuality,
@@ -93,6 +94,7 @@ import { ScreenImeController } from "@/lib/screenIme";
 import { Button } from "@/components/ui/button";
 import { Toaster, toast } from "@/components/ui/toast";
 import { ConnectionCard, Row, Section } from "./ConnectionCard";
+import { pickScreenDropZone, type ScreenDropZone } from "@/lib/screenDropZone";
 import { t } from "@/i18n";
 
 /** 这台电脑的屏幕是广色域（Display P3） */
@@ -498,8 +500,8 @@ export default function ScreenWindow() {
   const [textOpen, setTextOpen] = useState(false);
   const [textValue, setTextValue] = useState("");
   modalOpenRef.current = textOpen || paletteOpen || menuOpen;
-  /** 拖着文件进窗口时的提示 */
-  const [dropHint, setDropHint] = useState(false);
+  /** 拖着文件进窗口时亮起的分区 */
+  const [dropZone, setDropZone] = useState<ScreenDropZone | null>(null);
   // 延迟和首帧：收到每帧的时间（按序号），本机从收到到画出来的平均耗时，对方同意以后多久出第一帧
   const recvAt = useRef(new Map<number, number>());
   const decodeMs = useRef<number | null>(null);
@@ -1585,29 +1587,50 @@ export default function ScreenWindow() {
     setTextOpen(false);
     requestAnimationFrame(focusRemoteInput);
   };
+  // 拖文件进画面窗口：左侧进收件夹，右侧尝试直达对方焦点文件夹/桌面并写入剪贴板
+  const connIdRef = useRef(connId);
+  connIdRef.current = connId;
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
+    let unlistenClip: (() => void) | undefined;
     let disposed = false;
     const timers: number[] = [];
     void getCurrentWebview().onDragDropEvent(async (event) => {
       const e = event.payload;
       const target = deviceRef.current;
-      if (e.type === "leave") return setDropHint(false);
-      if (e.type === "enter" || e.type === "over") return setDropHint(!!target);
-      setDropHint(false);
+      if (e.type === "leave") return setDropZone(null);
+      const zone = pickScreenDropZone(e.position?.x, window.innerWidth, window.devicePixelRatio);
+      if (e.type === "enter" || e.type === "over") return setDropZone(target ? zone : null);
+      setDropZone(null);
       if (!target || !e.paths.length) return;
       try {
-        const id = await api.sendFiles(target.endpointId, e.paths);
-        toast.notice(t("正在发给 {{name}}…", { name: target.name }));
-        // 发完了报一声：对方电脑上存在哪
+        const res = await api.screenDropFiles(target.endpointId, connIdRef.current, e.paths, zone);
+        if (res.mode === "focus") {
+          toast.notice(
+            res.source === "explorer"
+              ? t("正在发往 {{name}} 的焦点文件夹…", { name: target.name })
+              : res.source === "desktop"
+                ? t("正在发往 {{name}} 的桌面…", { name: target.name })
+                : t("正在发往 {{name}} 的收件夹…", { name: target.name }),
+          );
+        } else {
+          toast.notice(t("正在发给 {{name}}…", { name: target.name }));
+        }
+        const id = res.transfer_id;
+        // 发完了报一声：左区直接报保存位置，右区等待对方剪贴板写入回执
         const check = window.setInterval(() => {
           void api.transfers().then((list) => {
             const x = list.find((tr) => tr.id === id);
             if (!x || x.finished_at == null) return;
             window.clearInterval(check);
-            if (x.state === "done") toast.success(t("已发到 {{name}}：{{path}}", { name: target.name, path: x.paths.length > 1 ? (x.dir ?? x.paths[0]) : (x.paths[0] ?? x.dir ?? "") }));
-            else toast.error(t("没发成：{{error}}", { error: x.error ?? x.state }));
+            if (x.state === "done") {
+              if (res.mode !== "focus") {
+                toast.success(t("已发到 {{name}}：{{path}}", { name: target.name, path: x.paths.length > 1 ? (x.dir ?? x.paths[0]) : (x.paths[0] ?? x.dir ?? "") }));
+              }
+            } else {
+              toast.error(t("没发成：{{error}}", { error: x.error ?? x.state }));
+            }
           }).catch(() => {});
         }, 1000);
         timers.push(check);
@@ -1615,7 +1638,24 @@ export default function ScreenWindow() {
         toast.error(t("发不了：{{error}}", { error: String(error) }));
       }
     }).then((u) => { if (disposed) u(); else unlisten = u; }).catch(() => {});
-    return () => { disposed = true; unlisten?.(); timers.forEach((x) => window.clearInterval(x)); };
+    void listen<ScreenDropClipboardEvent>("screen-drop-clipboard", (ev) => {
+      const p = ev.payload;
+      const target = deviceRef.current;
+      if (!target) return;
+      if (connIdRef.current != null && p.conn_id !== connIdRef.current) return;
+      if (p.ok) {
+        toast.success(
+          p.source === "explorer"
+            ? t("已放入 {{name}} 的焦点文件夹并写入剪贴板，可直接 Ctrl+V", { name: target.name })
+            : p.source === "desktop"
+              ? t("已放入 {{name}} 的桌面并写入剪贴板，可直接 Ctrl+V", { name: target.name })
+              : t("已放入 {{name}} 的收件夹并写入剪贴板，可直接 Ctrl+V", { name: target.name }),
+        );
+      } else {
+        toast.success(t("已放入 {{name}}：{{path}}", { name: target.name, path: p.target }));
+      }
+    }).then((u) => { if (disposed) u(); else unlistenClip = u; }).catch(() => {});
+    return () => { disposed = true; unlisten?.(); unlistenClip?.(); timers.forEach((x) => window.clearInterval(x)); };
   }, []);
 
   // ---------------------------------------------------------------- 工具栏
@@ -2255,10 +2295,20 @@ export default function ScreenWindow() {
             <Volume2 />{t("点一下画面就能听到对方的声音")}
           </button>
         )}
-        {dropHint && device && (
+        {dropZone && device && (
           <div className="screen-overlay screen-overlay-soft screen-drop-hint">
-            <Upload />
-            <p>{t("松开就发给 {{name}}", { name: device.name })}</p>
+            <div className="screen-drop-zones">
+              <div className={`screen-drop-zone${dropZone === "inbox" ? " is-active" : ""}`}>
+                <Upload />
+                <p className="screen-drop-zone-title">{t("存进收件夹（默认）")}</p>
+                <p className="screen-overlay-note">{t("放开保存到 {{name}} 的 P2PCLI 收件夹", { name: device.name })}</p>
+              </div>
+              <div className={`screen-drop-zone${dropZone === "focus" ? " is-active" : ""}`}>
+                <ClipboardCopy />
+                <p className="screen-drop-zone-title">{t("直达焦点文件夹 / 桌面")}</p>
+                <p className="screen-overlay-note">{t("不覆盖同名文件，传完自动写入对方剪贴板，可直接 Ctrl+V")}</p>
+              </div>
+            </div>
           </div>
         )}
         {live && noFrame && !paused && (

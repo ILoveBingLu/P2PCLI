@@ -53,7 +53,12 @@ mod mac {
     }
 
     fn fake(formats: Vec<ClipFormat>, big: Vec<(String, Vec<u8>)>, files: Vec<ClipFile>) -> Arc<Fake> {
-        Arc::new(Fake { offer: ClipOffer { id: 1, formats, files }, big, asked: AtomicUsize::new(0), staged: Mutex::default() })
+        Arc::new(Fake {
+            offer: ClipOffer { id: 1, formats, files, files_total_bytes: None, files_count: None },
+            big,
+            asked: AtomicUsize::new(0),
+            staged: Mutex::default(),
+        })
     }
 
     fn sh(cmd: &str, args: &[&str]) -> String {

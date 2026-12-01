@@ -249,6 +249,56 @@ impl ScreenBackend for MacBackend {
     fn start_privacy(&self, style: &p2pcli_core::screen::PrivacyStyle, block_input: bool) -> Result<Box<dyn std::any::Any + Send>> {
         Ok(Box::new(privacy::MacPrivacy::start(style, block_input)?))
     }
+
+    fn focused_explorer_dir(&self) -> Option<std::path::PathBuf> {
+        if frontmost_bundle().as_deref() != Some("com.apple.finder") {
+            return None;
+        }
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"Finder\" to POSIX path of (insertion location as alias)",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let mut out = String::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        let _ = stdout.read_to_string(&mut out);
+                    }
+                    let trimmed = out.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let path = std::path::PathBuf::from(trimmed);
+                    return path.is_dir().then_some(path);
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn set_clipboard_files(&self, paths: &[std::path::PathBuf]) -> Result<()> {
+        clip::write_local_files(paths)
+    }
 }
 
 #[cfg(test)]

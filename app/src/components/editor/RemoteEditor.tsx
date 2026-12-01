@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import {
-  ArrowUp, ChevronDown, ChevronRight, CircleAlert, Copy, File, FilePlus, Files, Folder, FolderOpen, FolderPlus, GitBranch, GitCompare,
-  CircleX, House, LoaderCircle, Pencil, RefreshCw, Save, SaveAll, Search, TextSearch, Trash2, TriangleAlert, X, Zap, ZapOff,
+  ArrowUp, ChevronDown, ChevronRight, CircleAlert, Copy, Download, File, FilePlus, Files, Folder, FolderOpen, FolderPlus, GitBranch, GitCompare,
+  CircleX, House, LoaderCircle, Pencil, RefreshCw, Save, SaveAll, Search, TextSearch, Trash2, TriangleAlert, Upload, X, Zap, ZapOff,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
-import { api, CONFLICT_PREFIX, type EntryListing, type FileList, type FileMeta, type GitStatus } from "../../api";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { api, CONFLICT_PREFIX, type EntryListing, type FileList, type FileMeta, type GitStatus, type Transfer } from "../../api";
+import { TransferRow } from "../TransferPanel";
 import { Button } from "@/components/ui/button";
 import {
   AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -12,6 +15,7 @@ import {
 import { toast } from "@/components/ui/toast";
 import { useContextMenu, type MenuAction } from "../ContextMenu";
 import { writeClipboardText } from "@/lib/clipboard";
+import { dedupePullPaths, resolveUploadTargetDir, toggleTreeSelection } from "@/lib/editorTransfers";
 import { cn } from "@/lib/utils";
 import { t, tr } from "@/i18n";
 import { editorThemeName, languageFor, monaco } from "./monaco";
@@ -102,7 +106,7 @@ const editorOptions = (): monaco.editor.IEditorOptions & monaco.editor.IGlobalEd
 /** 自己画标题栏时给系统窗口按钮留位置：macOS 的红绿灯在左边，Windows 的最小化、最大化、关闭在右边 */
 const titlebarClass = !isTauri() ? "" : /Macintosh/.test(navigator.userAgent) ? "titlebar-macos" : /Windows/.test(navigator.userAgent) ? "titlebar-windows" : "";
 
-export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, openRequest, active, title, onDirty }: {
+export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, openRequest, active, title, endpointId, deviceName, onDirty }: {
   /** 断开时为空：保留打开的文件和未保存的修改，重新连上后接着用 */
   connId: number | null;
   root: string;
@@ -113,6 +117,8 @@ export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, ope
   active: boolean;
   /** 窗口标题（设备名）：顶栏就是标题栏，标题显示在这里 */
   title: string;
+  endpointId?: string;
+  deviceName?: string;
   onDirty: (count: number) => void;
 }) {
   const online = connId != null;
@@ -120,7 +126,21 @@ export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, ope
   const [dirs, setDirs] = useState<Record<string, DirState>>({});
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [rootError, setRootError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelectedState] = useState<string | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const selectionAnchor = useRef<string | null>(null);
+  const setSelected = (path: string | null) => {
+    setSelectedState(path);
+    setSelectedPaths(path ? [path] : []);
+    selectionAnchor.current = path;
+  };
+  const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
+  const [transfers, setTransfers] = useState<Transfer[]>([]);
+  const [dismissedTransfers, setDismissedTransfers] = useState<Set<string>>(() => new Set());
+  const treeElRef = useRef<HTMLElement>(null);
+  const pendingUploadDirs = useRef(new Map<string, string>());
+  const watchedPullIds = useRef(new Map<string, string>());
+  const sessionTransferIds = useRef(new Set<string>());
   const [side, setSide] = useState<"files" | "search" | "problems" | "git">("files");
   const [symbolSearch, setSymbolSearch] = useState(false);
   const [files, setFiles] = useState<OpenFile[]>([]);
@@ -236,6 +256,11 @@ export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, ope
     if (root != null) walk(root, 0);
     return out;
   }, [dirs, expanded, root]);
+
+  const orderedPaths = useMemo(
+    () => rows.filter((r): r is Extract<Row, { kind: "entry" }> => r.kind === "entry").map((r) => r.path),
+    [rows],
+  );
 
   const marks = useMemo(() => gitMarks(git, root), [git, root]);
 
@@ -786,13 +811,30 @@ export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, ope
 
   const openMenu = (e: MouseEvent, row: Extract<Row, { kind: "entry" }> | null) => {
     if (root == null || !online) return;
-    if (row) setSelected(row.path);
+    if (row && !selectedPaths.includes(row.path)) setSelected(row.path);
     const dir = row ? (row.dir ? row.path : dirName(row.path)) : root;
+    const pullCandidates = row
+      ? (selectedPaths.includes(row.path) && selectedPaths.length > 1 ? selectedPaths : [row.path])
+      : [];
+    const pullPaths = dedupePullPaths(pullCandidates);
     const kind = row ? marks.files.get(row.path) : undefined;
     const actions: MenuAction[] = [
       { id: "new-file", label: t("新建文件"), icon: <FilePlus />, onAction: () => setNaming({ kind: "file", dir }) },
       { id: "new-dir", label: t("新建文件夹"), icon: <FolderPlus />, onAction: () => setNaming({ kind: "dir", dir }) },
     ];
+    if (pullPaths.length > 0) {
+      actions.push({
+        id: "pull-local",
+        label: pullPaths.length > 1 ? t("下载已选 {{count}} 项到本地…", { count: pullPaths.length }) : t("下载到本地…"),
+        icon: <Download />,
+        separated: true,
+        onAction: () => void handlePullToLocal(pullPaths),
+      });
+    }
+    actions.push(
+      { id: "upload-files", label: t("上传本地文件到此目录…"), icon: <Upload />, separated: pullPaths.length === 0, onAction: () => void handleUploadToDir(dir, false) },
+      { id: "upload-folders", label: t("上传本地文件夹到此目录…"), icon: <FolderPlus />, onAction: () => void handleUploadToDir(dir, true) },
+    );
     if (row && !row.dir && (kind === "modified" || kind === "conflict")) {
       actions.push({ id: "diff", label: t("和 Git 版本对比"), icon: <GitCompare />, separated: true, onAction: () => void compareWithHead(row.path) });
     }
@@ -809,6 +851,116 @@ export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, ope
     });
     menu.open(e, actions);
   };
+
+  const handlePullToLocal = async (remotePaths: string[]) => {
+    const conn = connRef.current;
+    if (conn == null || !remotePaths.length) return;
+    try {
+      const localDir = await api.pickLocalDir(t("选存到本地哪个文件夹"));
+      if (!localDir) return;
+      const tid = await api.pullFiles(conn, remotePaths, localDir);
+      sessionTransferIds.current.add(tid);
+      watchedPullIds.current.set(tid, localDir);
+      toast.notice(t("正在下载 {{count}} 项到本地…", { count: remotePaths.length }));
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const startUpload = async (localPaths: string[], targetDir: string) => {
+    const conn = connRef.current;
+    if (conn == null || !localPaths.length) return;
+    try {
+      const tid = await api.putFiles(conn, localPaths, targetDir, true);
+      sessionTransferIds.current.add(tid);
+      pendingUploadDirs.current.set(tid, targetDir);
+      toast.notice(t("正在上传到 {{dir}}…", { dir: baseName(targetDir) || targetDir }));
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  const handleUploadToDir = async (targetDir: string, folders: boolean) => {
+    try {
+      const picked = await api.pickPaths(folders);
+      if (!picked.length) return;
+      await startUpload(picked, targetDir);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  };
+
+  useEffect(() => {
+    const applyTransfers = (list: Transfer[]) => {
+      setTransfers(list);
+      for (const tr of list) {
+        if (!tr.finished_at) continue;
+        const uploadDir = pendingUploadDirs.current.get(tr.id);
+        if (uploadDir != null) {
+          pendingUploadDirs.current.delete(tr.id);
+          if (tr.state === "done") {
+            afterChange(uploadDir);
+            toast.success(t("已上传到 {{dir}}", { dir: baseName(uploadDir) || uploadDir }));
+          } else {
+            toast.error(t("上传失败：{{error}}", { error: tr.error ?? tr.state }));
+          }
+        }
+        const pullDir = watchedPullIds.current.get(tr.id);
+        if (pullDir != null) {
+          watchedPullIds.current.delete(tr.id);
+          if (tr.state === "done") {
+            toast.success(t("已下载到本地：{{dir}}", { dir: pullDir }));
+          } else {
+            toast.error(t("下载失败：{{error}}", { error: tr.error ?? tr.state }));
+          }
+        }
+      }
+    };
+    void api.transfers().then(applyTransfers).catch(() => {});
+    const unsub = listen<Transfer[]>("transfers", (e) => applyTransfers(e.payload));
+    return () => { void unsub.then((u) => u()); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void getCurrentWebview().onDragDropEvent(async (event) => {
+      const e = event.payload;
+      if (e.type === "leave") {
+        setDropTargetDir(null);
+        return;
+      }
+      const curRoot = treeRef.current.root;
+      const treeEl = treeElRef.current;
+      if (!curRoot || !treeEl || connRef.current == null || !e.position) {
+        setDropTargetDir(null);
+        return;
+      }
+      const dpr = window.devicePixelRatio || 1;
+      const x = e.position.x / dpr;
+      const y = e.position.y / dpr;
+      const rect = treeEl.getBoundingClientRect();
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) {
+        setDropTargetDir(null);
+        return;
+      }
+      const rowEl = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-tree-path]");
+      const targetDir = resolveUploadTargetDir(
+        rowEl?.dataset.treePath ? { path: rowEl.dataset.treePath, isDir: rowEl.dataset.treeDir === "1" } : null,
+        curRoot,
+      );
+      if (e.type === "enter" || e.type === "over") {
+        setDropTargetDir(targetDir);
+        return;
+      }
+      setDropTargetDir(null);
+      if (e.paths.length > 0) {
+        await startUpload(e.paths, targetDir);
+      }
+    }).then((u) => { if (disposed) u(); else unlisten = u; }).catch(() => {});
+    return () => { disposed = true; unlisten?.(); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onKeyDown = (e: KeyboardEvent) => {
     const mod = e.metaKey || e.ctrlKey;
@@ -876,7 +1028,8 @@ export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, ope
                 onPress={() => { const dir = targetDir(); if (dir) setNaming({ kind: "dir", dir }); }}><FolderPlus /></Button>
             </>}
           </div>
-          <nav className="remote-editor-tree" aria-label={t("文件")} hidden={side !== "files"}
+          <nav ref={treeElRef} className={cn("remote-editor-tree", dropTargetDir != null && dropTargetDir === root && "is-drop-target")}
+            data-tree-root={root ?? ""} aria-label={t("文件")} hidden={side !== "files"}
             onContextMenu={(e) => { if (e.target === e.currentTarget) openMenu(e, null); }}>
             {rootError && <div className="remote-editor-note is-error">{rootError}</div>}
             {root == null && !rootError && <div className="remote-editor-note">{t("读取中…")}</div>}
@@ -886,12 +1039,31 @@ export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, ope
               }
               const kind = marks.files.get(row.path);
               const changedInside = row.dir && marks.dirs.has(row.path);
+              const isSelected = selectedPaths.includes(row.path);
+              const isDropTarget = row.dir && dropTargetDir === row.path;
               return <button key={row.path} type="button" title={row.path}
-                className={cn("remote-editor-node", row.path === activePath && "is-active", row.path === selected && "is-selected",
-                  row.name.startsWith(".") && "is-hidden", kind && `git-${kind}`, changedInside && "git-inside")}
+                data-tree-path={row.path} data-tree-dir={row.dir ? "1" : "0"}
+                className={cn("remote-editor-node", row.path === activePath && "is-active", isSelected && "is-selected",
+                  isDropTarget && "is-drop-target", row.name.startsWith(".") && "is-hidden", kind && `git-${kind}`, changedInside && "git-inside")}
                 style={{ paddingLeft: 6 + row.depth * 12 }}
                 onContextMenu={(e) => openMenu(e, row)}
-                onClick={() => { setSelected(row.path); if (row.dir) expand(row.path, !expanded.has(row.path)); else void openFile(row.path); }}>
+                onClick={(e) => {
+                  const multi = e.metaKey || e.ctrlKey;
+                  const range = e.shiftKey;
+                  if (multi || range) {
+                    const next = toggleTreeSelection(selectedPaths, row.path, orderedPaths, {
+                      multi,
+                      range,
+                      anchor: selectionAnchor.current,
+                    });
+                    setSelectedState(row.path);
+                    setSelectedPaths(next.selected);
+                    selectionAnchor.current = next.anchor;
+                    return;
+                  }
+                  setSelected(row.path);
+                  if (row.dir) expand(row.path, !expanded.has(row.path)); else void openFile(row.path);
+                }}>
                 {row.dir
                   ? <>{expanded.has(row.path) ? <ChevronDown className="chevron" /> : <ChevronRight className="chevron" />}
                     {expanded.has(row.path) ? <FolderOpen /> : <Folder />}</>
@@ -910,6 +1082,28 @@ export default function RemoteEditor({ connId, root: requestedRoot, rootSeq, ope
             onSaveAll={saveAll}
             confirm={(options) => setConfirm(options)} />}
           {side === "problems" && <ProblemsPanel problems={problems} root={root} onOpen={(target) => { setSelected(target.path); void openFile(target.path, target); }} />}
+          {(() => {
+            const visible = transfers.filter((tr) =>
+              (!endpointId || tr.peer === endpointId) &&
+              !dismissedTransfers.has(tr.id) &&
+              (tr.finished_at == null || sessionTransferIds.current.has(tr.id))
+            ).slice(0, 4);
+            if (!visible.length) return null;
+            return (
+              <div className="editor-transfers" aria-label={t("文件传输")}>
+                <div className="editor-transfers-head">
+                  {deviceName ? t("{{name}} · 文件传输", { name: deviceName }) : t("文件传输")}
+                </div>
+                {visible.map((tr) => (
+                  <TransferRow
+                    key={tr.id}
+                    transfer={tr}
+                    onDismiss={() => setDismissedTransfers((old) => new Set([...old, tr.id]))}
+                  />
+                ))}
+              </div>
+            );
+          })()}
         </div>
         <div className="remote-editor-main">
           {files.length > 0 && <div className="remote-editor-tabs" role="tablist" aria-label={t("打开的文件")}>

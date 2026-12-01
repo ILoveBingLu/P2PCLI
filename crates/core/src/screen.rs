@@ -386,6 +386,14 @@ pub trait ScreenBackend: Send + Sync + 'static {
     fn start_privacy(&self, _style: &PrivacyStyle, _block_input: bool) -> Result<Box<dyn std::any::Any + Send>> {
         bail!("这台电脑还不支持隐私屏")
     }
+    /// 若当前前台窗口是系统文件管理器（Finder / Windows 资源管理器），返回它正在浏览的目录。会阻塞，别在异步任务里直接调
+    fn focused_explorer_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// 将本机已保存的文件路径列表直接写入系统剪贴板，方便远程用户在目标窗口直接 Ctrl+V / Cmd+V
+    fn set_clipboard_files(&self, _paths: &[std::path::PathBuf]) -> Result<()> {
+        bail!("这台电脑暂不支持把文件路径写入系统剪贴板")
+    }
 }
 
 /// 隐私屏盖上时被连方屏幕上显示什么（被连方的主人在设置里选）

@@ -6,6 +6,7 @@ import { AboutPanel } from "./AboutPanel";
 import { AiHintSettings } from "./AiHintSettings";
 import { RelayPoolSection } from "./RelayPoolSection";
 import { ScreenSettings } from "./ScreenSettings";
+import { RendezvousDualSection } from "./RendezvousDualSection";
 import { AgentIcon } from "./Agent";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "@/components/ui/toast";
@@ -264,6 +265,7 @@ export function SettingsPage({
   const [relayPool, setRelayPool] = useState<RelayPoolConfig>({ include_official: true, entries: [], device_preferred: {} });
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const [lanVisible, setLanVisible] = useState(true);
+  const [dualRendezvous, setDualRendezvous] = useState(true);
   const [proxy, setProxy] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -337,6 +339,7 @@ export function SettingsPage({
       setName(value.device_name ?? "");
       setProxyEnabled(!!value.proxy);
       setLanVisible(value.lan_visible);
+      setDualRendezvous(value.dual_rendezvous ?? true);
       setProxy(value.proxy ?? "");
     } catch (e) {
       setError(String(e));
@@ -382,7 +385,7 @@ export function SettingsPage({
         : serverChoice === settings.default_server ? null : serverChoice;
       const enabledUrls = poolToSave.entries.filter((e) => e.enabled).map((e) => e.url.trim()).filter(Boolean);
       const legacyRelay = enabledUrls.length ? enabledUrls.join(", ") : null;
-      await api.saveSettings(server, name, legacyRelay, proxyEnabled ? proxy : null, lanVisible, agentCommands, poolToSave);
+      await api.saveSettings(server, name, legacyRelay, proxyEnabled ? proxy : null, lanVisible, agentCommands, poolToSave, dualRendezvous);
       setRelayPool(poolToSave);
       onChanged();
       if (showToast) toast.success(t("设置已保存并立即应用"));
@@ -513,6 +516,15 @@ export function SettingsPage({
                         </Description>
                       </Radio>
                     </RadioGroup>
+                    <RendezvousDualSection
+                      visible={
+                        serverChoice !== CUSTOM_SERVER &&
+                        /^wss:\/\/p2pcli\.(aiqji|yscopy)\.cn\/?$/i.test(serverChoice)
+                      }
+                      enabled={dualRendezvous}
+                      disabled={saving}
+                      onChange={setDualRendezvous}
+                    />
                     {serverChoice === CUSTOM_SERVER && (
                       <Field data-disabled={saving} className="-mt-2 pl-7">
                         <Input

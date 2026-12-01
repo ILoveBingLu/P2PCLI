@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, MONITORINFOF_PRIMARY};
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 #[cfg(test)]
@@ -279,5 +279,76 @@ impl ScreenBackend for WinBackend {
 
     fn start_privacy(&self, style: &p2pcli_core::screen::PrivacyStyle, block_input: bool) -> Result<Box<dyn std::any::Any + Send>> {
         Ok(Box::new(privacy::WinPrivacy::start(style, block_input)?))
+    }
+
+    fn focused_explorer_dir(&self) -> Option<std::path::PathBuf> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if n <= 0 {
+            return None;
+        }
+        let class = String::from_utf16_lossy(&buf[..n as usize]);
+        if class != "CabinetWClass" && class != "ExploreWClass" {
+            return None;
+        }
+        let hwnd_val = hwnd.0 as isize;
+        let script = format!(
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+             $h={hwnd_val}; $app=New-Object -ComObject Shell.Application; \
+             $wins=@($app.Windows()); \
+             $m=$wins | Where-Object {{ $_.HWND -eq $h }} | Select-Object -First 1; \
+             if (-not $m) {{ $m=$wins | Select-Object -First 1 }}; \
+             if ($m -and $m.Document -and $m.Document.Folder -and $m.Document.Folder.Self) {{ \
+               $p=$m.Document.Folder.Self.Path; if ($p) {{ Write-Output $p }} \
+             }}"
+        );
+        use std::io::Read;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let mut out = String::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        let _ = stdout.read_to_string(&mut out);
+                    }
+                    let trimmed = out.trim();
+                    if trimmed.is_empty() || trimmed.starts_with("::{") {
+                        return None;
+                    }
+                    let path = std::path::PathBuf::from(trimmed);
+                    return path.is_dir().then_some(path);
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn set_clipboard_files(&self, paths: &[std::path::PathBuf]) -> Result<()> {
+        clip::write_local_files(paths)
     }
 }

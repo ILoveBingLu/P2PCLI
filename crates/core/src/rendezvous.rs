@@ -4,10 +4,11 @@
 //! 所以不用证书和域名，通信也是加密的，服务器还能直接认出是哪台设备。
 //! 牵线只交换地址，终端数据不经过它。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -15,6 +16,7 @@ use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info};
 
@@ -180,6 +182,39 @@ fn parse_quic_server(s: &str) -> Result<RdvServer> {
     Ok(RdvServer::Quic { id, addrs })
 }
 
+/// 同一台牵线服务器的归一化标识（去重和本地缓存设备码用）
+pub fn canonical_server_key(s: &str) -> Option<String> {
+    match parse_rdv_server(s).ok()? {
+        RdvServer::Ws(u) => Some(u.to_ascii_lowercase()),
+        RdvServer::Quic { id, addrs } => Some(format!(
+            "{id}@{}",
+            addrs
+                .iter()
+                .map(|a| a.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(",")
+        )),
+    }
+}
+
+/// 若主服务器是内置预设（国内节点 / Cloudflare），返回其余内置节点作为双活备选；自定义自建服务器不自动附带
+pub fn companion_presets(primary: &str) -> Vec<String> {
+    let Some(key) = canonical_server_key(primary) else {
+        return Vec::new();
+    };
+    let is_preset = SERVER_PRESETS
+        .iter()
+        .any(|(addr, _, _)| canonical_server_key(addr).as_deref() == Some(key.as_str()));
+    if !is_preset {
+        return Vec::new();
+    }
+    SERVER_PRESETS
+        .iter()
+        .filter(|(addr, _, _)| canonical_server_key(addr).as_deref() != Some(key.as_str()))
+        .map(|(addr, _, _)| (*addr).to_string())
+        .collect()
+}
+
 /// 把 `IP:端口`、`域名:端口` 解析成连得上的地址；一个都解析不出来才算失败
 async fn resolve_quic_server(id: EndpointId, addrs: &[String]) -> Result<EndpointAddr> {
     let mut ips = Vec::new();
@@ -218,7 +253,7 @@ impl Link {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RdvStatus {
     Connecting,
@@ -226,57 +261,68 @@ pub enum RdvStatus {
     Offline { error: String },
 }
 
-pub struct RdvClient {
-    task: Mutex<Option<tokio::task::AbortHandle>>,
+/// 单个牵线服务器槽位的实时状态与设备码
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RdvServerState {
+    pub address: String,
+    pub primary: bool,
+    pub status: RdvStatus,
+    pub code: Option<String>,
+}
+
+const CODES_FILE: &str = "device_codes.json";
+
+fn load_cached_codes(path: &Path) -> BTreeMap<String, String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+struct RdvSlot {
+    index: usize,
+    address: String,
+    canonical_key: String,
+    primary: bool,
+    server: RdvServer,
     proxy: Option<url::Url>,
     endpoint: Endpoint,
-    server: RdvServer,
     me: DeviceInfo,
-    code_file: PathBuf,
+    pushes: mpsc::UnboundedSender<RdvPush>,
     link: tokio::sync::Mutex<Option<Link>>,
     code: watch::Sender<Option<String>>,
     status: watch::Sender<RdvStatus>,
     last_addr: Mutex<Option<EndpointAddr>>,
-    pushes: mpsc::UnboundedSender<RdvPush>,
+    task: Mutex<Option<tokio::task::AbortHandle>>,
+    parent: Mutex<Weak<RdvClient>>,
 }
 
-impl RdvClient {
-    /// 起后台任务：连服务器、登记、定时报地址，断了自动重连
-    pub fn prepare(
-        endpoint: Endpoint,
-        server: RdvServer,
-        me: DeviceInfo,
-        data_dir: &Path,
-        pushes: mpsc::UnboundedSender<RdvPush>,
-        proxy: Option<url::Url>,
-    ) -> Arc<Self> {
-        let code_file = data_dir.join("device_code.txt");
-        let cached = std::fs::read_to_string(&code_file)
-            .ok()
-            .and_then(|s| normalize_code(&s));
-        let this = Arc::new(Self {
-            proxy,
-            task: Mutex::new(None),
-            endpoint,
-            server,
-            me,
-            code_file,
-            link: tokio::sync::Mutex::new(None),
-            code: watch::channel(cached).0,
-            status: watch::channel(RdvStatus::Connecting).0,
-            last_addr: Mutex::new(None),
-            pushes,
-        });
-        this
+impl RdvSlot {
+    fn notify_parent(&self) {
+        if let Some(parent) = self.parent.lock().unwrap().upgrade() {
+            parent.refresh_aggregate(self.index, self.primary, &self.canonical_key, self.code());
+        }
     }
 
-    pub fn activate(self: &Arc<Self>) {
+    fn code(&self) -> Option<String> {
+        self.code.borrow().clone()
+    }
+
+    fn status(&self) -> RdvStatus {
+        self.status.borrow().clone()
+    }
+
+    fn activate(self: &Arc<Self>) {
         let mut task = self.task.lock().unwrap();
-        if task.is_none() { *task = Some(tokio::spawn(self.clone().maintain()).abort_handle()); }
+        if task.is_none() {
+            *task = Some(tokio::spawn(self.clone().maintain()).abort_handle());
+        }
     }
 
-    pub async fn stop(&self) {
-        if let Some(task) = self.task.lock().unwrap().take() { task.abort(); }
+    async fn stop(&self) {
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
         if let Some(link) = self.link.lock().await.take() {
             match link {
                 Link::Quic(c) => c.close(0u32.into(), b"configuration changed"),
@@ -285,32 +331,17 @@ impl RdvClient {
         }
     }
 
-    pub fn code(&self) -> Option<String> {
-        self.code.borrow().clone()
-    }
-
-    pub fn watch_code(&self) -> watch::Receiver<Option<String>> {
-        self.code.subscribe()
-    }
-
-    pub fn status(&self) -> RdvStatus {
-        self.status.borrow().clone()
-    }
-
-    pub fn watch_status(&self) -> watch::Receiver<RdvStatus> {
-        self.status.subscribe()
-    }
-
     async fn maintain(self: Arc<Self>) {
         let mut backoff = Duration::from_secs(1);
         loop {
             match self.session().await {
                 Ok(()) => backoff = Duration::from_secs(1),
                 Err(e) => {
-                    debug!("牵线服务器：{e:#}");
+                    debug!(server = %self.address, "牵线服务器：{e:#}");
                     self.status.send_replace(RdvStatus::Offline {
                         error: format!("{e:#}"),
                     });
+                    self.notify_parent();
                 }
             }
             *self.link.lock().await = None;
@@ -324,12 +355,15 @@ impl RdvClient {
     }
 
     /// 新开一条到牵线服务器的连接；服务器的推送都转到 pushes
-    async fn open_link(&self) -> Result<Link> {
+    async fn open_link(&self, wait_limit: Duration) -> Result<Link> {
         match &self.server {
             RdvServer::Quic { id, addrs } => {
-                let conn = timeout(Duration::from_secs(20), async {
+                let conn = timeout(wait_limit, async {
                     let addr = resolve_quic_server(*id, addrs).await?;
-                    self.endpoint.connect(addr, ALPN_RDV).await.map_err(|e| anyhow!("连不上牵线服务器：{e}"))
+                    self.endpoint
+                        .connect(addr, ALPN_RDV)
+                        .await
+                        .map_err(|e| anyhow!("连不上牵线服务器：{e}"))
                 })
                 .await
                 .map_err(|_| anyhow!("连接牵线服务器超时"))??;
@@ -349,7 +383,7 @@ impl RdvClient {
             }
             RdvServer::Ws(url) => {
                 let link = timeout(
-                    Duration::from_secs(20),
+                    wait_limit,
                     WsLink::connect(url, self.endpoint.secret_key(), self.pushes.clone(), self.proxy.as_ref()),
                 )
                 .await
@@ -361,7 +395,8 @@ impl RdvClient {
 
     async fn session(&self) -> Result<()> {
         self.status.send_replace(RdvStatus::Connecting);
-        let link = self.open_link().await?;
+        self.notify_parent();
+        let link = self.open_link(Duration::from_secs(20)).await?;
         let resp = link
             .request(&RdvRequest::Register {
                 name: self.me.name.clone(),
@@ -372,12 +407,12 @@ impl RdvClient {
             bail!("登记失败：{resp:?}");
         };
         if self.code() != Some(code.clone()) {
-            let _ = std::fs::write(&self.code_file, &code);
             self.code.send_replace(Some(code.clone()));
         }
-        info!(code = %format_code(&code), "已登记到牵线服务器");
+        info!(server = %self.address, code = %format_code(&code), "已登记到牵线服务器");
         *self.link.lock().await = Some(link.clone());
         self.status.send_replace(RdvStatus::Online);
+        self.notify_parent();
 
         let mut tick = tokio::time::interval(CHECK_ADDR_EVERY);
         let mut last_sent: Option<tokio::time::Instant> = None;
@@ -402,15 +437,43 @@ impl RdvClient {
         }
     }
 
-    /// 按设备码查对方
-    pub async fn lookup(&self, code: &str) -> Result<RdvResponse> {
-        self.current_link().await?.request(&RdvRequest::Lookup { code: code.into() }).await
+    /// 登记用的那条连接还在就复用；正在登记就稍等一下；都不行再临时开一条
+    async fn current_link(&self, fast_fallback: bool) -> Result<Link> {
+        if let Some(l) = self.link.lock().await.clone() {
+            return Ok(l);
+        }
+        let mut status = self.status.subscribe();
+        let settle_wait = if fast_fallback {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        };
+        // 只要个结果，别把状态的读锁带过下面的等待
+        let settled = matches!(
+            timeout(settle_wait, status.wait_for(|s| !matches!(s, RdvStatus::Connecting))).await,
+            Ok(Ok(_))
+        );
+        if settled && let Some(l) = self.link.lock().await.clone() {
+            return Ok(l);
+        }
+        let open_wait = if fast_fallback {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(20)
+        };
+        self.open_link(open_wait).await
     }
 
-    /// 请对方同时往我这些 IPv6 地址发包
-    pub async fn punch(&self, code: &str, addrs: Vec<SocketAddr>) -> Result<()> {
+    async fn lookup(&self, code: &str, fast_fallback: bool) -> Result<RdvResponse> {
+        self.current_link(fast_fallback)
+            .await?
+            .request(&RdvRequest::Lookup { code: code.into() })
+            .await
+    }
+
+    async fn punch(&self, code: &str, addrs: Vec<SocketAddr>) -> Result<()> {
         match self
-            .current_link()
+            .current_link(true)
             .await?
             .request(&RdvRequest::Punch { code: code.into(), addrs })
             .await?
@@ -421,8 +484,8 @@ impl RdvClient {
     }
 
     /// 请求牵线服务器反射本机当前连接呈现的外网地址及 RTT（毫秒）
-    pub async fn reflect(&self) -> Result<(SocketAddr, u64)> {
-        let link = self.current_link().await?;
+    async fn reflect(&self) -> Result<(SocketAddr, u64)> {
+        let link = self.current_link(true).await?;
         let started = tokio::time::Instant::now();
         match link.request(&RdvRequest::Reflect).await? {
             RdvResponse::Reflected { addr } => Ok((addr, started.elapsed().as_millis() as u64)),
@@ -430,22 +493,392 @@ impl RdvClient {
             other => bail!("牵线服务器不支持地址反射：{other:?}"),
         }
     }
+}
 
-    /// 登记用的那条连接还在就复用；正在登记就稍等一下；都不行再临时开一条
-    async fn current_link(&self) -> Result<Link> {
-        if let Some(l) = self.link.lock().await.clone() {
-            return Ok(l);
+pub struct RdvClient {
+    slots: Vec<Arc<RdvSlot>>,
+    code_file: PathBuf,
+    codes_file: PathBuf,
+    codes_lock: Mutex<()>,
+    code: watch::Sender<Option<String>>,
+    status: watch::Sender<RdvStatus>,
+    last_hit: Mutex<HashMap<String, usize>>,
+}
+
+fn aggregate_status(statuses: &[RdvStatus]) -> RdvStatus {
+    if statuses.iter().any(|s| matches!(s, RdvStatus::Online)) {
+        return RdvStatus::Online;
+    }
+    if statuses.iter().any(|s| matches!(s, RdvStatus::Connecting)) {
+        return RdvStatus::Connecting;
+    }
+    statuses
+        .first()
+        .cloned()
+        .unwrap_or_else(|| RdvStatus::Offline {
+            error: "没有可用的牵线服务器".into(),
+        })
+}
+
+fn aggregate_code(codes: &[Option<String>]) -> Option<String> {
+    codes.iter().find_map(|c| c.clone())
+}
+
+fn merge_lookup_results(
+    mut results: Vec<(usize, Result<RdvResponse>)>,
+    expected: Option<EndpointId>,
+) -> (Option<usize>, Result<RdvResponse>) {
+    results.sort_by_key(|(idx, _)| *idx);
+
+    let mut best_found: Option<(u8, usize, RdvResponse)> = None;
+    let mut primary_not_found = false;
+    let mut any_not_found = false;
+    let mut primary_resp_err: Option<RdvResponse> = None;
+    let mut any_resp_err: Option<RdvResponse> = None;
+    let mut primary_err: Option<anyhow::Error> = None;
+    let mut any_err: Option<anyhow::Error> = None;
+
+    for (idx, res) in results {
+        match res {
+            Ok(resp @ RdvResponse::Found { endpoint_id, online, .. }) => {
+                let rank = match (online, expected) {
+                    (true, Some(exp)) if exp == endpoint_id => 0,
+                    (true, None) => 1,
+                    (true, Some(_)) => 2,
+                    (false, Some(exp)) if exp == endpoint_id => 3,
+                    (false, None) => 4,
+                    (false, Some(_)) => 5,
+                };
+                if best_found
+                    .as_ref()
+                    .is_none_or(|(best_rank, best_idx, _)| (rank, idx) < (*best_rank, *best_idx))
+                {
+                    best_found = Some((rank, idx, resp));
+                }
+            }
+            Ok(RdvResponse::NotFound) => {
+                any_not_found = true;
+                if idx == 0 {
+                    primary_not_found = true;
+                }
+            }
+            Ok(resp) => {
+                if idx == 0 && primary_resp_err.is_none() {
+                    primary_resp_err = Some(resp);
+                } else if any_resp_err.is_none() {
+                    any_resp_err = Some(resp);
+                }
+            }
+            Err(e) => {
+                if idx == 0 && primary_err.is_none() {
+                    primary_err = Some(e);
+                } else if any_err.is_none() {
+                    any_err = Some(e);
+                }
+            }
         }
-        let mut status = self.watch_status();
-        // 只要个结果，别把状态的读锁带过下面的等待
-        let settled = matches!(
-            timeout(Duration::from_secs(5), status.wait_for(|s| !matches!(s, RdvStatus::Connecting))).await,
-            Ok(Ok(_))
-        );
-        if settled && let Some(l) = self.link.lock().await.clone() {
-            return Ok(l);
+    }
+
+    if let Some((_, idx, resp)) = best_found {
+        return (Some(idx), Ok(resp));
+    }
+    if primary_not_found {
+        return (None, Ok(RdvResponse::NotFound));
+    }
+    if let Some(err) = primary_err {
+        return (None, Err(err));
+    }
+    if let Some(resp) = primary_resp_err {
+        return (None, Ok(resp));
+    }
+    if any_not_found {
+        return (None, Ok(RdvResponse::NotFound));
+    }
+    if let Some(resp) = any_resp_err {
+        return (None, Ok(resp));
+    }
+    (
+        None,
+        Err(any_err.unwrap_or_else(|| anyhow!("没有可用的牵线服务器"))),
+    )
+}
+
+impl RdvClient {
+    /// 起后台任务：连服务器、登记、定时报地址，断了自动重连（单服务器）
+    pub fn prepare(
+        endpoint: Endpoint,
+        server: RdvServer,
+        me: DeviceInfo,
+        data_dir: &Path,
+        pushes: mpsc::UnboundedSender<RdvPush>,
+        proxy: Option<url::Url>,
+    ) -> Arc<Self> {
+        let label = match &server {
+            RdvServer::Ws(u) => u.clone(),
+            RdvServer::Quic { id, addrs } => {
+                if addrs.is_empty() {
+                    id.to_string()
+                } else {
+                    format!("{id}@{}", addrs.join(","))
+                }
+            }
+        };
+        Self::prepare_multi(endpoint, vec![(label, server)], me, data_dir, pushes, proxy)
+    }
+
+    /// 起后台任务：同时登记一台或多台牵线服务器（第一台为主，其余为双活备选）
+    pub fn prepare_multi(
+        endpoint: Endpoint,
+        servers: Vec<(String, RdvServer)>,
+        me: DeviceInfo,
+        data_dir: &Path,
+        pushes: mpsc::UnboundedSender<RdvPush>,
+        proxy: Option<url::Url>,
+    ) -> Arc<Self> {
+        let code_file = data_dir.join("device_code.txt");
+        let codes_file = data_dir.join(CODES_FILE);
+        let has_codes_file = codes_file.exists();
+        let cached_map = load_cached_codes(&codes_file);
+        let legacy_cached = std::fs::read_to_string(&code_file)
+            .ok()
+            .and_then(|s| normalize_code(&s));
+
+        let mut seen_keys = HashSet::new();
+        let mut slots = Vec::new();
+        for (address, server) in servers {
+            let key = match &server {
+                RdvServer::Ws(u) => u.to_ascii_lowercase(),
+                RdvServer::Quic { id, addrs } => format!(
+                    "{id}@{}",
+                    addrs
+                        .iter()
+                        .map(|a| a.to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            };
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            let primary = slots.is_empty();
+            let cached = cached_map
+                .get(&key)
+                .and_then(|c| normalize_code(c))
+                .or_else(|| {
+                    if primary && !has_codes_file {
+                        legacy_cached.clone()
+                    } else {
+                        None
+                    }
+                });
+            let slot = Arc::new(RdvSlot {
+                index: slots.len(),
+                address,
+                canonical_key: key,
+                primary,
+                server,
+                proxy: proxy.clone(),
+                endpoint: endpoint.clone(),
+                me: me.clone(),
+                pushes: pushes.clone(),
+                link: tokio::sync::Mutex::new(None),
+                code: watch::channel(cached).0,
+                status: watch::channel(RdvStatus::Connecting).0,
+                last_addr: Mutex::new(None),
+                task: Mutex::new(None),
+                parent: Mutex::new(Weak::new()),
+            });
+            slots.push(slot);
         }
-        self.open_link().await
+
+        let init_codes: Vec<Option<String>> = slots.iter().map(|s| s.code()).collect();
+        let init_statuses: Vec<RdvStatus> = slots.iter().map(|s| s.status()).collect();
+        let this = Arc::new(Self {
+            slots,
+            code_file,
+            codes_file,
+            codes_lock: Mutex::new(()),
+            code: watch::channel(aggregate_code(&init_codes)).0,
+            status: watch::channel(aggregate_status(&init_statuses)).0,
+            last_hit: Mutex::new(HashMap::new()),
+        });
+        let weak = Arc::downgrade(&this);
+        for slot in &this.slots {
+            *slot.parent.lock().unwrap() = weak.clone();
+        }
+        this
+    }
+
+    fn refresh_aggregate(&self, _slot_idx: usize, primary: bool, canonical_key: &str, new_code: Option<String>) {
+        if let Some(code) = new_code {
+            let _guard = self.codes_lock.lock().unwrap();
+            if primary {
+                let _ = std::fs::write(&self.code_file, &code);
+            }
+            let mut map = load_cached_codes(&self.codes_file);
+            if map.get(canonical_key) != Some(&code) {
+                map.insert(canonical_key.to_string(), code);
+                if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
+                    let _ = crate::store::write_private(&self.codes_file, &bytes);
+                }
+            }
+        }
+        let codes: Vec<Option<String>> = self.slots.iter().map(|s| s.code()).collect();
+        let next_code = aggregate_code(&codes);
+        if self.code() != next_code {
+            self.code.send_replace(next_code);
+        }
+        let statuses: Vec<RdvStatus> = self.slots.iter().map(|s| s.status()).collect();
+        let next_status = aggregate_status(&statuses);
+        if self.status() != next_status {
+            self.status.send_replace(next_status);
+        }
+    }
+
+    pub fn activate(self: &Arc<Self>) {
+        for slot in &self.slots {
+            slot.activate();
+        }
+    }
+
+    pub async fn stop(&self) {
+        for slot in &self.slots {
+            slot.stop().await;
+        }
+    }
+
+    pub fn is_dual(&self) -> bool {
+        self.slots.len() > 1
+    }
+
+    pub fn servers(&self) -> Vec<RdvServerState> {
+        self.slots
+            .iter()
+            .map(|s| RdvServerState {
+                address: s.address.clone(),
+                primary: s.primary,
+                status: s.status(),
+                code: s.code(),
+            })
+            .collect()
+    }
+
+    pub fn code(&self) -> Option<String> {
+        self.code.borrow().clone()
+    }
+
+    pub fn watch_code(&self) -> watch::Receiver<Option<String>> {
+        self.code.subscribe()
+    }
+
+    pub fn status(&self) -> RdvStatus {
+        self.status.borrow().clone()
+    }
+
+    pub fn watch_status(&self) -> watch::Receiver<RdvStatus> {
+        self.status.subscribe()
+    }
+
+    /// 按设备码查对方（有多个牵线服务器时并发查询并优先返回在线结果）
+    pub async fn lookup(&self, code: &str) -> Result<RdvResponse> {
+        self.lookup_expected(code, None).await
+    }
+
+    /// 按设备码查对方；已知对方公钥时优先采信匹配该公钥的结果，避免跨服务器极小概率撞码误判
+    pub async fn lookup_expected(&self, code: &str, expected: Option<EndpointId>) -> Result<RdvResponse> {
+        if self.slots.is_empty() {
+            bail!("没有配置牵线服务器");
+        }
+        if self.slots.len() == 1 {
+            let res = self.slots[0].lookup(code, false).await;
+            if let Ok(RdvResponse::Found { .. }) = &res {
+                self.last_hit.lock().unwrap().insert(code.to_string(), 0);
+            }
+            return res;
+        }
+
+        let mut set = JoinSet::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let slot = slot.clone();
+            let code = code.to_string();
+            set.spawn(async move { (idx, slot.lookup(&code, true).await) });
+        }
+
+        let mut collected = Vec::with_capacity(self.slots.len());
+        while let Some(joined) = set.join_next().await {
+            let Ok((idx, res)) = joined else { continue };
+            if let Ok(RdvResponse::Found {
+                endpoint_id,
+                online: true,
+                ..
+            }) = &res
+                && expected.is_none_or(|exp| exp == *endpoint_id)
+            {
+                self.last_hit.lock().unwrap().insert(code.to_string(), idx);
+                set.abort_all();
+                return res;
+            }
+            collected.push((idx, res));
+        }
+
+        let (winner, res) = merge_lookup_results(collected, expected);
+        if let Some(idx) = winner {
+            self.last_hit.lock().unwrap().insert(code.to_string(), idx);
+        }
+        res
+    }
+
+    /// 请对方同时往我这些 IPv6 地址发包（优先发往刚才查到对方的那台牵线服务器）
+    pub async fn punch(&self, code: &str, addrs: Vec<SocketAddr>) -> Result<()> {
+        if self.slots.is_empty() {
+            bail!("没有配置牵线服务器");
+        }
+        let preferred = self.last_hit.lock().unwrap().get(code).copied();
+        let mut order: Vec<usize> = Vec::with_capacity(self.slots.len());
+        if let Some(idx) = preferred
+            && idx < self.slots.len()
+        {
+            order.push(idx);
+        }
+        for idx in 0..self.slots.len() {
+            if !order.contains(&idx) {
+                order.push(idx);
+            }
+        }
+        let mut last_err = None;
+        for idx in order {
+            match self.slots[idx].punch(code, addrs.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("牵线服务器没转达")))
+    }
+
+    /// 请求已在线（或首选）的牵线服务器反射本机外网地址及 RTT（毫秒）
+    pub async fn reflect(&self) -> Result<(SocketAddr, u64)> {
+        if self.slots.is_empty() {
+            bail!("没有配置牵线服务器");
+        }
+        let mut order: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s.status(), RdvStatus::Online).then_some(i))
+            .collect();
+        for i in 0..self.slots.len() {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+        let mut last_err = None;
+        for idx in order {
+            match self.slots[idx].reflect().await {
+                Ok(v) => return Ok(v),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("牵线服务器反射失败")))
     }
 }
 
@@ -464,7 +897,7 @@ pub async fn request(conn: &Connection, req: &RdvRequest) -> Result<RdvResponse>
 /// 别人照这个地址连进来，包能到，可本机回包从另一个端口出去，对方的 NAT 不认，握手卡死；
 /// 对方同时还在走能通的路（比如经 VPN 隧道的内网地址）时，这个先到的包反而把连接绑在了死路上。
 /// 打洞由 iroh 在连上之后自己换地址协商，用不着这里报。
-fn without_symmetric_v4(endpoint: &Endpoint, addr: EndpointAddr) -> EndpointAddr {
+pub(crate) fn without_symmetric_v4(endpoint: &Endpoint, addr: EndpointAddr) -> EndpointAddr {
     let symmetric = endpoint.net_report().get().is_some_and(|r| r.mapping_varies_by_dest_ipv4 == Some(true));
     if !symmetric {
         return addr;
@@ -542,5 +975,108 @@ mod tests {
         assert_eq!(a.ip_addrs().count(), 2);
         assert_eq!(parse_server(&id.to_string()).unwrap().ip_addrs().count(), 0);
         assert!(parse_server("bad@1.2.3.4:5").is_err());
+    }
+
+    #[test]
+    fn companion_presets_pair_and_custom_isolated() {
+        assert_eq!(
+            companion_presets("wss://p2pcli.aiqji.cn"),
+            vec!["wss://p2pcli.yscopy.cn".to_string()]
+        );
+        assert_eq!(
+            companion_presets("https://p2pcli.aiqji.cn/"),
+            vec!["wss://p2pcli.yscopy.cn".to_string()]
+        );
+        assert_eq!(
+            companion_presets("wss://p2pcli.yscopy.cn"),
+            vec!["wss://p2pcli.aiqji.cn".to_string()]
+        );
+        assert!(companion_presets("wss://my-own-rdv.example.com").is_empty());
+    }
+
+    #[test]
+    fn aggregate_status_and_code_priority() {
+        assert_eq!(
+            aggregate_status(&[
+                RdvStatus::Offline { error: "down".into() },
+                RdvStatus::Online,
+            ]),
+            RdvStatus::Online
+        );
+        assert_eq!(
+            aggregate_status(&[
+                RdvStatus::Offline { error: "down".into() },
+                RdvStatus::Connecting,
+            ]),
+            RdvStatus::Connecting
+        );
+        assert_eq!(
+            aggregate_status(&[
+                RdvStatus::Offline { error: "primary".into() },
+                RdvStatus::Offline { error: "standby".into() },
+            ]),
+            RdvStatus::Offline { error: "primary".into() }
+        );
+        assert_eq!(
+            aggregate_code(&[Some("111222333".into()), Some("444555666".into())]),
+            Some("111222333".into())
+        );
+        assert_eq!(
+            aggregate_code(&[None, Some("444555666".into())]),
+            Some("444555666".into())
+        );
+    }
+
+    #[test]
+    fn merge_lookup_prefers_online_and_expected() {
+        let id_a = iroh::SecretKey::generate().public();
+        let id_b = iroh::SecretKey::generate().public();
+        let found = |id: EndpointId, online: bool| RdvResponse::Found {
+            endpoint_id: id,
+            name: "dev".into(),
+            platform: "macos".into(),
+            online,
+            addr: None,
+        };
+
+        // 主服务器 NotFound，备选服务器 Online Found → 返回备选在线
+        let (slot, res) = merge_lookup_results(
+            vec![(0, Ok(RdvResponse::NotFound)), (1, Ok(found(id_a, true)))],
+            None,
+        );
+        assert_eq!(slot, Some(1));
+        assert!(matches!(res, Ok(RdvResponse::Found { endpoint_id, online: true, .. }) if endpoint_id == id_a));
+
+        // 主服务器失败，备选服务器 Online Found → 返回备选在线
+        let (slot, res) = merge_lookup_results(
+            vec![(0, Err(anyhow!("timeout"))), (1, Ok(found(id_a, true)))],
+            None,
+        );
+        assert_eq!(slot, Some(1));
+        assert!(res.is_ok());
+
+        // 两个都在线但预期公钥匹配备选 → 选匹配预期公钥的
+        let (slot, res) = merge_lookup_results(
+            vec![(0, Ok(found(id_a, true))), (1, Ok(found(id_b, true)))],
+            Some(id_b),
+        );
+        assert_eq!(slot, Some(1));
+        assert!(matches!(res, Ok(RdvResponse::Found { endpoint_id, .. }) if endpoint_id == id_b));
+
+        // 主服务器 NotFound、备选出错（例如国内网络连不上 Cloudflare）→ 返回 NotFound
+        let (slot, res) = merge_lookup_results(
+            vec![(0, Ok(RdvResponse::NotFound)), (1, Err(anyhow!("cf blocked")))],
+            None,
+        );
+        assert_eq!(slot, None);
+        assert!(matches!(res, Ok(RdvResponse::NotFound)));
+
+        // 主服务器出错、备选 NotFound → 返回主服务器错误
+        let (slot, res) = merge_lookup_results(
+            vec![(0, Err(anyhow!("primary down"))), (1, Ok(RdvResponse::NotFound))],
+            None,
+        );
+        assert_eq!(slot, None);
+        assert!(res.unwrap_err().to_string().contains("primary down"));
     }
 }

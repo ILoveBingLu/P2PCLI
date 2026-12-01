@@ -42,6 +42,8 @@ pub struct NodeConfig {
     pub session_program: Option<PathBuf>,
     /// 牵线服务器，见 [`parse_rdv_server`]
     pub server: Option<String>,
+    /// 双活备选牵线服务器列表（主服务器失联或对方选了另一台内置服务器时自动容错）
+    pub extra_servers: Vec<String>,
     /// HTTP proxy for WebSocket rendezvous and HTTP(S) relay traffic.
     pub proxy: Option<String>,
     /// 测试中继用：完全不走直连
@@ -230,7 +232,19 @@ impl Node {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("建数据目录失败：{}", cfg.data_dir.display()))?;
         v6::set_trust_overlay_nics(cfg.trust_overlay_nics);
-        let server = cfg.server.as_deref().filter(|s| !s.trim().is_empty()).map(parse_rdv_server).transpose()?;
+        let mut rdv_servers = Vec::new();
+        if let Some(raw) = cfg.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            rdv_servers.push((raw.to_string(), parse_rdv_server(raw)?));
+            for extra in &cfg.extra_servers {
+                let raw_extra = extra.trim();
+                if raw_extra.is_empty() {
+                    continue;
+                }
+                if let Ok(parsed) = parse_rdv_server(raw_extra) {
+                    rdv_servers.push((raw_extra.to_string(), parsed));
+                }
+            }
+        }
         let key = load_or_create_key(&cfg.data_dir)?;
         let local_device = key.public().to_string();
         let proxy = cfg.proxy.as_deref().map(crate::proxy::parse_proxy).transpose()?;
@@ -421,16 +435,17 @@ impl Node {
         }
 
         let (push_tx, push_rx) = mpsc::unbounded_channel();
-        let rdv = match server {
-            Some(s) => Some(RdvClient::prepare(
+        let rdv = if rdv_servers.is_empty() {
+            None
+        } else {
+            Some(RdvClient::prepare_multi(
                 endpoint.clone(),
-                s,
+                rdv_servers,
                 me.clone(),
                 &cfg.data_dir,
                 push_tx,
                 proxy,
-            )),
-            None => None,
+            ))
         };
         let punches = Arc::new(std::sync::atomic::AtomicU64::new(0));
         spawn_punch_handler(endpoint.clone(), push_rx, punches.clone());
@@ -494,7 +509,11 @@ impl Node {
             .rdv
             .as_ref()
             .ok_or_else(|| anyhow!("没有配置牵线服务器，没法用设备码连接"))?;
-        let found = rdv.lookup(&code).await?;
+        let expected = self
+            .recent
+            .get(&code)
+            .and_then(|d| d.endpoint_id.parse::<EndpointId>().ok());
+        let found = rdv.lookup_expected(&code, expected).await?;
         let (id, online, addr) = match found {
             RdvResponse::Found {
                 endpoint_id,
@@ -503,10 +522,12 @@ impl Node {
                 ..
             } => (endpoint_id, online, addr),
             RdvResponse::NotFound => {
-                return Err(anyhow!(
+                let msg = if rdv.is_dual() {
+                    "没有这个设备码，请确认对方在线且已登记到牵线服务器（或改用连接票据直连）"
+                } else {
                     "没有这个设备码。两边要选同一台牵线服务器，设备码在别的牵线服务器上查不到"
-                )
-                .into());
+                };
+                return Err(anyhow!("{msg}").into());
             }
             RdvResponse::Error { message } => return Err(anyhow!("{message}").into()),
             other => return Err(anyhow!("牵线服务器回了意外的结果：{other:?}").into()),
@@ -524,7 +545,7 @@ impl Node {
         }
         let addr = self.apply_device_preferred_relay(addr.filter(|a| a.id == id).unwrap_or_else(|| EndpointAddr::new(id)));
         debug!(?addr, "按设备码查到对方地址");
-        let conn = self.dial(rdv, &code, addr).await?;
+        let conn = self.dial(Some((rdv, &code)), addr).await?;
         let mut remote = self
             .with_saved_password(id, password, |pw| client::handshake(conn, &self.me, pw))
             .await?;
@@ -545,16 +566,40 @@ impl Node {
         Ok(remote)
     }
 
+    /// 用自包含连接票据（`p2pcli://connect?...`）连接对方：不依赖双方选同一台牵线服务器
+    pub async fn connect_ticket_str(&self, input: &str, password: Option<String>) -> Result<RemoteHost, ConnectError> {
+        let ticket = crate::ticket::parse_connect_ticket(input)?;
+        if ticket.endpoint_id == self.id() {
+            return Err(anyhow!("这是本机的连接票据").into());
+        }
+        let id = ticket.endpoint_id;
+        let addr = self.apply_device_preferred_relay(ticket.to_endpoint_addr());
+        let conn = self.dial(None, addr).await?;
+        let given_pw = password.or(ticket.password);
+        let mut remote = self
+            .with_saved_password(id, given_pw, |pw| client::handshake(conn, &self.me, pw))
+            .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
+        self.remember_connected(id, &remote);
+        if let Err(e) = self.recent.touch(&id.to_string(), &remote.info.name, &remote.info.platform) {
+            warn!("更新连接历史失败：{e:#}");
+        }
+        self.prober.refresh_now();
+        Ok(remote)
+    }
+
     /// 两边都有公网 IPv6 时，请对方同时往我这边发包，自己直接连对方的 IPv6；
     /// 1.5 秒还没通就并行走常规流程，哪条先通用哪条。
-    async fn dial(&self, rdv: &RdvClient, code: &str, addr: EndpointAddr) -> Result<Connection> {
+    async fn dial(&self, rdv: Option<(&RdvClient, &str)>, addr: EndpointAddr) -> Result<Connection> {
         let mine = v6::local_candidates(&self.endpoint);
         let theirs = v6::pick(addr.ip_addrs());
         if mine.is_empty() || theirs.is_empty() {
             debug!(mine = mine.len(), theirs = theirs.len(), "有一边没有公网 IPv6，走常规流程");
             return client::dial(&self.endpoint, addr).await;
         }
-        if let Err(e) = rdv.punch(code, mine).await {
+        if let Some((rdv, code)) = rdv
+            && let Err(e) = rdv.punch(code, mine).await
+        {
             debug!("没能请对方配合发包：{e:#}");
         }
         let direct = EndpointAddr::from_parts(addr.id, theirs.iter().copied().map(TransportAddr::Ip));
@@ -788,10 +833,44 @@ impl Node {
         tokio::spawn(async move {
             match node.remote_for(&device).await {
                 Ok(remote) => {
-                    node.files.run_put(&t, &remote, &node.me, paths, dest).await;
+                    node.files.run_put(&t, &remote, &node.me, paths, dest, true).await;
                 }
                 Err(e) => node.files.fail(&t, format!("{e:#}")),
             }
+        });
+        Ok(transfer)
+    }
+
+    /// 在后台用已经连好的通道把本机的文件推到对方电脑上指定的目录，马上返回传输编号
+    pub fn start_put_with_remote(self: &Arc<Self>, remote: Arc<RemoteHost>, paths: Vec<PathBuf>, dest: String, overwrite: bool) -> Result<String> {
+        if remote.is_local() {
+            bail!("这是本机");
+        }
+        if paths.is_empty() {
+            bail!("没写要发哪些文件");
+        }
+        let id = remote.peer_id();
+        let transfer = self.files.begin(&id, &remote.info.name, &paths);
+        let (node, t) = (self.clone(), transfer.clone());
+        tokio::spawn(async move {
+            node.files.run_put(&t, &remote, &node.me, paths, dest, overwrite).await;
+        });
+        Ok(transfer)
+    }
+
+    /// 在后台用已经连好的通道把对方电脑上的文件拉到本机的 to 目录，马上返回传输编号
+    pub fn start_pull_with_remote(self: &Arc<Self>, remote: Arc<RemoteHost>, remote_paths: Vec<String>, to: PathBuf) -> Result<String> {
+        if remote.is_local() {
+            bail!("这是本机");
+        }
+        if remote_paths.is_empty() {
+            bail!("没写要拉哪些文件");
+        }
+        let id = remote.peer_id();
+        let transfer = self.files.begin_pull(&id, &remote.info.name, &remote_paths);
+        let (node, t) = (self.clone(), transfer.clone());
+        tokio::spawn(async move {
+            node.files.run_pull(&t, &remote, remote_paths, to).await;
         });
         Ok(transfer)
     }
@@ -895,6 +974,22 @@ impl Node {
         if let Err(e) = self.host.connected.add(&id, &remote.info.name, &remote.info.platform) {
             warn!("记连过的设备失败：{e:#}");
         }
+    }
+
+    /// 生成不绑定单个牵线服务器的自包含连接票据（`p2pcli://connect?...`）
+    pub async fn connect_ticket(&self, include_password: bool) -> Result<String> {
+        if !self.config.offline {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), self.endpoint.online()).await;
+        }
+        let addr = crate::rendezvous::without_symmetric_v4(&self.endpoint, self.endpoint.addr());
+        let extra_v6 = v6::local_candidates(&self.endpoint);
+        let pw = include_password.then(|| self.host.password());
+        Ok(crate::ticket::build_connect_ticket(
+            &addr,
+            &extra_v6,
+            Some(&self.me.name),
+            pw.as_deref(),
+        ))
     }
 
     /// 本机完整地址，给不走牵线服务器的测试用

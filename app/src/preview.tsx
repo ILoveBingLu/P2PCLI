@@ -17,6 +17,10 @@ const ov: Overview = {
   password: "ankab7",
   password_fixed: false,
   server: { state: "online" },
+  servers: [
+    { address: "wss://p2pcli.aiqji.cn", primary: true, status: { state: "online" }, code: "246813579" },
+    { address: "wss://p2pcli.yscopy.cn", primary: false, status: { state: "online" }, code: "246813579" },
+  ],
   // s=busy：有人正连着本机用终端；s=busy-many：两台同时连着
   sessions:
     s === "busy" || s === "busy-many"
@@ -75,6 +79,8 @@ const previewSettings: SettingsView = {
   effective_relay: null, effective_server: "wss://p2pcli.aiqji.cn",
   default_server: "wss://p2pcli.aiqji.cn",
   lan_visible: true,
+  dual_rendezvous: true,
+  dual_rendezvous_available: true,
   agent_commands: {},
   inbox_dir: "/Users/me/Downloads/P2PCLI",
   server_presets: [
@@ -84,7 +90,7 @@ const previewSettings: SettingsView = {
 };
 /** 预览里的远程画面设置 */
 // s=perm-guide：Mac 第一次打开时的权限引导
-const previewScreen = { supported: true, enabled: true, view_only: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide" };
+const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100 };
 const previewPermissions: SystemPermission[] = [{
   id: "local_network",
   name: "局域网访问",
@@ -1244,6 +1250,27 @@ mockIPC(
         previewScreen.enabled = (args as { enabled: boolean }).enabled;
         previewScreen.view_only = (args as { viewOnly: boolean }).viewOnly;
         return { ...previewScreen };
+      case "set_screen_clip_settings":
+        previewScreen.clip_hdrop_enabled = (args as { enabled: boolean }).enabled;
+        previewScreen.clip_hdrop_max_mb = (args as { maxMb: number }).maxMb;
+        return { ...previewScreen };
+      case "connect_ticket":
+        return "p2pcli://connect?id=459a2c0a8c093ad76c1b00d7ecfd6dce576f219cdc3c2907cdfc49b3b9ac9ca9&hints=[240e::1]:7788&v=1";
+      case "pick_local_dir":
+        return "/Users/me/Downloads/Picked";
+      case "pull_files":
+        return "preview-pull-1";
+      case "put_files":
+        return "preview-put-1";
+      case "screen_drop_files":
+        return {
+          transfer_id: "preview-drop-1",
+          conn_id: args.connId ?? 1,
+          mode: args.mode === "focus" ? "focus" : "inbox",
+          target: args.mode === "focus" ? "C:\\Users\\Demo\\Desktop" : "",
+          source: args.mode === "focus" ? "desktop" : null,
+          clipboard_will_set: args.mode === "focus",
+        };
       case "remote_supports_screen":
         return true;
       // 画面窗口（preview.html?window=screen）：只看工具栏和全屏的样子，不真的出画面
@@ -1267,6 +1294,7 @@ mockIPC(
         if (args.relayPool) previewSettings.relay_pool = args.relayPool;
         previewSettings.proxy = args.proxy?.trim() || null;
         previewSettings.lan_visible = args.lanVisible ?? true;
+        previewSettings.dual_rendezvous = args.dualRendezvous ?? previewSettings.dual_rendezvous;
         previewSettings.agent_commands = args.agentCommands ?? {};
         ov.name = previewSettings.device_name ?? "我的 MacBook Pro";
         return null;
