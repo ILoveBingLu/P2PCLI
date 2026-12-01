@@ -702,11 +702,67 @@ export type HostEvent =
 
 export type TermStatus = { type: "exited"; code: number | null } | { type: "closed"; reason: string | null };
 
+export interface RelayEntry {
+  id: string;
+  name: string;
+  url: string;
+  token?: string | null;
+  tls_fingerprint?: string | null;
+  enabled: boolean;
+  allow_screen: boolean;
+  max_screen_mbps?: number | null;
+  quic_port?: number | null;
+}
+
+export interface RelayPoolConfig {
+  include_official: boolean;
+  entries: RelayEntry[];
+  device_preferred: Record<string, string>;
+}
+
+export interface RelayProbeResult {
+  id: string;
+  name: string;
+  url: string;
+  official: boolean;
+  enabled: boolean;
+  allow_screen: boolean;
+  online: boolean;
+  rtt_ms: number | null;
+  home: boolean;
+  auth_ok: boolean | null;
+  error: string | null;
+}
+
+export interface SshDeployRequest {
+  host: string;
+  port?: number | null;
+  user?: string | null;
+  identity_file?: string | null;
+  mode?: "auto" | "sslip" | "nip" | "domain" | "self-signed";
+  domain?: string | null;
+  acme_email?: string | null;
+  https_port?: number | null;
+  quic_port?: number | null;
+  relay_name?: string | null;
+  max_conns?: number | null;
+  max_screen_mbps?: number | null;
+  mirror?: string | null;
+}
+
+export interface SshDeployResult {
+  share_link: string | null;
+  entry: RelayEntry | null;
+  log: string;
+}
+
 export interface SettingsView {
   proxy: string | null;
   server: string | null;
   device_name: string | null;
   relay: string | null;
+  relay_pool: RelayPoolConfig;
+  official_relays: string[];
   effective_server: string | null;
   effective_relay: string | null;
   default_server: string;
@@ -1073,8 +1129,21 @@ export const api = {
   systemPermissions: () => invoke<SystemPermission[]>("system_permissions"),
   requestSystemPermission: (permission: string) => invoke<SystemPermission[]>("request_system_permission", { permission }),
   openSystemSettings: (permission: string) => invoke<void>("open_system_settings", { permission }),
-  saveSettings: (server: string | null, deviceName: string | null, relay: string | null, proxy: string | null, lanVisible: boolean, agentCommands: Record<string, string>) =>
-    invoke("save_settings", { server, deviceName, relay, proxy, lanVisible, agentCommands }),
+  saveSettings: (
+    server: string | null,
+    deviceName: string | null,
+    relay: string | null,
+    proxy: string | null,
+    lanVisible: boolean,
+    agentCommands: Record<string, string>,
+    relayPool?: RelayPoolConfig | null,
+  ) => invoke("save_settings", { server, deviceName, relay, relayPool: relayPool ?? null, proxy, lanVisible, agentCommands }),
+  relayProbePool: (pool?: RelayPoolConfig | null) => invoke<RelayProbeResult[]>("relay_probe_pool", { pool: pool ?? null }),
+  relayParseLink: (text: string) => invoke<RelayEntry>("relay_parse_link", { text }),
+  relayBuildLink: (entry: RelayEntry) => invoke<string>("relay_build_link", { entry }),
+  relayPickQrImage: () => invoke<string | null>("relay_pick_qr_image"),
+  relayDecodeQrBytes: (bytes: number[]) => invoke<string>("relay_decode_qr_bytes", { bytes }),
+  relaySshDeploy: (req: SshDeployRequest) => invoke<SshDeployResult>("relay_ssh_deploy", { req }),
   restart: () => invoke("restart"),
 };
 

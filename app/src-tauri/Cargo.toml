@@ -38,6 +38,9 @@ p2pcli-core = { workspace = true, features = ["host"] }
 p2pcli-screen = { path = "../../crates/screen" }
 tauri-plugin-single-instance = "2.5.4"
 tauri-plugin-updater = "2.14.0"
+# 桌面端中继分享二维码图片解码（手机端走系统相机扫码插件，不编这两包）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+rqrr = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-window-controls = "=0.2.1"

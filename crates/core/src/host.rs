@@ -270,6 +270,8 @@ pub struct Host {
     node: RwLock<Weak<crate::node::Node>>,
     /// 抓屏、编码、注入键鼠的平台实现；桌面端在支持的系统上挂上来，没挂就不提供远程画面
     screen_backend: RwLock<Option<Arc<dyn ScreenBackend>>>,
+    /// 自建/授权中继放行远程画面策略（按节点池实时更新）
+    relay_policy: Arc<RwLock<crate::relay::ScreenRelayPolicy>>,
     /// 正在看本机画面的：编号 → (摘要, 叫它停下)
     screens: Mutex<HashMap<u64, (ScreenViewerSummary, Arc<tokio::sync::Notify>)>>,
     /// 给连过来的设备的 SSH 服务（用户态 sshd）
@@ -310,6 +312,7 @@ impl Host {
             files: OnceLock::new(),
             node: RwLock::new(Weak::new()),
             screen_backend: RwLock::new(None),
+            relay_policy: Arc::new(RwLock::new(crate::relay::ScreenRelayPolicy::default())),
             screens: Mutex::new(HashMap::new()),
             #[cfg(feature = "host")]
             sshd: crate::ssh_host::UserSshd::new(data_dir),
@@ -321,6 +324,15 @@ impl Host {
     /// 挂上远程画面的平台实现
     pub fn set_screen_backend(&self, backend: Arc<dyn ScreenBackend>) {
         *self.screen_backend.write().unwrap() = Some(backend);
+    }
+
+    /// 更新当前节点池对应的远程画面放行策略
+    pub fn set_relay_policy(&self, policy: crate::relay::ScreenRelayPolicy) {
+        *self.relay_policy.write().unwrap() = policy;
+    }
+
+    pub fn relay_policy_handle(&self) -> Arc<RwLock<crate::relay::ScreenRelayPolicy>> {
+        self.relay_policy.clone()
     }
 
     /// 挂上当前激活的节点（换配置后会更新为新节点）
@@ -1131,7 +1143,7 @@ impl Host {
         self.screens.lock().unwrap().insert(id, (summary.clone(), stop.clone()));
         info!(session, control, "对方开始查看本机画面");
         self.delegate.event(HostEvent::ScreenStarted { viewer: summary });
-        if let Err(e) = crate::screen::serve(conn, backend, open, control, control_note, privacy, send, recv, stop).await {
+        if let Err(e) = crate::screen::serve(conn, backend, open, control, control_note, privacy, send, recv, stop, self.relay_policy.clone()).await {
             warn!(session, "远程画面结束：{e:#}");
         }
         self.screens.lock().unwrap().remove(&id);
