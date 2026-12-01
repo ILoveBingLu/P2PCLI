@@ -10,6 +10,7 @@ mod ssh;
 #[cfg(desktop)]
 mod update;
 mod logging;
+mod net_fix;
 mod web_ide;
 
 use std::collections::{BTreeMap, HashMap};
@@ -116,6 +117,12 @@ struct Settings {
     /// 已读并同意网页版 VS Code 微软许可条款
     #[serde(default)]
     web_ide_license_accepted: bool,
+    /// 直连流量自动绑定物理网卡绕过代理 TUN
+    #[serde(default)]
+    bind_physical_nic: bool,
+    /// 将 Tailscale / EasyTier / WireGuard 等覆盖组网虚拟网卡纳入直连候选
+    #[serde(default)]
+    trust_overlay_nics: bool,
 }
 
 pub(crate) fn settings_path(dir: &Path) -> PathBuf {
@@ -564,7 +571,89 @@ fn open_system_settings(permission: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn diagnose(state: State<'_, AppState>) -> Result<p2pcli_core::diag::Diagnosis, String> {
-    Ok(p2pcli_core::diag::diagnose(&state.node()).await)
+    let mut d = p2pcli_core::diag::diagnose(&state.node()).await;
+    d.os_ipv6 = net_fix::inspect_os_ipv6(&d.interfaces).await;
+    p2pcli_core::diag::recompute_checkup(&mut d);
+    Ok(d)
+}
+
+#[tauri::command]
+async fn repair_os_ipv6() -> Result<net_fix::OsFixResult, String> {
+    net_fix::repair_os_ipv6().await
+}
+
+#[tauri::command]
+fn open_router_admin(url: String) -> Result<(), String> {
+    links::open_router_admin(&url)
+}
+
+#[derive(Serialize)]
+struct NetworkBoostSettings {
+    bind_physical_nic: bool,
+    trust_overlay_nics: bool,
+}
+
+#[tauri::command]
+fn get_network_boost(state: State<'_, AppState>) -> NetworkBoostSettings {
+    let s = state.settings.lock().unwrap();
+    NetworkBoostSettings {
+        bind_physical_nic: s.bind_physical_nic,
+        trust_overlay_nics: s.trust_overlay_nics,
+    }
+}
+
+#[tauri::command]
+async fn set_network_boost(
+    state: State<'_, AppState>,
+    bind_physical_nic: bool,
+    trust_overlay_nics: bool,
+) -> Result<NetworkBoostSettings, String> {
+    let _gate = state.config_gate.lock().await;
+    let mut s = state.settings.lock().unwrap().clone();
+    s.bind_physical_nic = bind_physical_nic;
+    s.trust_overlay_nics = trust_overlay_nics;
+    let cfg = NodeConfig {
+        data_dir: state.data_dir.clone(),
+        session_program: bundled_session_program().map_err(|e| e.to_string())?,
+        device_name: s.device_name.clone(),
+        server: effective_server(&s),
+        proxy: s.proxy.clone(),
+        bind_physical_nic: s.bind_physical_nic,
+        trust_overlay_nics: s.trust_overlay_nics,
+        relays: effective_relay(&s)
+            .map(|r| r.split(',').map(|u| u.trim().to_string()).collect())
+            .unwrap_or_default(),
+        lan: true,
+        lan_visible: cfg!(desktop) && !s.lan_hidden,
+        agent_commands: s.agent_commands.clone(),
+        app_version: APP_VERSION.get().cloned(),
+        inbox_dir: s.inbox_dir.as_ref().map(PathBuf::from),
+        ..Default::default()
+    };
+    let old = state.node();
+    let transport_changed = old.transport_changed(&cfg);
+    let next = old
+        .prepare_update(cfg, state.delegate.clone())
+        .await
+        .map_err(|e| format!("应用直连加速设置失败：{e:#}"))?;
+    let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+    if let Err(e) = p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes) {
+        if transport_changed {
+            next.endpoint.close().await;
+        }
+        return Err(format!("保存设置失败，当前配置未更改：{e:#}"));
+    }
+    old.stop_rendezvous().await;
+    next.activate();
+    *state.node.write().unwrap() = next;
+    *state.settings.lock().unwrap() = s;
+    if transport_changed {
+        old.endpoint.close().await;
+    }
+    Ok(NetworkBoostSettings {
+        bind_physical_nic,
+        trust_overlay_nics,
+    })
 }
 
 #[tauri::command]
@@ -1690,6 +1779,8 @@ async fn save_settings(
         screen_guide_done: cur.screen_guide_done,
         screen_privacy: cur.screen_privacy,
         web_ide_license_accepted: cur.web_ide_license_accepted,
+        bind_physical_nic: cur.bind_physical_nic,
+        trust_overlay_nics: cur.trust_overlay_nics,
     };
     if let Some(proxy) = &s.proxy {
         p2pcli_core::proxy::parse_proxy(proxy).map_err(|e| format!("{e:#}"))?;
@@ -1710,6 +1801,8 @@ async fn save_settings(
         device_name: s.device_name.clone(),
         server: effective_server(&s),
         proxy: s.proxy.clone(),
+        bind_physical_nic: s.bind_physical_nic,
+        trust_overlay_nics: s.trust_overlay_nics,
         relays: effective_relay(&s).map(|r| r.split(',').map(|u| u.trim().to_string()).collect()).unwrap_or_default(),
         lan: true,
         lan_visible: cfg!(desktop) && !s.lan_hidden,
@@ -1876,6 +1969,8 @@ pub fn run() {
                 device_name: settings.device_name.clone(),
                 server: effective_server(&settings),
                 proxy: settings.proxy.clone(),
+                bind_physical_nic: settings.bind_physical_nic,
+                trust_overlay_nics: settings.trust_overlay_nics,
                 relays: effective_relay(&settings)
                     .map(|r| r.split(',').map(|u| u.trim().to_string()).collect())
                     .unwrap_or_default(),
@@ -2129,6 +2224,10 @@ pub fn run() {
             notify,
             scan_nearby,
             diagnose,
+            repair_os_ipv6,
+            open_router_admin,
+            get_network_boost,
+            set_network_boost,
             show_logs,
             refresh_password,
             remove_paired,

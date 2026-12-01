@@ -1,12 +1,13 @@
 //! 一台设备上的总入口：既能被连，也能去连别人。
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::endpoint::{Connection, presets};
+use iroh::endpoint::{BindOpts, Connection, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -46,6 +47,10 @@ pub struct NodeConfig {
     pub relay_only: bool,
     /// 测试打洞用：只绑这个本机地址（比如绕开隧道网卡）
     pub bind_ip: Option<std::net::IpAddr>,
+    /// 直连流量自动绑定到物理网卡 IP，绕开 Clash / Mihomo / Surge 等代理 TUN
+    pub bind_physical_nic: bool,
+    /// 将 Tailscale / EasyTier / WireGuard / ZeroTier 等已有覆盖组网虚拟网卡纳入直连候选
+    pub trust_overlay_nics: bool,
     /// 自建中继地址；空着就用 iroh 官方的公共中继
     pub relays: Vec<String>,
     /// 测试用：不连 iroh 的公共地址查询和中继，只用明确给出的地址，结果不受外网影响
@@ -106,6 +111,8 @@ pub struct Node {
     remotes: std::sync::Mutex<HashMap<EndpointId, Arc<RemoteHost>>>,
     /// 同一时间只建一个这样的连接，免得并发的命令把对方的同意弹窗弹好几遍
     connecting: tokio::sync::Mutex<()>,
+    /// 当前自动直绑的物理网卡与 IP（开启 `bind_physical_nic` 时记录）
+    bound_physical: Option<crate::net_env::PhysicalNicBinding>,
 }
 
 impl Node {
@@ -117,7 +124,9 @@ impl Node {
 
     pub fn transport_changed(&self, cfg: &NodeConfig) -> bool {
         self.config.proxy != cfg.proxy || self.config.relays != cfg.relays ||
-        self.config.bind_ip != cfg.bind_ip || self.config.offline != cfg.offline || self.config.relay_only != cfg.relay_only ||
+        self.config.bind_ip != cfg.bind_ip || self.config.bind_physical_nic != cfg.bind_physical_nic ||
+        self.config.trust_overlay_nics != cfg.trust_overlay_nics ||
+        self.config.offline != cfg.offline || self.config.relay_only != cfg.relay_only ||
         self.config.lan != cfg.lan || self.config.lan_visible != cfg.lan_visible
     }
 
@@ -147,6 +156,7 @@ impl Node {
     async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("建数据目录失败：{}", cfg.data_dir.display()))?;
+        v6::set_trust_overlay_nics(cfg.trust_overlay_nics);
         let server = cfg.server.as_deref().filter(|s| !s.trim().is_empty()).map(parse_rdv_server).transpose()?;
         let key = load_or_create_key(&cfg.data_dir)?;
         let local_device = key.public().to_string();
@@ -178,10 +188,34 @@ impl Node {
         if cfg.offline {
             builder = builder.clear_address_lookup().relay_mode(RelayMode::Disabled);
         }
+        let mut bound_physical = None;
         if let Some(ip) = cfg.bind_ip {
             builder = builder
-                .bind_addr(std::net::SocketAddr::new(ip, 0))
+                .bind_addr(SocketAddr::new(ip, 0))
                 .map_err(|e| anyhow!("绑定地址不对：{e}"))?;
+        } else if cfg.bind_physical_nic && !cfg.relay_only && !cfg.offline {
+            let ifaces = netdev::get_interfaces();
+            let def = netdev::get_default_interface().ok();
+            if let Some(phys) = crate::net_env::select_physical_nic(&ifaces, def.as_ref()) {
+                builder = builder.clear_ip_transports();
+                if let Some(v4) = phys.ipv4 {
+                    builder = builder
+                        .bind_addr(SocketAddr::new(IpAddr::V4(v4), 0))
+                        .map_err(|e| anyhow!("绑定物理网卡 IPv4 失败：{e}"))?;
+                }
+                if let Some(v6) = phys.ipv6 {
+                    builder = builder
+                        .bind_addr_with_opts(
+                            SocketAddr::new(IpAddr::V6(v6), 0),
+                            BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(|e| anyhow!("绑定物理网卡 IPv6 失败：{e}"))?;
+                }
+                info!(iface = %phys.iface_name, v4 = ?phys.ipv4, v6 = ?phys.ipv6, "直连流量已绑定物理网卡绕过代理");
+                bound_physical = Some(phys);
+            } else {
+                warn!("已开启直连绑定物理网卡，但未检测到可用物理网卡地址，回退默认绑定");
+            }
         }
         let collaboration = match &shared_host {
             Some(host) => host.collaboration.clone(),
@@ -197,6 +231,14 @@ impl Node {
             Some(endpoint) => endpoint,
             None => builder.bind().await.context("启动网络失败")?,
         };
+        if cfg.trust_overlay_nics && !cfg.offline && !cfg.relay_only {
+            let bound = endpoint.bound_sockets();
+            let p4 = bound.iter().find(|s| s.is_ipv4()).map(|s| s.port());
+            let p6 = bound.iter().find(|s| s.is_ipv6()).map(|s| s.port());
+            for addr in v6::overlay_direct_addrs(&netdev::get_interfaces(), p4, p6) {
+                endpoint.add_external_addr(addr).await;
+            }
+        }
         let mut me = DeviceInfo::local(cfg.device_name.clone());
         me.version = cfg.app_version.clone();
         if let Some(p) = cfg.platform.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -327,6 +369,7 @@ impl Node {
             punches,
             remotes: Default::default(),
             connecting: Default::default(),
+            bound_physical,
         }))
     }
 
@@ -340,6 +383,26 @@ impl Node {
 
     pub(crate) fn is_relay_only(&self) -> bool {
         self.config.relay_only
+    }
+
+    pub(crate) fn configured_server(&self) -> Option<&str> {
+        self.config.server.as_deref()
+    }
+
+    pub(crate) fn configured_relays(&self) -> &[String] {
+        &self.config.relays
+    }
+
+    pub(crate) fn bind_physical_nic_enabled(&self) -> bool {
+        self.config.bind_physical_nic
+    }
+
+    pub(crate) fn trust_overlay_nics_enabled(&self) -> bool {
+        self.config.trust_overlay_nics
+    }
+
+    pub(crate) fn bound_physical_nic(&self) -> Option<&crate::net_env::PhysicalNicBinding> {
+        self.bound_physical.as_ref()
     }
 
     /// 输设备码连

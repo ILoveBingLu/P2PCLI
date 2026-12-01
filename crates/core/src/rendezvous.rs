@@ -48,6 +48,8 @@ pub enum RdvRequest {
     Lookup { code: String },
     /// 请服务器叫对方马上往这些 IPv6 地址发包（见 v6 模块）
     Punch { code: String, addrs: Vec<SocketAddr> },
+    /// 请求服务器原样反射本机看到的外网 SocketAddr（用于国内低延迟双栈 NAT66 补充探测）
+    Reflect,
 }
 
 /// 服务器主动推给设备的消息，走服务器开的单向流
@@ -73,6 +75,9 @@ pub enum RdvResponse {
         addr: Option<EndpointAddr>,
     },
     NotFound,
+    Reflected {
+        addr: SocketAddr,
+    },
     Error {
         message: String,
     },
@@ -412,6 +417,17 @@ impl RdvClient {
         {
             RdvResponse::Ok => Ok(()),
             other => bail!("服务器没转达：{other:?}"),
+        }
+    }
+
+    /// 请求牵线服务器反射本机当前连接呈现的外网地址及 RTT（毫秒）
+    pub async fn reflect(&self) -> Result<(SocketAddr, u64)> {
+        let link = self.current_link().await?;
+        let started = tokio::time::Instant::now();
+        match link.request(&RdvRequest::Reflect).await? {
+            RdvResponse::Reflected { addr } => Ok((addr, started.elapsed().as_millis() as u64)),
+            RdvResponse::Error { message } => bail!("{message}"),
+            other => bail!("牵线服务器不支持地址反射：{other:?}"),
         }
     }
 

@@ -4546,6 +4546,7 @@ dependencies = [
  "noq-udp",
  "opus-pure",
  "portable-pty",
+ "portmapper",
  "rand 0.10.3",
  "regex",
  "reqwest",

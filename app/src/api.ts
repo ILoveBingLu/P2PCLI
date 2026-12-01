@@ -714,6 +714,113 @@ export interface ServerPreset {
 }
 
 export type NatKind = "none" | "cone" | "symmetric" | "unknown";
+export type OverlayKind = "tailscale" | "easy_tier" | "wire_guard" | "zero_tier";
+export type TunConflictKind =
+  | "fake_ip_swallowing_ipv6"
+  | "default_route_hijacked"
+  | "tun_active_coexisting";
+
+export interface RouterInfo {
+  gateway_ipv4: string | null;
+  gateway_ipv6: string | null;
+  gateway_mac: string | null;
+  admin_url: string | null;
+  brand_id: string;
+  brand_name: string;
+  detection_source: string;
+  is_virtual_gateway: boolean;
+}
+
+export interface TunConflict {
+  kind: TunConflictKind;
+  suspected_software: string;
+  tun_interfaces: string[];
+  has_fake_ip: boolean;
+  default_route_is_tun: boolean;
+  recommended_bind_iface: string | null;
+  recommended_bind_ipv4: string | null;
+  recommended_bind_ipv6: string | null;
+  clash_bypass_rules: string;
+  reason: string;
+}
+
+export interface InterfaceDiag {
+  name: string;
+  system_name: string;
+  kind: string;
+  is_default: boolean;
+  is_up: boolean;
+  is_tun: boolean;
+  overlay_kind: OverlayKind | null;
+  mac: string | null;
+  ipv4: string[];
+  ipv6_global: string[];
+  ipv6_ula: string[];
+  ipv6_link_local: string[];
+  ipv6_temp_count: number;
+  ipv6_deprecated_count: number;
+  dns_servers: string[];
+  gateway_v4: string | null;
+  gateway_v6: string | null;
+}
+
+export interface PortmapReport {
+  upnp_available: boolean;
+  nat_pmp_available: boolean;
+  pcp_v4_available: boolean;
+  pcp_v6_supported: boolean;
+  mapped_v4: string | null;
+  mapped_v6: string | null;
+  pcp_v6_lifetime_secs: number | null;
+  status: string;
+  detail: string;
+}
+
+export interface StunProbeDetail {
+  server: string;
+  family: string;
+  mapped: string | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface CheckupLayer {
+  id: string;
+  status: "ok" | "warn" | "error" | "info" | string;
+  summary: string;
+  detail: string;
+}
+
+export interface OsIpv6Status {
+  os: string;
+  state: "ok" | "disabled" | "link_local_only" | "unsupported" | string;
+  can_auto_fix: boolean;
+  issues: string[];
+  detail: string;
+}
+
+export interface Ipv6Checkup {
+  health: "green" | "yellow" | "red";
+  verdict_code: string;
+  headline: string;
+  explanation: string;
+  primary_action: "none" | "fix_os_ipv6" | "bypass_tun" | "open_router" | "use_relay" | "retry" | string;
+  layers: CheckupLayer[];
+}
+
+export interface OsFixResult {
+  ok: boolean;
+  needs_reboot: boolean;
+  applied_steps: string[];
+  message: string;
+  manual_command: string | null;
+}
+
+export interface NetworkBoostSettings {
+  bind_physical_nic: boolean;
+  trust_overlay_nics: boolean;
+}
+
 export interface Diagnosis {
   rating: "好" | "一般" | "差" | "未知";
   summary: string;
@@ -735,7 +842,21 @@ export interface Diagnosis {
   relay: string | null;
   relay_connected: boolean;
   relay_latency_ms: number | null;
+  server?: ServerState | null;
   notes: string[];
+  checkup?: Ipv6Checkup;
+  os_ipv6?: OsIpv6Status;
+  router?: RouterInfo;
+  tun_conflict?: TunConflict | null;
+  interfaces?: InterfaceDiag[];
+  portmap?: PortmapReport;
+  stun_probes?: StunProbeDetail[];
+  ipv6_nat_varies?: boolean | null;
+  birthday_punch_active?: boolean;
+  bind_physical_nic?: boolean;
+  bound_physical_ip?: string | null;
+  trust_overlay_nics?: boolean;
+  route_summary?: string[];
 }
 
 /** 解码器认不认 P3 原色（smpte432）：不认的话配置解码器会直接报错，就别请对方按 P3 传 */
@@ -789,6 +910,11 @@ export const api = {
   overview: () => invoke<Overview>("overview"),
   scanNearby: () => invoke<NearbyDevice[]>("scan_nearby"),
   diagnose: () => invoke<Diagnosis>("diagnose"),
+  repairOsIpv6: () => invoke<OsFixResult>("repair_os_ipv6"),
+  openRouterAdmin: (url: string) => invoke<void>("open_router_admin", { url }),
+  getNetworkBoost: () => invoke<NetworkBoostSettings>("get_network_boost"),
+  setNetworkBoost: (bindPhysicalNic: boolean, trustOverlayNics: boolean) =>
+    invoke<NetworkBoostSettings>("set_network_boost", { bindPhysicalNic, trustOverlayNics }),
   showLogs: () => invoke<void>("show_logs"),
   refreshPassword: () => invoke<string>("refresh_password"),
   setPasswordFixed: (fixed: boolean) => invoke("set_password_fixed", { fixed }),

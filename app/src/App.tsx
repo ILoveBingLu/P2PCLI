@@ -1144,7 +1144,7 @@ export default function App() {
           </div>
         )}
         {showSettings && ov && (
-          <SettingsPage ov={ov} onChanged={refresh} updater={updater} />
+          <SettingsPage ov={ov} onChanged={refresh} updater={updater} onOpenDiag={() => setShowDiag(true)} />
         )}
         {!showSettings && <CollaborationDrawer />}
         {!showSettings && sessionTarget && (
@@ -1429,7 +1429,16 @@ export default function App() {
 
         </div>
       </main>
-      {showDiag && <DiagDialog publicKey={ov?.endpoint_id ?? null} onClose={() => setShowDiag(false)} />}
+      {showDiag && (
+        <DiagDialog
+          publicKey={ov?.endpoint_id ?? null}
+          onClose={() => setShowDiag(false)}
+          onOpenSettings={() => {
+            setShowDiag(false);
+            setShowSettings(true);
+          }}
+        />
+      )}
       {requests.length > 0 && (
         <ApproveDialog
           key={requests[0].id}

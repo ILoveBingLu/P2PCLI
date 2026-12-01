@@ -1301,6 +1301,28 @@ mockIPC(
         return null;
       case "plugin:barcode-scanner|vibrate":
         return null;
+      case "get_network_boost":
+        return {
+          bind_physical_nic: Boolean((window as any).__previewBindPhysicalNic),
+          trust_overlay_nics: Boolean((window as any).__previewTrustOverlayNics),
+        };
+      case "set_network_boost":
+        (window as any).__previewBindPhysicalNic = Boolean(args?.bindPhysicalNic);
+        (window as any).__previewTrustOverlayNics = Boolean(args?.trustOverlayNics);
+        return {
+          bind_physical_nic: Boolean(args?.bindPhysicalNic),
+          trust_overlay_nics: Boolean(args?.trustOverlayNics),
+        };
+      case "repair_os_ipv6":
+        return {
+          ok: true,
+          needs_reboot: false,
+          applied_steps: ["预览模式：已模拟开启系统 IPv6 自动获取（Automatic）"],
+          message: "已完成系统 IPv6 修复，正在重新检测",
+          manual_command: null,
+        };
+      case "open_router_admin":
+        return null;
       case "diagnose":
         if (s === "error") return Promise.reject("网络检测暂时不可用，请稍后重试。");
         return new Promise((r) =>
@@ -1308,22 +1330,150 @@ mockIPC(
             () =>
               r({
                 rating: "差",
-                summary: "没有 IPv6，IPv4 是对称 NAT：对方网络好时还能直连，否则走中继，延迟会高一些",
+                summary: "当前处于代理 TUN 模式或路由器未开 IPv6：已为你标出优先排查项",
                 ipv6_addrs: [],
+                ipv6_outbound: null,
+                ipv6_lan: [],
                 ipv4_public: "203.0.113.25",
                 nat: "symmetric",
                 nat_source: "relay",
-                stun_error: "小米 STUN 服务器连不上，可能是路由器或代理拦了 UDP 3478",
+                stun_error: "国内 IPv6 STUN 暂未探测到公网出口",
+                port_allocation: { kind: "random" },
+                port_samples: [51204, 58911, 53472],
+                filtering: "address_port",
                 relay: "https://relay.example.com/",
                 relay_connected: true,
                 relay_latency_ms: 38,
+                server: { state: "online" },
                 notes: [
-                  "没有公网 IPv6，只能走 IPv4 打洞或中继",
-                  "IPv4 是对称 NAT（经中继测得）：每个目标外网端口都不同；对方是锥形 NAT 时多半还能打通，对方也是对称 NAT 就只能走中继",
-                  "STUN 检测没成功：小米 STUN 服务器连不上，可能是路由器或代理拦了 UDP 3478",
+                  "检测到活跃代理虚拟网卡 utun4（Clash / Mihomo），Fake-IP 198.18.0.0/16 正在接管解析",
+                  "IPv4 是随机端口对称 NAT（经中继测得），已开启受控生日悖论多埠打洞补偿",
                   "中继已连上：https://relay.example.com/，延迟 38 毫秒",
-                  "牵线服务器在线",
                 ],
+                os_ipv6: {
+                  os: "macos",
+                  state: "ok",
+                  can_auto_fix: false,
+                  issues: [],
+                  detail: "macOS 网络服务「Wi-Fi」IPv6 已设置为自动（Automatic）",
+                },
+                router: {
+                  gateway_ipv4: "192.168.31.1",
+                  gateway_ipv6: null,
+                  gateway_mac: "28:6C:07:11:22:33",
+                  admin_url: "http://192.168.31.1",
+                  brand_id: "xiaomi",
+                  brand_name: "小米 / 红米路由器",
+                  detection_source: "mac_oui",
+                  is_virtual_gateway: false,
+                },
+                tun_conflict: {
+                  kind: "fake_ip_swallowing_ipv6",
+                  suspected_software: "Clash / Mihomo / Surge",
+                  tun_interfaces: ["utun4 (Meta)"],
+                  has_fake_ip: true,
+                  default_route_is_tun: true,
+                  recommended_bind_iface: "en0",
+                  recommended_bind_ipv4: "192.168.31.88",
+                  recommended_bind_ipv6: null,
+                  clash_bypass_rules:
+                    "dns:\n  fake-ip-filter:\n    - '+.p2pcli.aiqji.cn'\nrules:\n  - PROCESS-NAME,p2pcli,DIRECT",
+                  reason: "代理 TUN（utun4）与 Fake-IP 正在接管系统流量与 DNS，可能吞掉本机 IPv6 探测。",
+                },
+                interfaces: [
+                  {
+                    name: "Wi-Fi",
+                    system_name: "en0",
+                    kind: "Wi-Fi 无线网卡",
+                    is_default: true,
+                    is_up: true,
+                    is_tun: false,
+                    overlay_kind: null,
+                    mac: "AA:BB:CC:11:22:33",
+                    ipv4: ["192.168.31.88/24"],
+                    ipv6_global: [],
+                    ipv6_ula: [],
+                    ipv6_link_local: ["fe80::1234/64"],
+                    ipv6_temp_count: 0,
+                    ipv6_deprecated_count: 0,
+                    dns_servers: ["192.168.31.1"],
+                    gateway_v4: "192.168.31.1",
+                    gateway_v6: null,
+                  },
+                ],
+                portmap: {
+                  upnp_available: false,
+                  nat_pmp_available: false,
+                  pcp_v4_available: false,
+                  pcp_v6_supported: false,
+                  mapped_v4: null,
+                  mapped_v6: null,
+                  pcp_v6_lifetime_secs: null,
+                  status: "unavailable",
+                  detail: "未探测到可用的 UPnP / NAT-PMP / PCP 网关映射",
+                },
+                stun_probes: [
+                  {
+                    server: "stun.miwifi.com:3478",
+                    family: "ipv4",
+                    mapped: "203.0.113.25:51204",
+                    latency_ms: 19,
+                    error: null,
+                  },
+                  {
+                    server: "stun.miwifi.com:3478 (IPv6)",
+                    family: "ipv6",
+                    mapped: null,
+                    latency_ms: null,
+                    error: "无公网 IPv6 地址可用",
+                  },
+                ],
+                ipv6_nat_varies: null,
+                birthday_punch_active: true,
+                bind_physical_nic: Boolean((window as any).__previewBindPhysicalNic),
+                bound_physical_ip: (window as any).__previewBindPhysicalNic ? "192.168.31.88" : null,
+                trust_overlay_nics: Boolean((window as any).__previewTrustOverlayNics),
+                route_summary: ["默认物理网关: Wi-Fi (192.168.31.1)", "活跃代理 TUN: utun4"],
+                checkup: {
+                  health: "yellow",
+                  verdict_code: "tun_proxy_conflict",
+                  headline: "检测到代理 TUN（Fake-IP）可能正在挡住直连和 IPv6",
+                  explanation:
+                    "你的 Clash / Mihomo / Surge（utun4）开启了 Fake-IP 或 TUN 接管。开启「直连流量绑定物理网卡绕过代理」或添加分流直连规则后，通常就能恢复原生直连与 IPv6。",
+                  primary_action: "bypass_tun",
+                  layers: [
+                    {
+                      id: "os",
+                      status: "ok",
+                      summary: "本机系统 IPv6 已开启",
+                      detail: "macOS Wi-Fi IPv6 模式为 Automatic",
+                    },
+                    {
+                      id: "proxy_tun",
+                      status: "warn",
+                      summary: "代理 TUN（Clash/Mihomo）接管中",
+                      detail: "Fake-IP 198.18.0.1 活跃，建议绑定物理网卡绕过代理",
+                    },
+                    {
+                      id: "router",
+                      status: "warn",
+                      summary: "小米 / 红米路由器未下发公网 IPv6",
+                      detail: "网关 192.168.31.1 暂无 IPv6 前缀",
+                    },
+                    {
+                      id: "ipv6_stun",
+                      status: "warn",
+                      summary: "暂无可用公网 IPv6",
+                      detail: "本机与路由器均未获得公网 IPv6",
+                    },
+                    {
+                      id: "nat_relay",
+                      status: "ok",
+                      summary: "中继已连接（38 ms），随机端口已开生日悖论打洞",
+                      detail: "IPv4 随机对称 NAT + 38ms 中继兜底",
+                    },
+                  ],
+                },
               }),
             800,
           ),

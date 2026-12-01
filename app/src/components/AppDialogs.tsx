@@ -7,7 +7,6 @@ import {
   Laptop,
   LoaderCircle,
   Monitor,
-  Radio,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -45,8 +44,8 @@ import {
 import {
   FieldGroup,
 } from "@/components/ui/field";
-import { Separator } from "@/components/ui/separator";
-import { intlLocale, t, tr } from "@/i18n";
+import { Ipv6CheckupWizard } from "./Ipv6CheckupWizard";
+import { intlLocale, t } from "@/i18n";
 
 export function ApproveDialog({
   req,
@@ -392,7 +391,15 @@ export function ScreenApproveDialog({
   );
 }
 
-export function DiagDialog({ onClose, publicKey }: { onClose: () => void; publicKey: string | null }) {
+export function DiagDialog({
+  onClose,
+  publicKey,
+  onOpenSettings,
+}: {
+  onClose: () => void;
+  publicKey: string | null;
+  onOpenSettings?: () => void;
+}) {
   const [diagnosis, setDiagnosis] = useState<Diagnosis | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -422,14 +429,14 @@ export function DiagDialog({ onClose, publicKey }: { onClose: () => void; public
   const d = diagnosis;
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="dialog-wide">
+      <DialogContent className="dialog-wide dialog-wizard">
         <DialogHeader>
           <div className="dialog-symbol">
             <Activity />
           </div>
           <DialogTitle>{t("网络诊断")}</DialogTitle>
           <DialogDescription>
-            {t("查看直连条件、网络地址与中继状态。")}
+            {t("五层傻瓜化 IPv6 唤醒体检、代理避让、路由器引导与完整专业详情。")}
           </DialogDescription>
         </DialogHeader>
         <div className="dialog-scroll">
@@ -446,106 +453,14 @@ export function DiagDialog({ onClose, publicKey }: { onClose: () => void; public
             </Alert>
           )}
           {d && (
-            <div className="flex flex-col gap-5">
-              <Alert
-                variant={
-                  d.rating === "好"
-                    ? "success"
-                    : d.rating === "未知"
-                      ? "default"
-                      : "warning"
-                }
-              >
-                <Radio />
-                <AlertTitle>{t("直连条件：{{rating}}", { rating: tr(d.rating) })}</AlertTitle>
-                <AlertDescription>{d.summary}</AlertDescription>
-              </Alert>
-              <dl className="network-details">
-                <div>
-                  <dt>{t("公网 IPv4")}</dt>
-                  <dd>{d.ipv4_public ?? t("未检测到")}</dd>
-                </div>
-                <div>
-                  <dt>{t("公网 IPv6")}</dt>
-                  <dd>{d.ipv6_addrs.join("、") || (d.ipv6_outbound ? t("{{addr}}（路由器转换后的出口）", { addr: d.ipv6_outbound }) : t("未检测到"))}</dd>
-                </div>
-                {!!d.ipv6_lan?.length && (
-                  <div>
-                    <dt>{t("内网 IPv6")}</dt>
-                    <dd title={t("路由器发的内网地址（fd 开头），只在同一个局域网里有用，外网连不进来")}>{d.ipv6_lan.join("、")}</dd>
-                  </div>
-                )}
-                <div>
-                  <dt>{t("NAT 类型")}</dt>
-                  <dd>
-                    {
-                      {
-                        none: t("无 NAT"),
-                        cone: t("锥形 NAT"),
-                        symmetric: t("对称 NAT"),
-                        unknown: t("未知"),
-                      }[d.nat]
-                    }
-                  </dd>
-                </div>
-                {d.port_allocation && (
-                  <div>
-                    <dt>{t("端口分配")}</dt>
-                    <dd title={d.port_samples?.length ? t("依次发给几个目标时外网看到的端口：{{ports}}", { ports: d.port_samples.join("、") }) : undefined}>
-                      {d.port_allocation.kind === "same"
-                        ? t("不变（发给谁都是同一个端口）")
-                        : d.port_allocation.kind === "sequential"
-                          ? t("按顺序（每次 {{step}}），会猜端口帮打洞", { step: `${d.port_allocation.step > 0 ? "+" : ""}${d.port_allocation.step}` })
-                          : t("随机，猜不了")}
-                    </dd>
-                  </div>
-                )}
-                {d.filtering && (
-                  <div>
-                    <dt>{t("来包限制")}</dt>
-                    <dd>
-                      {
-                        {
-                          open: t("不限（谁发来的都收）"),
-                          address: t("只收发过包的 IP"),
-                          address_port: t("只收发过包的 IP 和端口"),
-                        }[d.filtering]
-                      }
-                    </dd>
-                  </div>
-                )}
-                <div>
-                  <dt>{t("中继连接")}</dt>
-                  <dd>
-                    {d.relay_connected
-                      ? t("已连接{{value}}", { value: d.relay_latency_ms != null ? ` · ${d.relay_latency_ms} ms` : "" })
-                      : t("未连接")}
-                  </dd>
-                </div>
-              </dl>
-              <Separator />
-              <ul className="diagnosis-notes">
-                {d.notes.map((note, i) => (
-                  <li key={i}>
-                    <span />
-                    {note}
-                  </li>
-                ))}
-              </ul>
-              <p className="detail-note">
-                {t("通过 STUN 检测 NAT；检测失败时使用中继探测结果。")}
-              </p>
-            </div>
+            <Ipv6CheckupWizard
+              diagnosis={d}
+              publicKey={publicKey}
+              busy={busy}
+              onRerun={run}
+              onOpenSettings={onOpenSettings}
+            />
           )}
-          <section className="mt-5" aria-labelledby="diagnosis-details-title">
-            <h3 id="diagnosis-details-title" className="mb-3 text-sm font-medium">{t("详细信息")}</h3>
-            <dl className="network-details">
-              <div>
-                <dt>{t("本机公钥")}</dt>
-                <dd><code className="select-text break-all">{publicKey ?? t("未获取到")}</code></dd>
-              </div>
-            </dl>
-          </section>
           {logError && <p role="alert" className="mt-3 text-sm text-danger">{logError}</p>}
         </div>
         <DialogFooter>
