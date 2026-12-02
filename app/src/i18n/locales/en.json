@@ -2117,5 +2117,19 @@
   "发起跳板直连": "Connect via hop",
   "界面出错了": "Something went wrong",
   "这个页面显示不出来。可以重新加载试试；还是不行的话，把下面的错误信息复制下来反馈给我们。": "This page couldn't be displayed. Try reloading; if that doesn't help, copy the error below and send it to us.",
-  "复制错误信息": "Copy error details"
+  "复制错误信息": "Copy error details",
+  "远控断开后自动锁定本机屏幕": "Auto-lock this computer after remote session ends",
+  "当最后一位远控查看方退出或意外断线并在设定延迟内未重连时，自动锁定本机桌面（Windows 锁屏 / macOS 锁定屏幕），离开电脑更安心。": "Automatically lock this desktop (Windows LockWorkStation / macOS Lock Screen) if the last viewer disconnects or drops offline and does not reconnect within the delay.",
+  "断开后锁屏延迟": "Lock delay after disconnect",
+  "立即锁屏 (0 秒)": "Lock immediately (0 s)",
+  "{{secs}} 秒": "{{secs}} s",
+  "画质、快捷键与重连设置": "Quality, shortcuts, and resilience settings",
+  "画质与连接韧性（按设备记忆）": "Quality & connection resilience (saved per device)",
+  "画面静止自动补清晰（400ms 无变化重编高画质关键帧）": "Crisp still-frame refresh (re-encode sharp keyframe after 400ms idle)",
+  "弱网自适应降分辨率（拥塞时自动降长边，恢复后回升）": "Adaptive resolution on weak links (step down on congestion, recover when clear)",
+  "短断线定格最后一帧并无感重连": "Freeze last frame & seamless auto-reconnect on transient drops",
+  "网络中断，正在无感重连…（第 {{attempt}} 次）": "Connection dropped, reconnecting seamlessly... (attempt {{attempt}})",
+  "立即重试": "Retry now",
+  "已停止自动重连": "Auto-reconnect stopped",
+  "弱网缩放 {{pct}}%": "Adaptive scale {{pct}}%"
 }

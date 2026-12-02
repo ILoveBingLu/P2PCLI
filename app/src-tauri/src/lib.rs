@@ -120,6 +120,9 @@ pub(crate) struct Settings {
     /// 隐私屏：谁能开、盖上时显示什么
     #[serde(default)]
     screen_privacy: screen::PrivacySettings,
+    /// 远控断开超时自动锁定本机屏幕配置（默认关闭）
+    #[serde(default)]
+    screen_disconnect_lock: p2pcli_core::screen::DisconnectLockConfig,
     /// 已读并同意网页版 VS Code 微软许可条款
     #[serde(default)]
     web_ide_license_accepted: bool,
@@ -466,6 +469,8 @@ pub(crate) struct AppState {
     screens: Mutex<screen::ScreenSenders>,
     /// 远程画面窗口：窗口标签 → 哪台设备
     screen_windows: Mutex<screen::ScreenWindows>,
+    #[cfg(desktop)]
+    screen_bounds: Arc<screen::ScreenBoundsStore>,
     #[cfg(desktop)]
     key_grab: screen::KeyGrabManager,
     /// 主窗口已经不要、但画面、端口转发、反向转发还在用的连接：都不用了再断（见 release_if_unused）
@@ -1418,12 +1423,12 @@ fn set_session_remark(
 
 #[derive(Serialize)]
 pub(crate) struct Connected {
-    conn_id: u64,
-    code: Option<String>,
-    info: RemoteInfo,
-    path: PathInfo,
+    pub(crate) conn_id: u64,
+    pub(crate) code: Option<String>,
+    pub(crate) info: RemoteInfo,
+    pub(crate) path: PathInfo,
     /// 连接时勾了互相信任，并且已经记下：对方以后可以直接连本机
-    mutual: bool,
+    pub(crate) mutual: bool,
 }
 
 #[derive(Serialize)]
@@ -2217,6 +2222,7 @@ async fn save_settings(
         inbox_dir: cur.inbox_dir,
         screen_guide_done: cur.screen_guide_done,
         screen_privacy: cur.screen_privacy,
+        screen_disconnect_lock: cur.screen_disconnect_lock,
         web_ide_license_accepted: cur.web_ide_license_accepted,
         dual_rendezvous_off: !dual_rendezvous.unwrap_or(!cur.dual_rendezvous_off),
         screen_clip_hdrop_off: cur.screen_clip_hdrop_off,
@@ -2399,6 +2405,7 @@ pub fn run() {
             {
                 screen::attach_backend(&node);
                 screen::apply_win_clip_config(&settings);
+                node.host.set_disconnect_lock(settings.screen_disconnect_lock);
             }
 
             app.manage(AppState {
@@ -2415,6 +2422,8 @@ pub fn run() {
                 editor_windows: Mutex::new(HashMap::new()),
                 screens: Mutex::new(HashMap::new()),
                 screen_windows: Mutex::new(HashMap::new()),
+                #[cfg(desktop)]
+                screen_bounds: Arc::new(screen::ScreenBoundsStore::load(&data_dir)),
                 #[cfg(desktop)]
                 key_grab: screen::KeyGrabManager::default(),
                 held: Mutex::new(Default::default()),
@@ -2593,6 +2602,14 @@ pub fn run() {
             // 编辑器窗口照常关；关掉以后它排队的请求也不要了
             if window.label() != "main" {
                 match event {
+                    #[cfg(desktop)]
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        screen::window_bounds_changed(&window.app_handle().state::<AppState>(), window, false);
+                    }
+                    #[cfg(desktop)]
+                    WindowEvent::CloseRequested { .. } => {
+                        screen::window_bounds_changed(&window.app_handle().state::<AppState>(), window, true);
+                    }
                     WindowEvent::Destroyed => {
                         window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
                         screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
@@ -2624,6 +2641,7 @@ pub fn run() {
             screen::screen_settings,
             screen::set_screen_settings,
             screen::set_screen_clip_settings,
+            screen::set_screen_disconnect_lock,
             screen::set_screen_privacy,
             screen::screen_privacy_pick_image,
             screen::screen_privacy_preview,
@@ -2634,6 +2652,7 @@ pub fn run() {
             screen::remote_supports_screen,
             screen::open_screen_window,
             screen::screen_window_info,
+            screen::screen_reconnect,
             screen::screen_set_key_grab,
             screen::screen_local_lock_keys,
             screen::screen_set_fullscreen,

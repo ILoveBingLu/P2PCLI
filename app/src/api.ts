@@ -439,6 +439,10 @@ export interface ScreenSettings {
   clip_hdrop_supported?: boolean;
   clip_hdrop_enabled?: boolean;
   clip_hdrop_max_mb?: number;
+  /** 远控结束/断线超时自动锁定本机屏幕（仅桌面被控端支持，默认关闭） */
+  disconnect_lock_supported?: boolean;
+  disconnect_lock_enabled?: boolean;
+  disconnect_lock_delay_secs?: number;
 }
 
 export type DropTargetSource = "explorer" | "desktop" | "inbox";
@@ -538,6 +542,8 @@ export interface ScreenStarted {
   display_modes?: boolean;
   /** 能建、删虚拟屏 */
   virtual_displays?: boolean;
+  /** 对方支持动态调整静止补清晰与弱网降分辨率（老版本没有这项，不能发送 adaptive_config） */
+  adaptive_quality?: boolean;
 }
 
 /** 对方在用的编码器 */
@@ -592,13 +598,15 @@ export type ScreenViewerMsg =
   | { t: "set_mode"; display: string; mode: ScreenDisplayMode }
   /** 只在 ScreenStarted.virtual_displays 为真时发 */
   | { t: "add_virtual"; mode: ScreenDisplayMode }
-  | { t: "remove_virtual"; display: string };
+  | { t: "remove_virtual"; display: string }
+  /** 只在 ScreenStarted.adaptive_quality 为真时发 */
+  | { t: "adaptive_config"; still_crisp: boolean; adaptive_resolution: boolean };
 
 export type ScreenHostMsg =
   | { t: "paused"; reason: "relay" | "connecting" }
   | { t: "resumed" }
   | { t: "switched"; display: string }
-  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number }
+  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number; scale_percent?: number }
   | { t: "cursor"; x: number; y: number; visible: boolean }
   | { t: "cursor_shape"; shape: ScreenCursorShape }
   /** 被连方的锁定键状态变化 */
@@ -1361,9 +1369,21 @@ export const api = {
   writeFile: (connId: number, path: string, text: string, bom: boolean, expected: string | null, force = false) =>
     invoke<FileMeta>("write_file", { connId, path, text, bom, expected, force }),
   /** 远程画面：本机被看时的设置 */
-  screenSettings: () => invoke<ScreenSettings>("screen_settings"),
+  screenSettings: async () => {
+    const s = await invoke<ScreenSettings>("screen_settings");
+    return {
+      ...s,
+      clip_hdrop_supported: s.clip_hdrop_supported ?? false,
+      clip_hdrop_enabled: s.clip_hdrop_enabled ?? true,
+      clip_hdrop_max_mb: s.clip_hdrop_max_mb ?? 100,
+      disconnect_lock_supported: s.disconnect_lock_supported ?? false,
+      disconnect_lock_enabled: s.disconnect_lock_enabled ?? false,
+      disconnect_lock_delay_secs: s.disconnect_lock_delay_secs ?? 30,
+    };
+  },
   setScreenSettings: (enabled: boolean, viewOnly: boolean) => invoke<ScreenSettings>("set_screen_settings", { enabled, viewOnly }),
   setScreenClipSettings: (enabled: boolean, maxMb: number) => invoke<ScreenSettings>("set_screen_clip_settings", { enabled, maxMb }),
+  setScreenDisconnectLock: (enabled: boolean, delaySecs: number) => invoke<ScreenSettings>("set_screen_disconnect_lock", { enabled, delaySecs }),
   setScreenPrivacy: (privacy: PrivacySettings) => invoke<ScreenSettings>("set_screen_privacy", { privacy }),
   /** 弹选择框选背景图片；没选是 null */
   screenPrivacyPickImage: () => invoke<ScreenSettings | null>("screen_privacy_pick_image"),
@@ -1383,6 +1403,8 @@ export const api = {
     invoke<void>("open_screen_window", { endpointId, deviceName, platform, display: display ?? null, displayName: displayName ?? null }),
   /** 画面窗口用哪条连接：在用的那条还活着就一直用它，断了才换成这台设备最新的一条 */
   screenConnection: (endpointId: string, current: number | null) => invoke<number | null>("screen_connection", { endpointId, current }),
+  /** 远控断线无感重连：复用或按历史设备重连后返回新连接 */
+  screenReconnect: (endpointId: string) => invoke<Connected>("screen_reconnect", { endpointId }),
   /** 画面窗口进出全屏，返回现在是不是全屏（macOS 用简单全屏，藏掉菜单栏） */
   screenSetFullscreen: (on: boolean) => invoke<boolean>("screen_set_fullscreen", { on }),
   screenSetKeyGrab: (enabled: boolean, paused = false) => invoke<KeyGrabStatusView>("screen_set_key_grab", { enabled, paused }),
@@ -1405,6 +1427,7 @@ export const api = {
     lockSync: boolean,
     audioOn: boolean,
     onEvent: (ev: ScreenStreamEvent) => void,
+    adaptiveOpts?: { stillCrisp?: boolean; adaptiveResolution?: boolean },
   ) => {
     const events = new Channel<ArrayBuffer>();
     const decoder = new TextDecoder();
@@ -1444,6 +1467,8 @@ export const api = {
         altShortcuts,
         lockSync,
         audioOn,
+        stillCrisp: adaptiveOpts?.stillCrisp ?? true,
+        adaptiveResolution: adaptiveOpts?.adaptiveResolution ?? true,
         events,
       }));
   },

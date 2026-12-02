@@ -299,6 +299,44 @@ impl ScreenBackend for MacBackend {
     fn set_clipboard_files(&self, paths: &[std::path::PathBuf]) -> Result<()> {
         clip::write_local_files(paths)
     }
+
+    fn lock_screen_supported(&self) -> bool {
+        true
+    }
+
+    fn lock_screen(&self) -> Result<()> {
+        lock_mac_screen()
+    }
+}
+
+fn lock_mac_screen() -> Result<()> {
+    use std::ffi::c_void;
+    const RTLD_LAZY: i32 = 1;
+    unsafe extern "C" {
+        fn dlopen(path: *const std::ffi::c_char, mode: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> i32;
+    }
+    let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+    let handle = unsafe { dlopen(path.as_ptr(), RTLD_LAZY) };
+    if !handle.is_null() {
+        let sym = unsafe { dlsym(handle, c"SACLockScreenImmediate".as_ptr()) };
+        if !sym.is_null() {
+            let lock_fn: unsafe extern "C" fn() = unsafe { std::mem::transmute(sym) };
+            unsafe { lock_fn() };
+            unsafe { dlclose(handle) };
+            return Ok(());
+        }
+        unsafe { dlclose(handle) };
+    }
+    let status = std::process::Command::new("pmset")
+        .arg("displaysleepnow")
+        .status()
+        .map_err(|e| anyhow::anyhow!("无法触发 macOS 锁屏：{e}"))?;
+    if !status.success() {
+        anyhow::bail!("pmset displaysleepnow 执行失败：{status}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

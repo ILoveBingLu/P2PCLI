@@ -91,6 +91,14 @@ import {
   type ViewportState,
 } from "@/lib/screenViewport";
 import { ScreenImeController } from "@/lib/screenIme";
+import {
+  INITIAL_RECONNECT_STATE,
+  MAX_AUTO_RECONNECT_ATTEMPTS,
+  computeReconnectDelayMs,
+  isTransientDisconnect,
+  shouldFreezeLastFrame,
+  type ReconnectUiState,
+} from "@/lib/screenReconnect";
 import { Button } from "@/components/ui/button";
 import { Toaster, toast } from "@/components/ui/toast";
 import { ConnectionCard, Row, Section } from "./ConnectionCard";
@@ -109,6 +117,7 @@ type Phase =
   | { kind: "waiting" } // 还没连上这台设备
   | { kind: "asking" } // 等对方同意
   | { kind: "live" }
+  | { kind: "reconnecting"; message: string }
   | { kind: "error"; message: string }
   | { kind: "ended"; message: string | null };
 
@@ -389,6 +398,15 @@ export default function ScreenWindow() {
   prefsRef.current = prefs;
   const [connId, setConnId] = useState<number | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: "waiting" });
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const [reconnectUi, setReconnectUi] = useState<ReconnectUiState>(INITIAL_RECONNECT_STATE);
+  const hasDecodedFrameRef = useRef(false);
+  const manualEndedRef = useRef(false);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const reconnectBusyRef = useRef(false);
+  const runReconnectStepRef = useRef<(immediate?: boolean) => void>(() => {});
   const [started, setStarted] = useState<ScreenStarted | null>(null);
   const startedRef = useRef(started);
   startedRef.current = started;
@@ -402,8 +420,10 @@ export default function ScreenWindow() {
   const privacyWant = useRef(false);
   const [privacyBusy, setPrivacyBusy] = useState(false);
   const [displayBusy, setDisplayBusy] = useState(false);
-  const [stats, setStats] = useState<{ fps: number; bitrate: number; target?: number; encoder?: ScreenEncoderInfo; encodeMs?: number } | null>(null);
+  const [stats, setStats] = useState<{ fps: number; bitrate: number; target?: number; encoder?: ScreenEncoderInfo; encodeMs?: number; scalePercent?: number } | null>(null);
   const [quality, setQuality] = useState<ScreenQuality>("balanced");
+  const qualityRef = useRef(quality);
+  qualityRef.current = quality;
   const [control, setControl] = useState(true);
   const [swapMeta, setSwapMeta] = useState(true);
   const [shareClipboard, setShareClipboard] = useState(loadShareClipboard);
@@ -532,6 +552,11 @@ export default function ScreenWindow() {
       const loaded = loadScreenPrefs(info.endpoint_id);
       prefsRef.current = loaded;
       setPrefs(loaded);
+      setQuality(loaded.quality);
+      qualityRef.current = loaded.quality;
+      if (loaded.viewportMode === "native") {
+        setViewport({ mode: "native", zoom: 1, panX: 0, panY: 0 });
+      }
       const translateOn = loaded.keyProfile !== "raw";
       setSwapMeta(translateOn);
       swapRef.current = translateOn;
@@ -542,6 +567,10 @@ export default function ScreenWindow() {
         // 分屏辅窗口默认静音，避免多个窗口同时播放双倍声音
         setAudioOn(false);
         audioOnRef.current = false;
+      } else if (loaded.lastDisplay) {
+        openDisplayRef.current = loaded.lastDisplay;
+        setDisplay(loaded.lastDisplay);
+        displayRef.current = loaded.lastDisplay;
       }
       setDevice({
         endpointId: info.endpoint_id,
@@ -642,6 +671,22 @@ export default function ScreenWindow() {
     return el === canvasRef.current || (imeInputRef.current != null && el === imeInputRef.current);
   }, []);
 
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current != null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const cancelAutoReconnect = useCallback(() => {
+    manualEndedRef.current = true;
+    clearReconnectTimer();
+    reconnectAttemptRef.current = 0;
+    reconnectBusyRef.current = false;
+    setReconnectUi(INITIAL_RECONNECT_STATE);
+    setPhase({ kind: "ended", message: t("已停止自动重连") });
+  }, [clearReconnectTimer]);
+
   const updatePrefs = useCallback((patch: Partial<ScreenDevicePrefs>) => {
     const id = deviceRef.current?.endpointId ?? "";
     const next = saveScreenPrefs(id, patch);
@@ -659,12 +704,99 @@ export default function ScreenWindow() {
         }
       }
     }
+    if (patch.stillCrispRefresh !== undefined || patch.adaptiveResolution !== undefined) {
+      if (screenId.current != null && startedRef.current?.adaptive_quality) {
+        send({
+          t: "adaptive_config",
+          still_crisp: next.stillCrispRefresh,
+          adaptive_resolution: next.adaptiveResolution,
+        });
+      }
+    }
+    if (patch.seamlessReconnect === false && phaseRef.current.kind === "reconnecting") {
+      cancelAutoReconnect();
+    }
     if (patch.inlineIme !== undefined) {
       imeCtrl.current.reset();
       setImeText("");
       requestAnimationFrame(focusRemoteInput);
     }
-  }, [focusRemoteInput, send]);
+  }, [cancelAutoReconnect, focusRemoteInput, send]);
+
+  runReconnectStepRef.current = (immediate = false) => {
+    if (manualEndedRef.current || !prefsRef.current.seamlessReconnect || !deviceRef.current) {
+      return;
+    }
+    if (reconnectBusyRef.current) return;
+    clearReconnectTimer();
+    const nextAttempt = reconnectAttemptRef.current;
+    if (nextAttempt >= MAX_AUTO_RECONNECT_ATTEMPTS) {
+      setReconnectUi(INITIAL_RECONNECT_STATE);
+      setPhase((prev) => ({
+        kind: "ended",
+        message: prev.kind === "reconnecting" && prev.message ? prev.message : t("画面已结束"),
+      }));
+      return;
+    }
+    const delay = immediate ? 0 : computeReconnectDelayMs(nextAttempt);
+    setReconnectUi((prev) => ({ ...prev, active: true, attempt: nextAttempt + 1, retrying: delay === 0 }));
+    reconnectTimerRef.current = window.setTimeout(async () => {
+      reconnectTimerRef.current = null;
+      const dev = deviceRef.current;
+      if (manualEndedRef.current || !prefsRef.current.seamlessReconnect || !dev) return;
+      reconnectBusyRef.current = true;
+      reconnectAttemptRef.current = nextAttempt + 1;
+      setReconnectUi((prev) => ({ ...prev, active: true, attempt: reconnectAttemptRef.current, retrying: true }));
+      try {
+        const liveId = await api.screenConnection(dev.endpointId, connIdRef.current).catch(() => null);
+        if (manualEndedRef.current) return;
+        if (liveId != null) {
+          connIdRef.current = liveId;
+          setConnId(liveId);
+          setAttempt((n) => n + 1);
+          return;
+        }
+        const conn = await api.screenReconnect(dev.endpointId);
+        if (manualEndedRef.current) return;
+        const prevConn = connIdRef.current;
+        connIdRef.current = conn.conn_id;
+        setConnId(conn.conn_id);
+        setInfo(conn.info);
+        setPath(conn.path);
+        if (prevConn === conn.conn_id) {
+          setAttempt((n) => n + 1);
+        }
+      } catch (err) {
+        const msg = String(err);
+        if (!isTransientDisconnect(msg)) {
+          manualEndedRef.current = true;
+          setReconnectUi(INITIAL_RECONNECT_STATE);
+          setPhase({ kind: "error", message: readable(msg) });
+          return;
+        }
+        setReconnectUi((prev) => ({ ...prev, retrying: false, lastError: readable(msg) }));
+        reconnectBusyRef.current = false;
+        runReconnectStepRef.current(false);
+        return;
+      } finally {
+        reconnectBusyRef.current = false;
+      }
+    }, delay);
+  };
+
+  useEffect(() => {
+    const onOnline = () => {
+      if (phaseRef.current.kind === "reconnecting" && !manualEndedRef.current) {
+        reconnectBusyRef.current = false;
+        runReconnectStepRef.current(true);
+      }
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      clearReconnectTimer();
+    };
+  }, [clearReconnectTimer]);
 
   const sendChord = useCallback((codes: readonly string[]) => {
     if (!controlRef.current || screenId.current == null || codes.length === 0) return;
@@ -687,12 +819,18 @@ export default function ScreenWindow() {
   }, [send]);
 
   const toggleViewportMode = useCallback(() => {
+    let nextMode: "fit" | "native" = "fit";
     setViewport((v) => {
-      if (v.mode === "native" || v.zoom > 1.02) return INITIAL_VIEWPORT;
+      if (v.mode === "native" || v.zoom > 1.02) {
+        nextMode = "fit";
+        return INITIAL_VIEWPORT;
+      }
+      nextMode = "native";
       return clampPan({ mode: "native", zoom: 1, panX: 0, panY: 0 }, stageSizeRef.current, frameSizeRef.current, window.devicePixelRatio || 1);
     });
+    updatePrefs({ viewportMode: nextMode });
     requestAnimationFrame(focusRemoteInput);
-  }, [focusRemoteInput]);
+  }, [focusRemoteInput, updatePrefs]);
 
   const openDisplayWindow = useCallback((d: ScreenDisplay) => {
     const dev = deviceRef.current;
@@ -803,6 +941,7 @@ export default function ScreenWindow() {
       }
       // 画布按屏幕的色域开：广色域屏幕上 P3 的画面不会被压回 sRGB；sRGB 的画面浏览器自己换算
       canvas.getContext("2d", { colorSpace: WIDE_GAMUT ? "display-p3" : "srgb" })?.drawImage(frame, 0, 0);
+      hasDecodedFrameRef.current = true;
     }
     frame.close();
   }, []);
@@ -942,7 +1081,7 @@ export default function ScreenWindow() {
         if (ev.msg.t === "paused") setPaused(ev.msg.reason);
         else if (ev.msg.t === "resumed") setPaused(null);
         else if (ev.msg.t === "switched") setDisplay(ev.msg.display);
-        else if (ev.msg.t === "stats") setStats({ fps: ev.msg.fps, bitrate: ev.msg.bitrate, target: ev.msg.target_fps, encoder: ev.msg.encoder, encodeMs: ev.msg.encode_us ? ev.msg.encode_us / 1000 : undefined });
+        else if (ev.msg.t === "stats") setStats({ fps: ev.msg.fps, bitrate: ev.msg.bitrate, target: ev.msg.target_fps, encoder: ev.msg.encoder, encodeMs: ev.msg.encode_us ? ev.msg.encode_us / 1000 : undefined, scalePercent: ev.msg.scale_percent });
         else if (ev.msg.t === "cursor") setRemoteCursor({ x: ev.msg.x, y: ev.msg.y, visible: ev.msg.visible });
         else if (ev.msg.t === "cursor_shape") setLook(cursorLook(ev.msg.shape));
         else if (ev.msg.t === "lock_keys") setRemoteLocks(ev.msg.state);
@@ -962,40 +1101,69 @@ export default function ScreenWindow() {
         // 剪贴板内容走中继传：中继只是兜底，会比较慢
         if (ev.kind === "clip_relay") toast.notice(t("剪贴板里的内容正在经中继传，会比较慢；直连接通后会自动切过去"));
         return;
-      case "closed":
+      case "closed": {
         screenId.current = null;
         resetDecoder();
         setStats(null);
         setRecv(null);
         setRemoteLocks(null);
-        setPhase({ kind: "ended", message: ev.reason ? readable(ev.reason) : null });
+        const reason = ev.reason ? readable(ev.reason) : null;
+        if (!manualEndedRef.current && shouldFreezeLastFrame(prefsRef.current.seamlessReconnect, hasDecodedFrameRef.current, isTransientDisconnect(ev.reason))) {
+          reconnectAttemptRef.current = 0;
+          setPhase({ kind: "reconnecting", message: reason ?? "" });
+          runReconnectStepRef.current(true);
+        } else {
+          clearReconnectTimer();
+          setReconnectUi(INITIAL_RECONNECT_STATE);
+          setPhase({ kind: "ended", message: reason });
+        }
         return;
+      }
     }
-  }, [configure, decodeFrame, resetDecoder]);
+  }, [clearReconnectTimer, configure, decodeFrame, resetDecoder]);
 
   // ---------------------------------------------------------------- 开始看：连上设备就开，断了等重连再开
 
   useEffect(() => {
     if (connId == null) {
-      if (screenId.current != null) setPhase({ kind: "ended", message: t("和这台设备的连接断开了，重新连上后会自动接着看") });
-      else setPhase({ kind: "waiting" });
+      if (phaseRef.current.kind === "reconnecting") {
+        return;
+      }
+      const msg = t("和这台设备的连接断开了，重新连上后会自动接着看");
+      if (screenId.current != null) {
+        if (!manualEndedRef.current && shouldFreezeLastFrame(prefsRef.current.seamlessReconnect, hasDecodedFrameRef.current, true)) {
+          reconnectAttemptRef.current = 0;
+          setPhase({ kind: "reconnecting", message: msg });
+          runReconnectStepRef.current(true);
+        } else {
+          setPhase({ kind: "ended", message: msg });
+        }
+      } else {
+        setPhase({ kind: "waiting" });
+      }
       return;
     }
     let cancelled = false;
+    const wasReconnecting = phaseRef.current.kind === "reconnecting";
     void (async () => {
       const ok = await api.remoteSupportsScreen(connId).catch(() => false);
       if (cancelled) return;
       if (!ok) {
+        manualEndedRef.current = true;
+        clearReconnectTimer();
+        setReconnectUi(INITIAL_RECONNECT_STATE);
         setPhase({ kind: "error", message: t("对方的 P2PCLI 版本较旧或系统不支持远程画面，请更新对方的 P2PCLI") });
         return;
       }
-      setPhase({ kind: "asking" });
+      if (!wasReconnecting) {
+        setPhase({ kind: "asking" });
+      }
       try {
         const [codecs, chroma444] = await Promise.all([supportedCodecs(), supportsHevc444()]);
         if (cancelled) return;
         const opened = await api.screenOpen(
           connId,
-          quality,
+          qualityRef.current,
           true,
           displayRef.current ?? openDisplayRef.current,
           codecs,
@@ -1007,6 +1175,10 @@ export default function ScreenWindow() {
           true,
           audioOnRef.current,
           onEvent,
+          {
+            stillCrisp: prefsRef.current.stillCrispRefresh,
+            adaptiveResolution: prefsRef.current.adaptiveResolution,
+          },
         );
         if (cancelled) { void api.screenClose(opened.screen_id); return; }
         screenId.current = opened.screen_id;
@@ -1015,6 +1187,11 @@ export default function ScreenWindow() {
         setDisplayBusy(false);
         setDisplay(opened.started.display);
         displayRef.current = opened.started.display;
+        if (!deviceRef.current?.display && deviceRef.current?.endpointId && opened.started.display !== prefsRef.current.lastDisplay) {
+          const updated = saveScreenPrefs(deviceRef.current.endpointId, { lastDisplay: opened.started.display });
+          prefsRef.current = updated;
+          setPrefs(updated);
+        }
         // 同步锁定键和 key_config 是同一版加的：对方不认 key_config 就不认 sync_lock_keys，
         // 旧版被控端收到不认识的消息会直接结束画面
         if (opened.started.control && opened.started.key_config) {
@@ -1032,6 +1209,11 @@ export default function ScreenWindow() {
           void api.screenSend(opened.screen_id, [{ t: "privacy", on: true }]).catch(() => setPrivacyBusy(false));
         }
         if (opened.started.clipboard && !shareClipboard) void api.screenSetClipboard(opened.screen_id, false).catch(() => {});
+        clearReconnectTimer();
+        manualEndedRef.current = false;
+        reconnectAttemptRef.current = 0;
+        reconnectBusyRef.current = false;
+        setReconnectUi(INITIAL_RECONNECT_STATE);
         setPaused(null);
         liveAt.current = performance.now();
         firstFrameDone.current = false;
@@ -1043,7 +1225,17 @@ export default function ScreenWindow() {
         // 画面拿到焦点，直接就能打字
         requestAnimationFrame(focusRemoteInput);
       } catch (e) {
-        if (!cancelled) setPhase({ kind: "error", message: readable(String(e)) });
+        if (!cancelled) {
+          const raw = String(e);
+          if (!manualEndedRef.current && shouldFreezeLastFrame(prefsRef.current.seamlessReconnect, hasDecodedFrameRef.current, isTransientDisconnect(raw))) {
+            setPhase({ kind: "reconnecting", message: readable(raw) });
+            runReconnectStepRef.current(false);
+          } else {
+            clearReconnectTimer();
+            setReconnectUi(INITIAL_RECONNECT_STATE);
+            setPhase({ kind: "error", message: readable(raw) });
+          }
+        }
       }
     })();
     return () => {
@@ -1664,11 +1856,17 @@ export default function ScreenWindow() {
 
   const changeQuality = (q: ScreenQuality) => {
     setQuality(q);
+    qualityRef.current = q;
+    updatePrefs({ quality: q });
     if (screenId.current != null) send({ t: "set_quality", quality: q });
   };
   const changeDisplay = (d: ScreenDisplay) => {
     if (d.id === display) return;
     setDisplay(d.id);
+    displayRef.current = d.id;
+    if (!deviceRef.current?.display) {
+      updatePrefs({ lastDisplay: d.id });
+    }
     if (screenId.current != null) send({ t: "switch", display: d.id });
   };
   // 换分辨率、建删虚拟屏：发出去以后等对方回新的屏幕列表，期间菜单点不了
@@ -1743,7 +1941,15 @@ export default function ScreenWindow() {
     setToolbarShown(true);
   }, [cancelHide]);
   toggleRef.current = toggleFullscreen;
-  const reconnect = () => setAttempt((n) => n + 1);
+  const reconnect = () => {
+    manualEndedRef.current = false;
+    reconnectAttemptRef.current = 0;
+    if (phaseRef.current.kind === "reconnecting") {
+      runReconnectStepRef.current(true);
+    } else {
+      setAttempt((n) => n + 1);
+    }
+  };
 
   const platformsDiffer = !!device?.platform && (device.platform === "macos") !== isMac;
   const live = phase.kind === "live";
@@ -1914,7 +2120,16 @@ export default function ScreenWindow() {
           <ConnectionCard connId={connId} info={info} path={path ?? undefined} placement="bottom end" className="screen-path-button"
             extra={live ? (
               <Section>
-                <Row label={t("画面")} value={paused === "relay" ? t("已暂停（连接走中继）") : paused ? t("正在找直连线路") : decode ? `${decode.width} × ${decode.height}` : t("统计中…")} />
+                <Row
+                  label={t("画面")}
+                  value={paused === "relay"
+                    ? t("已暂停（连接走中继）")
+                    : paused
+                      ? t("正在找直连线路")
+                      : decode
+                        ? `${decode.width} × ${decode.height}${stats?.scalePercent != null && stats.scalePercent < 100 ? ` · ${t("弱网缩放 {{pct}}%", { pct: stats.scalePercent })}` : ""}`
+                        : t("统计中…")}
+                />
                 <Row label={t("帧率")} value={recv && !paused ? t("{{fps}} 帧/秒", { fps: recv.fps }) : "—"} hint={t("本机每秒收到的画面帧数。对方画面不动时会发得少")} />
                 {stats?.target ? <Row label={t("帧率上限")} value={t("{{fps}} 帧/秒", { fps: stats.target })} hint={t("按两边屏幕的刷新率定，取小的那个；流畅档固定 30")} /> : null}
                 <Row label={t("传输速率")} value={recv && !paused ? formatMbps(recv.mbps) : "—"} hint={t("画面每秒实际传过来的数据量")} />
@@ -1986,89 +2201,111 @@ export default function ScreenWindow() {
             {control && canControl ? <MousePointerClick /> : <MousePointer2 />}
           </Button>
         )}
-        {live && canControl && control && (
+        {device && (
           <div ref={popoverRef} className="screen-popover-wrap">
             <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={menuOpen ? "" : undefined}
-              title={t("快捷键与输入设置")}
-              aria-label={t("快捷键与输入设置")}
+              title={t("画质、快捷键与重连设置")}
+              aria-label={t("画质、快捷键与重连设置")}
               onPress={() => setMenuOpen((v) => !v)}>
               <SlidersHorizontal />
             </Button>
             {menuOpen && (
-              <div className="screen-menu-popover" role="dialog" aria-label={t("快捷键与输入设置")}>
-                <div className="screen-menu-head">
-                  <span>{t("快捷键与输入")}</span>
-                  <button type="button" className="screen-menu-palette-btn" onClick={() => { setMenuOpen(false); setPaletteOpen(true); setPaletteQuery(""); setPaletteIndex(0); }}>
-                    <Command />
-                    <span>{t("指令面板")}</span>
-                    <kbd>{isMac ? "⌘⇧K" : "Ctrl+⇧K"}</kbd>
-                  </button>
-                </div>
-                <div className="screen-menu-section">
-                  <div className="screen-menu-section-title">{t("发送系统快捷键")}</div>
-                  <div className="screen-shortcut-grid">
-                    {platformShortcuts.slice(0, 12).map((s) => (
-                      <button key={s.id} type="button" className="screen-shortcut-item" title={shortcutNote(s)}
-                        onClick={() => { sendChord(s.codes); setMenuOpen(false); requestAnimationFrame(focusRemoteInput); }}>
-                        <span className="truncate">{shortcutLabel(s)}</span>
-                        <kbd>{s.keys}</kbd>
+              <div className="screen-menu-popover" role="dialog" aria-label={t("画质、快捷键与重连设置")}>
+                {live && canControl && control && (
+                  <>
+                    <div className="screen-menu-head">
+                      <span>{t("快捷键与输入")}</span>
+                      <button type="button" className="screen-menu-palette-btn" onClick={() => { setMenuOpen(false); setPaletteOpen(true); setPaletteQuery(""); setPaletteIndex(0); }}>
+                        <Command />
+                        <span>{t("指令面板")}</span>
+                        <kbd>{isMac ? "⌘⇧K" : "Ctrl+⇧K"}</kbd>
                       </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="screen-menu-section">
-                  <div className="screen-menu-section-title">{t("快捷键场景档位")}</div>
-                  <div className="screen-profile-row" role="group" aria-label={t("快捷键场景档位")}>
-                    {([
-                      ["auto", t("自动")],
-                      ["general", t("通用")],
-                      ["terminal", t("终端")],
-                      ["ide", "IDE"],
-                      ["raw", t("原样")],
-                    ] as [ScreenKeyProfile, string][]).map(([p, label]) => (
-                      <button key={p} type="button" className="screen-profile-btn"
-                        data-active={prefs.keyProfile === p ? "" : undefined}
-                        onClick={() => updatePrefs({ keyProfile: p })}>
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="screen-menu-section">
-                  <div className="screen-menu-section-title">{t("交互偏好（按设备记忆）")}</div>
-                  <label className="screen-menu-toggle">
-                    <input type="checkbox" checked={prefs.altShortcuts}
-                      onChange={(e) => updatePrefs({ altShortcuts: e.target.checked })} />
-                    <span>{t("防抢键替代映射（Win/⌘+CapsLock、Ctrl+\\）")}</span>
-                  </label>
-                  <label className="screen-menu-toggle">
-                    <input type="checkbox" checked={prefs.naturalScrollInvert}
-                      onChange={(e) => updatePrefs({ naturalScrollInvert: e.target.checked })} />
-                    <span>{t("反转滚轮方向（自然滚动互换）")}</span>
-                  </label>
-                  <label className="screen-menu-toggle">
-                    <input type="checkbox" checked={prefs.inlineIme}
-                      onChange={(e) => updatePrefs({ inlineIme: e.target.checked })} />
-                    <span>{t("随打随出透明内嵌输入法")}</span>
-                  </label>
-                  <label className="screen-menu-toggle">
-                    <input type="checkbox" checked={prefs.grabOnFullscreen}
-                      onChange={(e) => updatePrefs({ grabOnFullscreen: e.target.checked })} />
-                    <span>{t("全屏时自动锁定系统快捷键")}</span>
-                  </label>
-                  <label className="screen-menu-toggle">
-                    <input type="checkbox" checked={prefs.edgePanInNativeZoom}
-                      onChange={(e) => updatePrefs({ edgePanInNativeZoom: e.target.checked })} />
-                    <span>{t("1:1 放大时允许鼠标贴边平移")}</span>
-                  </label>
-                  <div className="screen-speed-row">
-                    <span>{t("滚轮速度")}</span>
-                    <div className="screen-speed-ctrl">
-                      <button type="button" onClick={() => updatePrefs({ wheelSpeed: prefs.wheelSpeed - 0.25 })}>−</button>
-                      <span>{prefs.wheelSpeed.toFixed(2)}×</span>
-                      <button type="button" onClick={() => updatePrefs({ wheelSpeed: prefs.wheelSpeed + 0.25 })}>+</button>
                     </div>
-                  </div>
+                    <div className="screen-menu-section">
+                      <div className="screen-menu-section-title">{t("发送系统快捷键")}</div>
+                      <div className="screen-shortcut-grid">
+                        {platformShortcuts.slice(0, 12).map((s) => (
+                          <button key={s.id} type="button" className="screen-shortcut-item" title={shortcutNote(s)}
+                            onClick={() => { sendChord(s.codes); setMenuOpen(false); requestAnimationFrame(focusRemoteInput); }}>
+                            <span className="truncate">{shortcutLabel(s)}</span>
+                            <kbd>{s.keys}</kbd>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="screen-menu-section">
+                      <div className="screen-menu-section-title">{t("快捷键场景档位")}</div>
+                      <div className="screen-profile-row" role="group" aria-label={t("快捷键场景档位")}>
+                        {([
+                          ["auto", t("自动")],
+                          ["general", t("通用")],
+                          ["terminal", t("终端")],
+                          ["ide", "IDE"],
+                          ["raw", t("原样")],
+                        ] as [ScreenKeyProfile, string][]).map(([p, label]) => (
+                          <button key={p} type="button" className="screen-profile-btn"
+                            data-active={prefs.keyProfile === p ? "" : undefined}
+                            onClick={() => updatePrefs({ keyProfile: p })}>
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="screen-menu-section">
+                      <div className="screen-menu-section-title">{t("交互偏好（按设备记忆）")}</div>
+                      <label className="screen-menu-toggle">
+                        <input type="checkbox" checked={prefs.altShortcuts}
+                          onChange={(e) => updatePrefs({ altShortcuts: e.target.checked })} />
+                        <span>{t("防抢键替代映射（Win/⌘+CapsLock、Ctrl+\\）")}</span>
+                      </label>
+                      <label className="screen-menu-toggle">
+                        <input type="checkbox" checked={prefs.naturalScrollInvert}
+                          onChange={(e) => updatePrefs({ naturalScrollInvert: e.target.checked })} />
+                        <span>{t("反转滚轮方向（自然滚动互换）")}</span>
+                      </label>
+                      <label className="screen-menu-toggle">
+                        <input type="checkbox" checked={prefs.inlineIme}
+                          onChange={(e) => updatePrefs({ inlineIme: e.target.checked })} />
+                        <span>{t("随打随出透明内嵌输入法")}</span>
+                      </label>
+                      <label className="screen-menu-toggle">
+                        <input type="checkbox" checked={prefs.grabOnFullscreen}
+                          onChange={(e) => updatePrefs({ grabOnFullscreen: e.target.checked })} />
+                        <span>{t("全屏时自动锁定系统快捷键")}</span>
+                      </label>
+                      <label className="screen-menu-toggle">
+                        <input type="checkbox" checked={prefs.edgePanInNativeZoom}
+                          onChange={(e) => updatePrefs({ edgePanInNativeZoom: e.target.checked })} />
+                        <span>{t("1:1 放大时允许鼠标贴边平移")}</span>
+                      </label>
+                      <div className="screen-speed-row">
+                        <span>{t("滚轮速度")}</span>
+                        <div className="screen-speed-ctrl">
+                          <button type="button" onClick={() => updatePrefs({ wheelSpeed: prefs.wheelSpeed - 0.25 })}>−</button>
+                          <span>{prefs.wheelSpeed.toFixed(2)}×</span>
+                          <button type="button" onClick={() => updatePrefs({ wheelSpeed: prefs.wheelSpeed + 0.25 })}>+</button>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+                <div className="screen-menu-section">
+                  <div className="screen-menu-section-title">{t("画质与连接韧性（按设备记忆）")}</div>
+                  <label className="screen-menu-toggle">
+                    <input type="checkbox" checked={prefs.stillCrispRefresh}
+                      onChange={(e) => updatePrefs({ stillCrispRefresh: e.target.checked })} />
+                    <span>{t("画面静止自动补清晰（400ms 无变化重编高画质关键帧）")}</span>
+                  </label>
+                  <label className="screen-menu-toggle">
+                    <input type="checkbox" checked={prefs.adaptiveResolution}
+                      onChange={(e) => updatePrefs({ adaptiveResolution: e.target.checked })} />
+                    <span>{t("弱网自适应降分辨率（拥塞时自动降长边，恢复后回升）")}</span>
+                  </label>
+                  <label className="screen-menu-toggle">
+                    <input type="checkbox" checked={prefs.seamlessReconnect}
+                      onChange={(e) => updatePrefs({ seamlessReconnect: e.target.checked })} />
+                    <span>{t("短断线定格最后一帧并无感重连")}</span>
+                  </label>
                 </div>
               </div>
             )}
@@ -2320,7 +2557,22 @@ export default function ScreenWindow() {
             <p className="screen-overlay-note">{t("对方的显示器可能关着或在睡眠。在画面上动一下鼠标、按个键，通常就能把它叫醒")}</p>
           </div>
         )}
-        {phase.kind !== "live" && (
+        {phase.kind === "reconnecting" && (
+          <>
+            <div className="screen-reconnect-bar" aria-hidden="true" />
+            <div className="screen-reconnect-chip" role="status">
+              <LoaderCircle className="animate-spin" />
+              <span className="truncate">{t("网络中断，正在无感重连…（第 {{attempt}} 次）", { attempt: Math.max(1, reconnectUi.attempt) })}</span>
+              <button type="button" className="screen-reconnect-chip-btn" onClick={() => runReconnectStepRef.current(true)}>
+                {t("立即重试")}
+              </button>
+              <button type="button" className="screen-reconnect-chip-btn is-danger" onClick={cancelAutoReconnect}>
+                {t("断开")}
+              </button>
+            </div>
+          </>
+        )}
+        {phase.kind !== "live" && phase.kind !== "reconnecting" && (
           <div className="screen-overlay">
             {phase.kind === "waiting" && <><LoaderCircle className="animate-spin" /><p>{t("正在等这台设备连上…")}</p><p className="screen-overlay-note">{t("在主窗口里连上这台设备后，画面会自动打开")}</p></>}
             {phase.kind === "asking" && <><LoaderCircle className="animate-spin" /><p>{t("正在请对方允许查看画面…")}</p><p className="screen-overlay-note">{t("对方的受信设备直接打开；别的设备要对方在弹窗里点允许")}</p></>}

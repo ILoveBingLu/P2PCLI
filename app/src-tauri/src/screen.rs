@@ -183,6 +183,20 @@ pub(crate) struct ScreenSettingsView {
     clip_hdrop_supported: bool,
     clip_hdrop_enabled: bool,
     clip_hdrop_max_mb: u32,
+    /// 远控结束/断线超时后自动锁定本机屏幕（仅桌面端支持）
+    disconnect_lock_supported: bool,
+    disconnect_lock_enabled: bool,
+    disconnect_lock_delay_secs: u32,
+}
+
+#[cfg(desktop)]
+fn disconnect_lock_supported() -> bool {
+    p2pcli_screen::backend().is_some_and(|b| b.lock_screen_supported())
+}
+
+#[cfg(mobile)]
+fn disconnect_lock_supported() -> bool {
+    false
 }
 
 /// 打开 P2PCLI 时有没有录屏权限。录屏权限要重开才生效，拿它判断现在是不是该提示重开
@@ -226,6 +240,9 @@ fn screen_settings_view(state: &AppState) -> ScreenSettingsView {
             .screen_clip_hdrop_max_mb
             .unwrap_or(DEFAULT_CLIP_HDROP_MAX_MB)
             .clamp(1, MAX_CLIP_HDROP_MAX_MB),
+        disconnect_lock_supported: disconnect_lock_supported(),
+        disconnect_lock_enabled: s.screen_disconnect_lock.enabled,
+        disconnect_lock_delay_secs: s.screen_disconnect_lock.normalized().delay_secs,
     }
 }
 
@@ -271,6 +288,26 @@ pub(crate) async fn set_screen_clip_settings(state: State<'_, AppState>, enabled
     save_settings(&state, s)?;
     #[cfg(desktop)]
     apply_win_clip_config(&applied);
+    Ok(screen_settings_view(&state))
+}
+
+/// 改远控结束/断线超时后自动锁定本机屏幕开关与延迟
+#[tauri::command]
+pub(crate) async fn set_screen_disconnect_lock(
+    state: State<'_, AppState>,
+    enabled: bool,
+    delay_secs: u32,
+) -> Result<ScreenSettingsView, String> {
+    let _gate = state.config_gate.lock().await;
+    let cfg = p2pcli_core::screen::DisconnectLockConfig {
+        enabled,
+        delay_secs,
+    }
+    .normalized();
+    let mut s = state.settings.lock().unwrap().clone();
+    s.screen_disconnect_lock = cfg;
+    save_settings(&state, s)?;
+    state.node().host.set_disconnect_lock(cfg);
     Ok(screen_settings_view(&state))
 }
 
@@ -461,6 +498,181 @@ pub(crate) struct ScreenWindow {
     platform: String,
     display: Option<String>,
     display_name: Option<String>,
+    #[cfg_attr(mobile, allow(dead_code))]
+    fullscreen: bool,
+}
+
+#[cfg(desktop)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WindowBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct BoundsInner {
+    map: std::collections::HashMap<String, WindowBounds>,
+    last_flush: Option<std::time::Instant>,
+    dirty: bool,
+}
+
+/// 桌面端按设备（含多屏分窗 key）记住远程画面窗口尺寸与位置，关闭或限频落盘
+#[cfg(desktop)]
+pub(crate) struct ScreenBoundsStore {
+    path: std::path::PathBuf,
+    inner: std::sync::Mutex<BoundsInner>,
+}
+
+#[cfg(desktop)]
+impl ScreenBoundsStore {
+    fn key(endpoint_id: &str, display: Option<&str>) -> String {
+        match display.map(str::trim).filter(|d| !d.is_empty()) {
+            None => endpoint_id.to_string(),
+            Some(d) => format!("{endpoint_id}::{d}"),
+        }
+    }
+
+    pub(crate) fn load(data_dir: &std::path::Path) -> Self {
+        let path = data_dir.join("screen_window_bounds.json");
+        let map = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            inner: std::sync::Mutex::new(BoundsInner {
+                map,
+                last_flush: None,
+                dirty: false,
+            }),
+        }
+    }
+
+    pub(crate) fn get(&self, endpoint_id: &str, display: Option<&str>) -> Option<WindowBounds> {
+        let key = Self::key(endpoint_id, display);
+        self.inner.lock().unwrap().map.get(&key).copied()
+    }
+
+    pub(crate) fn record(&self, endpoint_id: &str, display: Option<&str>, bounds: WindowBounds, force_flush: bool) {
+        if !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || !bounds.width.is_finite()
+            || !bounds.height.is_finite()
+            || bounds.width < 480.0
+            || bounds.height < 320.0
+            || bounds.width > 16_384.0
+            || bounds.height > 16_384.0
+        {
+            return;
+        }
+        let key = Self::key(endpoint_id, display);
+        let write_bytes = {
+            let mut inner = self.inner.lock().unwrap();
+            let changed = inner.map.get(&key).copied() != Some(bounds);
+            if changed {
+                inner.map.insert(key, bounds);
+                inner.dirty = true;
+            }
+            let due = force_flush
+                || inner
+                    .last_flush
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(450));
+            if inner.dirty && due {
+                inner.dirty = false;
+                inner.last_flush = Some(std::time::Instant::now());
+                serde_json::to_vec_pretty(&inner.map).ok()
+            } else {
+                None
+            }
+        };
+        if let Some(bytes) = write_bytes
+            && let Err(e) = p2pcli_core::store::write_private(&self.path, &bytes)
+        {
+            debug!("保存远程画面窗口几何位置失败：{e:#}");
+        }
+    }
+
+    pub(crate) fn flush_if_dirty(&self) {
+        let write_bytes = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.dirty {
+                return;
+            }
+            inner.dirty = false;
+            inner.last_flush = Some(std::time::Instant::now());
+            serde_json::to_vec_pretty(&inner.map).ok()
+        };
+        if let Some(bytes) = write_bytes
+            && let Err(e) = p2pcli_core::store::write_private(&self.path, &bytes)
+        {
+            debug!("冲刷远程画面窗口几何位置失败：{e:#}");
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn bounds_on_screen(app: &AppHandle, b: WindowBounds) -> bool {
+    if !b.x.is_finite() || !b.y.is_finite() || !b.width.is_finite() || !b.height.is_finite() {
+        return false;
+    }
+    if b.width < 480.0 || b.height < 320.0 {
+        return false;
+    }
+    let Ok(monitors) = app.available_monitors() else {
+        return false;
+    };
+    let (left, top, right, bottom) = (b.x, b.y, b.x + b.width, b.y + b.height);
+    monitors.into_iter().any(|m| {
+        let scale = m.scale_factor().max(0.5);
+        let mp = m.position().to_logical::<f64>(scale);
+        let ms = m.size().to_logical::<f64>(scale);
+        let m_left = mp.x;
+        let m_top = mp.y;
+        let m_right = m_left + ms.width;
+        let m_bottom = m_top + ms.height;
+        let overlap_w = right.min(m_right) - left.max(m_left);
+        let overlap_h = bottom.min(m_bottom) - top.max(m_top);
+        overlap_w >= 120.0 && overlap_h >= 120.0
+    })
+}
+
+#[cfg(desktop)]
+pub(crate) fn window_bounds_changed(state: &AppState, window: &tauri::Window, force_flush: bool) {
+    let label = window.label();
+    let (endpoint_id, display, fullscreen) = {
+        let wins = state.screen_windows.lock().unwrap();
+        let Some(w) = wins.get(label) else { return };
+        (w.endpoint_id.clone(), w.display.clone(), w.fullscreen)
+    };
+    if fullscreen || window.is_fullscreen().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    if maximized {
+        if let Some(mut prev) = state.screen_bounds.get(&endpoint_id, display.as_deref()) {
+            prev.maximized = true;
+            state.screen_bounds.record(&endpoint_id, display.as_deref(), prev, force_flush);
+        }
+        return;
+    }
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let Ok(pos) = window.outer_position() else { return };
+    let Ok(size) = window.inner_size() else { return };
+    let lp = pos.to_logical::<f64>(scale);
+    let ls = size.to_logical::<f64>(scale);
+    let bounds = WindowBounds {
+        x: lp.x,
+        y: lp.y,
+        width: ls.width,
+        height: ls.height,
+        maximized: false,
+    };
+    state.screen_bounds.record(&endpoint_id, display.as_deref(), bounds, force_flush);
 }
 
 #[derive(Serialize)]
@@ -515,6 +727,10 @@ pub(crate) async fn open_screen_window(
         let _ = window.set_focus();
         return Ok(());
     }
+    let saved_bounds = state
+        .screen_bounds
+        .get(&endpoint_id, display.as_deref())
+        .filter(|b| bounds_on_screen(&app, *b));
     state.screen_windows.lock().unwrap().insert(
         label.clone(),
         ScreenWindow {
@@ -523,17 +739,24 @@ pub(crate) async fn open_screen_window(
             platform,
             display,
             display_name: display_name.clone(),
+            fullscreen: false,
         },
     );
     let title = match &display_name {
         Some(dn) => format!("{device_name} · {dn} — 远程画面"),
         None => format!("{device_name} — 远程画面"),
     };
-    let builder = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html?window=screen".into()))
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html?window=screen".into()))
         .title(title)
-        .inner_size(1280.0, 800.0)
+        .inner_size(saved_bounds.map_or(1280.0, |b| b.width), saved_bounds.map_or(800.0, |b| b.height))
         .min_inner_size(480.0, 320.0)
         .zoom_hotkeys_enabled(false);
+    if let Some(b) = saved_bounds {
+        builder = builder.position(b.x, b.y);
+        if b.maximized {
+            builder = builder.maximized(true);
+        }
+    }
     // 标题栏和主窗口一样自己画（工具栏就是标题栏），窗口按钮用系统原生的：
     // macOS 留着红绿灯，Windows 由 window-controls 插件画原生的最小化、最大化、关闭
     #[cfg(target_os = "macos")]
@@ -582,15 +805,31 @@ pub(crate) async fn open_screen_window(
 /// 正好盖住我们滑下来的工具栏，退不出全屏。别的系统就是普通全屏。
 #[cfg(desktop)]
 #[tauri::command]
-pub(crate) fn screen_set_fullscreen(window: tauri::WebviewWindow, on: bool) -> Result<bool, String> {
+pub(crate) fn screen_set_fullscreen(window: tauri::WebviewWindow, state: State<'_, AppState>, on: bool) -> Result<bool, String> {
+    if on && let Some(w) = state.screen_windows.lock().unwrap().get_mut(window.label()) {
+        w.fullscreen = true;
+    }
     #[cfg(target_os = "macos")]
     {
         // 用户按绿灯进的是系统全屏，先退出来再说
         if !on && window.is_fullscreen().unwrap_or(false) {
             window.set_fullscreen(false).map_err(|e| e.to_string())?;
+            if let Some(w) = state.screen_windows.lock().unwrap().get_mut(window.label()) {
+                w.fullscreen = false;
+            }
             return Ok(false);
         }
-        window.set_simple_fullscreen(on).map_err(|e| e.to_string())?;
+        window.set_simple_fullscreen(on).map_err(|e| {
+            if !on && let Some(w) = state.screen_windows.lock().unwrap().get_mut(window.label()) {
+                w.fullscreen = true;
+            } else if on && let Some(w) = state.screen_windows.lock().unwrap().get_mut(window.label()) {
+                w.fullscreen = false;
+            }
+            e.to_string()
+        })?;
+        if let Some(w) = state.screen_windows.lock().unwrap().get_mut(window.label()) {
+            w.fullscreen = on;
+        }
         if on {
             // 排在进简单全屏之后执行（它会把菜单栏设成“自动隐藏”），这里改成整个藏掉；退出时它自己恢复原样
             let _ = window.run_on_main_thread(|| {
@@ -604,7 +843,15 @@ pub(crate) fn screen_set_fullscreen(window: tauri::WebviewWindow, on: bool) -> R
     }
     #[cfg(not(target_os = "macos"))]
     {
-        window.set_fullscreen(on).map_err(|e| e.to_string())?;
+        window.set_fullscreen(on).map_err(|e| {
+            if let Some(w) = state.screen_windows.lock().unwrap().get_mut(window.label()) {
+                w.fullscreen = !on;
+            }
+            e.to_string()
+        })?;
+        if let Some(w) = state.screen_windows.lock().unwrap().get_mut(window.label()) {
+            w.fullscreen = on;
+        }
         Ok(on)
     }
 }
@@ -891,6 +1138,8 @@ pub(crate) async fn screen_open(
     alt_shortcuts: Option<bool>,
     lock_sync: Option<bool>,
     audio_on: Option<bool>,
+    still_crisp: Option<bool>,
+    adaptive_resolution: Option<bool>,
     events: Channel<InvokeResponseBody>,
 ) -> Result<ScreenOpened, String> {
     let remote = state.remote(conn_id)?;
@@ -911,6 +1160,8 @@ pub(crate) async fn screen_open(
         lock_sync: lock_sync.unwrap_or(false),
         // Opus 用纯 Rust 解，哪个平台都能放
         audio: true,
+        still_crisp,
+        adaptive_resolution,
     };
     let (started, mut input, mut output) = remote.open_screen(open).await.map_err(|e| format!("{e:#}"))?;
     let screen_id = state.next();
@@ -1271,10 +1522,74 @@ pub(crate) type ScreenSenders = std::collections::HashMap<u64, ScreenEntry>;
 
 /// 画面窗口关掉了：丢掉它的发送端，对方读到流结束就停止抓屏
 pub(crate) fn window_closed(state: &AppState, label: &str) {
+    #[cfg(desktop)]
+    state.screen_bounds.flush_if_dirty();
     state.screen_windows.lock().unwrap().remove(label);
     state.screens.lock().unwrap().retain(|_, e| e.window != label);
     #[cfg(desktop)]
     state.key_grab.remove_window(label);
+}
+
+/// 远控断线无感重连：复用还活着的连接，或者按历史设备信息直接重连已知/受信设备
+#[tauri::command]
+pub(crate) async fn screen_reconnect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> Result<crate::Connected, String> {
+    {
+        let remotes = state.remotes.lock().unwrap();
+        if let Some((&conn_id, remote)) = remotes
+            .iter()
+            .filter(|(_, r)| r.info.endpoint_id == endpoint_id && !r.is_closed())
+            .max_by_key(|(id, _)| *id)
+        {
+            return Ok(crate::Connected {
+                conn_id,
+                code: None,
+                path: remote.path(),
+                info: remote.info.clone(),
+                mutual: false,
+            });
+        }
+    }
+    let id: iroh::EndpointId = endpoint_id
+        .trim()
+        .parse()
+        .map_err(|_| "设备标识无效，无法重连".to_string())?;
+    let node = state.node();
+    let known = node.known_devices();
+    if node.host.known_device(&endpoint_id).is_none()
+        && !known.iter().any(|d| d.endpoint_id == endpoint_id)
+    {
+        return Err("denied: 非已知或受信设备，无法自动重连".to_string());
+    }
+    let known_code = known
+        .into_iter()
+        .find(|d| d.endpoint_id == endpoint_id)
+        .and_then(|d| d.code);
+    let mut used_code = None;
+    let res = match known_code {
+        Some(ref code) => match node.connect_code(code, None).await {
+            Ok(r) => {
+                used_code = Some(code.clone());
+                Ok(r)
+            }
+            Err(p2pcli_core::client::ConnectError::Rejected(c)) => {
+                Err(p2pcli_core::client::ConnectError::Rejected(c))
+            }
+            Err(_) => node.connect_endpoint(id, None).await,
+        },
+        None => node.connect_endpoint(id, None).await,
+    };
+    let remote = match res {
+        Ok(r) => Arc::new(r),
+        Err(p2pcli_core::client::ConnectError::Rejected(c)) => {
+            return Err(format!("denied: {}", c.describe()));
+        }
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    Ok(crate::register_remote_connection(app, &state, remote, used_code, false))
 }
 
 /// 这条连接上有没有正在看的画面。主窗口要断开时画面还在用就先不断，等画面关了再断：
