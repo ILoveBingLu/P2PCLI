@@ -44,6 +44,7 @@ import {
 import { PcmPlayer } from "./audioPlayer";
 import {
   api,
+  markP3VideoBroken,
   type KeyGrabEventPayload,
   type KeyGrabStatusView,
   type ScreenDisplay,
@@ -424,6 +425,7 @@ export default function ScreenWindow() {
   const [decode, setDecode] = useState<{ codec: string; width: number; height: number; hardware: boolean; chroma444: boolean; format?: VideoPixelFormat | null } | null>(null);
   const formatSeen = useRef(false);
   const chroma444Ref = useRef(false);
+  const expectedPrimariesRef = useRef<"bt709" | "p3">("bt709");
   // 对方单独报来的指针：样子和位置。对方是老版本时收不到，那时指针画在画面里
   const [look, setLook] = useState<CursorLook | null>(null);
   const [remoteCursor, setRemoteCursor] = useState<{ x: number; y: number; visible: boolean } | null>(null);
@@ -788,9 +790,19 @@ export default function ScreenWindow() {
       setFirstFrameMs(Math.round(now - liveAt.current));
       setNoFrame(false);
     }
-    // 记下解出来的像素格式：诊断面板按实际解出来的说 4:4:4 还是 4:2:0
+    // 记下解出来的像素格式：诊断面板按实际解出来的说 4:4:4 还是 4:2:0；
+    // 若协商了 Display P3 但解码器实际输出的 VideoFrame 丢了 smpte432 原色标记（如 WKWebView 把它标成 bt709），
+    // 继续画到 display-p3 画布会触发二次 sRGB→P3 压灰偏色，立即记下来并重开画面改走 sRGB
     if (!formatSeen.current) {
       formatSeen.current = true;
+      const primaries = frame.colorSpace?.primaries as string | null | undefined;
+      if (expectedPrimariesRef.current === "p3" && primaries != null && primaries !== "smpte432") {
+        markP3VideoBroken();
+        frame.close();
+        resetDecoder();
+        setAttempt((n) => n + 1);
+        return;
+      }
       const format = frame.format;
       setDecode((d) => (d ? { ...d, format } : d));
     }
@@ -805,7 +817,7 @@ export default function ScreenWindow() {
       canvas.getContext("2d", { colorSpace: WIDE_GAMUT ? "display-p3" : "srgb" })?.drawImage(frame, 0, 0);
     }
     frame.close();
-  }, []);
+  }, [resetDecoder]);
 
   const configure = useCallback(async (config: ScreenVideoConfig) => {
     resetDecoder();
@@ -815,6 +827,7 @@ export default function ScreenWindow() {
     }
     const chroma444 = config.chroma444 === true;
     chroma444Ref.current = chroma444;
+    expectedPrimariesRef.current = config.primaries === "p3" ? "p3" : "bt709";
     formatSeen.current = false;
     const base: VideoDecoderConfig = {
       codec: config.codec,
