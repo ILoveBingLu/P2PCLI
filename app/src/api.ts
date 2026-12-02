@@ -1303,7 +1303,19 @@ export const api = {
   /** 每 5 秒报一次本机解码的情况，记进日志排查卡顿 */
   screenReport: (screenId: number, decoded: number, errors: number, queue: number, hardware: boolean, seconds: number) =>
     invoke<void>("screen_report", { screenId, decoded, errors, queue, hardware, seconds }),
-  getSettings: () => invoke<SettingsView>("get_settings"),
+  getSettings: async () => {
+    const s = await invoke<SettingsView>("get_settings");
+    // 后端老版本在没有按设备指定中继时会省掉 device_preferred，界面直接读它会整页崩掉
+    const pool = s.relay_pool;
+    return {
+      ...s,
+      relay_pool: {
+        include_official: pool?.include_official ?? true,
+        entries: pool?.entries ?? [],
+        device_preferred: pool?.device_preferred ?? {},
+      },
+    };
+  },
   systemPermissions: () => invoke<SystemPermission[]>("system_permissions"),
   requestSystemPermission: (permission: string) => invoke<SystemPermission[]>("request_system_permission", { permission }),
   openSystemSettings: (permission: string) => invoke<void>("open_system_settings", { permission }),

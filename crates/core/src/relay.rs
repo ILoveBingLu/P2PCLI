@@ -86,7 +86,8 @@ pub struct RelayPoolConfig {
     #[serde(default)]
     pub entries: Vec<RelayEntry>,
     /// 按目标设备公钥指定的优先中继（值为节点 `id` 或规范化 URL）。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// 空的也要写出来：界面直接按对象读它，缺了字段设置页会整页崩掉
+    #[serde(default)]
     pub device_preferred: BTreeMap<String, String>,
 }
 
