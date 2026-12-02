@@ -2,6 +2,7 @@
 
 mod ai_hint;
 mod cli;
+mod friend_relay;
 mod links;
 mod permissions;
 mod forwards;
@@ -22,12 +23,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use p2pcli_core::client::{ConnectError, LspEvent, RemoteHost, RemoteInfo, TermEvent};
 use p2pcli_core::files::Transfer;
 use p2pcli_core::host::{
-    BoxFuture, Decision, FileRequest, HostDelegate, HostEvent, IncomingRequest, SessionSummary,
+    BoxFuture, Decision, FileRequest, HopRequest, HostDelegate, HostEvent, IncomingRequest,
+    RelayOfferRequest, SessionSummary,
 };
 use p2pcli_core::node::{Node, NodeConfig};
 use p2pcli_core::path::PathInfo;
 use p2pcli_core::proto::RejectCode;
-use p2pcli_core::rendezvous::{normalize_code, parse_server};
+pub(crate) use p2pcli_core::rendezvous::{normalize_code, parse_server};
 use p2pcli_core::lan::NearbyDevice;
 use p2pcli_core::presence::DeviceStatus;
 use p2pcli_core::store::{RecentDevice, TrustedDevice};
@@ -67,7 +69,7 @@ pub(crate) fn portable_webview_dir() -> Option<PathBuf> {
 
 /// 手机端调到桌面专用功能时的回复
 #[cfg(mobile)]
-const MOBILE_UNSUPPORTED: &str = "手机上暂不支持这个功能";
+pub(crate) const MOBILE_UNSUPPORTED: &str = "手机上暂不支持这个功能";
 
 fn bundled_session_program() -> std::io::Result<Option<PathBuf>> {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -82,7 +84,7 @@ fn bundled_session_program() -> std::io::Result<Option<PathBuf>> {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Settings {
+pub(crate) struct Settings {
     #[serde(default)]
     proxy: Option<String>,
     #[serde(default)]
@@ -136,6 +138,10 @@ struct Settings {
     /// 将 Tailscale / EasyTier / WireGuard 等覆盖组网虚拟网卡纳入直连候选
     #[serde(default)]
     trust_overlay_nics: bool,
+    /// 好友本机共享中继配置（仅桌面端可用，默认关闭且严格白名单护栏）
+    #[cfg(desktop)]
+    #[serde(default)]
+    pub(crate) friend_relay: Option<p2pcli_core::friend_relay::FriendRelayConfig>,
 }
 
 pub(crate) fn settings_path(dir: &Path) -> PathBuf {
@@ -194,7 +200,7 @@ fn server_presets() -> Vec<ServerPreset> {
     list
 }
 
-fn effective_relay_pool(s: &Settings) -> p2pcli_core::relay::RelayPoolConfig {
+pub(crate) fn effective_relay_pool(s: &Settings) -> p2pcli_core::relay::RelayPoolConfig {
     if let Ok(env) = std::env::var("P2PCLI_RELAY")
         && !env.trim().is_empty()
     {
@@ -247,13 +253,17 @@ fn effective_relay(s: &Settings) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-struct UiDelegate {
+pub(crate) struct UiDelegate {
     app: AppHandle,
     pending: Mutex<HashMap<u64, oneshot::Sender<Decision>>>,
     /// 等主人决定收不收的文件
     pending_files: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     /// 等主人决定给不给看画面
     pending_screens: Mutex<HashMap<u64, oneshot::Sender<p2pcli_core::host::ScreenDecision>>>,
+    /// 等主人决定是否采用好友推送过来的中继名片
+    pub(crate) pending_relay_offers: Mutex<HashMap<u64, (RelayOfferRequest, oneshot::Sender<bool>)>>,
+    /// 等主人决定是否允许作为两个对称 NAT 好友的应用层加密跳板
+    pub(crate) pending_hops: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
 }
 
 impl HostDelegate for UiDelegate {
@@ -288,6 +298,8 @@ impl HostDelegate for UiDelegate {
             self.pending.lock().unwrap().remove(id);
             self.pending_files.lock().unwrap().remove(id);
             self.pending_screens.lock().unwrap().remove(id);
+            self.pending_relay_offers.lock().unwrap().remove(id);
+            self.pending_hops.lock().unwrap().remove(id);
         }
         if let HostEvent::ScreenStarted { viewer } = &ev {
             let what = if viewer.control { "正在查看并操作本机画面" } else { "正在查看本机画面" };
@@ -347,6 +359,52 @@ impl HostDelegate for UiDelegate {
             None => p2pcli_core::screen::PrivacyStyle::new(viewer),
         }
     }
+
+    fn approve_relay_offer(&self, req: RelayOfferRequest) -> BoxFuture<bool> {
+        let (tx, rx) = oneshot::channel();
+        let id = req.id;
+        let payload = req.clone();
+        self.pending_relay_offers.lock().unwrap().insert(id, (req, tx));
+        show_main(&self.app);
+        #[cfg(desktop)]
+        if let Some(w) = self.app.get_webview_window("main") {
+            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        }
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title("好友向你借出他的中继节点")
+            .body(format!(
+                "{} 想共享节点「{}」，确认采用后即可接通画面与终端",
+                payload.name, payload.offer.name
+            ))
+            .show();
+        let _ = self.app.emit("relay-offer-request", &payload);
+        Box::pin(async move { rx.await.unwrap_or(false) })
+    }
+
+    fn approve_hop(&self, req: HopRequest) -> BoxFuture<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.pending_hops.lock().unwrap().insert(req.id, tx);
+        show_main(&self.app);
+        #[cfg(desktop)]
+        if let Some(w) = self.app.get_webview_window("main") {
+            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        }
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title("好友请求通过本机加密跳板连接")
+            .body(format!(
+                "{} 想经由本机仅转发端到端密文连向 {}",
+                req.requester_name, req.target_name
+            ))
+            .show();
+        let _ = self.app.emit("hop-request", &req);
+        Box::pin(async move { rx.await.unwrap_or(false) })
+    }
 }
 
 /// 用户正在看着 P2PCLI：窗口可见、没最小化、有键盘焦点
@@ -385,20 +443,20 @@ enum TermCmd {
     Close,
 }
 
-struct AppState {
-    node: RwLock<Arc<Node>>,
-    config_gate: tokio::sync::Mutex<()>,
-    delegate: Arc<UiDelegate>,
-    data_dir: PathBuf,
-    settings: Mutex<Settings>,
-    remotes: Mutex<HashMap<u64, Arc<RemoteHost>>>,
+pub(crate) struct AppState {
+    pub(crate) node: RwLock<Arc<Node>>,
+    pub(crate) config_gate: tokio::sync::Mutex<()>,
+    pub(crate) delegate: Arc<UiDelegate>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) settings: Mutex<Settings>,
+    pub(crate) remotes: Mutex<HashMap<u64, Arc<RemoteHost>>>,
     terms: Mutex<HashMap<u64, mpsc::UnboundedSender<TermCmd>>>,
     /// 编辑器开着的语言服务：发给它的消息走这个通道，丢掉通道它就结束
     lsps: Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>,
     /// 端口转发：编号 → 转发。按设备记，关标签、断网都不停，丢掉才停（见 forwards.rs）
     forwards: Mutex<HashMap<u64, forwards::Entry>>,
     /// 反向端口转发（本机的端口接到对方电脑上，借网也是它）：编号 → (连接, 设备公钥, 转发)。连接断了一起清掉
-    reverses: Mutex<HashMap<u64, (u64, String, p2pcli_core::reverse::ReverseForward)>>,
+    pub(crate) reverses: Mutex<HashMap<u64, (u64, String, p2pcli_core::reverse::ReverseForward)>>,
     /// 代码编辑器窗口：窗口标签 → 它是哪台设备的、还没取走的请求（打开哪个文件、换根目录）
     editor_windows: Mutex<HashMap<String, EditorWindow>>,
     /// 正在看的远程画面：编号 → 发给对方的消息（键鼠、确认）。丢掉就停
@@ -408,19 +466,19 @@ struct AppState {
     #[cfg(desktop)]
     key_grab: screen::KeyGrabManager,
     /// 主窗口已经不要、但画面、端口转发、反向转发还在用的连接：都不用了再断（见 release_if_unused）
-    held: Mutex<std::collections::HashSet<u64>>,
+    pub(crate) held: Mutex<std::collections::HashSet<u64>>,
     next: AtomicU64,
     /// 本机自己那条常驻连接的编号：启动时建好，一直在 remotes 里，侧边栏的“本机”用它开终端、读会话
     local_conn: AtomicU64,
 }
 
 impl AppState {
-    fn node(&self) -> Arc<Node> { self.node.read().unwrap().clone() }
-    fn next(&self) -> u64 {
+    pub(crate) fn node(&self) -> Arc<Node> { self.node.read().unwrap().clone() }
+    pub(crate) fn next(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn remote(&self, id: u64) -> Result<Arc<RemoteHost>, String> {
+    pub(crate) fn remote(&self, id: u64) -> Result<Arc<RemoteHost>, String> {
         self.remotes
             .lock()
             .unwrap()
@@ -674,16 +732,14 @@ fn get_network_boost(state: State<'_, AppState>) -> NetworkBoostSettings {
     }
 }
 
-#[tauri::command]
-async fn set_network_boost(
-    state: State<'_, AppState>,
-    bind_physical_nic: bool,
-    trust_overlay_nics: bool,
-) -> Result<NetworkBoostSettings, String> {
-    let _gate = state.config_gate.lock().await;
-    let mut s = state.settings.lock().unwrap().clone();
-    s.bind_physical_nic = bind_physical_nic;
-    s.trust_overlay_nics = trust_overlay_nics;
+pub(crate) async fn persist_and_apply_settings(
+    state: &AppState,
+    _gate: &tokio::sync::MutexGuard<'_, ()>,
+    s: Settings,
+    err_prefix: &str,
+) -> Result<(), String> {
+    let resolved_pool = effective_relay_pool(&s);
+    resolved_pool.validate().map_err(|e| format!("{e:#}"))?;
     let cfg = NodeConfig {
         data_dir: state.data_dir.clone(),
         session_program: bundled_session_program().map_err(|e| e.to_string())?,
@@ -693,7 +749,7 @@ async fn set_network_boost(
         proxy: s.proxy.clone(),
         bind_physical_nic: s.bind_physical_nic,
         trust_overlay_nics: s.trust_overlay_nics,
-        relay_pool: Some(effective_relay_pool(&s)),
+        relay_pool: Some(resolved_pool),
         lan: true,
         lan_visible: cfg!(desktop) && !s.lan_hidden,
         agent_commands: s.agent_commands.clone(),
@@ -706,7 +762,7 @@ async fn set_network_boost(
     let next = old
         .prepare_update(cfg, state.delegate.clone())
         .await
-        .map_err(|e| format!("应用直连加速设置失败：{e:#}"))?;
+        .map_err(|e| format!("{err_prefix}：{e:#}"))?;
     let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
     if let Err(e) = p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes) {
         if transport_changed {
@@ -721,6 +777,20 @@ async fn set_network_boost(
     if transport_changed {
         old.endpoint.close().await;
     }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_network_boost(
+    state: State<'_, AppState>,
+    bind_physical_nic: bool,
+    trust_overlay_nics: bool,
+) -> Result<NetworkBoostSettings, String> {
+    let gate = state.config_gate.lock().await;
+    let mut s = state.settings.lock().unwrap().clone();
+    s.bind_physical_nic = bind_physical_nic;
+    s.trust_overlay_nics = trust_overlay_nics;
+    persist_and_apply_settings(&state, &gate, s, "应用直连加速设置失败").await?;
     Ok(NetworkBoostSettings {
         bind_physical_nic,
         trust_overlay_nics,
@@ -1312,7 +1382,7 @@ fn set_session_remark(
 }
 
 #[derive(Serialize)]
-struct Connected {
+pub(crate) struct Connected {
     conn_id: u64,
     code: Option<String>,
     info: RemoteInfo,
@@ -1322,9 +1392,60 @@ struct Connected {
 }
 
 #[derive(Serialize)]
-struct ConnectFail {
+pub(crate) struct ConnectFail {
     reject: Option<RejectCode>,
     message: String,
+}
+
+pub(crate) fn register_remote_connection(
+    app: AppHandle,
+    state: &AppState,
+    remote: Arc<RemoteHost>,
+    code: Option<String>,
+    mutual: bool,
+) -> Connected {
+    // 互相信任：连上的这一刻主人明确勾了，才把对方记进本机的受信设备，它以后连本机不用密码也不用点同意
+    let mutual_done = mutual
+        && match remote.info.endpoint_id.parse::<iroh::EndpointId>() {
+            Ok(id) => match state
+                .node()
+                .host
+                .trust
+                .add(&id, &remote.info.name, &remote.info.platform)
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("记互相信任失败：{e:#}");
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+    let conn_id = state.next();
+    state.remotes.lock().unwrap().insert(conn_id, remote.clone());
+    // 命令行（p2pcli exec、pull）对这台设备办事时复用这条连接，不用再弹一次同意
+    state.node().adopt_remote(remote.clone());
+    info!(conn_id, name = %remote.info.name, "已连上对方");
+    let watch = remote.clone();
+    tauri::async_runtime::spawn(async move {
+        let reason = watch.closed().await;
+        let state = app.state::<AppState>();
+        state.remotes.lock().unwrap().remove(&conn_id);
+        state.held.lock().unwrap().remove(&conn_id);
+        // 端口转发不跟着连接走（下一个连接进来时重连）；反向转发挂在这条连接上，一起没了
+        state.reverses.lock().unwrap().retain(|_, (conn, _, _)| *conn != conn_id);
+        let _ = app.emit(
+            "remote-closed",
+            serde_json::json!({ "conn_id": conn_id, "reason": reason }),
+        );
+    });
+    Connected {
+        conn_id,
+        code,
+        path: remote.path(),
+        info: remote.info.clone(),
+        mutual: mutual_done,
+    }
 }
 
 #[tauri::command]
@@ -1375,43 +1496,13 @@ async fn connect(
             });
         }
     };
-    // 互相信任：连上的这一刻主人明确勾了，才把对方记进本机的受信设备，它以后连本机不用密码也不用点同意
-    let mutual_done = mutual.unwrap_or(false)
-        && match remote.info.endpoint_id.parse::<iroh::EndpointId>() {
-            Ok(id) => match state.node().host.trust.add(&id, &remote.info.name, &remote.info.platform) {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!("记互相信任失败：{e:#}");
-                    false
-                }
-            },
-            Err(_) => false,
-        };
-    let conn_id = state.next();
-    state.remotes.lock().unwrap().insert(conn_id, remote.clone());
-    // 命令行（p2pcli exec、pull）对这台设备办事时复用这条连接，不用再弹一次同意
-    state.node().adopt_remote(remote.clone());
-    info!(conn_id, name = %remote.info.name, "已连上对方");
-    let watch = remote.clone();
-    tauri::async_runtime::spawn(async move {
-        let reason = watch.closed().await;
-        let state = app.state::<AppState>();
-        state.remotes.lock().unwrap().remove(&conn_id);
-        state.held.lock().unwrap().remove(&conn_id);
-        // 端口转发不跟着连接走（下一个连接进来时重连）；反向转发挂在这条连接上，一起没了
-        state.reverses.lock().unwrap().retain(|_, (conn, _, _)| *conn != conn_id);
-        let _ = app.emit(
-            "remote-closed",
-            serde_json::json!({ "conn_id": conn_id, "reason": reason }),
-        );
-    });
-    Ok(Connected {
-        conn_id,
+    Ok(register_remote_connection(
+        app,
+        &state,
+        remote,
         code,
-        path: remote.path(),
-        info: remote.info.clone(),
-        mutual: mutual_done,
-    })
+        mutual.unwrap_or(false),
+    ))
 }
 
 #[tauri::command]
@@ -2043,7 +2134,7 @@ async fn save_settings(
     agent_commands: Option<BTreeMap<String, String>>,
     dual_rendezvous: Option<bool>,
 ) -> Result<(), String> {
-    let _gate = state.config_gate.lock().await;
+    let gate = state.config_gate.lock().await;
     let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let agent_commands = p2pcli_core::launchers::normalize_commands(agent_commands.unwrap_or_default()).map_err(|e| format!("{e:#}"))?;
     // 先拷一份再放锁：同一条语句里连着 lock() 会等自己手里的锁，卡死
@@ -2097,6 +2188,8 @@ async fn save_settings(
         screen_clip_hdrop_max_mb: cur.screen_clip_hdrop_max_mb,
         bind_physical_nic: cur.bind_physical_nic,
         trust_overlay_nics: cur.trust_overlay_nics,
+        #[cfg(desktop)]
+        friend_relay: cur.friend_relay,
     };
     if let Some(proxy) = &s.proxy {
         p2pcli_core::proxy::parse_proxy(proxy).map_err(|e| format!("{e:#}"))?;
@@ -2104,38 +2197,7 @@ async fn save_settings(
     if let Some(srv) = &s.server {
         p2pcli_core::rendezvous::parse_rdv_server(srv).map_err(|e| format!("{e:#}"))?;
     }
-    let resolved_pool = effective_relay_pool(&s);
-    resolved_pool.validate().map_err(|e| format!("{e:#}"))?;
-    let cfg = NodeConfig {
-        data_dir: state.data_dir.clone(),
-        session_program: bundled_session_program().map_err(|e| e.to_string())?,
-        device_name: s.device_name.clone(),
-        server: effective_server(&s),
-        extra_servers: effective_extra_servers(&s),
-        proxy: s.proxy.clone(),
-        bind_physical_nic: s.bind_physical_nic,
-        trust_overlay_nics: s.trust_overlay_nics,
-        relay_pool: Some(resolved_pool),
-        lan: true,
-        lan_visible: cfg!(desktop) && !s.lan_hidden,
-        agent_commands: s.agent_commands.clone(),
-        app_version: APP_VERSION.get().cloned(),
-        inbox_dir: s.inbox_dir.as_ref().map(PathBuf::from),
-        ..Default::default()
-    };
-    let old = state.node();
-    let transport_changed = old.transport_changed(&cfg);
-    let next = old.prepare_update(cfg, state.delegate.clone()).await.map_err(|e| format!("应用网络配置失败：{e:#}"))?;
-    let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
-    if let Err(e) = p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes) {
-        if transport_changed { next.endpoint.close().await; }
-        return Err(format!("保存设置失败，当前配置未更改：{e:#}"));
-    }
-    old.stop_rendezvous().await;
-    next.activate();
-    *state.node.write().unwrap() = next;
-    *state.settings.lock().unwrap() = s;
-    if transport_changed { old.endpoint.close().await; }
+    persist_and_apply_settings(&state, &gate, s, "应用网络配置失败").await?;
 
     Ok(())
 }
@@ -2274,6 +2336,8 @@ pub fn run() {
                 pending: Mutex::new(HashMap::new()),
                 pending_files: Mutex::new(HashMap::new()),
                 pending_screens: Mutex::new(HashMap::new()),
+                pending_relay_offers: Mutex::new(HashMap::new()),
+                pending_hops: Mutex::new(HashMap::new()),
             });
             let cfg = NodeConfig {
                 data_dir: data_dir.clone(),
@@ -2322,6 +2386,9 @@ pub fn run() {
                 next: AtomicU64::new(1),
                 local_conn: AtomicU64::new(0),
             });
+
+            #[cfg(desktop)]
+            friend_relay::auto_start(app.handle());
 
             // 本机自己也是一台能开终端的设备：建一条常驻连接，不走网络。手机上没有本机终端，local_conn 留 0
             #[cfg(desktop)]
@@ -2643,6 +2710,20 @@ pub fn run() {
             relay::relay_pick_qr_image,
             relay::relay_decode_qr_bytes,
             relay::relay_ssh_deploy,
+            friend_relay::friend_relay_status,
+            friend_relay::friend_relay_set_enabled,
+            friend_relay::friend_relay_update_config,
+            friend_relay::friend_relay_create_token,
+            friend_relay::friend_relay_revoke_token,
+            friend_relay::friend_relay_kick_peer,
+            friend_relay::friend_relay_unblock_peer,
+            friend_relay::friend_relay_reset_quota,
+            friend_relay::friend_relay_lend_to_peer,
+            friend_relay::respond_relay_offer,
+            friend_relay::respond_hop_request,
+            friend_relay::friend_hop_stop_session,
+            friend_relay::friend_hop_register_standby,
+            friend_relay::connect_via_hop,
             restart,
             selftest_config,
             selftest_report,

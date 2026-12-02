@@ -14,7 +14,10 @@ pub mod dirs;
 pub mod drop_target;
 pub mod exec;
 pub mod files;
+#[cfg(feature = "host")]
+pub mod friend_relay;
 pub mod git_ops;
+pub mod hop;
 pub mod host;
 pub mod http_proxy;
 pub mod identity;
@@ -67,6 +70,8 @@ pub const ALPN_PRESENCE: &[u8] = b"p2pcli/presence/1";
 pub const ALPN_FILE: &[u8] = b"p2pcli/file/1";
 /// IPv6 直连时被连方往外发包用的协议号，对面不接，只为打开本机防火墙
 pub const ALPN_PUNCH: &[u8] = b"p2pcli/punch/1";
+/// 好友双直连免开埠应用层加密跳板协议号
+pub const ALPN_HOP: &[u8] = b"p2pcli/hop/1";
 /// 终端协议版本，两边不一致直接拒
 pub const PROTO_VERSION: u32 = 2;
 

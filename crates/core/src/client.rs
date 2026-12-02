@@ -18,7 +18,7 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
 use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
@@ -119,7 +119,7 @@ pub async fn handshake(
             password,
             version: me.version.clone(),
             os: me.os.clone(),
-            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), SMART_DROP_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
+            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), RELAY_OFFER_V1.into(), SMART_DROP_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
         },
     )
     .await?;
@@ -763,6 +763,30 @@ impl RemoteHost {
                 }
             }
         }
+    }
+
+    /// 推送好友中继名片给对方，等待对方确认采纳（受控端需桌面版且支持 `relay_offer_v1`）
+    pub async fn offer_relay(&self, offer: crate::relay::RelayOfferCard) -> Result<(bool, Option<String>)> {
+        if self.is_local() {
+            bail!("这是本机，无需推送好友中继名片");
+        }
+        if let Link::Net { capabilities, .. } = &self.link
+            && !capabilities.iter().any(|c| c == RELAY_OFFER_V1)
+        {
+            bail!("对方的 P2PCLI 版本较旧（或为移动端），暂不支持接收好友中继名片");
+        }
+        let conn = self.conn()?;
+        timeout(APPROVE_TIMEOUT + Duration::from_secs(15), async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_msg(&mut send, &Msg::OfferRelay { offer }).await?;
+            match read_msg(&mut recv).await? {
+                Msg::RelayOfferResult { accepted, message } => Ok((accepted, message)),
+                Msg::Error { message } => bail!("{message}"),
+                other => bail!("意外的回复：{other:?}"),
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("等待对方采纳好友中继名片超时"))?
     }
 
     pub(crate) fn require_reverse_forward(&self) -> Result<()> {

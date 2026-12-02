@@ -177,8 +177,10 @@ impl PathSelector for Ipv6First {
                         }
                     };
                     let tier = match path {
-                        FourTuple::Relay { url, endpoint_id } => prefs.relay_tier(url.as_str(), endpoint_id),
-                        _ => 0,
+                        FourTuple::Ip { .. } => 0,
+                        FourTuple::Custom { remote, .. } if remote.id() == crate::hop::HOP_TRANSPORT_ID => 1,
+                        FourTuple::Relay { url, endpoint_id } => prefs.relay_tier(url.as_str(), endpoint_id).saturating_add(1),
+                        FourTuple::Custom { .. } => 5,
                     };
                     Candidate {
                         tier,
@@ -209,6 +211,7 @@ pub enum PathKind {
     Ipv6,
     Ipv4,
     Relay,
+    Hop,
     /// 本机自己，不走网络
     Local,
     Unknown,
@@ -220,6 +223,7 @@ impl PathKind {
             PathKind::Ipv6 => "IPv6 直连",
             PathKind::Ipv4 => "IPv4 直连",
             PathKind::Relay => "中继",
+            PathKind::Hop => "好友跳转",
             PathKind::Local => "本机",
             PathKind::Unknown => "连接中",
         }
@@ -277,6 +281,13 @@ pub fn current(conn: &Connection) -> PathInfo {
             )
         }
         TransportAddr::Relay(url) => (PathKind::Relay, Some(url.to_string())),
+        TransportAddr::Custom(addr) if addr.id() == crate::hop::HOP_TRANSPORT_ID => {
+            let remote = crate::hop::parse_hop_addr(addr)
+                .map(|(helper, _)| format!("hop:{helper}"))
+                .or_else(|| Some("hop".to_string()));
+            (PathKind::Hop, remote)
+        }
+        TransportAddr::Custom(_) => (PathKind::Unknown, None),
         _ => (PathKind::Unknown, None),
     };
     PathInfo {
@@ -477,5 +488,11 @@ mod tests {
         assert_eq!(prefs.relay_tier("https://my-relay.example.com", &peer), 1);
         assert_eq!(prefs.relay_tier("https://my-relay.example.com", &other), 2);
         assert_eq!(prefs.relay_tier("https://aps1-1.relay.n0.iroh.link.", &other), 3);
+
+        // Hop（tier 1）击败所有中继（tier 2..4），但一旦直连（tier 0）打通仍立刻让路
+        let hop = Candidate { tier: 1, score: score(ms(25), 0.0) };
+        let pref_relay = Candidate { tier: 2, score: score(ms(10), 0.0) };
+        assert_eq!(choose(&[pref_relay, hop], Some(0)), Some(1));
+        assert_eq!(choose(&[hop, direct(40, 0.0)], Some(0)), Some(1));
     }
 }

@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { t } from "@/i18n";
 
 function pathName(kind: string) {
-  const names: Record<string, string> = { ipv6: t("IPv6 直连"), ipv4: t("IPv4 直连"), relay: t("中继"), local: t("本机"), unknown: t("连接中") };
+  const names: Record<string, string> = { ipv6: t("IPv6 直连"), ipv4: t("IPv4 直连"), relay: t("中继"), hop: t("好友跳转"), local: t("本机"), unknown: t("连接中") };
   return names[kind] ?? t("连接中");
 }
 
@@ -127,7 +127,11 @@ export function ConnectionCard({ connId, info, path, echoLatency, extra, placeme
   const publicV4 = now?.stats.public_v4 ?? null;
   const localText = local
     ? local.includes(":") || !privateIp(local) || !publicV4 ? local : t("{{publicV4}}（内网 {{local}}）", { publicV4, local })
-    : current?.kind === "relay" ? t("经中继，不直连") : null;
+    : current?.kind === "relay"
+      ? t("经中继，不直连")
+      : current?.kind === "hop"
+        ? t("经信任好友加密跳转")
+        : null;
 
   return (
     <Popover isOpen={open} onOpenChange={setOpen}>

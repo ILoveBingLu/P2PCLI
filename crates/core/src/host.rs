@@ -21,7 +21,7 @@ use crate::files::Files;
 use crate::identity::DeviceInfo;
 use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::sessions::SessionManager;
@@ -32,7 +32,7 @@ use crate::store::{TrustStore, write_private};
 /// 本机能回应对面的哪些能力。手机端（关掉 host）不开终端、不让对面碰本机的文件和程序，只剩 AI 协作消息
 fn serves(capability: &str) -> bool {
     #[cfg(feature = "host")]
-    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SMART_DROP_V1 | SSH_V1 | WEB_IDE_V1);
+    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | RELAY_OFFER_V1 | SMART_DROP_V1 | SSH_V1 | WEB_IDE_V1);
     #[cfg(not(feature = "host"))]
     return capability == COLLABORATION_V1;
 }
@@ -140,6 +140,27 @@ pub struct ScreenDecision {
     pub privacy: bool,
 }
 
+/// 有设备通过 P2P 控制口推送好友中继名片，问主人要不要采用
+#[derive(Debug, Clone, Serialize)]
+pub struct RelayOfferRequest {
+    pub id: u64,
+    pub remote: String,
+    pub name: String,
+    pub platform: String,
+    pub offer: crate::relay::RelayOfferCard,
+}
+
+/// 有对称 NAT 好友请求通过本机做应用层免开埠加密跳板
+#[derive(Debug, Clone, Serialize)]
+pub struct HopRequest {
+    pub id: u64,
+    pub requester: String,
+    pub requester_name: String,
+    pub requester_platform: String,
+    pub target: String,
+    pub target_name: String,
+}
+
 /// 界面层实现：弹窗问主人、显示谁连着本机
 pub trait HostDelegate: Send + Sync + 'static {
     fn approve(&self, req: IncomingRequest) -> BoxFuture<Decision>;
@@ -151,6 +172,14 @@ pub trait HostDelegate: Send + Sync + 'static {
     /// 有设备要看本机画面，问主人（或按设置直接决定）；没有界面的默认不给看
     fn approve_screen(&self, _req: ScreenRequest) -> BoxFuture<ScreenDecision> {
         Box::pin(async { ScreenDecision::default() })
+    }
+    /// 好友推来一张共享中继名片，问主人是否一键采纳入池
+    fn approve_relay_offer(&self, _req: RelayOfferRequest) -> BoxFuture<bool> {
+        Box::pin(async { false })
+    }
+    /// 好友请求本机作为双方加密跳板，问主人点击一次确认授权
+    fn approve_hop(&self, _req: HopRequest) -> BoxFuture<bool> {
+        Box::pin(async { false })
     }
     /// 隐私屏盖上时本机屏幕上显示什么（主人在设置里选的）。viewer 是在看的那台设备的名字
     fn privacy_style(&self, viewer: &str) -> crate::screen::PrivacyStyle {
@@ -253,12 +282,12 @@ pub struct Host {
     /// 固定了的配对密码存在这里，重启也不变；没固定就不存，每次启动换新的
     password_file: PathBuf,
     password_fixed: AtomicBool,
-    pub trust: TrustStore,
+    pub trust: Arc<TrustStore>,
     /// 同意过一次的设备：能在后台探测延迟、看自己的会话列表，开终端照常要密码和同意
-    pub paired: TrustStore,
+    pub paired: Arc<TrustStore>,
     /// 本机成功连过的设备（不管走设备码、局域网还是别的路）。它们反过来要连本机时不要求配对密码，
     /// 只要主人点同意：本机既然主动连过它，就认得这台设备
-    pub connected: TrustStore,
+    pub connected: Arc<TrustStore>,
     reverse_cooldown: Mutex<HashMap<EndpointId, Instant>>,
     limiter: Mutex<Limiter>,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
@@ -280,6 +309,9 @@ pub struct Host {
     /// 受控端网页版 IDE 托管（code serve-web 与热切换代理垫片）
     #[cfg(feature = "host")]
     pub web_ide: crate::web_ide::WebIdeManager,
+    /// 好友本机共享中继引擎（严格白名单 + 防 PCDN 限速与配额熔断）
+    #[cfg(feature = "host")]
+    pub friend_relay: Arc<crate::friend_relay::FriendRelayManager>,
 }
 
 impl Host {
@@ -294,6 +326,22 @@ impl Host {
             .ok()
             .map(|p| p.trim().to_lowercase())
             .filter(|p| !p.is_empty());
+        let trust = Arc::new(TrustStore::open(data_dir));
+        let paired = Arc::new(TrustStore::open_file(data_dir, "paired.json"));
+        let connected = Arc::new(TrustStore::open_file(data_dir, "connected.json"));
+        #[cfg(feature = "host")]
+        let friend_relay = {
+            let local_ep: EndpointId = local_key
+                .parse()
+                .unwrap_or_else(|_| iroh::SecretKey::from_bytes(&[0u8; 32]).public());
+            crate::friend_relay::FriendRelayManager::new(
+                data_dir,
+                local_ep,
+                trust.clone(),
+                paired.clone(),
+                crate::friend_relay::FriendRelayConfig::default(),
+            )
+        };
         Self {
             me: RwLock::new(me),
             terminals: SessionManager::new(local_key, session_program),
@@ -301,9 +349,9 @@ impl Host {
             password_fixed: AtomicBool::new(fixed.is_some()),
             password: RwLock::new(fixed.unwrap_or_else(generate_password)),
             password_file,
-            trust: TrustStore::open(data_dir),
-            paired: TrustStore::open_file(data_dir, "paired.json"),
-            connected: TrustStore::open_file(data_dir, "connected.json"),
+            trust,
+            paired,
+            connected,
             reverse_cooldown: Mutex::new(HashMap::new()),
             limiter: Mutex::new(Limiter::default()),
             sessions: Mutex::new(HashMap::new()),
@@ -318,6 +366,8 @@ impl Host {
             sshd: crate::ssh_host::UserSshd::new(data_dir),
             #[cfg(feature = "host")]
             web_ide: crate::web_ide::WebIdeManager::new(data_dir),
+            #[cfg(feature = "host")]
+            friend_relay,
         }
     }
 
@@ -519,6 +569,27 @@ impl Host {
                 false
             }
         }
+    }
+
+    /// 弹窗问主人是否同意做一次 Peer-Assisted 加密跳板
+    pub async fn ask_hop(&self, mut req: HopRequest, conn: &Connection) -> bool {
+        req.id = self.next();
+        let id = req.id;
+        tokio::select! {
+            ok = self.delegate.approve_hop(req) => ok,
+            _ = tokio::time::sleep(APPROVE_TIMEOUT) => {
+                self.delegate.event(HostEvent::RequestCancelled { id });
+                false
+            }
+            _ = conn.closed() => {
+                self.delegate.event(HostEvent::RequestCancelled { id });
+                false
+            }
+        }
+    }
+
+    pub fn is_hop_peer_trusted(&self, ep: &EndpointId) -> bool {
+        self.trust.contains(ep) || self.paired.contains(ep) || self.connected.contains(ep)
     }
 
     pub fn notify(&self, ev: HostEvent) {
@@ -955,6 +1026,53 @@ impl Host {
                     info!(session, "对面停止了本机的网页版 VS Code");
                     self.web_ide.stop().await?;
                     write_msg(&mut send, &Msg::WebIdeStopped).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::OfferRelay { offer } => {
+                    if let Err(e) = offer.to_entry() {
+                        write_msg(
+                            &mut send,
+                            &Msg::RelayOfferResult {
+                                accepted: false,
+                                message: Some(format!("{e:#}")),
+                            },
+                        )
+                        .await?;
+                    } else {
+                        let (peer_name, peer_platform) = self
+                            .sessions
+                            .lock()
+                            .unwrap()
+                            .get(&session)
+                            .map(|e| (e.summary.name.clone(), e.summary.platform.clone()))
+                            .or_else(|| self.known_device(&owner).map(|d| (d.name, d.platform)))
+                            .unwrap_or_else(|| ("好友设备".into(), "unknown".into()));
+                        let req_id = self.next();
+                        let req = RelayOfferRequest {
+                            id: req_id,
+                            remote: owner.clone(),
+                            name: peer_name,
+                            platform: peer_platform,
+                            offer,
+                        };
+                        let accepted = tokio::select! {
+                            ok = self.delegate.approve_relay_offer(req) => ok,
+                            _ = tokio::time::sleep(APPROVE_TIMEOUT) => {
+                                self.delegate.event(HostEvent::RequestCancelled { id: req_id });
+                                false
+                            }
+                            _ = conn.closed() => {
+                                self.delegate.event(HostEvent::RequestCancelled { id: req_id });
+                                false
+                            }
+                        };
+                        let message = Some(if accepted {
+                            "对方已立即采用你的好友中继".to_string()
+                        } else {
+                            "对方暂未采用或已超时".to_string()
+                        });
+                        write_msg(&mut send, &Msg::RelayOfferResult { accepted, message }).await?;
+                    }
                 }
                 #[cfg(feature = "host")]
                 Msg::ReverseConnect { token, id } => {

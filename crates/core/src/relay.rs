@@ -170,7 +170,72 @@ impl ScreenRelayPolicy {
                     max_bitrate_bps: DEFAULT_RELAY_SCREEN_MAX_BITRATE,
                 })
             }
+            PathKind::Hop => Ok(ScreenPathAllowance::Relay {
+                max_bitrate_bps: DEFAULT_RELAY_SCREEN_MAX_BITRATE,
+            }),
         }
+    }
+}
+
+/// 好友间通过 P2P 控制口直接推送的中继名片（支持一键采用并立即解锁画面）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayOfferCard {
+    pub url: String,
+    #[serde(default)]
+    pub name: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_screen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_screen_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lender_name: Option<String>,
+}
+
+impl RelayOfferCard {
+    pub fn to_entry(&self) -> Result<RelayEntry> {
+        let url = self.url.trim();
+        validate_relay_url(url)?;
+        let token = self.token.trim();
+        if token.is_empty() {
+            bail!("好友中继名片缺少访问 Token");
+        }
+        if token.chars().any(char::is_control) {
+            bail!("中继 Token 不能包含控制字符");
+        }
+        if self.max_screen_mbps == Some(0) {
+            bail!("最大画面码率必须大于 0 Mbps");
+        }
+        let tls_fingerprint = self
+            .tls_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_fingerprint)
+            .transpose()?;
+        let name = if self.name.trim().is_empty() {
+            default_display_name(url)
+        } else {
+            self.name.trim().to_string()
+        };
+        Ok(RelayEntry {
+            id: canonical_relay_key(url).unwrap_or_else(|| url.to_string()),
+            name,
+            url: url.to_string(),
+            token: Some(token.to_string()),
+            tls_fingerprint,
+            enabled: true,
+            allow_screen: self.allow_screen,
+            max_screen_mbps: self.max_screen_mbps,
+            quic_port: self.quic_port,
+        }
+        .normalized())
     }
 }
 
@@ -634,6 +699,32 @@ impl RelayPoolConfig {
         }
         out
     }
+
+    /// 采纳好友发来的中继名片：按规范化节点地址去重并启用，可选将该好友设为优先走该中继。
+    pub fn adopt_offer(&mut self, offer: &RelayOfferCard, preferred_peer_id: Option<&str>) -> Result<RelayEntry> {
+        let next = offer.to_entry()?;
+        let key = canonical_relay_key(&next.url);
+        if let Some(existing) = self.entries.iter_mut().find(|e| {
+            canonical_relay_key(&e.url) == key && key.is_some()
+                || e.url.trim() == next.url
+        }) {
+            let kept_id = existing.id.clone();
+            *existing = RelayEntry { id: if kept_id.trim().is_empty() { next.id.clone() } else { kept_id }, ..next };
+        } else {
+            self.entries.push(next);
+        }
+        self.normalize();
+        let adopted = self
+            .entries
+            .iter()
+            .find(|e| canonical_relay_key(&e.url) == key && key.is_some() || e.url.trim() == offer.url.trim())
+            .cloned()
+            .ok_or_else(|| anyhow!("采纳好友中继名片后未找到对应条目"))?;
+        if let Some(peer) = preferred_peer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.device_preferred.insert(peer.to_string(), adopted.id.clone());
+        }
+        Ok(adopted)
+    }
 }
 
 /// 构造只对钉选了 `?fp=` 指纹的主机放行指定自签证书、其余所有域名严格沿用 WebPKI 验签的 `CaTlsConfig`。
@@ -840,6 +931,7 @@ pub async fn probe_pool(
     };
 
     let proxy = proxy.cloned();
+    let probe_key = endpoint.map(|ep| ep.secret_key().clone());
     let mut set = tokio::task::JoinSet::new();
     for (idx, target) in targets.into_iter().enumerate() {
         let key = canonical_relay_key(&target.url).unwrap_or_else(|| target.url.clone());
@@ -848,8 +940,9 @@ pub async fn probe_pool(
         let fallback_rtt = net_latencies.get(&key).copied();
         let tls_cfg = tls_cfg.clone();
         let proxy = proxy.clone();
+        let probe_key = probe_key.clone();
         set.spawn(async move {
-            let res = probe_one(target, home, live_state, fallback_rtt, tls_cfg, proxy).await;
+            let res = probe_one(target, home, live_state, fallback_rtt, tls_cfg, proxy, probe_key).await;
             (idx, res)
         });
     }
@@ -871,6 +964,7 @@ async fn probe_one(
     fallback_rtt: Option<u64>,
     tls_cfg: Arc<rustls::ClientConfig>,
     proxy: Option<Url>,
+    probe_key: Option<SecretKey>,
 ) -> RelayProbeResult {
     let probe = tokio::time::timeout(PROBE_TIMEOUT, http_ping(&target.url, &tls_cfg, proxy.as_ref())).await;
     let (mut online, mut rtt_ms, mut error) = match probe {
@@ -885,7 +979,7 @@ async fn probe_one(
         error = Some(format!("鉴权被拒绝：{denied}"));
         online = false;
     } else if online && (target.token.is_some() || !target.official) {
-        match verify_relay_token(&target.url, target.token.as_deref(), (*tls_cfg).clone(), proxy).await {
+        match verify_relay_token(&target.url, target.token.as_deref(), (*tls_cfg).clone(), proxy, probe_key).await {
             Ok(()) => auth_ok = Some(true),
             Err(e) => {
                 auth_ok = Some(false);
@@ -981,10 +1075,11 @@ async fn verify_relay_token(
     token: Option<&str>,
     tls_cfg: rustls::ClientConfig,
     proxy: Option<Url>,
+    probe_key: Option<SecretKey>,
 ) -> Result<()> {
     let relay_url: RelayUrl = raw_url.trim().parse().map_err(|e| anyhow!("{e}"))?;
     let dns = iroh::dns::DnsResolver::new();
-    let key = SecretKey::generate();
+    let key = probe_key.unwrap_or_else(SecretKey::generate);
     let mut builder = iroh_relay::client::ClientBuilder::new(relay_url, key, dns)
         .tls_client_config(tls_cfg);
     if let Some(token) = token {
@@ -1174,5 +1269,42 @@ mod tests {
         // 未钉选的域名仍走 WebPKI，自签证书必拒
         let other = ServerName::try_from("unpinned.example.com").unwrap();
         assert!(verifier.verify_server_cert(cert1.cert.der(), &[], &other, &[], now).is_err());
+    }
+
+    #[test]
+    fn screen_policy_allows_hop_and_adopts_relay_offer_card() {
+        let policy = ScreenRelayPolicy::default();
+        assert_eq!(
+            policy.check(&PathInfo {
+                kind: PathKind::Hop,
+                rtt_ms: Some(18),
+                remote: Some("hop:friend".into()),
+            }),
+            Ok(ScreenPathAllowance::Relay {
+                max_bitrate_bps: DEFAULT_RELAY_SCREEN_MAX_BITRATE,
+            })
+        );
+
+        let peer = SecretKey::generate().public().to_string();
+        let offer = RelayOfferCard {
+            url: "https://friend-mac.example.com:8443/".into(),
+            name: "小明的家宽中继".into(),
+            token: "frt1.abc.def".into(),
+            tls_fingerprint: Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
+            allow_screen: true,
+            max_screen_mbps: Some(25),
+            quic_port: None,
+            expires_at_unix: Some(2_000_000_000),
+            lender_name: Some("小明 Mac".into()),
+        };
+        let mut pool = RelayPoolConfig::default();
+        let adopted = pool.adopt_offer(&offer, Some(&peer)).unwrap();
+        assert!(adopted.enabled);
+        assert!(adopted.allow_screen);
+        assert_eq!(adopted.max_screen_mbps, Some(25));
+        assert_eq!(
+            pool.preferred_relay_url_for(&peer).map(|u| u.to_string()),
+            Some("https://friend-mac.example.com:8443/".to_string())
+        );
     }
 }

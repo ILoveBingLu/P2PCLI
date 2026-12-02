@@ -5,7 +5,7 @@ import { t } from "@/i18n";
 import { isMobile } from "./lib/platform";
 import { pickPhoneFiles, stagePhoneFiles } from "./lib/phoneFiles";
 
-export type PathKind = "ipv6" | "ipv4" | "relay" | "local" | "unknown";
+export type PathKind = "ipv6" | "ipv4" | "relay" | "hop" | "local" | "unknown";
 export interface PathInfo {
   kind: PathKind;
   rtt_ms: number | null;
@@ -790,6 +790,159 @@ export interface SshDeployResult {
   log: string;
 }
 
+export interface RelayOfferCard {
+  url: string;
+  name: string;
+  token: string;
+  tls_fingerprint?: string | null;
+  allow_screen: boolean;
+  max_screen_mbps?: number | null;
+  quic_port?: number | null;
+  expires_at_unix?: number | null;
+  lender_name?: string | null;
+}
+
+export interface RelayOfferRequest {
+  id: number;
+  remote: string;
+  name: string;
+  platform: string;
+  offer: RelayOfferCard;
+}
+
+export interface HopRequest {
+  id: number;
+  requester: string;
+  requester_name: string;
+  requester_platform: string;
+  target: string;
+  target_name: string;
+}
+
+export interface RelayPinholeReport {
+  ipv6_pcp_tcp?: string | null;
+  ipv6_pcp_udp?: string | null;
+  ipv4_mapped_tcp?: string | null;
+  ipv4_mapped_udp?: string | null;
+  upnp_available: boolean;
+  nat_pmp_available: boolean;
+  pcp_v4_available: boolean;
+  pcp_v6_supported: boolean;
+  detail: string;
+}
+
+export interface FriendRelayConfig {
+  enabled: boolean;
+  display_name?: string | null;
+  https_port: number;
+  quic_port?: number | null;
+  public_host?: string | null;
+  per_client_mbps: number;
+  total_mbps: number;
+  daily_quota_mb: number;
+  monthly_quota_mb: number;
+  max_concurrent_friends: number;
+  allow_screen: boolean;
+  max_screen_mbps: number;
+  require_ac_power: boolean;
+  idle_only: boolean;
+  idle_start_hour: number;
+  idle_end_hour: number;
+  auto_portmap: boolean;
+}
+
+export interface FriendRelayPeerView {
+  endpoint_id: string;
+  name: string;
+  platform?: string | null;
+  auth_source: string;
+  token_id?: string | null;
+  rtt_ms?: number | null;
+  bytes_forwarded: number;
+  connected_at: number;
+  connection_count: number;
+}
+
+export interface IssuedTokenRecord {
+  id: string;
+  label: string;
+  bound_endpoint_id?: string | null;
+  created_at: number;
+  expires_at: number;
+  revoked_at?: number | null;
+  token: string;
+}
+
+export interface IssuedTokenView {
+  id: string;
+  label: string;
+  bound_endpoint_id?: string | null;
+  created_at: number;
+  expires_at: number;
+  revoked: boolean;
+  expired: boolean;
+  share_link?: string | null;
+  token: string;
+}
+
+export interface BlockedPeerRecord {
+  endpoint_id: string;
+  reason: string;
+  blocked_at: number;
+}
+
+export interface FriendRelayUsageView {
+  day_key: string;
+  month_key: string;
+  day_bytes: number;
+  daily_limit_bytes: number;
+  month_bytes: number;
+  monthly_limit_bytes: number;
+  total_bytes: number;
+}
+
+export interface HopSessionView {
+  id: number;
+  peer_a: string;
+  peer_a_name: string;
+  peer_b: string;
+  peer_b_name: string;
+  bytes_a_to_b: number;
+  bytes_b_to_a: number;
+  started_at: number;
+}
+
+export interface FriendRelayStatus {
+  running: boolean;
+  paused_reason?: string | null;
+  quota_tripped_reason?: string | null;
+  listen_https_addr?: string | null;
+  listen_quic_addr?: string | null;
+  primary_url?: string | null;
+  reachable_urls: string[];
+  tls_fingerprint?: string | null;
+  effective_per_client_mbps: number;
+  pinhole: RelayPinholeReport;
+  config: FriendRelayConfig;
+  usage: FriendRelayUsageView;
+  active_peers: FriendRelayPeerView[];
+  tokens: IssuedTokenView[];
+  blocked_peers: BlockedPeerRecord[];
+  hop_sessions: HopSessionView[];
+}
+
+export interface CreateFriendRelayTokenResult {
+  record: IssuedTokenRecord;
+  share_link?: string | null;
+  offer?: RelayOfferCard | null;
+}
+
+export interface LendRelayResult {
+  accepted: boolean;
+  message?: string | null;
+  offer: RelayOfferCard;
+}
+
 export interface SettingsView {
   proxy: string | null;
   server: string | null;
@@ -1323,6 +1476,24 @@ export const api = {
   relayPickQrImage: () => invoke<string | null>("relay_pick_qr_image"),
   relayDecodeQrBytes: (bytes: number[]) => invoke<string>("relay_decode_qr_bytes", { bytes }),
   relaySshDeploy: (req: SshDeployRequest) => invoke<SshDeployResult>("relay_ssh_deploy", { req }),
+  friendRelayStatus: () => invoke<FriendRelayStatus>("friend_relay_status"),
+  friendRelaySetEnabled: (enabled: boolean) => invoke<FriendRelayStatus>("friend_relay_set_enabled", { enabled }),
+  friendRelayUpdateConfig: (config: FriendRelayConfig) => invoke<FriendRelayStatus>("friend_relay_update_config", { config }),
+  friendRelayCreateToken: (label: string, boundEndpointId: string | null, ttlSecs: number) =>
+    invoke<CreateFriendRelayTokenResult>("friend_relay_create_token", { label, boundEndpointId, ttlSecs }),
+  friendRelayRevokeToken: (tokenId: string) => invoke<boolean>("friend_relay_revoke_token", { tokenId }),
+  friendRelayKickPeer: (endpointId: string, revokeTokens = true, blockPeer = false) =>
+    invoke<boolean>("friend_relay_kick_peer", { endpointId, revokeTokens, blockPeer }),
+  friendRelayUnblockPeer: (endpointId: string) => invoke<boolean>("friend_relay_unblock_peer", { endpointId }),
+  friendRelayResetQuota: () => invoke<FriendRelayStatus>("friend_relay_reset_quota"),
+  friendRelayLendToPeer: (connId: number, peerName?: string | null, ttlSecs?: number | null) =>
+    invoke<LendRelayResult>("friend_relay_lend_to_peer", { connId, peerName: peerName ?? null, ttlSecs: ttlSecs ?? null }),
+  respondRelayOffer: (id: number, accept: boolean) => invoke<void>("respond_relay_offer", { id, accept }),
+  respondHopRequest: (id: number, allow: boolean) => invoke<void>("respond_hop_request", { id, allow }),
+  friendHopStopSession: (sessionId: number) => invoke<boolean>("friend_hop_stop_session", { sessionId }),
+  friendHopRegisterStandby: (helper: string) => invoke<void>("friend_hop_register_standby", { helper }),
+  connectViaHop: (helper: string, target: string, password: string | null, mutual = false) =>
+    invoke<Connected>("connect_via_hop", { helper, target, password, mutual }),
   restart: () => invoke("restart"),
 };
 
@@ -1337,7 +1508,7 @@ export function platformLabel(p: string): string {
 
 export function pathLabel(p: PathInfo | null | undefined): string {
   if (!p) return t("连接中");
-  const name = { ipv6: t("IPv6 直连"), ipv4: t("IPv4 直连"), relay: t("中继"), local: t("本机"), unknown: t("连接中") }[p.kind];
+  const name = { ipv6: t("IPv6 直连"), ipv4: t("IPv4 直连"), relay: t("中继"), hop: t("好友跳转"), local: t("本机"), unknown: t("连接中") }[p.kind];
   return p.rtt_ms != null && p.kind !== "unknown" ? `${name} · ${p.rtt_ms} ms` : name;
 }
 

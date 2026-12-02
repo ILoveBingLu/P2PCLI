@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Accordion } from "@heroui/react";
-import { ArrowUpRight, Cable, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Square, Trash2 } from "lucide-react";
-import { api, pathLabel, type DeviceStatus, type ForwardView, type NearbyDevice, type Overview, type PathInfo, type ReverseView, type TerminalSession, type TerminalSessionSnapshot } from "../api";
+import { ArrowRightLeft, ArrowUpRight, Cable, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Share2, Square, Trash2 } from "lucide-react";
+import { api, pathLabel, type Connected, type DeviceStatus, type ForwardView, type NearbyDevice, type Overview, type PathInfo, type ReverseView, type TerminalSession, type TerminalSessionSnapshot } from "../api";
 import { lendProxy } from "../lib/lending";
+import { isMobile } from "@/lib/platform";
+import { HopConnectDialog } from "./HopConnectDialog";
 import { PortForwardsDialog } from "./PortForwards";
 import { OpenInEditorDialog } from "./OpenInEditorDialog";
 import { OpenWebIdeDialog } from "./OpenWebIdeDialog";
@@ -24,7 +26,7 @@ const EXPANDED_DEVICES_KEY = "p2pcli.sidebar.expanded-devices";
 /** 本机那一行第一次出现时默认展开，之后听用户的 */
 const LOCAL_SEEDED_KEY = "p2pcli.sidebar.local-seeded";
 
-export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, onForwardsChanged, onConnect, onConnectLan, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
+export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
   ov: Overview | null;
   liveSessions: Record<number, TerminalSessionSnapshot>;
   busy: boolean;
@@ -43,6 +45,8 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   onConnect: (code: string) => void;
   /** 局域网里的设备按公钥连，不经过牵线服务器 */
   onConnectLan: (device: NearbyDevice) => void;
+  /** 通过好友加密跳板直连成功 */
+  onHopConnected?: (res: Connected) => void;
   onRefresh: () => void;
   onOpenSession: (target: SessionTarget, sessionId?: string) => void;
   onShowSessions: (target: SessionTarget) => void;
@@ -162,11 +166,12 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         } }]
       : [];
   // 借网、端口转发：要一条连上的连接。没连上就先连，连上以后接着做
-  type DeviceAction = "lend" | "ports" | "editor" | "webide";
+  type DeviceAction = "lend" | "lendRelay" | "ports" | "editor" | "webide";
   const pendingAction = useRef<{ endpointId: string; name: string; kind: DeviceAction; at: number } | null>(null);
   const [portsTarget, setPortsTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
   const [editorTarget, setEditorTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
   const [webIdeTarget, setWebIdeTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
+  const [hopTarget, setHopTarget] = useState<{ endpointId: string; name: string } | null>(null);
   /** 这台设备已经连上的连接（正在看它的会话页，或者开着的终端标签） */
   const openTarget = (endpointId: string): SessionTarget | undefined =>
     sessionTarget?.info.endpoint_id === endpointId ? sessionTarget : tabs.find((tab) => tab.info.endpoint_id === endpointId && tab.state === "open");
@@ -178,6 +183,18 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
     if (kind === "ports") return setPortsTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     if (kind === "editor") return setEditorTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     if (kind === "webide") return setWebIdeTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
+    if (kind === "lendRelay") {
+      void api.friendRelayLendToPeer(target.connId, name, 86_400)
+        .then((res) => {
+          if (res.accepted) {
+            toast.success(t("「{{name}}」已采用你的好友中继名片，现可经由你的节点互连", { name }));
+          } else {
+            toast.notice(res.message || t("「{{name}}」暂未采用你借出的中继", { name }));
+          }
+        })
+        .catch((e) => toast.error(String(e)));
+      return;
+    }
     void lendProxy(target.connId, name).then(onForwardsChanged);
   };
   useEffect(() => {
@@ -206,6 +223,10 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         ? { id: "lend-stop", label: t("停止借网"), icon: <Square className="size-4" />, separated: true,
           onAction: () => void api.stopReverse(lending.id).then(() => { onForwardsChanged(); toast.success(t("已停止借网")); }) }
         : { id: "lend", label: t("把本机代理借给这台设备"), icon: <Globe className="size-4" />, separated: true, disabled, onAction: () => act("lend") },
+      ...(!isMobile
+        ? [{ id: "lend-relay", label: t("把我的中继借给这台设备"), icon: <Share2 className="size-4" />, disabled, onAction: () => act("lendRelay") }]
+        : []),
+      { id: "hop-connect", label: t("通过此好友跳板连接…"), icon: <ArrowRightLeft className="size-4" />, disabled: busy, onAction: () => setHopTarget({ endpointId, name }) },
       { id: "ports", label: t("端口转发…"), icon: <Cable className="size-4" />, disabled, onAction: () => act("ports") },
       // 用本机 VS Code / Cursor 经 SSH 打开、或网页版 VS Code：受控机需是电脑端
       ...(["macos", "windows", "linux"].includes(platform)
@@ -308,6 +329,16 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         <OpenWebIdeDialog open onOpenChange={(next) => !next && setWebIdeTarget(null)}
           connId={webIdeTarget.connId} endpointId={webIdeTarget.endpointId} deviceName={webIdeTarget.name}
           onStateChanged={onForwardsChanged} />
+      )}
+      {hopTarget && (
+        <HopConnectDialog
+          open
+          onOpenChange={(next) => !next && setHopTarget(null)}
+          helperEndpointId={hopTarget.endpointId}
+          helperName={hopTarget.name}
+          ov={ov}
+          onConnected={(res) => onHopConnected?.(res)}
+        />
       )}
       <div className="connection-sidebar-inner">
         <CollaborationSidebarStatus />

@@ -1542,6 +1542,112 @@ mockIPC(
             800,
           ),
         );
+      case "friend_relay_status":
+      case "friend_relay_reset_quota":
+        return {
+          running: false,
+          paused_reason: null,
+          quota_tripped_reason: null,
+          listen_https_addr: null,
+          listen_quic_addr: null,
+          primary_url: null,
+          reachable_urls: [],
+          tls_fingerprint: null,
+          effective_per_client_mbps: 20,
+          pinhole: {
+            ipv6_pcp_tcp: null,
+            ipv6_pcp_udp: null,
+            ipv4_mapped_tcp: null,
+            ipv4_mapped_udp: null,
+            upnp_available: false,
+            nat_pmp_available: false,
+            pcp_v4_available: false,
+            pcp_v6_supported: false,
+            detail: "预览模式：未开启好友中继",
+          },
+          config: {
+            enabled: false,
+            display_name: null,
+            https_port: 9443,
+            quic_port: 9444,
+            public_host: null,
+            per_client_mbps: 20,
+            total_mbps: 40,
+            daily_quota_mb: 5 * 1024,
+            monthly_quota_mb: 100 * 1024,
+            max_concurrent_friends: 4,
+            allow_screen: true,
+            max_screen_mbps: 18,
+            require_ac_power: false,
+            idle_only: false,
+            idle_start_hour: 23,
+            idle_end_hour: 8,
+            auto_portmap: true,
+          },
+          usage: {
+            day_key: "2026-12-02",
+            month_key: "2026-12",
+            day_bytes: 0,
+            daily_limit_bytes: 5 * 1024 ** 3,
+            month_bytes: 0,
+            monthly_limit_bytes: 100 * 1024 ** 3,
+            total_bytes: 0,
+          },
+          active_peers: [],
+          tokens: [],
+          blocked_peers: [],
+          hop_sessions: [],
+        };
+      case "friend_relay_set_enabled":
+      case "friend_relay_update_config":
+        return {
+          running: !!(args as { enabled?: boolean })?.enabled,
+          reachable_urls: [],
+          effective_per_client_mbps: 20,
+          pinhole: { upnp_available: false, nat_pmp_available: false, pcp_v4_available: false, pcp_v6_supported: false, detail: "" },
+          config: {
+            enabled: !!(args as { enabled?: boolean })?.enabled,
+            https_port: 9443,
+            per_client_mbps: 20,
+            total_mbps: 40,
+            daily_quota_mb: 5120,
+            monthly_quota_mb: 102400,
+            max_concurrent_friends: 4,
+            allow_screen: true,
+            max_screen_mbps: 18,
+            require_ac_power: false,
+            idle_only: false,
+            idle_start_hour: 23,
+            idle_end_hour: 8,
+            auto_portmap: true,
+          },
+          usage: { day_key: "2026-12-02", month_key: "2026-12", day_bytes: 0, daily_limit_bytes: 5 * 1024 ** 3, month_bytes: 0, monthly_limit_bytes: 100 * 1024 ** 3, total_bytes: 0 },
+          active_peers: [],
+          tokens: [],
+          blocked_peers: [],
+          hop_sessions: [],
+        };
+      case "friend_relay_create_token":
+        return {
+          record: { id: "tok_preview", label: "预览", created_at: 0, expires_at: 86400, token: "frt1.preview" },
+          share_link: null,
+          offer: null,
+        };
+      case "friend_relay_revoke_token":
+      case "friend_relay_kick_peer":
+      case "friend_relay_unblock_peer":
+      case "friend_hop_stop_session":
+        return true;
+      case "friend_relay_lend_to_peer":
+        return {
+          accepted: true,
+          message: null,
+          offer: { url: "https://127.0.0.1:9443", name: "预览好友中继", token: "frt1.preview", allow_screen: true },
+        };
+      case "respond_relay_offer":
+      case "respond_hop_request":
+      case "friend_hop_register_standby":
+        return null;
       default:
         return null;
     }

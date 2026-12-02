@@ -25,7 +25,7 @@ use crate::proto::RejectCode;
 use crate::relay::{RelayPoolConfig, RelayProbeResult, ScreenRelayPolicy, parse_relay_entry_str, probe_pool};
 use crate::rendezvous::{RdvClient, RdvPush, RdvResponse, normalize_code, parse_rdv_server};
 use crate::store::{RecentDevice, RecentStore, now_secs};
-use crate::{ALPN_FILE, ALPN_PRESENCE, ALPN_PUNCH, ALPN_TERM, v6};
+use crate::{ALPN_FILE, ALPN_HOP, ALPN_PRESENCE, ALPN_PUNCH, ALPN_TERM, v6};
 
 /// IPv6 直连先跑这么久，还没通就同时走常规流程（中继加打洞），谁先通用谁
 const V6_HEAD_START: Duration = Duration::from_millis(1500);
@@ -114,6 +114,8 @@ pub struct Node {
     pub punches: Arc<std::sync::atomic::AtomicU64>,
     /// 动态中继选路偏好（热更新按设备指定中继时直接生效，不必重建 Endpoint）
     relay_prefs: Arc<std::sync::RwLock<RelayPreferences>>,
+    /// Peer-Assisted 好友双直连免开埠加密跳板管理器
+    pub hop: Arc<crate::hop::HopManager>,
     /// 命令行（跑命令、拉文件、推到指定目录）用的认证连接，连上一次留着复用
     remotes: std::sync::Mutex<HashMap<EndpointId, Arc<RemoteHost>>>,
     /// 同一时间只建一个这样的连接，免得并发的命令把对方的同意弹窗弹好几遍
@@ -155,7 +157,7 @@ fn effective_pool(cfg: &NodeConfig) -> RelayPoolConfig {
 
 impl Node {
     pub async fn start(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let node = Self::prepare(cfg, delegate, None, None, None, None, None, None).await?;
+        let node = Self::prepare(cfg, delegate, None, None, None, None, None, None, None).await?;
         node.activate();
         Ok(node)
     }
@@ -175,12 +177,17 @@ impl Node {
     }
 
     pub async fn prepare_update(&self, cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let (endpoint, lan, relay_prefs) = if self.transport_changed(&cfg) {
-            (None, None, None)
+        let (endpoint, lan, relay_prefs, hop) = if self.transport_changed(&cfg) {
+            (None, None, None, None)
         } else {
-            (Some(self.endpoint.clone()), self.lan.clone(), Some(self.relay_prefs.clone()))
+            (
+                Some(self.endpoint.clone()),
+                self.lan.clone(),
+                Some(self.relay_prefs.clone()),
+                Some(self.hop.clone()),
+            )
         };
-        Self::prepare(cfg, delegate, Some(self.host.clone()), endpoint, lan, Some(self.recent.clone()), Some(self.files.clone()), relay_prefs).await
+        Self::prepare(cfg, delegate, Some(self.host.clone()), endpoint, lan, Some(self.recent.clone()), Some(self.files.clone()), relay_prefs, hop).await
     }
 
     pub fn activate(self: &Arc<Self>) {
@@ -188,12 +195,24 @@ impl Node {
         self.host.set_info(self.me.clone());
         self.host.set_node(Arc::downgrade(self));
         self.host.set_relay_policy(ScreenRelayPolicy::from_pool(&pool));
+        #[cfg(feature = "host")]
+        {
+            let hop = self.hop.clone();
+            self.host
+                .friend_relay
+                .set_hop_sessions_provider(Arc::new(move || hop.sessions()));
+        }
         *self.relay_prefs.write().unwrap() = RelayPreferences::from_pool(&pool);
         // 配置写盘成功后才 activate；复用 Host 时也能立即应用，无需重连或重启。
         self.host.terminals.set_agent_commands(self.config.agent_commands.clone());
         if let Some(rdv) = &self.rdv { rdv.activate(); }
         if !self.config.offline { self.prober.start(); }
         crate::collaboration::delivery::start(self);
+    }
+
+    #[cfg(feature = "host")]
+    pub fn friend_relay(&self) -> &Arc<crate::friend_relay::FriendRelayManager> {
+        &self.host.friend_relay
     }
 
     pub fn relay_pool(&self) -> RelayPoolConfig {
@@ -228,7 +247,7 @@ impl Node {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>, existing_relay_prefs: Option<Arc<std::sync::RwLock<RelayPreferences>>>) -> Result<Arc<Self>> {
+    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>, existing_relay_prefs: Option<Arc<std::sync::RwLock<RelayPreferences>>>, existing_hop: Option<Arc<crate::hop::HopManager>>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("建数据目录失败：{}", cfg.data_dir.display()))?;
         v6::set_trust_overlay_nics(cfg.trust_overlay_nics);
@@ -247,12 +266,13 @@ impl Node {
         }
         let key = load_or_create_key(&cfg.data_dir)?;
         let local_device = key.public().to_string();
+        let hop = existing_hop.unwrap_or_else(|| crate::hop::HopManager::new(key.public()));
         let proxy = cfg.proxy.as_deref().map(crate::proxy::parse_proxy).transpose()?;
         let pool = effective_pool_checked(&cfg)?;
         let relay_prefs = existing_relay_prefs.unwrap_or_else(|| Arc::new(std::sync::RwLock::new(RelayPreferences::from_pool(&pool))));
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(key)
-            .alpns(vec![ALPN_TERM.to_vec(), ALPN_PRESENCE.to_vec(), ALPN_FILE.to_vec()])
+            .alpns(vec![ALPN_TERM.to_vec(), ALPN_PRESENCE.to_vec(), ALPN_FILE.to_vec(), ALPN_HOP.to_vec()])
             .path_selector(std::sync::Arc::new(crate::path::Ipv6First::with_preferences(relay_prefs.clone())))
             .transport_config(crate::quic::transport_config());
         if let Some(proxy) = &proxy {
@@ -264,6 +284,7 @@ impl Node {
         if let Some(transport) = &cfg.custom_transport {
             builder = builder.add_custom_transport(transport.clone());
         }
+        builder = builder.add_custom_transport(hop.transport());
         if cfg.offline && pool.entries.is_empty() {
             builder = builder.clear_address_lookup().relay_mode(RelayMode::Disabled);
         } else {
@@ -383,10 +404,13 @@ impl Node {
         let ep = endpoint.clone();
         let h = host.clone();
         let f = files.clone();
+        let hop_accept = hop.clone();
         tokio::spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 let h = h.clone();
                 let f = f.clone();
+                let hop_accept = hop_accept.clone();
+                let ep_accept = ep.clone();
                 tokio::spawn(async move {
                     let conn = match incoming.accept() {
                         Ok(a) => match a.await {
@@ -401,6 +425,8 @@ impl Node {
                         h.handle_presence(conn).await;
                     } else if conn.alpn() == ALPN_FILE {
                         f.handle(conn).await;
+                    } else if conn.alpn() == ALPN_HOP {
+                        hop_accept.handle_incoming(conn, h, ep_accept).await;
                     }
                 });
             }
@@ -464,6 +490,7 @@ impl Node {
             config: cfg,
             punches,
             relay_prefs,
+            hop,
             remotes: Default::default(),
             connecting: Default::default(),
             bound_physical,
@@ -957,6 +984,67 @@ impl Node {
         Ok(remote)
     }
 
+    /// 登记本机为信任好友的跳板待命节点：即使本机位于严格对称 NAT 后且无公网端口，也可被其它对称 NAT 好友通过 C 桥接连入。
+    pub async fn register_hop_standby(&self, helper: EndpointAddr) -> Result<()> {
+        self.hop
+            .register_standby(&self.endpoint, helper, &self.me)
+            .await
+    }
+
+    /// 通过信任好友 C 作为应用层加密跳板连向目标好友 B（B 可在严格对称 NAT 后）。
+    pub async fn connect_via_hop(
+        &self,
+        helper: EndpointAddr,
+        target_id: EndpointId,
+        target_addrs: Vec<SocketAddr>,
+        password: Option<String>,
+        target_name: Option<String>,
+    ) -> Result<RemoteHost, ConnectError> {
+        if target_id == self.id() {
+            return Err(anyhow!("不能通过跳板连接本机自己").into());
+        }
+        let tunnel = self
+            .hop
+            .open_tunnel(
+                &self.endpoint,
+                helper.clone(),
+                target_id,
+                target_addrs,
+                &self.me,
+                target_name,
+            )
+            .await?;
+        let hop_target = EndpointAddr::from_parts(
+            target_id,
+            [TransportAddr::Custom(crate::hop::hop_addr(helper.id, target_id))],
+        );
+        let conn = client::dial(&self.endpoint, hop_target).await?;
+        let conn_watch = conn.clone();
+        tokio::spawn(async move {
+            let _keep_tunnel = tunnel;
+            let _ = conn_watch.closed().await;
+        });
+        let mut remote = self
+            .with_saved_password(target_id, password, |pw| client::handshake(conn, &self.me, pw))
+            .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
+        self.remember_connected(target_id, &remote);
+        Ok(remote)
+    }
+
+    pub fn hop_sessions(&self) -> Vec<crate::hop::HopSessionView> {
+        self.hop.sessions()
+    }
+
+    pub fn stop_hop_session(&self, session_id: u64) -> bool {
+        self.hop.stop_session(session_id)
+    }
+
+    /// 注册/移除好友跳转中继包的密文审计观测回调（测试与可观测性用）。
+    pub fn set_hop_forward_tap(&self, tap: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>) {
+        self.hop.set_forward_tap(tap);
+    }
+
     /// 从连接历史里删掉一台设备；它没有别的历史记录了，就不再算本机连过的设备，反过来连本机要重新输密码
     pub fn forget_recent(&self, code: &str) -> Result<()> {
         let endpoint = self.recent.get(code).map(|d| d.endpoint_id);
@@ -1005,6 +1093,9 @@ impl Node {
 
     pub async fn shutdown(&self) {
         self.stop_rendezvous().await;
+        #[cfg(feature = "host")]
+        self.host.friend_relay.stop().await;
+        self.hop.shutdown();
         self.host.kick_all();
         v6::invalidate_nat66_cache(self.id());
         self.endpoint.close().await;

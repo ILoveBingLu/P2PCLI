@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use iroh::Endpoint;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -17,7 +17,8 @@ const PCP_REQUESTED_LIFETIME_SECS: u32 = 3600;
 const PCP_VERSION: u8 = 2;
 const PCP_OPCODE_MAP: u8 = 1;
 const PCP_RESPONSE_BIT: u8 = 0x80;
-const PCP_PROTO_UDP: u8 = 17;
+pub(crate) const PCP_PROTO_TCP: u8 = 6;
+pub(crate) const PCP_PROTO_UDP: u8 = 17;
 
 /// 网关开孔探测与尝试结果（供诊断层与专业详情展示）
 #[derive(Debug, Clone, Default, Serialize)]
@@ -34,10 +35,43 @@ pub struct PortmapReport {
     pub detail: String,
 }
 
-/// 构造 RFC 6887 PCP v2 MAP 请求报文（60 字节：24 字节头 + 36 字节 MAP 载荷）
-pub(crate) fn build_pcp_v6_map_request(
+/// 好友本机共享中继开启时自动尝试路由器 TCP/UDP 开孔的报告
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayPinholeReport {
+    pub ipv6_pcp_tcp: Option<String>,
+    pub ipv6_pcp_udp: Option<String>,
+    pub ipv4_mapped_tcp: Option<String>,
+    pub ipv4_mapped_udp: Option<String>,
+    pub upnp_available: bool,
+    pub nat_pmp_available: bool,
+    pub pcp_v4_available: bool,
+    pub pcp_v6_supported: bool,
+    pub detail: String,
+}
+
+/// 持有的端口映射续约句柄：中继运行期间维持租约，离开作用域或关闭中继时自动释放
+#[derive(Debug, Default)]
+pub struct RelayPortmapLease {
+    v4_clients: Vec<::portmapper::Client>,
+    v6_renew: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for RelayPortmapLease {
+    fn drop(&mut self) {
+        if let Some(handle) = self.v6_renew.take() {
+            handle.abort();
+        }
+        for client in self.v4_clients.drain(..) {
+            client.deactivate();
+        }
+    }
+}
+
+/// 构造指定协议的 RFC 6887 PCP v2 MAP 请求报文（60 字节：24 字节头 + 36 字节 MAP 载荷）
+pub(crate) fn build_pcp_v6_map_request_proto(
     client_ip: Ipv6Addr,
     internal_port: u16,
+    proto: u8,
     nonce: [u8; 12],
     lifetime_secs: u32,
 ) -> [u8; 60] {
@@ -49,12 +83,23 @@ pub(crate) fn build_pcp_v6_map_request(
     pkt[8..24].copy_from_slice(&client_ip.octets());
     // MAP payload (RFC 6887 Section 11.1)
     pkt[24..36].copy_from_slice(&nonce);
-    pkt[36] = PCP_PROTO_UDP;
+    pkt[36] = proto;
     // bytes 37..40 reserved = 0
     pkt[40..42].copy_from_slice(&internal_port.to_be_bytes());
     pkt[42..44].copy_from_slice(&internal_port.to_be_bytes());
     pkt[44..60].copy_from_slice(&client_ip.octets());
     pkt
+}
+
+/// 构造 RFC 6887 PCP v2 UDP MAP 请求报文（60 字节）
+#[cfg(test)]
+pub(crate) fn build_pcp_v6_map_request(
+    client_ip: Ipv6Addr,
+    internal_port: u16,
+    nonce: [u8; 12],
+    lifetime_secs: u32,
+) -> [u8; 60] {
+    build_pcp_v6_map_request_proto(client_ip, internal_port, PCP_PROTO_UDP, nonce, lifetime_secs)
 }
 
 /// 解析 RFC 6887 PCP v2 MAP 响应，返回 `(外部 IPv6, 外部端口, 租约秒数)`
@@ -113,11 +158,12 @@ fn pcp_result_name(code: u8) -> &'static str {
     }
 }
 
-/// 向指定网关的 UDP 5351 发送一次 IPv6 PCP MAP 探测/开孔请求
-pub async fn probe_pcp_v6(
+/// 向指定网关的 UDP 5351 发送指定协议（TCP/UDP）的 IPv6 PCP MAP 探测/开孔请求
+pub async fn probe_pcp_v6_proto(
     gateway: SocketAddr,
     client_ip: Ipv6Addr,
     internal_port: u16,
+    proto: u8,
 ) -> Result<(SocketAddr, u32)> {
     let bind_addr: SocketAddr = if gateway.ip().is_loopback() {
         SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0))
@@ -126,7 +172,7 @@ pub async fn probe_pcp_v6(
     };
     let sock = UdpSocket::bind(bind_addr).await?;
     let nonce: [u8; 12] = rand::random();
-    let req = build_pcp_v6_map_request(client_ip, internal_port, nonce, PCP_REQUESTED_LIFETIME_SECS);
+    let req = build_pcp_v6_map_request_proto(client_ip, internal_port, proto, nonce, PCP_REQUESTED_LIFETIME_SECS);
     sock.send_to(&req, gateway).await?;
 
     let mut buf = [0u8; 256];
@@ -135,6 +181,192 @@ pub async fn probe_pcp_v6(
         .map_err(|_| anyhow!("IPv6 PCP 探测超时（路由器未启用 PCP）"))??;
     let (ext_ip, ext_port, lifetime) = parse_pcp_v6_map_response(&buf[..n], &nonce)?;
     Ok((SocketAddr::new(IpAddr::V6(ext_ip), ext_port), lifetime))
+}
+
+/// 向指定网关的 UDP 5351 发送一次 IPv6 PCP UDP MAP 探测/开孔请求
+pub async fn probe_pcp_v6(
+    gateway: SocketAddr,
+    client_ip: Ipv6Addr,
+    internal_port: u16,
+) -> Result<(SocketAddr, u32)> {
+    probe_pcp_v6_proto(gateway, client_ip, internal_port, PCP_PROTO_UDP).await
+}
+
+async fn map_ipv4_port_lease(
+    protocol: ::portmapper::Protocol,
+    local_port: u16,
+) -> (bool, bool, bool, Option<SocketAddr>, Option<::portmapper::Client>) {
+    let Some(port) = NonZeroU16::new(local_port) else {
+        return (false, false, false, None, None);
+    };
+    let cfg = ::portmapper::Config {
+        enable_upnp: true,
+        enable_pcp: true,
+        enable_nat_pmp: true,
+        protocol,
+    };
+    let client = ::portmapper::Client::new(cfg);
+    let probe_rx = client.probe();
+    let probe = match timeout(Duration::from_millis(2000), probe_rx).await {
+        Ok(Ok(Ok(out))) => out,
+        _ => {
+            client.deactivate();
+            return (false, false, false, None, None);
+        }
+    };
+    let mut mapped = None;
+    if probe.upnp || probe.nat_pmp || probe.pcp {
+        let mut watcher = client.watch_external_address();
+        client.update_local_port(port);
+        client.procure_mapping();
+        let _ = timeout(Duration::from_millis(2000), watcher.wait_for(|v| v.is_some())).await;
+        if let Some(v4) = *watcher.borrow() {
+            mapped = Some(SocketAddr::V4(v4));
+        }
+    }
+    if mapped.is_some() {
+        (probe.upnp, probe.nat_pmp, probe.pcp, mapped, Some(client))
+    } else {
+        client.deactivate();
+        (probe.upnp, probe.nat_pmp, probe.pcp, None, None)
+    }
+}
+
+/// 好友本机共享中继开启时自动为 HTTPS（TCP）与 QUIC（UDP）尝试 UPnP / NAT-PMP / IPv6 PCP 开孔并保活租约
+pub async fn open_relay_pinhole(
+    https_port: u16,
+    quic_port: Option<u16>,
+    local_v6: Option<Ipv6Addr>,
+) -> (RelayPinholeReport, RelayPortmapLease) {
+    let default_iface = netdev::get_default_interface().ok();
+    let gw_v6 = default_iface
+        .as_ref()
+        .and_then(|d| d.gateway.as_ref())
+        .and_then(|g| g.ipv6.first().copied());
+    let gw_scope = default_iface
+        .as_ref()
+        .and_then(|d| d.ipv6_scope_ids.first().copied())
+        .unwrap_or(0);
+    let client_v6 = local_v6.or_else(|| {
+        crate::v6::interface_addrs()
+            .into_iter()
+            .find(|(_, ip)| crate::v6::is_global(ip))
+            .map(|(_, ip)| ip)
+    });
+    let gw_target = gw_v6.map(|gw| {
+        let scope = if (gw.segments()[0] & 0xffc0) == 0xfe80 {
+            gw_scope
+        } else {
+            0
+        };
+        SocketAddr::V6(SocketAddrV6::new(gw, PCP_SERVER_PORT, 0, scope))
+    });
+
+    let tcp_v4_fut = map_ipv4_port_lease(::portmapper::Protocol::Tcp, https_port);
+    let udp_v4_fut = async {
+        match quic_port.filter(|&p| p > 0) {
+            Some(p) => map_ipv4_port_lease(::portmapper::Protocol::Udp, p).await,
+            None => (false, false, false, None, None),
+        }
+    };
+    let tcp_v6_fut = async {
+        let (Some(gw), Some(ip)) = (gw_target, client_v6) else {
+            return None;
+        };
+        if https_port == 0 {
+            return None;
+        }
+        probe_pcp_v6_proto(gw, ip, https_port, PCP_PROTO_TCP).await.ok()
+    };
+    let udp_v6_fut = async {
+        let (Some(gw), Some(ip), Some(qp)) = (gw_target, client_v6, quic_port.filter(|&p| p > 0)) else {
+            return None;
+        };
+        probe_pcp_v6_proto(gw, ip, qp, PCP_PROTO_UDP).await.ok()
+    };
+
+    let (tcp_v4, udp_v4, tcp_v6, udp_v6) = tokio::join!(tcp_v4_fut, udp_v4_fut, tcp_v6_fut, udp_v6_fut);
+
+    let mut v4_clients = Vec::new();
+    if let Some(c) = tcp_v4.4 {
+        v4_clients.push(c);
+    }
+    if let Some(c) = udp_v4.4 {
+        v4_clients.push(c);
+    }
+
+    let min_v6_life = [tcp_v6.map(|x| x.1), udp_v6.map(|x| x.1)]
+        .into_iter()
+        .flatten()
+        .min();
+    let v6_renew = if let (Some(gw), Some(ip), Some(life)) = (gw_target, client_v6, min_v6_life) {
+        let interval_secs = (life / 2).clamp(60, 1800);
+        let qp = quic_port.filter(|&p| p > 0);
+        let renew_tcp = tcp_v6.is_some();
+        let renew_udp = udp_v6.is_some();
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(u64::from(interval_secs)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if renew_tcp && https_port > 0 {
+                    let _ = probe_pcp_v6_proto(gw, ip, https_port, PCP_PROTO_TCP).await;
+                }
+                if renew_udp && let Some(p) = qp {
+                    let _ = probe_pcp_v6_proto(gw, ip, p, PCP_PROTO_UDP).await;
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let upnp_available = tcp_v4.0 || udp_v4.0;
+    let nat_pmp_available = tcp_v4.1 || udp_v4.1;
+    let pcp_v4_available = tcp_v4.2 || udp_v4.2;
+    let pcp_v6_supported = tcp_v6.is_some() || udp_v6.is_some();
+    let ipv4_mapped_tcp = tcp_v4.3.map(|a| a.to_string());
+    let ipv4_mapped_udp = udp_v4.3.map(|a| a.to_string());
+    let ipv6_pcp_tcp = tcp_v6.map(|(a, _)| a.to_string());
+    let ipv6_pcp_udp = udp_v6.map(|(a, _)| a.to_string());
+
+    let mut parts = Vec::new();
+    if let Some(ref a) = ipv6_pcp_tcp {
+        parts.push(format!("IPv6 PCP TCP {a}"));
+    }
+    if let Some(ref a) = ipv6_pcp_udp {
+        parts.push(format!("IPv6 PCP UDP {a}"));
+    }
+    if let Some(ref a) = ipv4_mapped_tcp {
+        parts.push(format!("IPv4 TCP {a}"));
+    }
+    if let Some(ref a) = ipv4_mapped_udp {
+        parts.push(format!("IPv4 UDP {a}"));
+    }
+
+    let detail = if !parts.is_empty() {
+        format!("已为好友中继自动开孔：{}", parts.join("，"))
+    } else if client_v6.is_some() {
+        "本机已具公网 IPv6（可直接分享 IPv6 中继地址；路由器未响应 UPnP/PCP）".to_string()
+    } else {
+        "路由器未开启 UPnP / NAT-PMP / PCP（若无公网 IPv6，可改用 Peer-Assisted 好友跳板）".to_string()
+    };
+
+    (
+        RelayPinholeReport {
+            ipv6_pcp_tcp,
+            ipv6_pcp_udp,
+            ipv4_mapped_tcp,
+            ipv4_mapped_udp,
+            upnp_available,
+            nat_pmp_available,
+            pcp_v4_available,
+            pcp_v6_supported,
+            detail,
+        },
+        RelayPortmapLease { v4_clients, v6_renew },
+    )
 }
 
 async fn probe_ipv4_portmapper(local_v4_port: Option<NonZeroU16>) -> (bool, bool, bool, Option<SocketAddr>) {
@@ -314,6 +546,10 @@ mod tests {
         let wrong_nonce = [9u8; 12];
         assert!(parse_pcp_v6_map_response(&ok_resp, &wrong_nonce).is_err());
         assert!(parse_pcp_v6_map_response(&ok_resp[..30], &nonce).is_err());
+
+        let tcp_req = build_pcp_v6_map_request_proto(ip, 18443, PCP_PROTO_TCP, nonce, 3600);
+        assert_eq!(tcp_req[36], PCP_PROTO_TCP);
+        assert_eq!(u16::from_be_bytes([tcp_req[40], tcp_req[41]]), 18443);
     }
 
     #[tokio::test]
