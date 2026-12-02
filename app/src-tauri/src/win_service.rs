@@ -69,7 +69,9 @@ mod imp {
     #[serde(tag = "type", rename_all = "snake_case")]
     enum ServiceCtlResp {
         Status(ServiceStatusSnapshot),
+        #[allow(dead_code)]
         Ok,
+        #[allow(dead_code)]
         Error {
             #[allow(dead_code)]
             message: String,
@@ -364,6 +366,7 @@ mod imp {
     }
 }
 
+#[cfg_attr(mobile, allow(unused_imports))]
 pub(crate) use imp::{
     install, is_service_autostart_active, notify_gui_exiting, notify_gui_started, start, status,
     stop, uninstall,

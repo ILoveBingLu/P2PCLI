@@ -74,6 +74,7 @@ enum HelperResp {
     },
     Ok,
     Error {
+        #[allow(dead_code)]
         message: String,
     },
 }
@@ -96,6 +97,7 @@ enum ServiceCtlResp {
         helper_alive: bool,
     },
     Error {
+        #[allow(dead_code)]
         message: String,
     },
 }

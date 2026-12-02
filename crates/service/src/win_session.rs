@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, FreeLibrary, HANDLE, HLOCAL,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, FreeLibrary, HANDLE, HLOCAL,
     LocalFree, STILL_ACTIVE,
 };
 use windows::Win32::Security::Authorization::{
@@ -40,7 +40,7 @@ use windows::Win32::System::Threading::{
     OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
     TerminateProcess,
 };
-use windows_core::{HRESULT, PCWSTR, PWSTR, s, w};
+use windows_core::{BOOL, HRESULT, PCWSTR, PWSTR, s, w};
 
 use crate::handoff::DesktopKind;
 use crate::ipc::{

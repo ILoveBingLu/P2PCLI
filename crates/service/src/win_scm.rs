@@ -251,7 +251,7 @@ pub fn uninstall_service() -> Result<()> {
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if query_process_status(svc).map(|s| s.dwCurrentState) == Ok(SERVICE_STOPPED) {
+        if matches!(query_process_status(svc), Ok(s) if s.dwCurrentState == SERVICE_STOPPED) {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
