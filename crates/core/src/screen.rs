@@ -1445,6 +1445,10 @@ where
                         }
                     }
                     Ok(None) => break,
+                    // 一帧是完整读完才解析的，解析不了流也还是对齐的：多半是新版观看方发了本机不认识的消息，跳过这条接着看
+                    Err(e) if e.downcast_ref::<serde_json::Error>().is_some() => {
+                        debug!("观看方发来不认识的消息，跳过：{e:#}");
+                    }
                     Err(e) => {
                         debug!("读观看方消息失败：{e:#}");
                         break;

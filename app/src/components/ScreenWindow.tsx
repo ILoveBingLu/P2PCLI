@@ -678,7 +678,7 @@ export default function ScreenWindow() {
   }, [send]);
 
   const syncLocalLocks = useCallback(async (forceCaps?: boolean) => {
-    if (!controlRef.current || screenId.current == null) return;
+    if (!controlRef.current || screenId.current == null || !startedRef.current?.key_config) return;
     const base = await api.screenLocalLockKeys().catch(() => null);
     const state = forceCaps !== undefined ? { ...(base ?? {}), caps: forceCaps } : base;
     if (state && screenId.current != null) {
@@ -1015,7 +1015,9 @@ export default function ScreenWindow() {
         setDisplayBusy(false);
         setDisplay(opened.started.display);
         displayRef.current = opened.started.display;
-        if (opened.started.control) {
+        // 同步锁定键和 key_config 是同一版加的：对方不认 key_config 就不认 sync_lock_keys，
+        // 旧版被控端收到不认识的消息会直接结束画面
+        if (opened.started.control && opened.started.key_config) {
           void api.screenLocalLockKeys().then((local) => {
             if (local && screenId.current === opened.screen_id) {
               send({ t: "sync_lock_keys", state: local });
