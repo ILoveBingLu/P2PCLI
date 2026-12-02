@@ -130,39 +130,49 @@ pub fn interface_addrs() -> Vec<(String, Ipv6Addr)> {
         .collect()
 }
 
-/// 提取已启用覆盖组网网卡（Tailscale / EasyTier / WireGuard / ZeroTier）的可直连 IPv4/IPv6 地址，
-/// 用于注册到 `Endpoint::add_external_addr`
-pub fn overlay_direct_addrs(
-    ifaces: &[netdev::Interface],
-    v4_port: Option<u16>,
-    v6_port: Option<u16>,
-) -> Vec<SocketAddr> {
+/// 已启用覆盖组网网卡（Tailscale / EasyTier / WireGuard / ZeroTier）上可直连的地址和子网前缀长度
+pub fn overlay_nets(ifaces: &[netdev::Interface]) -> Vec<(IpAddr, u8)> {
     let mut out = Vec::new();
     for iface in ifaces {
         if crate::net_env::classify_overlay_interface(iface).is_none() {
             continue;
         }
-        if let Some(p4) = v4_port {
-            for net in &iface.ipv4 {
-                let ip = net.addr();
-                if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast() {
-                    out.push(SocketAddr::new(IpAddr::V4(ip), p4));
-                }
+        for net in &iface.ipv4 {
+            let ip = net.addr();
+            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast() {
+                out.push((IpAddr::V4(ip), net.prefix_len()));
             }
         }
-        if let Some(p6) = v6_port {
-            for (idx, net) in iface.ipv6.iter().enumerate() {
-                let flags = iface.ipv6_addr_flags.get(idx).copied().unwrap_or_default();
-                if flags.tentative || flags.duplicated || flags.deprecated {
-                    continue;
-                }
-                let ip = net.addr();
-                if is_global(&ip) || is_ula(&ip) {
-                    out.push(SocketAddr::new(IpAddr::V6(ip), p6));
-                }
+        for (idx, net) in iface.ipv6.iter().enumerate() {
+            let flags = iface.ipv6_addr_flags.get(idx).copied().unwrap_or_default();
+            if flags.tentative || flags.duplicated || flags.deprecated {
+                continue;
+            }
+            let ip = net.addr();
+            if is_global(&ip) || is_ula(&ip) {
+                out.push((IpAddr::V6(ip), net.prefix_len()));
             }
         }
     }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 提取已启用覆盖组网网卡的可直连 IPv4/IPv6 地址，用于注册到 `Endpoint::add_external_addr`。
+/// 只适用于 socket 绑在通配地址上的情况（端口对所有网卡都通）
+pub fn overlay_direct_addrs(
+    ifaces: &[netdev::Interface],
+    v4_port: Option<u16>,
+    v6_port: Option<u16>,
+) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = overlay_nets(ifaces)
+        .into_iter()
+        .filter_map(|(ip, _)| match ip {
+            IpAddr::V4(_) => v4_port.map(|p| SocketAddr::new(ip, p)),
+            IpAddr::V6(_) => v6_port.map(|p| SocketAddr::new(ip, p)),
+        })
+        .collect();
     out.sort();
     out.dedup();
     out
