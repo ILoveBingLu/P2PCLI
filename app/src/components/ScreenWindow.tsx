@@ -91,6 +91,12 @@ import {
   type ViewportState,
 } from "@/lib/screenViewport";
 import { ScreenImeController } from "@/lib/screenIme";
+import {
+  canRouteKeyToRemote,
+  isPasteChord,
+  reconcileModifiersOnKeyDown,
+  releaseKeysOnKeyUp,
+} from "@/lib/screenKeySync";
 import { Button } from "@/components/ui/button";
 import { Toaster, toast } from "@/components/ui/toast";
 import { ConnectionCard, Row, Section } from "./ConnectionCard";
@@ -1399,11 +1405,14 @@ export default function ScreenWindow() {
     const onDown = (e: PointerEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
+        if (!toolbarRef.current?.contains(e.target as Node)) {
+          requestAnimationFrame(focusRemoteInput);
+        }
       }
     };
     window.addEventListener("pointerdown", onDown, true);
     return () => window.removeEventListener("pointerdown", onDown, true);
-  }, [menuOpen]);
+  }, [menuOpen, focusRemoteInput]);
 
   const toggleRef = useRef<() => Promise<void>>(async () => {});
   // 键盘：支持指令面板热键、全屏热键、空格拖动画布、内嵌 IME 组字透传与物理按键发送
@@ -1441,7 +1450,30 @@ export default function ScreenWindow() {
       }
       const code = mapKeyCode(e.code);
       if (down) {
-        if (!controlRef.current || !isInputFocused()) return;
+        const focused = isInputFocused();
+        const activeEl = document.activeElement as HTMLElement | null;
+        const activeTag = activeEl?.tagName ?? null;
+        const activeEditable =
+          activeEl != null &&
+          activeEl !== imeInputRef.current &&
+          (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT" || activeEl.isContentEditable);
+        const toolbarPopoverOpen = !!toolbarRef.current?.querySelector('[aria-expanded="true"]');
+        if (
+          !canRouteKeyToRemote({
+            control: controlRef.current,
+            modalOpen: modalOpenRef.current,
+            toolbarPopoverOpen,
+            isInputFocused: focused,
+            activeTag,
+            activeEditable,
+            hasShortcutMod: e.metaKey || e.ctrlKey || e.altKey,
+          })
+        ) {
+          return;
+        }
+        if (!focused) {
+          focusRemoteInput();
+        }
         const imePassthrough = imeCtrl.current.shouldLetImeHandleKeyDown(
           { key: e.key, code: e.code, keyCode: e.keyCode, isComposing: e.isComposing, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey },
           canExtraInputRef.current && prefsRef.current.inlineIme,
@@ -1462,9 +1494,25 @@ export default function ScreenWindow() {
           pressed.current.add("Space");
           send({ t: "input", ev: { k: "key", code: "Space", down: true } });
         }
+        // 对齐浏览器修饰键状态：防止 ⌘+Tab 切回窗口后直接按 V、或刚离开 IME 时漏发修饰键
+        const modSync = reconcileModifiersOnKeyDown(
+          pressed.current,
+          {
+            shiftKey: e.shiftKey,
+            ctrlKey: e.ctrlKey,
+            altKey: e.altKey,
+            metaKey: e.metaKey,
+            altGraph: e.getModifierState?.("AltGraph") ?? false,
+          },
+          e.code,
+          mapKeyCode,
+        );
+        for (const ev of modSync) {
+          send({ t: "input", ev: { k: "key", code: ev.code, down: ev.down } });
+        }
         pressed.current.add(code);
-        // 粘贴键（Ctrl/⌘+V、Shift+Insert）：马上看一眼本机剪贴板，刚复制的先过去，对方读到的就是它
-        if (clipboardRef.current && (e.code === "KeyV" || e.code === "Insert")) syncClipboard.current = true;
+        // 粘贴键（Ctrl/⌘+V 含变体、Shift+Insert）：马上看一眼本机剪贴板，刚复制的先过去，对方读到的就是它
+        if (clipboardRef.current && isPasteChord(e)) syncClipboard.current = true;
       } else {
         const sp = spacePanRef.current.onKeyUp(e.code);
         setSpaceHolding(spacePanRef.current.isHolding);
@@ -1482,17 +1530,25 @@ export default function ScreenWindow() {
           }
           return;
         }
-        // 抬起只要按下时发过就一定发，焦点挪走了也发，免得对面一直按着
-        if (!pressed.current.delete(code)) return;
-        // macOS 上按着 ⌘ 时其它键抬起收不到：松开 ⌘ 时把一起按着的键都松开
-        if (e.code === "MetaLeft" || e.code === "MetaRight") {
-          for (const other of [...pressed.current]) {
-            if (!/^(Shift|Control|Alt|Meta)/.test(other)) {
-              pressed.current.delete(other);
-              send({ t: "input", ev: { k: "key", code: other, down: false } });
-            }
-          }
+        // 抬起只要按下时发过（或由对齐补发过同组修饰键）就一定发，焦点挪走了也发，免得对面一直按着
+        const released = releaseKeysOnKeyUp(
+          pressed.current,
+          {
+            shiftKey: e.shiftKey,
+            ctrlKey: e.ctrlKey,
+            altKey: e.altKey,
+            metaKey: e.metaKey,
+          },
+          e.code,
+          mapKeyCode,
+        );
+        if (released.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        for (const ev of released) {
+          send({ t: "input", ev: { k: "key", code: ev.code, down: ev.down } });
         }
+        return;
       }
       e.preventDefault();
       e.stopPropagation();
@@ -1535,6 +1591,7 @@ export default function ScreenWindow() {
     player.current?.setMuted(!on);
     if (on) player.current?.resume();
     if (screenId.current != null) void api.screenSetAudio(screenId.current, on).catch(() => {});
+    requestAnimationFrame(focusRemoteInput);
   };
   const hasAudio = !!started?.audio_token;
 
@@ -1543,6 +1600,7 @@ export default function ScreenWindow() {
     setShareClipboard(on);
     try { localStorage.setItem(CLIPBOARD_KEY, on ? "on" : "off"); } catch { /* 存不了就只管这次 */ }
     if (screenId.current != null) void api.screenSetClipboard(screenId.current, on).catch(() => {});
+    requestAnimationFrame(focusRemoteInput);
   };
 
   // 切到“只看”：按着的键和鼠标全松开
@@ -1665,17 +1723,23 @@ export default function ScreenWindow() {
   const changeQuality = (q: ScreenQuality) => {
     setQuality(q);
     if (screenId.current != null) send({ t: "set_quality", quality: q });
+    requestAnimationFrame(focusRemoteInput);
   };
   const changeDisplay = (d: ScreenDisplay) => {
-    if (d.id === display) return;
+    if (d.id === display) {
+      requestAnimationFrame(focusRemoteInput);
+      return;
+    }
     setDisplay(d.id);
     if (screenId.current != null) send({ t: "switch", display: d.id });
+    requestAnimationFrame(focusRemoteInput);
   };
   // 换分辨率、建删虚拟屏：发出去以后等对方回新的屏幕列表，期间菜单点不了
   const displayAction = (msg: ScreenViewerMsg) => {
     if (screenId.current == null) return;
     setDisplayBusy(true);
     send(msg);
+    requestAnimationFrame(focusRemoteInput);
   };
   // macOS 的简单全屏系统不认作全屏（isFullscreen 是假），自己记着
   const fullscreenRef = useRef(false);
@@ -1685,7 +1749,8 @@ export default function ScreenWindow() {
     const on = await api.screenSetFullscreen(!fullscreenRef.current).catch(() => fullscreenRef.current);
     ownFullscreen.current = on;
     setFullscreen(on);
-  }, []);
+    requestAnimationFrame(focusRemoteInput);
+  }, [focusRemoteInput]);
   // 按 macOS 的绿灯进出系统全屏也要跟上
   useEffect(() => {
     const w = getCurrentWindow();
@@ -1982,7 +2047,13 @@ export default function ScreenWindow() {
             disabled={!canControl}
             title={!canControl ? (started?.control_note ?? t("对方只允许查看")) : control ? t("正在操作对方电脑，点一下改成只看") : t("只看不操作，点一下开始操作")}
             aria-label={control ? t("操作") : t("只看")}
-            onPress={() => setControl((c) => !c)}>
+            onPress={() => {
+              setControl((c) => {
+                const next = !c;
+                if (next) requestAnimationFrame(focusRemoteInput);
+                return next;
+              });
+            }}>
             {control && canControl ? <MousePointerClick /> : <MousePointer2 />}
           </Button>
         )}
@@ -1991,7 +2062,13 @@ export default function ScreenWindow() {
             <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={menuOpen ? "" : undefined}
               title={t("快捷键与输入设置")}
               aria-label={t("快捷键与输入设置")}
-              onPress={() => setMenuOpen((v) => !v)}>
+              onPress={() => {
+                setMenuOpen((v) => {
+                  const next = !v;
+                  if (!next) requestAnimationFrame(focusRemoteInput);
+                  return next;
+                });
+              }}>
               <SlidersHorizontal />
             </Button>
             {menuOpen && (
@@ -2096,6 +2173,7 @@ export default function ScreenWindow() {
             onPress={() => {
               const on = !swapMeta;
               updatePrefs({ keyProfile: on ? "auto" : "raw" });
+              requestAnimationFrame(focusRemoteInput);
             }}>
             <Keyboard />
           </Button>
@@ -2120,6 +2198,7 @@ export default function ScreenWindow() {
               privacyWant.current = on;
               setPrivacyBusy(true);
               send({ t: "privacy", on });
+              requestAnimationFrame(focusRemoteInput);
             }}>
             {privacy ? <ShieldCheck /> : <Shield />}
           </Button>
@@ -2159,12 +2238,14 @@ export default function ScreenWindow() {
         </button>
       )}
       <div ref={stageRef} className="screen-stage"
+        onPointerDown={(e) => { if (e.target === stageRef.current) focusRemoteInput(); }}
         onTouchStart={onStageTouchStart}
         onTouchMove={onStageTouchMove}
         onTouchEnd={onStageTouchEnd}>
         <input ref={imeInputRef} className="screen-ime-proxy" type="text"
           aria-label={t("远程输入法代理")}
           autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+          onPaste={(e) => e.preventDefault()}
           onCompositionStart={(e) => {
             const res = imeCtrl.current.onCompositionStart(e.data);
             setImeText(res.text);
