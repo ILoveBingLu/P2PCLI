@@ -2,6 +2,7 @@ import React, { lazy, Suspense, useEffect } from "react";
 import ReactDOM from "react-dom/client";
 import { useTranslation } from "react-i18next";
 import App from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./styles.css";
 import { syncOsLocale } from "./i18n";
 import { startSelftest } from "./selftest";
@@ -38,10 +39,13 @@ void (async () => {
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
       <LocaleRoot>
-        {isEditorWindow ? <Suspense fallback={null}><EditorWindow /></Suspense>
-          : isScreenWindow ? <Suspense fallback={null}><ScreenWindow /></Suspense>
-          : isMobile ? <Suspense fallback={null}><MobileApp /></Suspense>
-          : <App />}
+        {/* 哪里渲染出错都显示出错信息，不再整窗黑屏 */}
+        <ErrorBoundary>
+          {isEditorWindow ? <Suspense fallback={null}><EditorWindow /></Suspense>
+            : isScreenWindow ? <Suspense fallback={null}><ScreenWindow /></Suspense>
+            : isMobile ? <Suspense fallback={null}><MobileApp /></Suspense>
+            : <App />}
+        </ErrorBoundary>
       </LocaleRoot>
     </React.StrictMode>,
   );

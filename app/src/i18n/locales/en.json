@@ -1974,5 +1974,8 @@
   "下一桌面": "Next",
   "快捷指令面板": "Command palette",
   "搜索系统快捷键、视图与远程操作…": "Search system shortcuts, viewport & remote actions…",
-  "没有匹配的快捷指令": "No matching commands"
+  "没有匹配的快捷指令": "No matching commands",
+  "界面出错了": "Something went wrong",
+  "这个页面显示不出来。可以重新加载试试；还是不行的话，把下面的错误信息复制下来反馈给我们。": "This page couldn't be displayed. Try reloading; if that doesn't help, copy the error below and send it to us.",
+  "复制错误信息": "Copy error details"
 }
