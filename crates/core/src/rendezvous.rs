@@ -807,12 +807,18 @@ impl RdvClient {
         let mut collected = Vec::with_capacity(self.slots.len());
         while let Some(joined) = set.join_next().await {
             let Ok((idx, res)) = joined else { continue };
+            // 各服务器各发各的设备码，同一个码在两台上可能是两台不同的设备。
+            // 只有对上了预期设备，或者（没有预期时）来自主服务器，才能提前收工；
+            // 否则等齐了交给 merge_lookup_results 按“主服务器优先”挑。
             if let Ok(RdvResponse::Found {
                 endpoint_id,
                 online: true,
                 ..
             }) = &res
-                && expected.is_none_or(|exp| exp == *endpoint_id)
+                && match expected {
+                    Some(exp) => exp == *endpoint_id,
+                    None => idx == 0,
+                }
             {
                 self.last_hit.lock().unwrap().insert(code.to_string(), idx);
                 set.abort_all();

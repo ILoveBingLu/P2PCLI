@@ -205,6 +205,9 @@ pub(crate) fn effective_relay_pool(s: &Settings) -> p2pcli_core::relay::RelayPoo
         && !env.trim().is_empty()
     {
         let mut p = p2pcli_core::relay::RelayPoolConfig::from_legacy_lossy(&env);
+        // 环境变量是显式覆盖：只走指定的中继，不混入官方中继（和核心里 cfg.relays 的处理一致）。
+        // 全都解析不了时留着官方中继，免得一个中继都没有
+        p.include_official = p.entries.is_empty();
         p.normalize();
         return p;
     }
@@ -795,6 +798,38 @@ async fn set_network_boost(
         bind_physical_nic,
         trust_overlay_nics,
     })
+}
+
+/// 开了“直连绑定物理网卡”后 socket 绑的是具体 IP：换 Wi-Fi、DHCP 换地址后那个 socket 就废了，
+/// 直连全挂只剩中继。定时看一眼，地址没了就用同一份配置重建网络
+fn watch_physical_nic(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let state = app.state::<AppState>();
+            if !state.node().physical_binding_stale() {
+                continue;
+            }
+            let _gate = state.config_gate.lock().await;
+            let old = state.node();
+            // 拿锁期间可能刚被设置页重建过
+            if !old.physical_binding_stale() {
+                continue;
+            }
+            info!("物理网卡地址变了，重新绑定直连网络");
+            match old.prepare_update(old.config().clone(), state.delegate.clone()).await {
+                Ok(next) => {
+                    old.stop_rendezvous().await;
+                    next.activate();
+                    *state.node.write().unwrap() = next;
+                    old.endpoint.close().await;
+                }
+                Err(e) => warn!("重新绑定物理网卡失败，稍后再试：{e:#}"),
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -2402,6 +2437,8 @@ pub fn run() {
 
             // 记住的端口转发：本机端口先听起来，有连接进来再连对方
             forwards::restore(app.handle());
+
+            watch_physical_nic(app.handle().clone());
 
             #[cfg(desktop)]
             update::auto_install_for_test(app.handle());

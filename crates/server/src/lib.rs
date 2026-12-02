@@ -231,10 +231,11 @@ async fn serve_ws_device(state: Arc<State>, tcp: tokio::net::TcpStream) -> Resul
         match (header, host) {
             (Some(h), Some(host)) => match verify_auth(h, host, now_secs()) {
                 Ok(id) => {
-                    let effective = match (client_ip, tcp_peer) {
-                        (Some(ip), Some(tp)) => Some(SocketAddr::new(ip, tp.port())),
-                        (Some(ip), None) => Some(SocketAddr::new(ip, 0)),
-                        (None, tp) => tp,
+                    // 经反向代理时 TCP 对端是代理，它的端口不是客户端的端口：只取 IP，端口记 0（未知）。
+                    // 转发头客户端能自己填，但这个地址只回给客户端自己看诊断，填假的只骗得了自己
+                    let effective = match client_ip {
+                        Some(ip) => Some(SocketAddr::new(ip, 0)),
+                        None => tcp_peer,
                     };
                     *slot.lock().unwrap() = Some((id, effective));
                     Ok(resp)

@@ -162,7 +162,35 @@ impl Node {
         Ok(node)
     }
 
+    pub fn config(&self) -> &NodeConfig {
+        &self.config
+    }
+
+    /// 开了“绑定物理网卡”时，socket 绑的是启动时那张网卡的具体 IP，换网或 DHCP 换地址后就成了死 socket。
+    /// 绑的地址已经不在本机任何网卡上，或者启动时没找到物理网卡、现在有了，都算过期，需要重建 endpoint
+    pub fn physical_binding_stale(&self) -> bool {
+        let c = &self.config;
+        if !c.bind_physical_nic || c.bind_ip.is_some() || c.relay_only || c.offline {
+            return false;
+        }
+        let ifaces = netdev::get_interfaces();
+        match &self.bound_physical {
+            Some(b) => {
+                let has_v4 = |ip: std::net::Ipv4Addr| ifaces.iter().any(|i| i.ipv4.iter().any(|n| n.addr() == ip));
+                let has_v6 = |ip: std::net::Ipv6Addr| ifaces.iter().any(|i| i.ipv6.iter().any(|n| n.addr() == ip));
+                b.ipv4.is_some_and(|ip| !has_v4(ip)) || b.ipv6.is_some_and(|ip| !has_v6(ip))
+            }
+            None => {
+                let def = netdev::get_default_interface().ok();
+                crate::net_env::select_physical_nic(&ifaces, def.as_ref()).is_some()
+            }
+        }
+    }
+
     pub fn transport_changed(&self, cfg: &NodeConfig) -> bool {
+        if self.physical_binding_stale() {
+            return true;
+        }
         let cur_sig = effective_pool_checked(&self.config).map(|p| p.transport_signature());
         let next_sig = effective_pool_checked(cfg).map(|p| p.transport_signature());
         let pool_changed = match (cur_sig, next_sig) {
@@ -327,6 +355,18 @@ impl Node {
                         )
                         .map_err(|e| anyhow!("绑定物理网卡 IPv6 失败：{e}"))?;
                 }
+                // 同时信任组网网卡时，组网地址也得各有一个 socket 在听，否则报给对方的地址收不到包。
+                // 带上子网前缀，发往组网网段的包才会走这个 socket
+                if cfg.trust_overlay_nics {
+                    for (ip, prefix) in v6::overlay_nets(&ifaces) {
+                        builder = builder
+                            .bind_addr_with_opts(
+                                SocketAddr::new(ip, 0),
+                                BindOpts::default().set_prefix_len(prefix).set_is_required(false),
+                            )
+                            .map_err(|e| anyhow!("绑定组网网卡 {ip} 失败：{e}"))?;
+                    }
+                }
                 info!(iface = %phys.iface_name, v4 = ?phys.ipv4, v6 = ?phys.ipv6, "直连流量已绑定物理网卡绕过代理");
                 bound_physical = Some(phys);
             } else {
@@ -349,9 +389,16 @@ impl Node {
         };
         if cfg.trust_overlay_nics && !cfg.offline && !cfg.relay_only {
             let bound = endpoint.bound_sockets();
-            let p4 = bound.iter().find(|s| s.is_ipv4()).map(|s| s.port());
-            let p6 = bound.iter().find(|s| s.is_ipv6()).map(|s| s.port());
-            for addr in v6::overlay_direct_addrs(&netdev::get_interfaces(), p4, p6) {
+            let addrs = if bound_physical.is_some() {
+                // 绑了物理网卡：socket 都是具体地址，只报实际绑在组网地址上的那几个
+                let overlay: Vec<IpAddr> = v6::overlay_nets(&netdev::get_interfaces()).into_iter().map(|(ip, _)| ip).collect();
+                bound.into_iter().filter(|s| overlay.contains(&s.ip())).collect()
+            } else {
+                let p4 = bound.iter().find(|s| s.is_ipv4()).map(|s| s.port());
+                let p6 = bound.iter().find(|s| s.is_ipv6()).map(|s| s.port());
+                v6::overlay_direct_addrs(&netdev::get_interfaces(), p4, p6)
+            };
+            for addr in addrs {
                 endpoint.add_external_addr(addr).await;
             }
         }

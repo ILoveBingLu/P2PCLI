@@ -2114,5 +2114,8 @@
   "已配对过或受信设备可留空": "Leave empty if already paired or trusted",
   "连上后顺便记住互相信任，下次直接连": "Remember as trusted after connecting",
   "注册本机为跳板待命": "Register as standby target",
-  "发起跳板直连": "Connect via hop"
+  "发起跳板直连": "Connect via hop",
+  "界面出错了": "Something went wrong",
+  "这个页面显示不出来。可以重新加载试试；还是不行的话，把下面的错误信息复制下来反馈给我们。": "This page couldn't be displayed. Try reloading; if that doesn't help, copy the error below and send it to us.",
+  "复制错误信息": "Copy error details"
 }

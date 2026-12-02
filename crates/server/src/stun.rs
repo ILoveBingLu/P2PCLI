@@ -98,10 +98,39 @@ pub async fn bind_stun_dual(port: u16) -> Result<Vec<UdpSocket>> {
         .await
         .with_context(|| format!("STUN IPv4 端口 {port} 绑定失败"))?;
     sockets.push(v4);
-    match UdpSocket::bind(("::", port)).await {
+    match bind_v6_only(port) {
         Ok(v6) => sockets.push(v6),
         Err(e) => warn!("STUN IPv6 端口 {port} 绑不上（{e}），仅提供 IPv4 STUN"),
     }
     info!(port, dual_stack = sockets.len() > 1, "双栈 STUN 反射已就绪");
     Ok(sockets)
+}
+
+/// 只收 IPv6 的 socket。Linux 默认 bindv6only=0，`[::]` 会连 IPv4 一起占，
+/// 跟前面已经绑好的 `0.0.0.0` 同端口冲突，所以必须先设 IPV6_V6ONLY 再绑。
+fn bind_v6_only(port: u16) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_only_v6(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+    UdpSocket::from_std(sock.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 生产环境是 v4、v6 同一个端口；Linux 上不设 V6ONLY 第二个会绑不上
+    #[tokio::test]
+    async fn dual_bind_same_port() {
+        // 系统没 IPv6 就没什么可测的
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            return;
+        }
+        let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        let socks = bind_stun_dual(port).await.unwrap();
+        assert_eq!(socks.len(), 2, "IPv6 没绑上");
+        assert!(socks.iter().all(|s| s.local_addr().unwrap().port() == port));
+    }
 }

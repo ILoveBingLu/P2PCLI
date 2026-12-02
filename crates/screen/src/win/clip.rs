@@ -34,7 +34,7 @@ use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, Ol
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FILEDESCRIPTORW, HDROP, SHCreateStdEnumFmtEtc};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WM_APP,
+    CreateWindowExW, DispatchMessageW, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WM_APP,
 };
 use windows::core::{BOOL, HRESULT, HSTRING, Ref, implement};
 
@@ -71,9 +71,15 @@ fn register(name: &str) -> u16 {
 
 /// 打开剪贴板做事：别的程序正占着的话等一会儿再试
 fn with_clipboard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    with_clipboard_owner(None, f)
+}
+
+/// 要往剪贴板里写数据时得带个窗口当主人：MSDN 说 OpenClipboard(NULL) 之后 EmptyClipboard 会把主人置空，
+/// 接着 SetClipboardData 就会失败
+fn with_clipboard_owner<T>(owner: Option<HWND>, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut tries = 0;
     loop {
-        if unsafe { OpenClipboard(None) }.is_ok() {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             break;
         }
         tries += 1;
@@ -284,7 +290,7 @@ pub fn write_local_files(paths: &[PathBuf]) -> Result<()> {
     let bytes = crate::clip_policy::encode_dropfiles_wide(&valid);
     sta(move || {
         let _ = unsafe { OleSetClipboard(None::<&IDataObject>) };
-        with_clipboard(|| unsafe {
+        with_clipboard_owner(Some(owner_window()?), || unsafe {
             EmptyClipboard().context("清空剪贴板失败")?;
             let g = to_global(&bytes)?;
             if let Err(e) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(g.0))) {
@@ -297,6 +303,35 @@ pub fn write_local_files(paths: &[PathBuf]) -> Result<()> {
         LOCAL_FILES_SEQ.store(seq, Ordering::SeqCst);
         Ok(())
     })?
+}
+
+/// OLE 线程上的一个只收消息的隐形窗口，当剪贴板的主人。只能在 OLE 线程上调
+fn owner_window() -> Result<HWND> {
+    thread_local! {
+        static OWNER: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some(h) = OWNER.get() {
+        return Ok(h);
+    }
+    let h = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("STATIC"),
+            windows::core::w!("p2pcli-clipboard-owner"),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
+    .context("建剪贴板主人窗口失败")?;
+    OWNER.set(Some(h));
+    Ok(h)
 }
 
 // ---------------------------------------------------------------- OLE 线程
