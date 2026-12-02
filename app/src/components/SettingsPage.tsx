@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDownUp, BookOpen, ImagePlus, Bot, Check, Download, FolderOpen, Globe2, Info, Monitor, Network, LoaderCircle, LockKeyhole, RefreshCw, Save, ShieldCheck, SquareTerminal, Trash2 } from "lucide-react";
 import { Tabs, Checkbox, Description, Radio, RadioGroup, Switch } from "@heroui/react";
-import { api, platformLabel, type CliStatus, type InstalledAgent, type Overview, type SettingsView, type SystemPermission } from "../api";
+import { api, platformLabel, type CliStatus, type InstalledAgent, type Overview, type RelayPoolConfig, type SettingsView, type SystemPermission } from "../api";
 import { AboutPanel } from "./AboutPanel";
 import { AiHintSettings } from "./AiHintSettings";
+import { RelayPoolSection } from "./RelayPoolSection";
 import { ScreenSettings } from "./ScreenSettings";
+import { RendezvousDualSection } from "./RendezvousDualSection";
 import { AgentIcon } from "./Agent";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "@/components/ui/toast";
@@ -249,18 +251,21 @@ export function SettingsPage({
   ov,
   onChanged,
   updater,
+  onOpenDiag,
 }: {
   ov: Overview;
   onChanged: () => void;
   updater: ReturnType<typeof useUpdater>;
+  onOpenDiag?: () => void;
 }) {
   const [tab, setTab] = useState("general");
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [serverChoice, setServerChoice] = useState(CUSTOM_SERVER);
   const [customServer, setCustomServer] = useState("");
-  const [relay, setRelay] = useState("");
+  const [relayPool, setRelayPool] = useState<RelayPoolConfig>({ include_official: true, entries: [], device_preferred: {} });
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const [lanVisible, setLanVisible] = useState(true);
+  const [dualRendezvous, setDualRendezvous] = useState(true);
   const [proxy, setProxy] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -330,10 +335,11 @@ export function SettingsPage({
       const preset = value.server_presets.find((p) => p.address === (value.server ?? value.default_server));
       setServerChoice(preset ? preset.address : CUSTOM_SERVER);
       setCustomServer(preset ? "" : (value.server ?? ""));
-      setRelay(value.relay ?? "");
+      setRelayPool(value.relay_pool ?? { include_official: true, entries: [], device_preferred: {} });
       setName(value.device_name ?? "");
       setProxyEnabled(!!value.proxy);
       setLanVisible(value.lan_visible);
+      setDualRendezvous(value.dual_rendezvous ?? true);
       setProxy(value.proxy ?? "");
     } catch (e) {
       setError(String(e));
@@ -368,7 +374,7 @@ export function SettingsPage({
       setInboxBusy(false);
     }
   };
-  const save = async () => {
+  const saveWithPool = async (poolToSave: RelayPoolConfig, showToast: boolean) => {
     if (!settings || saving) return;
     setSaving(true);
     setError(null);
@@ -377,14 +383,21 @@ export function SettingsPage({
       const server = serverChoice === CUSTOM_SERVER
         ? customServer
         : serverChoice === settings.default_server ? null : serverChoice;
-      await api.saveSettings(server, name, relay, proxyEnabled ? proxy : null, lanVisible, agentCommands);
+      const enabledUrls = poolToSave.entries.filter((e) => e.enabled).map((e) => e.url.trim()).filter(Boolean);
+      const legacyRelay = enabledUrls.length ? enabledUrls.join(", ") : null;
+      await api.saveSettings(server, name, legacyRelay, proxyEnabled ? proxy : null, lanVisible, agentCommands, poolToSave, dualRendezvous);
+      setRelayPool(poolToSave);
       onChanged();
-      toast.success(t("设置已保存并立即应用"));
+      if (showToast) toast.success(t("设置已保存并立即应用"));
     } catch (e) {
       setError(String(e));
+      throw e;
     } finally {
       setSaving(false);
     }
+  };
+  const save = async () => {
+    await saveWithPool(relayPool, true).catch(() => {});
   };
   const removeTrusted = async (id: string, paired = false) => {
     setRemoving(id);
@@ -503,6 +516,15 @@ export function SettingsPage({
                         </Description>
                       </Radio>
                     </RadioGroup>
+                    <RendezvousDualSection
+                      visible={
+                        serverChoice !== CUSTOM_SERVER &&
+                        /^wss:\/\/p2pcli\.(aiqji|yscopy)\.cn\/?$/i.test(serverChoice)
+                      }
+                      enabled={dualRendezvous}
+                      disabled={saving}
+                      onChange={setDualRendezvous}
+                    />
                     {serverChoice === CUSTOM_SERVER && (
                       <Field data-disabled={saving} className="-mt-2 pl-7">
                         <Input
@@ -518,23 +540,16 @@ export function SettingsPage({
                         />
                       </Field>
                     )}
-                    <Field data-disabled={saving}>
-                      <FieldLabel htmlFor="relay-address">{t("中继服务器")}</FieldLabel>
-                      <Input
-                        id="relay-address"
-                        variant="secondary"
-                        value={relay}
-                        placeholder={
-                          settings.effective_relay ?? "https://relay.example.com"
-                        }
-                        onChange={(e) => { setRelay(e.target.value); }}
-                        spellCheck={false}
-                        disabled={saving}
-                      />
-                      <FieldDescription>
-                        {t("直连失败时转发加密数据，多个地址用逗号分隔。")}
-                      </FieldDescription>
-                    </Field>
+                    <RelayPoolSection
+                      ov={ov}
+                      officialRelays={settings.official_relays ?? []}
+                      pool={relayPool}
+                      onChange={setRelayPool}
+                      onPersistPool={async (nextPool) => {
+                        await saveWithPool(nextPool, false);
+                      }}
+                      disabled={saving}
+                    />
                     {/* 手机不能被连，不用让附近的设备看到 */}
                     {!isMobile && <Checkbox isSelected={lanVisible} onChange={setLanVisible} isDisabled={saving}>
                       <Checkbox.Content className="gap-3 text-sm">
@@ -572,6 +587,20 @@ export function SettingsPage({
                         disabled={saving || !proxyEnabled} spellCheck={false} autoComplete="off" />
                       <FieldDescription>{t("填写 HTTP 或混合代理端口，使用 http:// 开头；暂不支持 SOCKS5 和账号密码认证。关闭后直接连接。")}</FieldDescription>
                     </Field>
+                    {onOpenDiag && (
+                      <div className="rounded-lg border p-3.5 flex flex-wrap items-center justify-between gap-3 bg-muted-surface/60">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium">{t("IPv6 唤醒体检与直连加速")}</div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {t("一键排查代理 TUN 吞噬 IPv6、绑定物理网卡绕过代理、信任 Tailscale/EasyTier 虚拟网卡或打开路由器 3 步开启指南。")}
+                          </p>
+                        </div>
+                        <Button variant="outline" size="sm" onClick={onOpenDiag}>
+                          <Network data-icon="inline-start" />
+                          {t("打开网络体检向导")}
+                        </Button>
+                      </div>
+                    )}
                   </FieldGroup>
                 )}
               </Tabs.Panel>

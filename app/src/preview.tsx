@@ -17,6 +17,10 @@ const ov: Overview = {
   password: "ankab7",
   password_fixed: false,
   server: { state: "online" },
+  servers: [
+    { address: "wss://p2pcli.aiqji.cn", primary: true, status: { state: "online" }, code: "246813579" },
+    { address: "wss://p2pcli.yscopy.cn", primary: false, status: { state: "online" }, code: "246813579" },
+  ],
   // s=busy：有人正连着本机用终端；s=busy-many：两台同时连着
   sessions:
     s === "busy" || s === "busy-many"
@@ -63,11 +67,20 @@ if (s === "unconfigured") {
 // s=lan-empty：局域网里没发现设备
 if (s === "unconfigured" || s === "lan-empty") ov.nearby = [];
 if (s === "offline") ov.server = { state: "offline", error: "无法连接牵线服务器" };
+const previewOfficialRelays = [
+  "https://aps1-1.relay.n0.iroh.link.",
+  "https://euc1-1.relay.n0.iroh.link.",
+  "https://use1-1.relay.n0.iroh.link.",
+];
 const previewSettings: SettingsView = {
   server: null, device_name: null, relay: null, proxy: null,
+  relay_pool: { include_official: true, entries: [], device_preferred: {} },
+  official_relays: previewOfficialRelays,
   effective_relay: null, effective_server: "wss://p2pcli.aiqji.cn",
   default_server: "wss://p2pcli.aiqji.cn",
   lan_visible: true,
+  dual_rendezvous: true,
+  dual_rendezvous_available: true,
   agent_commands: {},
   inbox_dir: "/Users/me/Downloads/P2PCLI",
   server_presets: [
@@ -77,7 +90,7 @@ const previewSettings: SettingsView = {
 };
 /** 预览里的远程画面设置 */
 // s=perm-guide：Mac 第一次打开时的权限引导
-const previewScreen = { supported: true, enabled: true, view_only: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide" };
+const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100 };
 const previewPermissions: SystemPermission[] = [{
   id: "local_network",
   name: "局域网访问",
@@ -1237,13 +1250,38 @@ mockIPC(
         previewScreen.enabled = (args as { enabled: boolean }).enabled;
         previewScreen.view_only = (args as { viewOnly: boolean }).viewOnly;
         return { ...previewScreen };
+      case "set_screen_clip_settings":
+        previewScreen.clip_hdrop_enabled = (args as { enabled: boolean }).enabled;
+        previewScreen.clip_hdrop_max_mb = (args as { maxMb: number }).maxMb;
+        return { ...previewScreen };
+      case "connect_ticket":
+        return "p2pcli://connect?id=459a2c0a8c093ad76c1b00d7ecfd6dce576f219cdc3c2907cdfc49b3b9ac9ca9&hints=[240e::1]:7788&v=1";
+      case "pick_local_dir":
+        return "/Users/me/Downloads/Picked";
+      case "pull_files":
+        return "preview-pull-1";
+      case "put_files":
+        return "preview-put-1";
+      case "screen_drop_files":
+        return {
+          transfer_id: "preview-drop-1",
+          conn_id: args.connId ?? 1,
+          mode: args.mode === "focus" ? "focus" : "inbox",
+          target: args.mode === "focus" ? "C:\\Users\\Demo\\Desktop" : "",
+          source: args.mode === "focus" ? "desktop" : null,
+          clipboard_will_set: args.mode === "focus",
+        };
       case "remote_supports_screen":
         return true;
       // 画面窗口（preview.html?window=screen）：只看工具栏和全屏的样子，不真的出画面
       case "screen_window_info":
-        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows" };
+        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows", display: null, display_name: null };
       case "screen_set_fullscreen":
         return (args as { on: boolean }).on;
+      case "screen_set_key_grab":
+        return { active: false, supported: false, degraded_reason: "preview_mode" };
+      case "screen_local_lock_keys":
+        return { caps: false, num: true, scroll: false };
       case "system_permissions":
       case "request_system_permission":
         return previewPermissions;
@@ -1253,11 +1291,37 @@ mockIPC(
         previewSettings.server = args.server?.trim() || null;
         previewSettings.device_name = args.deviceName?.trim() || null;
         previewSettings.relay = args.relay?.trim() || null;
+        if (args.relayPool) previewSettings.relay_pool = args.relayPool;
         previewSettings.proxy = args.proxy?.trim() || null;
         previewSettings.lan_visible = args.lanVisible ?? true;
+        previewSettings.dual_rendezvous = args.dualRendezvous ?? previewSettings.dual_rendezvous;
         previewSettings.agent_commands = args.agentCommands ?? {};
         ov.name = previewSettings.device_name ?? "我的 MacBook Pro";
         return null;
+      case "relay_probe_pool": {
+        const pool = args.pool ?? previewSettings.relay_pool;
+        const custom = (pool.entries ?? []).map((e: any, i: number) => ({
+          id: e.id, name: e.name, url: e.url, official: false, enabled: e.enabled, allow_screen: e.allow_screen,
+          online: true, rtt_ms: 18 + i * 7, home: i === 0, auth_ok: true, error: null,
+        }));
+        const official = pool.include_official ? previewOfficialRelays.map((u, i) => ({
+          id: u, name: u.replace(/^https:\/\//, "").replace(/\.$/, ""), url: u, official: true, enabled: true, allow_screen: false,
+          online: true, rtt_ms: 95 + i * 35, home: custom.length === 0 && i === 0, auth_ok: null, error: null,
+        })) : [];
+        return [...custom, ...official];
+      }
+      case "relay_parse_link": {
+        const parsed = (await import("./lib/pairLink")).parseRelayLink(String(args.text ?? ""));
+        if (!parsed) throw "中继分享口令格式不对";
+        return { id: parsed.url, name: parsed.name || parsed.url, url: parsed.url, token: parsed.token ?? null, tls_fingerprint: parsed.tls_fingerprint ?? null, enabled: true, allow_screen: parsed.allow_screen ?? true, max_screen_mbps: parsed.max_screen_mbps ?? null, quic_port: parsed.quic_port ?? null };
+      }
+      case "relay_build_link":
+        return (await import("./lib/pairLink")).buildRelayLink(args.entry);
+      case "relay_pick_qr_image":
+      case "relay_decode_qr_bytes":
+        return "p2pcli://relay?url=https%3A%2F%2F1.2.3.4%3A8443&token=rly_demo&screen=1&name=%E9%A2%84%E8%A7%88%E8%8A%82%E7%82%B9";
+      case "relay_ssh_deploy":
+        return { share_link: "p2pcli://relay?url=https%3A%2F%2F1.2.3.4%3A8443&token=rly_demo&screen=1", entry: null, log: "预览模式：未连接真实 SSH 服务器" };
       case "restart":
         return null;
       case "transfers":
@@ -1301,6 +1365,28 @@ mockIPC(
         return null;
       case "plugin:barcode-scanner|vibrate":
         return null;
+      case "get_network_boost":
+        return {
+          bind_physical_nic: Boolean((window as any).__previewBindPhysicalNic),
+          trust_overlay_nics: Boolean((window as any).__previewTrustOverlayNics),
+        };
+      case "set_network_boost":
+        (window as any).__previewBindPhysicalNic = Boolean(args?.bindPhysicalNic);
+        (window as any).__previewTrustOverlayNics = Boolean(args?.trustOverlayNics);
+        return {
+          bind_physical_nic: Boolean(args?.bindPhysicalNic),
+          trust_overlay_nics: Boolean(args?.trustOverlayNics),
+        };
+      case "repair_os_ipv6":
+        return {
+          ok: true,
+          needs_reboot: false,
+          applied_steps: ["预览模式：已模拟开启系统 IPv6 自动获取（Automatic）"],
+          message: "已完成系统 IPv6 修复，正在重新检测",
+          manual_command: null,
+        };
+      case "open_router_admin":
+        return null;
       case "diagnose":
         if (s === "error") return Promise.reject("网络检测暂时不可用，请稍后重试。");
         return new Promise((r) =>
@@ -1308,22 +1394,150 @@ mockIPC(
             () =>
               r({
                 rating: "差",
-                summary: "没有 IPv6，IPv4 是对称 NAT：对方网络好时还能直连，否则走中继，延迟会高一些",
+                summary: "当前处于代理 TUN 模式或路由器未开 IPv6：已为你标出优先排查项",
                 ipv6_addrs: [],
+                ipv6_outbound: null,
+                ipv6_lan: [],
                 ipv4_public: "203.0.113.25",
                 nat: "symmetric",
                 nat_source: "relay",
-                stun_error: "小米 STUN 服务器连不上，可能是路由器或代理拦了 UDP 3478",
+                stun_error: "国内 IPv6 STUN 暂未探测到公网出口",
+                port_allocation: { kind: "random" },
+                port_samples: [51204, 58911, 53472],
+                filtering: "address_port",
                 relay: "https://relay.example.com/",
                 relay_connected: true,
                 relay_latency_ms: 38,
+                server: { state: "online" },
                 notes: [
-                  "没有公网 IPv6，只能走 IPv4 打洞或中继",
-                  "IPv4 是对称 NAT（经中继测得）：每个目标外网端口都不同；对方是锥形 NAT 时多半还能打通，对方也是对称 NAT 就只能走中继",
-                  "STUN 检测没成功：小米 STUN 服务器连不上，可能是路由器或代理拦了 UDP 3478",
+                  "检测到活跃代理虚拟网卡 utun4（Clash / Mihomo），Fake-IP 198.18.0.0/16 正在接管解析",
+                  "IPv4 是随机端口对称 NAT（经中继测得），已开启受控生日悖论多埠打洞补偿",
                   "中继已连上：https://relay.example.com/，延迟 38 毫秒",
-                  "牵线服务器在线",
                 ],
+                os_ipv6: {
+                  os: "macos",
+                  state: "ok",
+                  can_auto_fix: false,
+                  issues: [],
+                  detail: "macOS 网络服务「Wi-Fi」IPv6 已设置为自动（Automatic）",
+                },
+                router: {
+                  gateway_ipv4: "192.168.31.1",
+                  gateway_ipv6: null,
+                  gateway_mac: "28:6C:07:11:22:33",
+                  admin_url: "http://192.168.31.1",
+                  brand_id: "xiaomi",
+                  brand_name: "小米 / 红米路由器",
+                  detection_source: "mac_oui",
+                  is_virtual_gateway: false,
+                },
+                tun_conflict: {
+                  kind: "fake_ip_swallowing_ipv6",
+                  suspected_software: "Clash / Mihomo / Surge",
+                  tun_interfaces: ["utun4 (Meta)"],
+                  has_fake_ip: true,
+                  default_route_is_tun: true,
+                  recommended_bind_iface: "en0",
+                  recommended_bind_ipv4: "192.168.31.88",
+                  recommended_bind_ipv6: null,
+                  clash_bypass_rules:
+                    "dns:\n  fake-ip-filter:\n    - '+.p2pcli.aiqji.cn'\nrules:\n  - PROCESS-NAME,p2pcli,DIRECT",
+                  reason: "代理 TUN（utun4）与 Fake-IP 正在接管系统流量与 DNS，可能吞掉本机 IPv6 探测。",
+                },
+                interfaces: [
+                  {
+                    name: "Wi-Fi",
+                    system_name: "en0",
+                    kind: "Wi-Fi 无线网卡",
+                    is_default: true,
+                    is_up: true,
+                    is_tun: false,
+                    overlay_kind: null,
+                    mac: "AA:BB:CC:11:22:33",
+                    ipv4: ["192.168.31.88/24"],
+                    ipv6_global: [],
+                    ipv6_ula: [],
+                    ipv6_link_local: ["fe80::1234/64"],
+                    ipv6_temp_count: 0,
+                    ipv6_deprecated_count: 0,
+                    dns_servers: ["192.168.31.1"],
+                    gateway_v4: "192.168.31.1",
+                    gateway_v6: null,
+                  },
+                ],
+                portmap: {
+                  upnp_available: false,
+                  nat_pmp_available: false,
+                  pcp_v4_available: false,
+                  pcp_v6_supported: false,
+                  mapped_v4: null,
+                  mapped_v6: null,
+                  pcp_v6_lifetime_secs: null,
+                  status: "unavailable",
+                  detail: "未探测到可用的 UPnP / NAT-PMP / PCP 网关映射",
+                },
+                stun_probes: [
+                  {
+                    server: "stun.miwifi.com:3478",
+                    family: "ipv4",
+                    mapped: "203.0.113.25:51204",
+                    latency_ms: 19,
+                    error: null,
+                  },
+                  {
+                    server: "stun.miwifi.com:3478 (IPv6)",
+                    family: "ipv6",
+                    mapped: null,
+                    latency_ms: null,
+                    error: "无公网 IPv6 地址可用",
+                  },
+                ],
+                ipv6_nat_varies: null,
+                birthday_punch_active: true,
+                bind_physical_nic: Boolean((window as any).__previewBindPhysicalNic),
+                bound_physical_ip: (window as any).__previewBindPhysicalNic ? "192.168.31.88" : null,
+                trust_overlay_nics: Boolean((window as any).__previewTrustOverlayNics),
+                route_summary: ["默认物理网关: Wi-Fi (192.168.31.1)", "活跃代理 TUN: utun4"],
+                checkup: {
+                  health: "yellow",
+                  verdict_code: "tun_proxy_conflict",
+                  headline: "检测到代理 TUN（Fake-IP）可能正在挡住直连和 IPv6",
+                  explanation:
+                    "你的 Clash / Mihomo / Surge（utun4）开启了 Fake-IP 或 TUN 接管。开启「直连流量绑定物理网卡绕过代理」或添加分流直连规则后，通常就能恢复原生直连与 IPv6。",
+                  primary_action: "bypass_tun",
+                  layers: [
+                    {
+                      id: "os",
+                      status: "ok",
+                      summary: "本机系统 IPv6 已开启",
+                      detail: "macOS Wi-Fi IPv6 模式为 Automatic",
+                    },
+                    {
+                      id: "proxy_tun",
+                      status: "warn",
+                      summary: "代理 TUN（Clash/Mihomo）接管中",
+                      detail: "Fake-IP 198.18.0.1 活跃，建议绑定物理网卡绕过代理",
+                    },
+                    {
+                      id: "router",
+                      status: "warn",
+                      summary: "小米 / 红米路由器未下发公网 IPv6",
+                      detail: "网关 192.168.31.1 暂无 IPv6 前缀",
+                    },
+                    {
+                      id: "ipv6_stun",
+                      status: "warn",
+                      summary: "暂无可用公网 IPv6",
+                      detail: "本机与路由器均未获得公网 IPv6",
+                    },
+                    {
+                      id: "nat_relay",
+                      status: "ok",
+                      summary: "中继已连接（38 ms），随机端口已开生日悖论打洞",
+                      detail: "IPv4 随机对称 NAT + 38ms 中继兜底",
+                    },
+                  ],
+                },
               }),
             800,
           ),

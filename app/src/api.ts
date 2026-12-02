@@ -346,6 +346,13 @@ export type ServerState =
   | { state: "online" }
   | { state: "offline"; error: string };
 
+export interface RdvServerState {
+  address: string;
+  primary: boolean;
+  status: ServerState;
+  code: string | null;
+}
+
 export interface Overview {
   /** 本机自己：常驻的一条连接，侧边栏的“本机”用它开本地终端、读会话 */
   local?: { conn_id: number; info: RemoteInfo } | null;
@@ -357,6 +364,8 @@ export interface Overview {
   /** 配对密码固定了，重启也不变 */
   password_fixed: boolean;
   server: ServerState;
+  /** 各牵线服务器的逐台登记状态（内置双活启用时有多条） */
+  servers?: RdvServerState[];
   sessions: SessionSummary[];
   recent: RecentDevice[];
   remarks: Record<string, { device: string; sessions: Record<string, string> }>;
@@ -426,6 +435,31 @@ export interface ScreenSettings {
   capture_needs_restart: boolean;
   /** 第一次打开时的权限引导点过“以后再说”或“完成” */
   guide_done: boolean;
+  /** Windows 远程剪贴板 CF_HDROP 实体文件落地兼容（仅 Windows 显示） */
+  clip_hdrop_supported?: boolean;
+  clip_hdrop_enabled?: boolean;
+  clip_hdrop_max_mb?: number;
+}
+
+export type DropTargetSource = "explorer" | "desktop" | "inbox";
+
+export interface ScreenDropResult {
+  transfer_id: string;
+  conn_id: number | null;
+  mode: "inbox" | "focus";
+  target: string;
+  source: DropTargetSource | null;
+  clipboard_will_set: boolean;
+}
+
+export interface ScreenDropClipboardEvent {
+  transfer_id: string;
+  conn_id: number;
+  ok: boolean;
+  count: number;
+  target: string;
+  source: DropTargetSource;
+  error: string | null;
 }
 
 export type ScreenQuality = "sharp" | "balanced" | "smooth";
@@ -455,6 +489,32 @@ export interface ScreenDisplayMode {
   hidpi?: boolean;
 }
 
+export type ScreenKeyProfile = "auto" | "general" | "terminal" | "ide" | "raw";
+
+export interface ScreenLockKeys {
+  caps?: boolean;
+  num?: boolean;
+  scroll?: boolean;
+}
+
+export interface KeyGrabStatusView {
+  active: boolean;
+  supported: boolean;
+  degraded_reason: string | null;
+}
+
+export type KeyGrabEventPayload =
+  | {
+      kind: "key";
+      code: string;
+      down: boolean;
+      shift: boolean;
+      ctrl: boolean;
+      alt: boolean;
+      meta: boolean;
+    }
+  | { kind: "escaped" };
+
 export interface ScreenStarted {
   displays: ScreenDisplay[];
   display: string;
@@ -466,6 +526,10 @@ export interface ScreenStarted {
   input_v2?: boolean;
   /** 对方替我们转换快捷键（⌘ 和 Ctrl、行首行尾这些）：发原样的键；老版本没有这项，那时自己对调 ⌘ 和 Ctrl */
   translate_keys?: boolean;
+  /** 对方支持动态切换快捷键场景与直发组合键 */
+  key_config?: boolean;
+  /** 会话开始时被连方的锁定键状态 */
+  lock_keys?: ScreenLockKeys;
   /** 对方能传声音；0 或者没有是不能（老版本、系统不支持） */
   audio_token?: number;
   /** 能让对方盖上隐私屏；老版本没有这项 */
@@ -516,6 +580,12 @@ export type ScreenViewerMsg =
   | { t: "input"; ev: ScreenInput }
   /** 只在对方 ScreenStarted.translate_keys 为真时发 */
   | { t: "translate_keys"; on: boolean }
+  /** 只在对方 ScreenStarted.key_config 为真时发 */
+  | { t: "key_config"; profile: ScreenKeyProfile; alt_shortcuts: boolean }
+  /** 只在对方 ScreenStarted.key_config 为真时发 */
+  | { t: "send_chord"; codes: string[] }
+  /** 同步锁定键状态到被连方 */
+  | { t: "sync_lock_keys"; state: ScreenLockKeys }
   /** 只在对方 ScreenStarted.privacy 为真时发 */
   | { t: "privacy"; on: boolean }
   /** 只在 ScreenStarted.display_modes 为真时发 */
@@ -531,6 +601,8 @@ export type ScreenHostMsg =
   | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number }
   | { t: "cursor"; x: number; y: number; visible: boolean }
   | { t: "cursor_shape"; shape: ScreenCursorShape }
+  /** 被连方的锁定键状态变化 */
+  | { t: "lock_keys"; state: ScreenLockKeys }
   /** 隐私屏现在盖没盖着；note 是没盖成或被撤掉的原因 */
   | { t: "privacy"; on: boolean; note?: string }
   /** 屏幕列表变了（换了分辨率、建了或删了虚拟屏）；note 是没办成的原因 */
@@ -664,11 +736,67 @@ export type HostEvent =
 
 export type TermStatus = { type: "exited"; code: number | null } | { type: "closed"; reason: string | null };
 
+export interface RelayEntry {
+  id: string;
+  name: string;
+  url: string;
+  token?: string | null;
+  tls_fingerprint?: string | null;
+  enabled: boolean;
+  allow_screen: boolean;
+  max_screen_mbps?: number | null;
+  quic_port?: number | null;
+}
+
+export interface RelayPoolConfig {
+  include_official: boolean;
+  entries: RelayEntry[];
+  device_preferred: Record<string, string>;
+}
+
+export interface RelayProbeResult {
+  id: string;
+  name: string;
+  url: string;
+  official: boolean;
+  enabled: boolean;
+  allow_screen: boolean;
+  online: boolean;
+  rtt_ms: number | null;
+  home: boolean;
+  auth_ok: boolean | null;
+  error: string | null;
+}
+
+export interface SshDeployRequest {
+  host: string;
+  port?: number | null;
+  user?: string | null;
+  identity_file?: string | null;
+  mode?: "auto" | "sslip" | "nip" | "domain" | "self-signed";
+  domain?: string | null;
+  acme_email?: string | null;
+  https_port?: number | null;
+  quic_port?: number | null;
+  relay_name?: string | null;
+  max_conns?: number | null;
+  max_screen_mbps?: number | null;
+  mirror?: string | null;
+}
+
+export interface SshDeployResult {
+  share_link: string | null;
+  entry: RelayEntry | null;
+  log: string;
+}
+
 export interface SettingsView {
   proxy: string | null;
   server: string | null;
   device_name: string | null;
   relay: string | null;
+  relay_pool: RelayPoolConfig;
+  official_relays: string[];
   effective_server: string | null;
   effective_relay: string | null;
   default_server: string;
@@ -680,6 +808,10 @@ export interface SettingsView {
   inbox_dir: string;
   /** 收件目录是自己选的，不是默认的；手机上没有 */
   inbox_custom?: boolean;
+  /** 是否开启内置双活牵线（主选内置节点时同时并连另一台内置节点） */
+  dual_rendezvous?: boolean;
+  /** 当前主选服务器是否支持伴随双活 */
+  dual_rendezvous_available?: boolean;
 }
 
 export type SystemPermissionStatus = "granted" | "denied" | "unknown";
@@ -714,6 +846,113 @@ export interface ServerPreset {
 }
 
 export type NatKind = "none" | "cone" | "symmetric" | "unknown";
+export type OverlayKind = "tailscale" | "easy_tier" | "wire_guard" | "zero_tier";
+export type TunConflictKind =
+  | "fake_ip_swallowing_ipv6"
+  | "default_route_hijacked"
+  | "tun_active_coexisting";
+
+export interface RouterInfo {
+  gateway_ipv4: string | null;
+  gateway_ipv6: string | null;
+  gateway_mac: string | null;
+  admin_url: string | null;
+  brand_id: string;
+  brand_name: string;
+  detection_source: string;
+  is_virtual_gateway: boolean;
+}
+
+export interface TunConflict {
+  kind: TunConflictKind;
+  suspected_software: string;
+  tun_interfaces: string[];
+  has_fake_ip: boolean;
+  default_route_is_tun: boolean;
+  recommended_bind_iface: string | null;
+  recommended_bind_ipv4: string | null;
+  recommended_bind_ipv6: string | null;
+  clash_bypass_rules: string;
+  reason: string;
+}
+
+export interface InterfaceDiag {
+  name: string;
+  system_name: string;
+  kind: string;
+  is_default: boolean;
+  is_up: boolean;
+  is_tun: boolean;
+  overlay_kind: OverlayKind | null;
+  mac: string | null;
+  ipv4: string[];
+  ipv6_global: string[];
+  ipv6_ula: string[];
+  ipv6_link_local: string[];
+  ipv6_temp_count: number;
+  ipv6_deprecated_count: number;
+  dns_servers: string[];
+  gateway_v4: string | null;
+  gateway_v6: string | null;
+}
+
+export interface PortmapReport {
+  upnp_available: boolean;
+  nat_pmp_available: boolean;
+  pcp_v4_available: boolean;
+  pcp_v6_supported: boolean;
+  mapped_v4: string | null;
+  mapped_v6: string | null;
+  pcp_v6_lifetime_secs: number | null;
+  status: string;
+  detail: string;
+}
+
+export interface StunProbeDetail {
+  server: string;
+  family: string;
+  mapped: string | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface CheckupLayer {
+  id: string;
+  status: "ok" | "warn" | "error" | "info" | string;
+  summary: string;
+  detail: string;
+}
+
+export interface OsIpv6Status {
+  os: string;
+  state: "ok" | "disabled" | "link_local_only" | "unsupported" | string;
+  can_auto_fix: boolean;
+  issues: string[];
+  detail: string;
+}
+
+export interface Ipv6Checkup {
+  health: "green" | "yellow" | "red";
+  verdict_code: string;
+  headline: string;
+  explanation: string;
+  primary_action: "none" | "fix_os_ipv6" | "bypass_tun" | "open_router" | "use_relay" | "retry" | string;
+  layers: CheckupLayer[];
+}
+
+export interface OsFixResult {
+  ok: boolean;
+  needs_reboot: boolean;
+  applied_steps: string[];
+  message: string;
+  manual_command: string | null;
+}
+
+export interface NetworkBoostSettings {
+  bind_physical_nic: boolean;
+  trust_overlay_nics: boolean;
+}
+
 export interface Diagnosis {
   rating: "好" | "一般" | "差" | "未知";
   summary: string;
@@ -735,7 +974,21 @@ export interface Diagnosis {
   relay: string | null;
   relay_connected: boolean;
   relay_latency_ms: number | null;
+  server?: ServerState | null;
   notes: string[];
+  checkup?: Ipv6Checkup;
+  os_ipv6?: OsIpv6Status;
+  router?: RouterInfo;
+  tun_conflict?: TunConflict | null;
+  interfaces?: InterfaceDiag[];
+  portmap?: PortmapReport;
+  stun_probes?: StunProbeDetail[];
+  ipv6_nat_varies?: boolean | null;
+  birthday_punch_active?: boolean;
+  bind_physical_nic?: boolean;
+  bound_physical_ip?: string | null;
+  trust_overlay_nics?: boolean;
+  route_summary?: string[];
 }
 
 /** 解码器认不认 P3 原色（smpte432）：不认的话配置解码器会直接报错，就别请对方按 P3 传 */
@@ -789,6 +1042,11 @@ export const api = {
   overview: () => invoke<Overview>("overview"),
   scanNearby: () => invoke<NearbyDevice[]>("scan_nearby"),
   diagnose: () => invoke<Diagnosis>("diagnose"),
+  repairOsIpv6: () => invoke<OsFixResult>("repair_os_ipv6"),
+  openRouterAdmin: (url: string) => invoke<void>("open_router_admin", { url }),
+  getNetworkBoost: () => invoke<NetworkBoostSettings>("get_network_boost"),
+  setNetworkBoost: (bindPhysicalNic: boolean, trustOverlayNics: boolean) =>
+    invoke<NetworkBoostSettings>("set_network_boost", { bindPhysicalNic, trustOverlayNics }),
   showLogs: () => invoke<void>("show_logs"),
   refreshPassword: () => invoke<string>("refresh_password"),
   setPasswordFixed: (fixed: boolean) => invoke("set_password_fixed", { fixed }),
@@ -808,6 +1066,19 @@ export const api = {
   /** 在后台发文件，返回传输编号；target 是设备公钥、设备码或名字 */
   sendFiles: (target: string, paths: string[]) => invoke<string>("send_files", { target, paths }),
   transfers: () => invoke<Transfer[]>("transfers"),
+  /** 生成不依赖单个牵线服务器的自包含连接票据 */
+  connectTicket: (includePassword = false) => invoke<string>("connect_ticket", { includePassword }),
+  /** 选择一个本地保存目录 */
+  pickLocalDir: (title?: string) => invoke<string | null>("pick_local_dir", { title: title ?? null }),
+  /** 从当前连接拉取远程文件/文件夹到本地目录 */
+  pullFiles: (connId: number, remotePaths: string[], localDir: string) =>
+    invoke<string>("pull_files", { connId, remotePaths, localDir }),
+  /** 通过当前连接把本地文件/文件夹推到远程指定目录 */
+  putFiles: (connId: number, localPaths: string[], remoteDir: string, overwrite = true) =>
+    invoke<string>("put_files", { connId, localPaths, remoteDir, overwrite }),
+  /** 远程画面拖放：left = inbox，right = focus（自动解析焦点目录并写入对方剪贴板） */
+  screenDropFiles: (endpointId: string, connId: number | null, paths: string[], mode: "inbox" | "focus") =>
+    invoke<ScreenDropResult>("screen_drop_files", { endpointId, connId, paths, mode }),
   /** 系统选择框，没选返回空。手机上选的文件先存进缓存目录，返回的是存好的路径；手机不能选文件夹 */
   pickPaths: async (folders: boolean): Promise<string[]> => {
     if (!isMobile) return invoke<string[]>("pick_paths", { folders });
@@ -939,6 +1210,7 @@ export const api = {
   /** 远程画面：本机被看时的设置 */
   screenSettings: () => invoke<ScreenSettings>("screen_settings"),
   setScreenSettings: (enabled: boolean, viewOnly: boolean) => invoke<ScreenSettings>("set_screen_settings", { enabled, viewOnly }),
+  setScreenClipSettings: (enabled: boolean, maxMb: number) => invoke<ScreenSettings>("set_screen_clip_settings", { enabled, maxMb }),
   setScreenPrivacy: (privacy: PrivacySettings) => invoke<ScreenSettings>("set_screen_privacy", { privacy }),
   /** 弹选择框选背景图片；没选是 null */
   screenPrivacyPickImage: () => invoke<ScreenSettings | null>("screen_privacy_pick_image"),
@@ -954,15 +1226,33 @@ export const api = {
   stopScreenShare: (id?: number) => invoke<void>("stop_screen_share", { id: id ?? null }),
   /** 远程画面：看别的设备 */
   remoteSupportsScreen: (connId: number) => invoke<boolean>("remote_supports_screen", { connId }),
-  openScreenWindow: (endpointId: string, deviceName: string, platform: string) => invoke<void>("open_screen_window", { endpointId, deviceName, platform }),
+  openScreenWindow: (endpointId: string, deviceName: string, platform: string, display?: string | null, displayName?: string | null) =>
+    invoke<void>("open_screen_window", { endpointId, deviceName, platform, display: display ?? null, displayName: displayName ?? null }),
   /** 画面窗口用哪条连接：在用的那条还活着就一直用它，断了才换成这台设备最新的一条 */
   screenConnection: (endpointId: string, current: number | null) => invoke<number | null>("screen_connection", { endpointId, current }),
   /** 画面窗口进出全屏，返回现在是不是全屏（macOS 用简单全屏，藏掉菜单栏） */
   screenSetFullscreen: (on: boolean) => invoke<boolean>("screen_set_fullscreen", { on }),
-  screenWindowInfo: () => invoke<{ endpoint_id: string; device_name: string; platform: string }>("screen_window_info"),
+  screenSetKeyGrab: (enabled: boolean, paused = false) => invoke<KeyGrabStatusView>("screen_set_key_grab", { enabled, paused }),
+  screenLocalLockKeys: () => invoke<ScreenLockKeys | null>("screen_local_lock_keys"),
+  screenWindowInfo: () =>
+    invoke<{ endpoint_id: string; device_name: string; platform: string; display?: string | null; display_name?: string | null }>("screen_window_info"),
   /** 对方点了同意才返回；画面和状态从 onEvent 送来 */
   /** keyboard：本机键盘是 Mac 的还是 PC 的；translateKeys：一开始要不要让对方转换快捷键 */
-  screenOpen: (connId: number, quality: ScreenQuality, control: boolean, display: string | null, codecs: ScreenCodec[], chroma444: boolean, keyboard: "mac" | "pc", translateKeys: boolean, audioOn: boolean, onEvent: (ev: ScreenStreamEvent) => void) => {
+  screenOpen: (
+    connId: number,
+    quality: ScreenQuality,
+    control: boolean,
+    display: string | null,
+    codecs: ScreenCodec[],
+    chroma444: boolean,
+    keyboard: "mac" | "pc",
+    translateKeys: boolean,
+    keyProfile: ScreenKeyProfile,
+    altShortcuts: boolean,
+    lockSync: boolean,
+    audioOn: boolean,
+    onEvent: (ev: ScreenStreamEvent) => void,
+  ) => {
     const events = new Channel<ArrayBuffer>();
     const decoder = new TextDecoder();
     events.onmessage = (raw) => {
@@ -984,7 +1274,25 @@ export const api = {
     // 认得解码配置里的范围、色域标记；屏幕是广色域就请对方按 P3 传
     const wideGamut = typeof matchMedia === "function" && matchMedia("(color-gamut: p3)").matches && supportsP3Video();
     return displayRefreshHz().then((refreshHz) =>
-      invoke<{ screen_id: number; started: ScreenStarted }>("screen_open", { connId, quality, control, display, codecs, colorTags: true, wideGamut, chroma444, clipboard: true, refreshHz, keyboard, translateKeys, audioOn, events }));
+      invoke<{ screen_id: number; started: ScreenStarted }>("screen_open", {
+        connId,
+        quality,
+        control,
+        display,
+        codecs,
+        colorTags: true,
+        wideGamut,
+        chroma444,
+        clipboard: true,
+        refreshHz,
+        keyboard,
+        translateKeys,
+        keyProfile,
+        altShortcuts,
+        lockSync,
+        audioOn,
+        events,
+      }));
   },
   /** clipboard：先看一眼本机剪贴板，变了就先把清单发过去，再发这批消息 */
   screenSend: (screenId: number, msgs: ScreenViewerMsg[], clipboard = false) => invoke<void>("screen_send", { screenId, msgs, clipboard }),
@@ -999,8 +1307,22 @@ export const api = {
   systemPermissions: () => invoke<SystemPermission[]>("system_permissions"),
   requestSystemPermission: (permission: string) => invoke<SystemPermission[]>("request_system_permission", { permission }),
   openSystemSettings: (permission: string) => invoke<void>("open_system_settings", { permission }),
-  saveSettings: (server: string | null, deviceName: string | null, relay: string | null, proxy: string | null, lanVisible: boolean, agentCommands: Record<string, string>) =>
-    invoke("save_settings", { server, deviceName, relay, proxy, lanVisible, agentCommands }),
+  saveSettings: (
+    server: string | null,
+    deviceName: string | null,
+    relay: string | null,
+    proxy: string | null,
+    lanVisible: boolean,
+    agentCommands: Record<string, string>,
+    relayPool?: RelayPoolConfig | null,
+    dualRendezvous?: boolean,
+  ) => invoke("save_settings", { server, deviceName, relay, relayPool: relayPool ?? null, proxy, lanVisible, agentCommands, dualRendezvous: dualRendezvous ?? null }),
+  relayProbePool: (pool?: RelayPoolConfig | null) => invoke<RelayProbeResult[]>("relay_probe_pool", { pool: pool ?? null }),
+  relayParseLink: (text: string) => invoke<RelayEntry>("relay_parse_link", { text }),
+  relayBuildLink: (entry: RelayEntry) => invoke<string>("relay_build_link", { entry }),
+  relayPickQrImage: () => invoke<string | null>("relay_pick_qr_image"),
+  relayDecodeQrBytes: (bytes: number[]) => invoke<string>("relay_decode_qr_bytes", { bytes }),
+  relaySshDeploy: (req: SshDeployRequest) => invoke<SshDeployResult>("relay_ssh_deploy", { req }),
   restart: () => invoke("restart"),
 };
 

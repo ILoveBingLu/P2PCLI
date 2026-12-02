@@ -11,6 +11,7 @@ pub mod collaboration;
 pub mod control;
 pub mod diag;
 pub mod dirs;
+pub mod drop_target;
 pub mod exec;
 pub mod files;
 pub mod git_ops;
@@ -20,8 +21,10 @@ pub mod identity;
 pub mod lan;
 pub mod lsp;
 pub mod natpredict;
+pub mod net_env;
 pub mod node;
 pub mod path;
+pub mod portmap;
 pub mod ports;
 pub mod presence;
 pub mod proto;
@@ -36,8 +39,10 @@ pub mod pty;
 #[cfg(feature = "host")]
 pub mod tmux_control;
 pub mod rdv_ws;
+pub mod relay;
 pub mod rendezvous;
 pub mod reverse;
+pub mod router_oui;
 /// 被连方给连过来的设备一个 SSH 服务（用户态 sshd）
 #[cfg(feature = "host")]
 pub mod ssh_host;
@@ -48,6 +53,7 @@ pub mod screen_keys;
 pub mod store;
 pub mod sessions;
 mod session_diagnostics;
+pub mod ticket;
 pub mod v6;
 pub mod web_ide;
 

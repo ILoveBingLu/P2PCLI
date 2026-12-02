@@ -107,6 +107,13 @@ pub(crate) fn apply(base: &NodeConfig, s: &MobileSettings) -> NodeConfig {
     if let Some(proxy) = &s.proxy {
         cfg.proxy = Some(proxy.clone());
     }
+    if !cfg.offline {
+        cfg.extra_servers = cfg
+            .server
+            .as_deref()
+            .map(p2pcli_core::rendezvous::companion_presets)
+            .unwrap_or_default();
+    }
     cfg
 }
 

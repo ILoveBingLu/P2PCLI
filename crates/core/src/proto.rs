@@ -31,6 +31,8 @@ pub const REVERSE_FORWARD_V1: &str = "reverse_forward_v1";
 pub const SSH_V1: &str = "ssh_v1";
 /// 网页版 IDE（code serve-web）：按需下载官方 CLI 并在受控端托管 Web IDE 服务
 pub const WEB_IDE_V1: &str = "web_ide_v1";
+/// 远控拖放落点感知：查询当前焦点资源管理器/桌面落点、将落地文件填入远程系统剪贴板
+pub const SMART_DROP_V1: &str = "smart_drop_v1";
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
 pub const MAX_FRAME: usize = 1 << 20;
@@ -250,7 +252,24 @@ pub enum Msg {
     /// 把对方电脑上的文件拉过来：之后这条流按传文件的格式走，对方是发送方
     GetFiles { paths: Vec<String> },
     /// 把文件推到对方电脑上指定的目录：之后这条流按传文件的格式走，对方是接收方
-    PutFiles { dest: String },
+    PutFiles {
+        dest: String,
+        #[serde(default = "default_true")]
+        overwrite: bool,
+    },
+    /// 查询远控拖放的智能落点目录（焦点文件管理器 → 桌面 → 收件夹）
+    ResolveDropTarget,
+    DropTargetResolved {
+        dir: String,
+        source: crate::drop_target::DropTargetSource,
+    },
+    /// 把刚保存到被控端的文件路径写入系统剪贴板，方便直接 Ctrl+V
+    SetClipboardFiles { paths: Vec<String> },
+    ClipboardFilesSet {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     Resize {
         cols: u16,
         rows: u16,
@@ -293,6 +312,10 @@ pub enum Msg {
     Error {
         message: String,
     },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -486,11 +509,35 @@ mod tests {
             },
             Msg::WebIdeStop,
             Msg::WebIdeStopped,
+            Msg::ResolveDropTarget,
+            Msg::DropTargetResolved {
+                dir: r"C:\Users\alice\Desktop".into(),
+                source: crate::drop_target::DropTargetSource::Desktop,
+            },
+            Msg::SetClipboardFiles {
+                paths: vec![r"C:\Users\alice\Desktop\report.pdf".into()],
+            },
+            Msg::ClipboardFilesSet {
+                ok: true,
+                note: None,
+            },
+            Msg::PutFiles {
+                dest: "/tmp".into(),
+                overwrite: false,
+            },
         ];
         for msg in msgs {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<Msg>(&json).unwrap(), msg);
         }
+        let legacy_put: Msg = serde_json::from_str(r#"{"t":"put_files","dest":"/tmp/a"}"#).unwrap();
+        assert_eq!(
+            legacy_put,
+            Msg::PutFiles {
+                dest: "/tmp/a".into(),
+                overwrite: true,
+            }
+        );
     }
 
     #[test]

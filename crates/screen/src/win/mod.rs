@@ -4,14 +4,16 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
-use p2pcli_core::screen::{CaptureOptions, DisplayInfo, InputEvent, ScreenBackend, ScreenCapture};
+use p2pcli_core::screen::{CaptureOptions, DisplayInfo, InputEvent, LockKeys, ScreenBackend, ScreenCapture};
+use p2pcli_core::screen_keys::FrontmostScene;
 use windows::Graphics::Capture::GraphicsCaptureSession;
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{BOOL, PCWSTR};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, MONITORINFOF_PRIMARY};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 #[cfg(test)]
 mod bench;
@@ -20,7 +22,9 @@ mod capture;
 pub(crate) mod clip;
 mod cursor;
 mod encode;
-mod input;
+mod explorer;
+pub(crate) mod input;
+pub(crate) mod key_grab;
 mod modes;
 mod privacy;
 pub(crate) mod shot;
@@ -28,7 +32,11 @@ mod synthetic;
 mod yuv444;
 
 pub fn backend() -> Option<Arc<dyn ScreenBackend>> {
-    Some(Arc::new(WinBackend { input: Mutex::new(input::Injector::default()), cursor: cursor::CursorReader::default() }))
+    Some(Arc::new(WinBackend {
+        input: Mutex::new(input::Injector::default()),
+        cursor: cursor::CursorReader::default(),
+        scene: Mutex::new(None),
+    }))
 }
 
 /// 合成屏幕：定时出会动的画面，走和真抓屏一样的转换、编码和流控，给端到端测试用
@@ -39,6 +47,80 @@ pub fn synthetic_backend() -> Option<Arc<dyn ScreenBackend>> {
 pub struct WinBackend {
     input: Mutex<input::Injector>,
     cursor: cursor::CursorReader,
+    scene: Mutex<Option<(std::time::Instant, FrontmostScene)>>,
+}
+
+const WIN_TERMINALS: &[&str] = &[
+    "wt.exe",
+    "windowsterminal.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "alacritty.exe",
+    "wezterm-gui.exe",
+    "mintty.exe",
+    "conemu64.exe",
+    "conemu.exe",
+    "tabby.exe",
+    "hyper.exe",
+    "rio.exe",
+    "kitty.exe",
+    "putty.exe",
+];
+
+const WIN_IDES: &[&str] = &[
+    "code.exe",
+    "code - insiders.exe",
+    "cursor.exe",
+    "zed.exe",
+    "idea64.exe",
+    "pycharm64.exe",
+    "webstorm64.exe",
+    "clion64.exe",
+    "goland64.exe",
+    "rider64.exe",
+    "rustrover64.exe",
+    "phpstorm64.exe",
+    "datagrip64.exe",
+    "devenv.exe",
+    "sublime_text.exe",
+    "windsurf.exe",
+    "antigravity.exe",
+    "trae.exe",
+];
+
+fn frontmost_process_name() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(|s| s.to_ascii_lowercase())
+    }
+}
+
+fn classify_exe(exe: &str) -> FrontmostScene {
+    if WIN_TERMINALS.contains(&exe) {
+        FrontmostScene::Terminal
+    } else if WIN_IDES.contains(&exe) {
+        FrontmostScene::Ide
+    } else {
+        FrontmostScene::General
+    }
 }
 
 /// 一块屏幕：系统里的设备名（\\.\DISPLAY1）当编号，加上它在虚拟桌面里的位置（物理像素）
@@ -139,6 +221,30 @@ impl ScreenBackend for WinBackend {
         true
     }
 
+    fn frontmost_terminal(&self) -> bool {
+        self.frontmost_scene() == FrontmostScene::Terminal
+    }
+
+    fn frontmost_scene(&self) -> FrontmostScene {
+        let mut cache = self.scene.lock().unwrap();
+        if let Some((at, scene)) = *cache
+            && at.elapsed() < std::time::Duration::from_millis(300)
+        {
+            return scene;
+        }
+        let scene = frontmost_process_name().map_or(FrontmostScene::General, |exe| classify_exe(&exe));
+        *cache = Some((std::time::Instant::now(), scene));
+        scene
+    }
+
+    fn lock_keys(&self) -> Option<LockKeys> {
+        Some(input::lock_keys())
+    }
+
+    fn sync_lock_keys(&self, want: LockKeys) -> Result<LockKeys> {
+        Ok(self.input.lock().unwrap().sync_lock_keys(want))
+    }
+
     fn audio_supported(&self) -> bool {
         true
     }
@@ -174,5 +280,26 @@ impl ScreenBackend for WinBackend {
 
     fn start_privacy(&self, style: &p2pcli_core::screen::PrivacyStyle, block_input: bool) -> Result<Box<dyn std::any::Any + Send>> {
         Ok(Box::new(privacy::WinPrivacy::start(style, block_input)?))
+    }
+
+    fn focused_explorer_dir(&self) -> Option<std::path::PathBuf> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if n <= 0 {
+            return None;
+        }
+        let class = String::from_utf16_lossy(&buf[..n as usize]);
+        if class != "CabinetWClass" && class != "ExploreWClass" {
+            return None;
+        }
+        explorer::folder_of(hwnd)
+    }
+
+    fn set_clipboard_files(&self, paths: &[std::path::PathBuf]) -> Result<()> {
+        clip::write_local_files(paths)
     }
 }

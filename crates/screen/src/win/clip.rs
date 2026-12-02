@@ -10,13 +10,14 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use anyhow::{Context, Result, anyhow, bail};
 use p2pcli_core::screen_clip::{ClipContent, ClipEntry, ClipPlatform, ClipSource};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{
-    DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_FAIL, E_NOTIMPL, HANDLE, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
+    DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_FAIL, E_NOTIMPL, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
     STG_E_ACCESSDENIED, STG_E_READFAULT, WPARAM,
 };
 use windows::Win32::System::Com::{
@@ -25,17 +26,20 @@ use windows::Win32::System::Com::{
     TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, OleInitialize, OleSetClipboard, ReleaseStgMedium};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FILEDESCRIPTORW, HDROP, SHCreateStdEnumFmtEtc};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WM_APP,
+    CreateWindowExW, DispatchMessageW, GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WM_APP,
 };
 use windows::core::{BOOL, HRESULT, HSTRING, Ref, implement};
+
+/// 通过 SetClipboardData(CF_HDROP) 写入本机拖放文件路径时的序号，避免剪贴板监听反向回传
+static LOCAL_FILES_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct WinClip;
 
@@ -67,9 +71,15 @@ fn register(name: &str) -> u16 {
 
 /// 打开剪贴板做事：别的程序正占着的话等一会儿再试
 fn with_clipboard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    with_clipboard_owner(None, f)
+}
+
+/// 要往剪贴板里写数据时得带个窗口当主人：MSDN 说 OpenClipboard(NULL) 之后 EmptyClipboard 会把主人置空，
+/// 接着 SetClipboardData 就会失败
+fn with_clipboard_owner<T>(owner: Option<HWND>, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut tries = 0;
     loop {
-        if unsafe { OpenClipboard(None) }.is_ok() {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             break;
         }
         tries += 1;
@@ -198,6 +208,10 @@ impl ClipPlatform for WinClip {
     }
 
     fn is_ours(&self) -> bool {
+        let local_seq = LOCAL_FILES_SEQ.load(Ordering::SeqCst);
+        if local_seq != 0 && self.change_count() == local_seq {
+            return true;
+        }
         unsafe {
             let Ok(owner) = GetClipboardOwner() else { return false };
             if owner.is_invalid() {
@@ -263,6 +277,63 @@ impl ClipPlatform for WinClip {
     }
 }
 
+/// 将本机已有文件（例如拖入远控保存好的文件）写入 Windows 剪贴板（`CF_HDROP`），方便用户直接 `Ctrl+V`
+pub fn write_local_files(paths: &[PathBuf]) -> Result<()> {
+    let valid: Vec<String> = paths
+        .iter()
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if valid.is_empty() {
+        bail!("没有可写入剪贴板的有效文件");
+    }
+    let bytes = crate::clip_policy::encode_dropfiles_wide(&valid);
+    sta(move || {
+        let _ = unsafe { OleSetClipboard(None::<&IDataObject>) };
+        with_clipboard_owner(Some(owner_window()?), || unsafe {
+            EmptyClipboard().context("清空剪贴板失败")?;
+            let g = to_global(&bytes)?;
+            if let Err(e) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(g.0))) {
+                let _ = GlobalFree(Some(g));
+                return Err(anyhow!("写入剪贴板文件失败：{e}"));
+            }
+            Ok(())
+        })?;
+        let seq = unsafe { GetClipboardSequenceNumber() } as u64;
+        LOCAL_FILES_SEQ.store(seq, Ordering::SeqCst);
+        Ok(())
+    })?
+}
+
+/// OLE 线程上的一个只收消息的隐形窗口，当剪贴板的主人。只能在 OLE 线程上调
+fn owner_window() -> Result<HWND> {
+    thread_local! {
+        static OWNER: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some(h) = OWNER.get() {
+        return Ok(h);
+    }
+    let h = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("STATIC"),
+            windows::core::w!("p2pcli-clipboard-owner"),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
+    .context("建剪贴板主人窗口失败")?;
+    OWNER.set(Some(h));
+    Ok(h)
+}
+
 // ---------------------------------------------------------------- OLE 线程
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -323,6 +394,7 @@ enum Kind {
     Dib,
     Descriptor,
     Contents,
+    Hdrop,
     DropEffect,
     Exclude,
 }
@@ -331,6 +403,7 @@ enum Kind {
 struct DataObject {
     source: Arc<dyn ClipSource>,
     formats: Vec<(FORMATETC, Kind)>,
+    hdrop_max_bytes: Option<u64>,
 }
 
 fn etc(cf: u16, tymed: i32) -> FORMATETC {
@@ -341,6 +414,7 @@ impl DataObject {
     fn new(source: Arc<dyn ClipSource>) -> Self {
         let offer = source.offer();
         let mut formats: Vec<(FORMATETC, Kind)> = Vec::new();
+        let mut hdrop_max_bytes = None;
         let mut add = |cf: u16, tymed: i32, kind: Kind| {
             if cf != 0 && !formats.iter().any(|(f, _)| f.cfFormat == cf) {
                 formats.push((etc(cf, tymed), kind));
@@ -351,6 +425,23 @@ impl DataObject {
             add(register("FileGroupDescriptorW"), hg, Kind::Descriptor);
             add(register("FileContents"), TYMED_ISTREAM.0, Kind::Contents);
             add(register("Preferred DropEffect"), hg, Kind::DropEffect);
+            let cfg = crate::clip_policy::win_clip_hdrop_config();
+            let mode = crate::clip_policy::decide_win_file_paste_mode(offer, &cfg);
+            if mode != crate::clip_policy::WinFilePasteMode::VirtualOnly {
+                add(CF_HDROP.0, hg, Kind::Hdrop);
+                hdrop_max_bytes = Some(cfg.max_bytes);
+                if mode == crate::clip_policy::WinFilePasteMode::HybridPrefetchHdrop {
+                    let bg = source.clone();
+                    let max_bytes = cfg.max_bytes;
+                    let _ = std::thread::Builder::new()
+                        .name("p2pcli-clip-prefetch".into())
+                        .spawn(move || {
+                            if let Err(e) = bg.download_within(max_bytes) {
+                                debug!("后台预取剪贴板文件失败（将在粘贴时重试）：{e:#}");
+                            }
+                        });
+                }
+            }
             if offer.format("text").is_some() {
                 add(CF_UNICODETEXT.0, hg, Kind::Text);
             }
@@ -379,7 +470,7 @@ impl DataObject {
         if offer.has_lazy() {
             add(register("ExcludeClipboardContentFromMonitorProcessing"), hg, Kind::Exclude);
         }
-        Self { source, formats }
+        Self { source, formats, hdrop_max_bytes }
     }
 
     fn find(&self, fe: &FORMATETC) -> Option<&Kind> {
@@ -395,6 +486,15 @@ impl DataObject {
             Kind::Png => s.format("png")?,
             Kind::Dib => png_to_dib(&s.format("png")?).ok_or_else(|| anyhow!("对方的图片读不了"))?,
             Kind::Descriptor => descriptor(&s.file_list()?),
+            Kind::Hdrop => {
+                let max_bytes = self.hdrop_max_bytes.unwrap_or(0);
+                let paths: Vec<String> = s
+                    .download_within(max_bytes)?
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                crate::clip_policy::encode_dropfiles_wide(&paths)
+            }
             Kind::DropEffect => 1u32.to_le_bytes().to_vec(),
             Kind::Exclude => 0u32.to_le_bytes().to_vec(),
             Kind::Contents => {

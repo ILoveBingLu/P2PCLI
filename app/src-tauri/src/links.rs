@@ -47,6 +47,81 @@ pub fn open_localhost(port: u16, path: &str, https: bool) -> Result<(), String> 
     launch(&localhost_url(port, path, https)?)
 }
 
+fn is_private_router_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// 校验路由器后台 URL：只认 http/https 协议且主机必须是私有/CGNAT IPv4 或 ULA/链路本地 IPv6
+pub fn is_router_admin_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 256
+        || url.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`' | '@' | '?' | '#')
+        })
+    {
+        return false;
+    }
+    let rest = if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !path.is_empty() && path != "/" {
+        return false;
+    }
+    let valid_port = |s: &str| matches!(s.parse::<u16>(), Ok(p) if p > 0);
+    let host = if host_port.starts_with('[') {
+        let Some(end) = host_port.find(']') else {
+            return false;
+        };
+        let tail = &host_port[end + 1..];
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if !valid_port(port) {
+                return false;
+            }
+        }
+        &host_port[1..end]
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, port)) => {
+                if !valid_port(port) {
+                    return false;
+                }
+                h
+            }
+            None => host_port,
+        }
+    };
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(is_private_router_ip)
+}
+
+/// 在系统浏览器中安全打开本地路由器后台管理页面
+pub fn open_router_admin(url: &str) -> Result<(), String> {
+    if !is_router_admin_url(url) {
+        return Err("仅允许打开内网路由器 IP 管理后台".into());
+    }
+    launch(url)
+}
+
 /// 只认 http://localhost:端口 加一个干净的路径，界面传来的其他东西都不要
 pub(crate) fn localhost_url(port: u16, path: &str, https: bool) -> Result<String, String> {
     let path = if path.is_empty() { "/" } else { path };
@@ -132,5 +207,31 @@ mod tests {
             assert!(!is_project_url(bad), "{bad:?}");
         }
         assert!(open("https://example.com").is_err());
+    }
+
+    #[test]
+    fn router_admin_urls_allow_only_private_gateway_ips() {
+        for ok in [
+            "http://192.168.31.1",
+            "http://192.168.1.1/",
+            "https://10.0.0.1:8443",
+            "http://172.16.0.1:8080/",
+            "http://[fd00::1]",
+        ] {
+            assert!(is_router_admin_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://1.2.3.4",
+            "http://192.168.1.1@evil.com",
+            "http://192.168.1.1/admin",
+            "http://192.168.1.1?a=1",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "http://router.local",
+            "http://192.168.1.1:0",
+        ] {
+            assert!(!is_router_admin_url(bad), "{bad}");
+        }
+        assert!(open_router_admin("http://8.8.8.8").is_err());
     }
 }

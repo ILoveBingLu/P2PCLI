@@ -18,7 +18,7 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
 use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
@@ -63,6 +63,7 @@ pub struct RemoteInfo {
 pub struct RemoteHost {
     link: Link,
     pub info: RemoteInfo,
+    relay_policy: Arc<std::sync::RwLock<crate::relay::ScreenRelayPolicy>>,
 }
 
 enum Link {
@@ -118,7 +119,7 @@ pub async fn handshake(
             password,
             version: me.version.clone(),
             os: me.os.clone(),
-            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
+            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), SMART_DROP_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
         },
     )
     .await?;
@@ -146,6 +147,7 @@ pub async fn handshake(
                 multiplexer,
             },
             link: Link::Net { conn, _control: send, capabilities },
+            relay_policy: Arc::new(std::sync::RwLock::new(crate::relay::ScreenRelayPolicy::default())),
         }),
         Msg::Reject { code } => {
             conn.close(0u32.into(), b"rejected");
@@ -181,8 +183,13 @@ impl RemoteHost {
                 os: me.os.clone(),
                 multiplexer,
             },
-            link: Link::Local { host, owner: endpoint_id },
+            link: Link::Local { host: host.clone(), owner: endpoint_id },
+            relay_policy: host.relay_policy_handle(),
         }
+    }
+
+    pub fn set_relay_policy(&mut self, policy: Arc<std::sync::RwLock<crate::relay::ScreenRelayPolicy>>) {
+        self.relay_policy = policy;
     }
 
     /// 是本机自己，不是远程设备
@@ -199,7 +206,7 @@ impl RemoteHost {
     }
 
     /// 网络连接；本机自己没有
-    fn conn(&self) -> Result<&Connection> {
+    pub(crate) fn conn(&self) -> Result<&Connection> {
         match &self.link {
             Link::Net { conn, .. } => Ok(conn),
             Link::Local { .. } => bail!("本机自己没有这条通道"),
@@ -617,7 +624,7 @@ impl RemoteHost {
         if !self.supports_screen() {
             bail!("对方的 P2PCLI 版本较旧或系统不支持远程画面，请更新对方的 P2PCLI");
         }
-        crate::screen::check_path(&self.path())?;
+        crate::screen::check_path_with_policy(&self.path(), &self.relay_policy.read().unwrap())?;
         let (send, mut recv) = self.open_stream(&Msg::ScreenOpen { open }).await?;
         // 对方可能要弹窗等主人点
         match timeout(APPROVE_TIMEOUT + Duration::from_secs(15), read_msg(&mut recv)).await.map_err(|_| anyhow!("对方一直没有响应"))?? {
@@ -633,6 +640,34 @@ impl RemoteHost {
     /// 对方支不支持反向端口转发（借网）
     pub fn supports_reverse_forward(&self) -> bool {
         matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == REVERSE_FORWARD_V1))
+    }
+
+    /// 对方支不支持远控拖放落点感知与写入远程剪贴板文件路径
+    pub fn supports_smart_drop(&self) -> bool {
+        match &self.link {
+            Link::Local { .. } => cfg!(feature = "host"),
+            Link::Net { capabilities, .. } => capabilities.iter().any(|c| c == SMART_DROP_V1),
+        }
+    }
+
+    pub async fn resolve_drop_target(&self) -> Result<(String, crate::drop_target::DropTargetSource)> {
+        if !self.supports_smart_drop() {
+            bail!("对方的 P2PCLI 版本较旧，不支持远控拖放落点感知");
+        }
+        match self.session_request(Msg::ResolveDropTarget).await? {
+            Msg::DropTargetResolved { dir, source } => Ok((dir, source)),
+            other => bail!("意外的回复：{other:?}"),
+        }
+    }
+
+    pub async fn set_clipboard_files(&self, paths: Vec<String>) -> Result<(bool, Option<String>)> {
+        if !self.supports_smart_drop() {
+            bail!("对方的 P2PCLI 版本较旧，不支持自动填入远程剪贴板");
+        }
+        match self.session_request(Msg::SetClipboardFiles { paths }).await? {
+            Msg::ClipboardFilesSet { ok, note } => Ok((ok, note)),
+            other => bail!("意外的回复：{other:?}"),
+        }
     }
 
     /// 对方支不支持网页版 VS Code（code serve-web 托管）

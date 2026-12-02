@@ -41,12 +41,52 @@ impl ClipSource for Fake {
         Ok(Box::new(Cursor::new(self.files[index].1.clone())))
     }
     fn download(&self) -> Result<Vec<PathBuf>> {
-        unreachable!("Windows 用虚拟文件，不先下载")
+        let dir = std::env::temp_dir().join(format!("p2pcli-win-clip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let mut out = Vec::new();
+        for (entry, bytes) in &self.files {
+            let p = dir.join(entry.path.replace('/', "\\"));
+            if entry.dir {
+                std::fs::create_dir_all(&p)?;
+            } else {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&p, bytes)?;
+            }
+        }
+        for f in &self.offer.files {
+            out.push(dir.join(&f.name));
+        }
+        Ok(out)
     }
 }
 
 fn fake(formats: Vec<ClipFormat>, big: Vec<(String, Vec<u8>)>, files: Vec<ClipFile>, entries: Vec<(ClipEntry, Vec<u8>)>) -> Arc<Fake> {
-    Arc::new(Fake { offer: ClipOffer { id: 1, formats, files }, big, files: entries, asked: AtomicUsize::new(0), log: Mutex::default() })
+    Arc::new(Fake {
+        offer: ClipOffer { id: 1, formats, files, files_total_bytes: None, files_count: None },
+        big,
+        files: entries,
+        asked: AtomicUsize::new(0),
+        log: Mutex::default(),
+    })
+}
+
+fn fake_sized(files: Vec<ClipFile>, entries: Vec<(ClipEntry, Vec<u8>)>, total_bytes: u64, count: u32) -> Arc<Fake> {
+    Arc::new(Fake {
+        offer: ClipOffer {
+            id: 2,
+            formats: vec![],
+            files,
+            files_total_bytes: Some(total_bytes),
+            files_count: Some(count),
+        },
+        big: vec![],
+        files: entries,
+        asked: AtomicUsize::new(0),
+        log: Mutex::default(),
+    })
 }
 
 fn ps(script: &str) -> String {
@@ -144,4 +184,21 @@ fn read_what_others_copied() {
     let png = clip.read_format("png").expect("要能读出图片");
     let dec = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
     assert_eq!((dec.info().width, dec.info().height), (4, 3));
+}
+
+#[test]
+#[ignore]
+fn hdrop_hybrid_mode_stages_small_files() {
+    let clip = p2pcli_screen::clipboard().unwrap();
+    let payload = b"hello wechat hdrop".to_vec();
+    let src = fake_sized(
+        vec![ClipFile { name: "note.txt".into(), dir: false }],
+        vec![(ClipEntry { path: "note.txt".into(), dir: false, size: payload.len() as u64 }, payload.clone())],
+        payload.len() as u64,
+        1,
+    );
+    clip.write(src).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let drop_list = ps("(Get-Clipboard -Format FileDropList) | ForEach-Object { $_.FullName }");
+    assert!(drop_list.ends_with("note.txt"), "expected CF_HDROP FileDropList, got: {drop_list}");
 }

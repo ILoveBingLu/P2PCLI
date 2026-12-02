@@ -252,6 +252,7 @@ async fn main() -> Result<()> {
             agent_commands: Default::default(),
             file_lanes: None,
             custom_transport: None,
+            ..Default::default()
         },
         Arc::new(CliDelegate { approve, screen }),
     )
@@ -452,6 +453,7 @@ async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p
         keyboard: None,
         translate_keys: false,
         audio,
+        ..Default::default()
     }).await?;
     if audio {
         if info.audio_token == 0 {

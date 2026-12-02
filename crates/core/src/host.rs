@@ -21,7 +21,7 @@ use crate::files::Files;
 use crate::identity::DeviceInfo;
 use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
+use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::sessions::SessionManager;
@@ -32,7 +32,7 @@ use crate::store::{TrustStore, write_private};
 /// 本机能回应对面的哪些能力。手机端（关掉 host）不开终端、不让对面碰本机的文件和程序，只剩 AI 协作消息
 fn serves(capability: &str) -> bool {
     #[cfg(feature = "host")]
-    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SSH_V1 | WEB_IDE_V1);
+    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SMART_DROP_V1 | SSH_V1 | WEB_IDE_V1);
     #[cfg(not(feature = "host"))]
     return capability == COLLABORATION_V1;
 }
@@ -270,6 +270,8 @@ pub struct Host {
     node: RwLock<Weak<crate::node::Node>>,
     /// 抓屏、编码、注入键鼠的平台实现；桌面端在支持的系统上挂上来，没挂就不提供远程画面
     screen_backend: RwLock<Option<Arc<dyn ScreenBackend>>>,
+    /// 自建/授权中继放行远程画面策略（按节点池实时更新）
+    relay_policy: Arc<RwLock<crate::relay::ScreenRelayPolicy>>,
     /// 正在看本机画面的：编号 → (摘要, 叫它停下)
     screens: Mutex<HashMap<u64, (ScreenViewerSummary, Arc<tokio::sync::Notify>)>>,
     /// 给连过来的设备的 SSH 服务（用户态 sshd）
@@ -310,6 +312,7 @@ impl Host {
             files: OnceLock::new(),
             node: RwLock::new(Weak::new()),
             screen_backend: RwLock::new(None),
+            relay_policy: Arc::new(RwLock::new(crate::relay::ScreenRelayPolicy::default())),
             screens: Mutex::new(HashMap::new()),
             #[cfg(feature = "host")]
             sshd: crate::ssh_host::UserSshd::new(data_dir),
@@ -321,6 +324,15 @@ impl Host {
     /// 挂上远程画面的平台实现
     pub fn set_screen_backend(&self, backend: Arc<dyn ScreenBackend>) {
         *self.screen_backend.write().unwrap() = Some(backend);
+    }
+
+    /// 更新当前节点池对应的远程画面放行策略
+    pub fn set_relay_policy(&self, policy: crate::relay::ScreenRelayPolicy) {
+        *self.relay_policy.write().unwrap() = policy;
+    }
+
+    pub fn relay_policy_handle(&self) -> Arc<RwLock<crate::relay::ScreenRelayPolicy>> {
+        self.relay_policy.clone()
     }
 
     /// 挂上当前激活的节点（换配置后会更新为新节点）
@@ -764,8 +776,6 @@ impl Host {
             crate::screen_audio::handle_stream(conn.remote_id(), token, send).await;
             return;
         }
-        #[cfg(not(feature = "host"))]
-        let _ = conn;
         let result: Result<()> = async {
             match request {
                 Msg::CollabRequest { request } => {
@@ -969,12 +979,49 @@ impl Host {
                     let peer_name = self.sessions.lock().unwrap().get(&session).map(|e| e.summary.name.clone()).unwrap_or_default();
                     let me = self.me.read().unwrap().clone();
                     info!(session, count = paths.len(), "对面要拉走本机的文件");
-                    self.files()?.serve_get(&peer, &peer_name, &mut send, &mut recv, &me, paths).await?;
+                    self.files()?.serve_get(&peer, &peer_name, &conn, &mut send, &mut recv, &me, paths).await?;
                 }
-                Msg::PutFiles { dest } => {
+                Msg::PutFiles { dest, overwrite } => {
                     let peer: EndpointId = owner.parse()?;
                     info!(session, "对面要把文件推到本机指定目录");
-                    self.files()?.serve_put(&peer, &mut send, &mut recv, dest).await?;
+                    self.files()?.serve_put(&peer, &conn, &mut send, &mut recv, dest, overwrite).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::ResolveDropTarget => {
+                    let backend = self.screen_backend();
+                    let explorer = match backend {
+                        Some(b) => tokio::task::spawn_blocking(move || b.focused_explorer_dir())
+                            .await
+                            .unwrap_or(None),
+                        None => None,
+                    };
+                    let desktop = dirs::desktop_dir();
+                    let inbox = self.files()?.inbox_root();
+                    let resolved = crate::drop_target::resolve_with(explorer, desktop, inbox);
+                    write_msg(
+                        &mut send,
+                        &Msg::DropTargetResolved {
+                            dir: resolved.dir.display().to_string(),
+                            source: resolved.source,
+                        },
+                    )
+                    .await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::SetClipboardFiles { paths } => {
+                    let valid = crate::drop_target::validate_clipboard_paths(&paths);
+                    let (ok, note) = if valid.is_empty() {
+                        (false, Some("没有找到可写入剪贴板的已落地文件".into()))
+                    } else if let Some(backend) = self.screen_backend() {
+                        match tokio::task::spawn_blocking(move || backend.set_clipboard_files(&valid)).await {
+                            Ok(Ok(())) => (true, None),
+                            Ok(Err(e)) => (false, Some(format!("{e:#}"))),
+                            Err(e) => (false, Some(format!("剪贴板任务出错：{e}"))),
+                        }
+                    } else {
+                        (false, Some("当前环境不支持直接写入系统剪贴板".into()))
+                    };
+                    write_msg(&mut send, &Msg::ClipboardFilesSet { ok, note }).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::Open { cols, rows, session_id, persistent, control } => {
@@ -1131,7 +1178,7 @@ impl Host {
         self.screens.lock().unwrap().insert(id, (summary.clone(), stop.clone()));
         info!(session, control, "对方开始查看本机画面");
         self.delegate.event(HostEvent::ScreenStarted { viewer: summary });
-        if let Err(e) = crate::screen::serve(conn, backend, open, control, control_note, privacy, send, recv, stop).await {
+        if let Err(e) = crate::screen::serve(conn, backend, open, control, control_note, privacy, send, recv, stop, self.relay_policy.clone()).await {
             warn!(session, "远程画面结束：{e:#}");
         }
         self.screens.lock().unwrap().remove(&id);
