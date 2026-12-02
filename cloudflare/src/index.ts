@@ -57,6 +57,14 @@ async function verifyAuth(header: string, host: string, now: number): Promise<st
   return id;
 }
 
+/** 只认像样的 IPv4 / IPv6 文本，别的一律当没有 */
+function clientIp(raw: string | null): string | null {
+  const ip = raw?.trim() ?? "";
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip;
+  if (/^[0-9a-fA-F:.]+$/.test(ip) && ip.includes(":") && ip.length <= 45) return ip;
+  return null;
+}
+
 /** 设备码统一成 9 位数字，用户输入时的空格、横杠都去掉 */
 function normalizeCode(input: unknown): string | null {
   if (typeof input !== "string" || !/^[0-9\s-]+$/.test(input)) return null;
@@ -75,6 +83,8 @@ interface Attachment {
   registered: boolean;
   addr: unknown;
   lookups: number[];
+  /** Cloudflare 看到的客户端公网 IP（cf-connecting-ip），给 reflect 用；老连接上没有 */
+  ip?: string | null;
 }
 
 type Resp =
@@ -82,6 +92,7 @@ type Resp =
   | { t: "ok" }
   | { t: "found"; endpoint_id: string; name: string; platform: string; online: boolean; addr: unknown }
   | { t: "not_found" }
+  | { t: "reflected"; addr: string }
   | { t: "error"; message: string };
 
 export class Rendezvous extends DurableObject<Env> {
@@ -111,7 +122,8 @@ export class Rendezvous extends DurableObject<Env> {
     const [client, server] = Object.values(pair);
     // 用设备公钥打标签，之后按公钥找它的连接
     this.ctx.acceptWebSocket(server, [id]);
-    server.serializeAttachment({ id, registered: false, addr: null, lookups: [] } satisfies Attachment);
+    const ip = clientIp(req.headers.get("cf-connecting-ip"));
+    server.serializeAttachment({ id, registered: false, addr: null, lookups: [], ip } satisfies Attachment);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -226,6 +238,12 @@ export class Rendezvous extends DurableObject<Env> {
           console.warn("转达发包请求失败", e);
         }
         return { t: "ok" };
+      }
+      case "reflect": {
+        if (!att.ip) return { t: "error", message: "无法获取客户端外网地址" };
+        // Workers 拿不到客户端的源端口，端口记 0（未知），和 Rust 版经反代时一样。
+        // Rust 的 SocketAddr 写成 "1.2.3.4:0" 或 "[2001:db8::1]:0"
+        return { t: "reflected", addr: att.ip.includes(":") ? `[${att.ip}]:0` : `${att.ip}:0` };
       }
       default:
         return { t: "error", message: "看不懂的请求" };
