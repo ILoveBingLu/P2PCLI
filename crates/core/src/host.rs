@@ -303,6 +303,11 @@ pub struct Host {
     relay_policy: Arc<RwLock<crate::relay::ScreenRelayPolicy>>,
     /// 正在看本机画面的：编号 → (摘要, 叫它停下)
     screens: Mutex<HashMap<u64, (ScreenViewerSummary, Arc<tokio::sync::Notify>)>>,
+    /// 所有远控退出且超时未重连后自动锁屏配置与状态机
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
+    disconnect_lock: Arc<Mutex<crate::screen::DisconnectLockState>>,
+    #[cfg(feature = "host")]
+    disconnect_lock_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     /// 给连过来的设备的 SSH 服务（用户态 sshd）
     #[cfg(feature = "host")]
     sshd: crate::ssh_host::UserSshd,
@@ -362,6 +367,9 @@ impl Host {
             screen_backend: RwLock::new(None),
             relay_policy: Arc::new(RwLock::new(crate::relay::ScreenRelayPolicy::default())),
             screens: Mutex::new(HashMap::new()),
+            disconnect_lock: Arc::new(Mutex::new(crate::screen::DisconnectLockState::default())),
+            #[cfg(feature = "host")]
+            disconnect_lock_task: Arc::new(Mutex::new(None)),
             #[cfg(feature = "host")]
             sshd: crate::ssh_host::UserSshd::new(data_dir),
             #[cfg(feature = "host")]
@@ -374,6 +382,22 @@ impl Host {
     /// 挂上远程画面的平台实现
     pub fn set_screen_backend(&self, backend: Arc<dyn ScreenBackend>) {
         *self.screen_backend.write().unwrap() = Some(backend);
+    }
+
+    pub fn disconnect_lock(&self) -> crate::screen::DisconnectLockConfig {
+        self.disconnect_lock.lock().unwrap().config()
+    }
+
+    pub fn set_disconnect_lock(&self, config: crate::screen::DisconnectLockConfig) {
+        let cancelled = self.disconnect_lock.lock().unwrap().set_config(config);
+        #[cfg(feature = "host")]
+        if cancelled
+            && let Some(task) = self.disconnect_lock_task.lock().unwrap().take()
+        {
+            task.abort();
+        }
+        #[cfg(not(feature = "host"))]
+        let _ = cancelled;
     }
 
     /// 更新当前节点池对应的远程画面放行策略
@@ -1294,14 +1318,44 @@ impl Host {
         let stop = Arc::new(tokio::sync::Notify::new());
         let summary = ScreenViewerSummary { id, session, remote: owner.to_string(), name, control, since: crate::store::now_secs() };
         self.screens.lock().unwrap().insert(id, (summary.clone(), stop.clone()));
+        if self.disconnect_lock.lock().unwrap().on_viewer_started()
+            && let Some(task) = self.disconnect_lock_task.lock().unwrap().take()
+        {
+            task.abort();
+            info!(session, "观看方恢复连接，取消远控断开自动锁屏倒计时");
+        }
         info!(session, control, "对方开始查看本机画面");
         self.delegate.event(HostEvent::ScreenStarted { viewer: summary });
-        if let Err(e) = crate::screen::serve(conn, backend, open, control, control_note, privacy, send, recv, stop, self.relay_policy.clone()).await {
+        if let Err(e) = crate::screen::serve(conn, backend.clone(), open, control, control_note, privacy, send, recv, stop, self.relay_policy.clone()).await {
             warn!(session, "远程画面结束：{e:#}");
         }
         self.screens.lock().unwrap().remove(&id);
         info!(session, "对方不再查看本机画面");
         self.delegate.event(HostEvent::ScreenStopped { id });
+        if let Some((gen_id, delay)) = self.disconnect_lock.lock().unwrap().on_viewer_stopped(backend.lock_screen_supported()) {
+            let host = self.clone();
+            let handle = tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let fire = {
+                    let screens_empty = host.screens.lock().unwrap().is_empty();
+                    let mut lock = host.disconnect_lock.lock().unwrap();
+                    screens_empty && lock.should_fire(gen_id)
+                };
+                if fire {
+                    let _ = host.disconnect_lock_task.lock().unwrap().take();
+                    match tokio::task::spawn_blocking(move || backend.lock_screen()).await {
+                        Ok(Ok(())) => info!("远控断开超时且无重连，已自动锁定本机屏幕"),
+                        Ok(Err(e)) => warn!("远控断开自动锁屏失败：{e:#}"),
+                        Err(e) => warn!("远控断开自动锁屏任务异常：{e}"),
+                    }
+                }
+            });
+            if let Some(prev) = self.disconnect_lock_task.lock().unwrap().replace(handle.abort_handle()) {
+                prev.abort();
+            }
+        }
     }
 
     #[cfg(feature = "host")]

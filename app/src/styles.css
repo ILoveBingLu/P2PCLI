@@ -3339,6 +3339,74 @@ html[data-mobile] [role="dialog"] {
 .screen-overlay > p { margin: 0; max-width: 460px; }
 .screen-overlay-note { font-size: 12px; color: var(--muted); }
 .screen-overlay-soft { background: rgb(0 0 0 / 0.6); }
+/* 断线定格最后一帧时的顶部极细重连进度条与右上角轻量状态条（不遮挡原桌面画面） */
+.screen-reconnect-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 16;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.screen-reconnect-bar::after {
+  content: "";
+  display: block;
+  width: 36%;
+  height: 100%;
+  background: var(--accent);
+  animation: screen-reconnect-slide 1.2s ease-in-out infinite;
+}
+@keyframes screen-reconnect-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(300%); }
+}
+.screen-reconnect-chip {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 17;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(460px, calc(100% - 24px));
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--popover) 90%, rgb(0 0 0 / 0.55));
+  color: var(--popover-foreground);
+  font-size: 12px;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.35);
+}
+.screen-reconnect-chip > svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.screen-reconnect-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--default);
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.screen-reconnect-chip-btn:hover {
+  background: color-mix(in srgb, var(--foreground) 10%, var(--default));
+}
+.screen-reconnect-chip-btn.is-danger:hover {
+  color: #f87171;
+  border-color: color-mix(in srgb, #f87171 50%, transparent);
+}
 /* 浏览器还不让出声：画面下方一个小提示，点了就开 */
 .screen-audio-hint {
   position: absolute;

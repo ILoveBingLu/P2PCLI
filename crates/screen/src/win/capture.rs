@@ -32,9 +32,10 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -42,6 +43,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::core::{IInspectable, Interface};
 
 use super::encode::Encoder;
+use super::hdr::{HDR_CHECK_INTERVAL, HdrInfo, HdrToneMapper, detect_monitor_hdr};
 use super::yuv444::AyuvConverter;
 
 /// 老接口的颜色空间（位域）：第 1 位 RGB 范围（0 是全范围 0~255），第 2 位 YCbCr 矩阵（1 是 BT.709），
@@ -91,7 +93,10 @@ pub(super) enum Ev {
 #[derive(Default)]
 pub(super) struct Shared {
     pub want_key: AtomicBool,
+    pub crisp_bitrate: AtomicU32,
     pub bitrate: AtomicU32,
+    /// 0 表示沿用 CaptureOptions::max_long_edge；非 0 时为弱网动态长边上限
+    pub max_long_edge: AtomicU32,
     /// 最近交出去的那帧是不是 4:4:4。编码器建的时候才定下来，开不起来就是 4:2:0；
     /// 按交出去的帧记，不按正在编的记：被连方收到关键帧时读的颜色格式一定和这帧对得上
     pub chroma444: AtomicBool,
@@ -180,6 +185,17 @@ impl ScreenCapture for WinCapture {
         let _ = self.tx.send(Ev::Wake);
     }
 
+    fn request_crisp_frame(&self, boost_bitrate: u32) {
+        self.shared.crisp_bitrate.store(boost_bitrate.max(1), Ordering::Relaxed);
+        self.request_keyframe();
+    }
+
+    fn set_max_long_edge(&self, max_long_edge: u32) -> bool {
+        self.shared.max_long_edge.store(max_long_edge.max(1), Ordering::Relaxed);
+        let _ = self.tx.send(Ev::Wake);
+        true
+    }
+
     fn set_bitrate(&self, bps: u32) {
         self.shared.bitrate.store(bps, Ordering::Relaxed);
     }
@@ -251,6 +267,9 @@ enum Source {
         session: GraphicsCaptureSession,
         latest: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
         size: SizeInt32,
+        monitor: HMONITOR,
+        hdr: HdrInfo,
+        hdr_checked: Instant,
     },
     /// 合成屏幕：定时往 latest 里放 (时刻, 第几帧)，取的时候把 frames 里对应的那张拷进输入纹理
     Synthetic(Synthetic),
@@ -299,9 +318,12 @@ pub(super) struct State {
     depth: Depth,
     /// 时间戳从这里算：同一帧重新编码时时间戳也要往前走
     pub started: Instant,
-    /// WGC 的纹理先拷到这里和它的尺寸：视频处理器、着色器只读自己建的纹理，不挑驱动；
+    /// 抓到的或色调映射后的 B8G8R8A8_UNORM 纹理和它的尺寸：视频处理器、着色器只读自己建的纹理，不挑驱动；
     /// 屏幕不动时也拿它重新转、重新编关键帧
     input: Option<(ID3D11Texture2D, (u32, u32))>,
+    hdr_src: Option<(ID3D11Texture2D, (u32, u32))>,
+    tone_mapper: Option<HdrToneMapper>,
+    active_max_long_edge: u32,
     converter: Option<Converter>,
     encoder: Option<Encoder>,
     sps_pps: Option<ParamSets>,
@@ -359,7 +381,13 @@ impl State {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }.context("抓不了这块屏幕")?;
         let size = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+        let hdr = detect_monitor_hdr(&device, monitor.handle);
+        let pixel_format = if hdr.enabled {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, pixel_format, 2, size)?;
         // 新画面一到就把帧池取空、只留最新一帧：帧池只有两块缓冲，不取空的话后来的画面会被丢掉，
         // 观看方就会看到旧画面，还漏掉最后一次变化
         let latest: Arc<Mutex<Option<Direct3D11CaptureFrame>>> = Arc::default();
@@ -395,8 +423,17 @@ impl State {
             debug!("这个系统不能调抓屏的帧率上限（老于 Windows 11 24H2），最多 60 帧：{e}");
         }
         session.StartCapture().context("开始抓屏失败")?;
-        info!(display = %opts.display, width = size.Width, height = size.Height, "开始抓屏");
-        let source = Source::Wgc { winrt_device, pool, session, latest, size };
+        info!(display = %opts.display, width = size.Width, height = size.Height, hdr = hdr.enabled, sdr_white_nits = hdr.sdr_white_nits, "开始抓屏");
+        let source = Source::Wgc {
+            winrt_device,
+            pool,
+            session,
+            latest,
+            size,
+            monitor: monitor.handle,
+            hdr,
+            hdr_checked: Instant::now(),
+        };
         Self::with_source(device, ctx, source, opts, shared, tx, PIPELINED)
     }
 
@@ -425,6 +462,9 @@ impl State {
             depth,
             started: Instant::now(),
             input: None,
+            hdr_src: None,
+            tone_mapper: None,
+            active_max_long_edge: opts.max_long_edge,
             converter: None,
             encoder: None,
             sps_pps: None,
@@ -628,6 +668,12 @@ impl State {
 
     /// 有地方就送一帧进编码器：有新画面拿新的；要关键帧而屏幕一直不动，等一会儿就拿输入纹理里留着的上一帧重编
     fn feed(&mut self, has_pending: bool, opts: &CaptureOptions) -> Result<()> {
+        let desired_edge = self.shared.max_long_edge.load(Ordering::Relaxed);
+        if desired_edge > 0 && desired_edge != self.active_max_long_edge {
+            self.active_max_long_edge = desired_edge;
+            self.reset_encoder();
+            self.restage();
+        }
         if !self.has_room(has_pending) {
             return Ok(());
         }
@@ -636,7 +682,9 @@ impl State {
             if self.staged.replace(staged).is_some() {
                 self.shared.skipped_frames.fetch_add(1, Ordering::Relaxed);
             }
-        } else if self.key_since.is_some_and(|t| t.elapsed() >= REUSE_AFTER) {
+        } else if self.shared.crisp_bitrate.load(Ordering::Relaxed) > 0
+            || self.key_since.is_some_and(|t| t.elapsed() >= REUSE_AFTER)
+        {
             self.restage();
         }
         let Some(staged) = self.staged else { return Ok(()) };
@@ -663,9 +711,13 @@ impl State {
                 f.discard = true;
             }
         }
+        let boost = if key { self.shared.crisp_bitrate.swap(0, Ordering::Relaxed) } else { 0 };
+        let target_bps = self.shared.bitrate.load(Ordering::Relaxed).max(boost);
         let enc = self.encoder.as_mut().unwrap();
-        enc.set_bitrate(self.shared.bitrate.load(Ordering::Relaxed));
+        enc.set_crisp(boost > 0);
+        enc.set_bitrate(target_bps);
         if let Err(e) = enc.submit(&self.ctx, &picture, staged.ts, key) {
+            enc.set_crisp(false);
             if key {
                 self.shared.want_key.store(true, Ordering::Relaxed);
             }
@@ -677,42 +729,111 @@ impl State {
         Ok(())
     }
 
-    /// 取最新的一帧画面拷进输入纹理；没有新画面就是空
+    /// 取最新的一帧画面拷进输入纹理（或经 HDR GPU 色调映射转成 SDR）；没有新画面就是空
     fn take(&mut self) -> Result<Option<Staged>> {
         let taken = Instant::now();
-        let (texture, src, at, frame) = match &mut self.source {
-            Source::Wgc { winrt_device, pool, latest, size, .. } => {
-                let Some(frame) = latest.lock().unwrap().take() else { return Ok(None) };
-                let content = frame.ContentSize()?;
-                if content.Width <= 0 || content.Height <= 0 {
-                    return Ok(None);
+        let device = self.device.clone();
+        let mut reset_for_hdr = false;
+        let mut hdr_info = HdrInfo::default();
+        let picked = match &mut self.source {
+            Source::Wgc { winrt_device, pool, latest, size, monitor, hdr, hdr_checked, .. } => {
+                if hdr_checked.elapsed() >= HDR_CHECK_INTERVAL {
+                    *hdr_checked = taken;
+                    let next_hdr = detect_monitor_hdr(&device, *monitor);
+                    if next_hdr != *hdr {
+                        let format_changed = next_hdr.enabled != hdr.enabled;
+                        *hdr = next_hdr;
+                        if format_changed {
+                            info!(hdr = hdr.enabled, sdr_white_nits = hdr.sdr_white_nits, "显示器 HDR 状态变化，重建抓屏池");
+                            let fmt = if hdr.enabled {
+                                DirectXPixelFormat::R16G16B16A16Float
+                            } else {
+                                DirectXPixelFormat::B8G8R8A8UIntNormalized
+                            };
+                            pool.Recreate(&*winrt_device, fmt, 2, *size)?;
+                            reset_for_hdr = true;
+                        }
+                    }
                 }
-                if content != *size {
-                    // 分辨率变了：帧池、转换器、编码器都按新尺寸重建
-                    *size = content;
-                    pool.Recreate(&*winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
-                    self.input = None;
-                    self.staged = None;
-                    self.reset_encoder();
-                    return Ok(None);
+                if reset_for_hdr {
+                    None
+                } else if let Some(frame) = latest.lock().unwrap().take() {
+                    let content = frame.ContentSize()?;
+                    if content.Width <= 0 || content.Height <= 0 {
+                        None
+                    } else if content != *size {
+                        // 分辨率变了：帧池、转换器、编码器都按新尺寸重建
+                        *size = content;
+                        let fmt = if hdr.enabled {
+                            DirectXPixelFormat::R16G16B16A16Float
+                        } else {
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized
+                        };
+                        pool.Recreate(&*winrt_device, fmt, 2, content)?;
+                        reset_for_hdr = true;
+                        None
+                    } else {
+                        hdr_info = *hdr;
+                        let surface = frame.Surface()?;
+                        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                        let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+                        Some((texture, (content.Width as u32, content.Height as u32), taken, Some(frame)))
+                    }
+                } else {
+                    None
                 }
-                let surface = frame.Surface()?;
-                let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-                let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
-                (texture, (content.Width as u32, content.Height as u32), taken, Some(frame))
             }
-            Source::Synthetic(s) => {
-                let Some((at, i)) = s.latest.lock().unwrap().take() else { return Ok(None) };
-                (s.frames[i % s.frames.len()].clone(), s.size, at, None)
-            }
+            Source::Synthetic(s) => s
+                .latest
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(at, i)| (s.frames[i % s.frames.len()].clone(), s.size, at, None)),
+        };
+        if reset_for_hdr {
+            self.input = None;
+            self.hdr_src = None;
+            self.staged = None;
+            self.reset_encoder();
+            return Ok(None);
+        }
+        let Some((texture, src, at, frame)) = picked else {
+            return Ok(None);
         };
         if self.input.as_ref().is_none_or(|(_, size)| *size != src) {
             let input = texture_2d(&self.device, src.0, src.1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32 | D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
             self.input = Some((input, src));
+            self.hdr_src = None;
             self.staged = None;
             self.reset_encoder();
         }
-        self.copy_in(&texture);
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut src_desc) };
+        if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            if self.hdr_src.as_ref().is_none_or(|(_, size)| *size != src) {
+                let tex = texture_2d(
+                    &self.device,
+                    src.0,
+                    src.1,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                )?;
+                self.hdr_src = Some((tex, src));
+            }
+            if self.tone_mapper.is_none() {
+                self.tone_mapper = Some(HdrToneMapper::new(&self.device)?);
+            }
+            let hdr_tex = self.hdr_src.as_ref().unwrap().0.clone();
+            let region = D3D11_BOX { left: 0, top: 0, front: 0, right: src.0, bottom: src.1, back: 1 };
+            unsafe { self.ctx.CopySubresourceRegion(&hdr_tex, 0, 0, 0, 0, &texture, 0, Some(&region)) };
+            let input_tex = self.input.as_ref().unwrap().0.clone();
+            self.tone_mapper
+                .as_mut()
+                .unwrap()
+                .convert(&self.device, &self.ctx, &hdr_tex, &input_tex, src, hdr_info)?;
+        } else {
+            self.copy_in(&texture);
+        }
         if let Some(frame) = frame {
             let _ = frame.Close();
         }
@@ -734,7 +855,7 @@ impl State {
     /// 哪一步不行就退回 4:2:0，以后这一路不再试
     fn setup(&mut self, opts: &CaptureOptions, bitrate: u32) -> Result<()> {
         let (input, src) = self.input.clone().ok_or_else(|| anyhow!("还没有抓到画面"))?;
-        let mut dst = fit(src.0, src.1, opts.max_long_edge);
+        let mut dst = fit(src.0, src.1, self.active_max_long_edge);
         self.converter = None;
         self.encoder = None;
         self.sps_pps = None;

@@ -23,6 +23,7 @@ pub(crate) mod clip;
 mod cursor;
 mod encode;
 mod explorer;
+mod hdr;
 pub(crate) mod input;
 pub(crate) mod key_grab;
 mod modes;
@@ -301,5 +302,14 @@ impl ScreenBackend for WinBackend {
 
     fn set_clipboard_files(&self, paths: &[std::path::PathBuf]) -> Result<()> {
         clip::write_local_files(paths)
+    }
+
+    fn lock_screen_supported(&self) -> bool {
+        true
+    }
+
+    fn lock_screen(&self) -> Result<()> {
+        unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
+            .map_err(|e| anyhow!("无法锁定 Windows 屏幕：{e}"))
     }
 }

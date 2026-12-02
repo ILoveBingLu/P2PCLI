@@ -76,6 +76,7 @@ pub(super) struct Frames {
     /// next_frame 等的：编好了一帧、出错、抓屏停了
     ready: tokio::sync::Notify,
     want_key: AtomicBool,
+    crisp_bitrate: AtomicU32,
     bitrate: AtomicU32,
     color: ColorFormat,
     limits: Limits,
@@ -104,6 +105,7 @@ impl Frames {
             wake: Condvar::new(),
             ready: tokio::sync::Notify::new(),
             want_key: AtomicBool::new(true),
+            crisp_bitrate: AtomicU32::new(0),
             bitrate: AtomicU32::new(bitrate),
             color,
             limits,
@@ -182,6 +184,11 @@ impl Frames {
         self.wake.notify_one();
     }
 
+    pub(super) fn request_crisp_frame(&self, boost_bitrate: u32) {
+        self.crisp_bitrate.store(boost_bitrate.max(1), Ordering::Relaxed);
+        self.request_keyframe();
+    }
+
     pub(super) fn set_bitrate(&self, bps: u32) {
         self.bitrate.store(bps, Ordering::Relaxed);
     }
@@ -221,11 +228,15 @@ impl Frames {
                             s.in_flight += 1;
                             break sample;
                         }
-                        // 要关键帧但屏幕没动：等一小会儿新画面，等不到就重编上一帧
+                        // 要关键帧但屏幕没动：静止补清晰时立即复用上一帧，普通关键帧等一小会儿新画面
                         if self.want_key.load(Ordering::Relaxed)
                             && let Some(last) = s.last.clone()
                         {
                             let now = Instant::now();
+                            if self.crisp_bitrate.load(Ordering::Relaxed) > 0 {
+                                s.in_flight += 1;
+                                break Sample { image: last.image, at: now };
+                            }
                             let deadline = *reuse_at.get_or_insert(now + REUSE_AFTER);
                             if now >= deadline {
                                 s.in_flight += 1;
@@ -247,10 +258,12 @@ impl Frames {
     fn submit(self: &Arc<Self>, pipe: &mut Pipe, sample: Sample) {
         let taken = Instant::now();
         let key = self.want_key.swap(false, Ordering::Relaxed);
-        let bitrate = self.bitrate.load(Ordering::Relaxed);
+        let boost = if key { self.crisp_bitrate.swap(0, Ordering::Relaxed) } else { 0 };
+        let crisp = boost > 0;
+        let bitrate = self.bitrate.load(Ordering::Relaxed).max(boost);
         let pts = unsafe { CMTime::new(self.started.elapsed().as_micros() as i64, 1_000_000) };
         let reply = self.reply(key, sample.at, taken);
-        if let Err(e) = Encoder::submit(&mut pipe.encoder, &sample.image, pts, pipe.fps, bitrate, key, pipe.codec, pipe.p3, reply) {
+        if let Err(e) = Encoder::submit_crisp(&mut pipe.encoder, &sample.image, pts, pipe.fps, bitrate, key, crisp, pipe.codec, pipe.p3, reply) {
             // 编码器开不起来：reply 没被调，位置在这里还
             self.failed(e);
         }

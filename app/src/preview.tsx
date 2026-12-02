@@ -90,7 +90,7 @@ const previewSettings: SettingsView = {
 };
 /** 预览里的远程画面设置 */
 // s=perm-guide：Mac 第一次打开时的权限引导
-const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100 };
+const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100, disconnect_lock_supported: true, disconnect_lock_enabled: false, disconnect_lock_delay_secs: 30 };
 const previewPermissions: SystemPermission[] = [{
   id: "local_network",
   name: "局域网访问",
@@ -1254,6 +1254,18 @@ mockIPC(
         previewScreen.clip_hdrop_enabled = (args as { enabled: boolean }).enabled;
         previewScreen.clip_hdrop_max_mb = (args as { maxMb: number }).maxMb;
         return { ...previewScreen };
+      case "set_screen_disconnect_lock":
+        previewScreen.disconnect_lock_enabled = (args as { enabled: boolean }).enabled;
+        previewScreen.disconnect_lock_delay_secs = (args as { delaySecs: number }).delaySecs;
+        return { ...previewScreen };
+      case "screen_reconnect":
+        return {
+          conn_id: 1,
+          code: null,
+          info: { endpoint_id: String((args as { endpointId: string }).endpointId ?? ""), name: "客厅的 Windows", platform: "windows", ip: "192.168.1.20" },
+          path: { kind: "ipv6", rtt_ms: 12, remote: "[240e::1]:7788" },
+          mutual: false,
+        };
       case "connect_ticket":
         return "p2pcli://connect?id=459a2c0a8c093ad76c1b00d7ecfd6dce576f219cdc3c2907cdfc49b3b9ac9ca9&hints=[240e::1]:7788&v=1";
       case "pick_local_dir":

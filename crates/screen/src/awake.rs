@@ -42,6 +42,12 @@ impl ScreenCapture for KeepAwake {
     fn request_keyframe(&self) {
         self.inner.request_keyframe()
     }
+    fn request_crisp_frame(&self, boost_bitrate: u32) {
+        self.inner.request_crisp_frame(boost_bitrate)
+    }
+    fn set_max_long_edge(&self, max_long_edge: u32) -> bool {
+        self.inner.set_max_long_edge(max_long_edge)
+    }
     fn set_bitrate(&self, bps: u32) {
         self.inner.set_bitrate(bps)
     }

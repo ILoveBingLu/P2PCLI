@@ -77,6 +77,14 @@ struct Fake {
     scene: Mutex<p2pcli_core::screen_keys::FrontmostScene>,
     /// 本机锁定键状态
     locks: Mutex<Option<p2pcli_core::screen::LockKeys>>,
+    /// 超过该帧数后进入静止画面并挂起等待 wake
+    stop_frames_after: AtomicUsize,
+    crisp_requests: AtomicUsize,
+    crisp_last_boost: AtomicU32,
+    wake: Arc<tokio::sync::Notify>,
+    /// 模拟锁屏支持与触发记录
+    lock_supported: bool,
+    locked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 const FHD: DisplayMode = DisplayMode { width: 1920, height: 1080, hidpi: false };
@@ -298,15 +306,31 @@ impl ScreenBackend for FakeBackend {
             })),
         })
     }
+    fn set_clipboard_files(&self, _paths: &[std::path::PathBuf]) -> Result<()> {
+        Ok(())
+    }
+    fn lock_screen_supported(&self) -> bool {
+        self.0.lock_supported
+    }
+    fn lock_screen(&self) -> Result<()> {
+        self.0.locked.store(true, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 impl ScreenCapture for FakeCapture {
     fn next_frame(&self) -> BoxFuture<Result<EncodedFrame>> {
         let fake = self.fake.clone();
-        let key = self.key.swap(false, Ordering::Relaxed);
+        let key_flag = self.key.clone();
         Box::pin(async move {
-            // 60 帧每秒的屏幕一直在变
-            tokio::time::sleep(Duration::from_millis(16)).await;
+            let limit = fake.stop_frames_after.load(Ordering::Relaxed);
+            if limit > 0 && fake.produced.load(Ordering::Relaxed) >= limit {
+                fake.wake.notified().await;
+            } else {
+                // 60 帧每秒的屏幕一直在变
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+            let key = key_flag.swap(false, Ordering::Relaxed);
             fake.produced.fetch_add(1, Ordering::Relaxed);
             if key {
                 fake.keyframes.fetch_add(1, Ordering::Relaxed);
@@ -320,7 +344,15 @@ impl ScreenCapture for FakeCapture {
         })
     }
     fn request_keyframe(&self) {
-        self.key.store(true, Ordering::Relaxed);
+        // 仅在真正从 false 切为 true 时唤醒休眠抓屏，避免启动阶段的 need_key 预先留下多余 permit
+        if !self.key.swap(true, Ordering::Relaxed) {
+            self.fake.wake.notify_one();
+        }
+    }
+    fn request_crisp_frame(&self, boost_bitrate: u32) {
+        self.fake.crisp_requests.fetch_add(1, Ordering::SeqCst);
+        self.fake.crisp_last_boost.store(boost_bitrate, Ordering::SeqCst);
+        self.request_keyframe();
     }
     fn set_bitrate(&self, bps: u32) {
         self.fake.bitrate.store(bps, Ordering::Relaxed);
@@ -1196,5 +1228,140 @@ async fn lock_keys_sync_and_poll() {
     let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake)).await;
     let (started, _input, _output) = n.remote.open_screen(ScreenOpen { control: true, ..Default::default() }).await.unwrap();
     assert_eq!(started.lock_keys, None);
+    n.shutdown().await;
+}
+
+/// 画面静止约 400ms 后自动请求一帧高画质关键帧补清晰，发完收手，不反复刷关键帧
+#[tokio::test(flavor = "multi_thread")]
+async fn still_crisp_refreshes_after_screen_becomes_idle() {
+    let fake = Arc::new(Fake { stop_frames_after: AtomicUsize::new(3), ..Default::default() });
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    let (started, mut input, mut output) = n
+        .remote
+        .open_screen(ScreenOpen {
+            control: true,
+            quality: Quality::Balanced,
+            still_crisp: Some(true),
+            adaptive_resolution: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(started.adaptive_quality);
+
+    // 收前 3 帧（首帧关键帧 + 2 个增量 P 帧），然后假画面进入静止挂起
+    let mut seen = 0usize;
+    while seen < 3 {
+        if let ScreenEvent::Frame { seq, .. } = timeout(Duration::from_secs(5), output.next()).await.unwrap().unwrap().unwrap() {
+            seen += 1;
+            input.send(&ViewerMsg::Ack { seq }).await.unwrap();
+        }
+    }
+    // 静止满 400ms 后自动补一帧关键帧
+    let crisp_frame_key = loop {
+        match timeout(Duration::from_secs(5), output.next()).await.unwrap().unwrap().unwrap() {
+            ScreenEvent::Frame { seq, key, .. } => {
+                input.send(&ViewerMsg::Ack { seq }).await.unwrap();
+                break key;
+            }
+            _ => {}
+        }
+    };
+    assert!(crisp_frame_key);
+    assert_eq!(fake.crisp_requests.load(Ordering::SeqCst), 1);
+    assert!(fake.crisp_last_boost.load(Ordering::SeqCst) >= Quality::Balanced.max_bitrate());
+
+    // 已经补清晰后继续保持静止，不再无限补刷关键帧
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(fake.crisp_requests.load(Ordering::SeqCst), 1);
+    n.shutdown().await;
+}
+
+/// ViewerMsg::AdaptiveConfig 可在会话期动态开关静止补清晰
+#[tokio::test(flavor = "multi_thread")]
+async fn adaptive_config_message_updates_host_flags() {
+    let fake = Arc::new(Fake { stop_frames_after: AtomicUsize::new(3), ..Default::default() });
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    let (started, mut input, mut output) = n
+        .remote
+        .open_screen(ScreenOpen {
+            control: true,
+            quality: Quality::Balanced,
+            still_crisp: Some(false),
+            adaptive_resolution: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(started.adaptive_quality);
+
+    let mut seen = 0usize;
+    while seen < 3 {
+        if let ScreenEvent::Frame { seq, .. } = timeout(Duration::from_secs(5), output.next()).await.unwrap().unwrap().unwrap() {
+            seen += 1;
+            input.send(&ViewerMsg::Ack { seq }).await.unwrap();
+        }
+    }
+    // 关闭状态下静止超过 400ms 也不触发
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(fake.crisp_requests.load(Ordering::SeqCst), 0);
+
+    // 打开开关并让屏幕再变化一次后静止，应在 ~400ms 后触发 1 次补清晰
+    input.send(&ViewerMsg::AdaptiveConfig { still_crisp: true, adaptive_resolution: true }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fake.stop_frames_after.store(4, Ordering::Relaxed);
+    fake.wake.notify_one();
+
+    let mut delta_seen = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_secs(3), output.next()).await.unwrap().unwrap().unwrap() {
+            ScreenEvent::Frame { seq, key, .. } => {
+                input.send(&ViewerMsg::Ack { seq }).await.unwrap();
+                if !delta_seen && !key {
+                    delta_seen = true;
+                } else if delta_seen && key {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(delta_seen);
+    assert_eq!(fake.crisp_requests.load(Ordering::SeqCst), 1);
+    n.shutdown().await;
+}
+
+/// 远控断开自动锁屏：重连取消待触发倒计时，彻底断开超时后触发本机锁屏
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_auto_lock_fires_and_cancels_on_reconnect() {
+    use p2pcli_core::screen::DisconnectLockConfig;
+    let fake = Arc::new(Fake { lock_supported: true, ..Default::default() });
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    n.host.host.set_disconnect_lock(DisconnectLockConfig { enabled: true, delay_secs: 1 });
+
+    // 1. 观看方断开后在 1 秒内迅速重连：必须取消锁屏
+    let (_started, mut input, output) = n.remote.open_screen(ScreenOpen { control: true, ..Default::default() }).await.unwrap();
+    input.close().await;
+    drop(output);
+    for _ in 0..40 {
+        if n.host.host.screen_viewers().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(n.host.host.screen_viewers().is_empty());
+    let (_started2, mut input2, output2) = n.remote.open_screen(ScreenOpen { control: true, ..Default::default() }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!fake.locked.load(Ordering::SeqCst), "快速重连后不应误锁屏");
+
+    // 2. 所有观看方离开且超过 1 秒延迟：触发锁屏
+    input2.close().await;
+    drop(output2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while !fake.locked.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(fake.locked.load(Ordering::SeqCst), "超时无人重连应当锁定本机屏幕");
     n.shutdown().await;
 }
