@@ -21,7 +21,7 @@ use crate::files::Files;
 use crate::identity::DeviceInfo;
 use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::sessions::SessionManager;
@@ -35,6 +35,16 @@ fn serves(capability: &str) -> bool {
     return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | RELAY_OFFER_V1 | SMART_DROP_V1 | SSH_V1 | WEB_IDE_V1);
     #[cfg(not(feature = "host"))]
     return capability == COLLABORATION_V1;
+}
+
+#[cfg(feature = "host")]
+fn is_clip_sync_capability(capability: &str) -> bool {
+    capability == CLIPBOARD_SYNC_V1
+}
+
+#[cfg(not(feature = "host"))]
+fn is_clip_sync_capability(_capability: &str) -> bool {
+    false
 }
 
 /// 远程编辑传文件内容时每帧的大小，低于单帧上限
@@ -790,7 +800,13 @@ impl Host {
                 multiplexer: self.terminals.describe().await,
                 capabilities: capabilities
                     .iter()
-                    .filter(|capability| serves(capability) || (matches!(capability.as_str(), SCREEN_V1 | SCREENSHOT_V1) && self.screen_backend().is_some()))
+                    .filter(|capability| {
+                        serves(capability)
+                            || (matches!(capability.as_str(), SCREEN_V1 | SCREENSHOT_V1) && self.screen_backend().is_some())
+                            || (cfg!(feature = "host")
+                                && is_clip_sync_capability(capability)
+                                && self.screen_backend().and_then(|b| b.clipboard()).is_some())
+                    })
                     .cloned()
                     .collect(),
             },
@@ -855,6 +871,11 @@ impl Host {
         #[cfg(feature = "host")]
         if let Msg::ScreenOpen { open } = request {
             self.screen(session, &owner, conn, open, send, recv).await;
+            return;
+        }
+        #[cfg(feature = "host")]
+        if matches!(request, Msg::ClipSyncOpen) {
+            self.clip_sync(session, &owner, conn, send, recv).await;
             return;
         }
         #[cfg(feature = "host")]
@@ -1196,6 +1217,23 @@ impl Host {
             let _ = write_msg(&mut send, &Msg::Error { message: format!("{e:#}") }).await;
         }
         let _ = send.finish();
+    }
+
+    /// 不开远程画面，仅在控制通道独立双向同步剪贴板（零视频流量）
+    #[cfg(feature = "host")]
+    async fn clip_sync(self: Arc<Self>, session: u64, owner: &str, conn: Connection, mut send: SendStream, recv: RecvStream) {
+        let Some(platform) = self.screen_backend().and_then(|b| b.clipboard()) else {
+            warn!(session, %owner, "对方请求独立剪贴板同步，但本机不支持剪贴板");
+            let _ = write_msg(&mut send, &Msg::Error { message: "对方系统不支持剪贴板同步".into() }).await;
+            let _ = send.finish();
+            return;
+        };
+        info!(session, %owner, "开始独立同步剪贴板（零画面流量）");
+        if let Err(e) = crate::screen_clip::serve_standalone(conn, platform, send, recv).await {
+            debug!(session, %owner, "独立剪贴板同步结束：{e:#}");
+        } else {
+            info!(session, %owner, "独立剪贴板同步已停止");
+        }
     }
 
     /// 有设备要截一张本机屏幕：和查看画面一样问过主人（受信设备按设置直接放行）、查过录屏权限再截

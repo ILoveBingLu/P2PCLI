@@ -74,6 +74,14 @@ const previewOfficialRelays = [
 ];
 const previewSettings: SettingsView = {
   server: null, device_name: null, relay: null, proxy: null,
+  proxy_mode: "off",
+  detected_system_proxy: "http://127.0.0.1:7890",
+  detected_system_proxy_source: "macos_scutil",
+  effective_proxy: null,
+  autostart_supported: true,
+  autostart_enabled: true,
+  autostart_silent: true,
+  autostart_registered: false,
   relay_pool: { include_official: true, entries: [], device_preferred: {} },
   official_relays: previewOfficialRelays,
   effective_relay: null, effective_server: "wss://p2pcli.aiqji.cn",
@@ -90,7 +98,7 @@ const previewSettings: SettingsView = {
 };
 /** 预览里的远程画面设置 */
 // s=perm-guide：Mac 第一次打开时的权限引导
-const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100, disconnect_lock_supported: true, disconnect_lock_enabled: false, disconnect_lock_delay_secs: 30 };
+const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100, disconnect_lock_supported: true, disconnect_lock_enabled: false, disconnect_lock_delay_secs: 30, single_window_tabs: true };
 const previewPermissions: SystemPermission[] = [{
   id: "local_network",
   name: "局域网访问",
@@ -1258,6 +1266,9 @@ mockIPC(
         previewScreen.disconnect_lock_enabled = (args as { enabled: boolean }).enabled;
         previewScreen.disconnect_lock_delay_secs = (args as { delaySecs: number }).delaySecs;
         return { ...previewScreen };
+      case "screen_set_tabbed_mode":
+        previewScreen.single_window_tabs = (args as { enabled: boolean }).enabled;
+        return { ...previewScreen };
       case "screen_reconnect":
         return {
           conn_id: 1,
@@ -1287,7 +1298,74 @@ mockIPC(
         return true;
       // 画面窗口（preview.html?window=screen）：只看工具栏和全屏的样子，不真的出画面
       case "screen_window_info":
-        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows", display: null, display_name: null };
+        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows", display: null, display_name: null, window_label: "screen-hub", is_hub: true, single_window_tabs: previewScreen.single_window_tabs };
+      case "screen_get_window_tabs":
+        return (window as any).__previewScreenState ?? ((window as any).__previewScreenState = {
+          window_label: "screen-hub",
+          is_hub: true,
+          tabs: [{ endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", name: "客厅的 Windows", platform: "windows" }],
+          active_endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4",
+          pip: false,
+          pip_opacity: 0.92,
+          native_opacity_supported: true,
+        });
+      case "screen_set_active_tab": {
+        const st = (window as any).__previewScreenState;
+        if (st) st.active_endpoint_id = args.endpointId;
+        return st;
+      }
+      case "screen_reorder_tabs": {
+        const st = (window as any).__previewScreenState;
+        if (st) {
+          const order: string[] = args.orderedEndpointIds ?? [];
+          st.tabs = order.map((id: string) => st.tabs.find((t: any) => t.endpoint_id === id)).filter(Boolean);
+        }
+        return st;
+      }
+      case "screen_close_tab": {
+        const st = (window as any).__previewScreenState;
+        if (!st) return null;
+        st.tabs = st.tabs.filter((t: any) => t.endpoint_id !== args.endpointId);
+        if (st.tabs.length === 0) return null;
+        if (st.active_endpoint_id === args.endpointId) st.active_endpoint_id = st.tabs[0].endpoint_id;
+        return st;
+      }
+      case "screen_detach_tab":
+      case "screen_merge_to_hub":
+        return null;
+      case "screen_set_pip": {
+        const st = (window as any).__previewScreenState;
+        if (st) {
+          st.pip = Boolean(args.enabled);
+          if (typeof args.opacity === "number") st.pip_opacity = args.opacity;
+        }
+        return st;
+      }
+      case "screen_set_pip_opacity": {
+        const st = (window as any).__previewScreenState;
+        if (st) st.pip_opacity = args.opacity;
+        return st;
+      }
+      case "clip_sync_list":
+        return [...((window as any).__previewClipSyncs ??= [])];
+      case "clip_sync_start": {
+        const list: string[] = ((window as any).__previewClipSyncs ??= []);
+        if (!list.includes(args.endpointId)) list.push(args.endpointId);
+        return [...list];
+      }
+      case "clip_sync_stop": {
+        const list: string[] = ((window as any).__previewClipSyncs ??= []);
+        const next = list.filter((id) => id !== args.endpointId);
+        (window as any).__previewClipSyncs = next;
+        return [...next];
+      }
+      case "detect_system_proxy":
+        return { url: previewSettings.detected_system_proxy ?? null, source: previewSettings.detected_system_proxy_source ?? "none" };
+      case "set_autostart":
+        previewSettings.autostart_enabled = Boolean(args.enabled);
+        previewSettings.autostart_silent = Boolean(args.silent);
+        previewSettings.autostart_registered = Boolean(args.enabled);
+        return { ...previewSettings };
       case "screen_set_fullscreen":
         return (args as { on: boolean }).on;
       case "screen_set_key_grab":
@@ -1305,6 +1383,12 @@ mockIPC(
         previewSettings.relay = args.relay?.trim() || null;
         if (args.relayPool) previewSettings.relay_pool = args.relayPool;
         previewSettings.proxy = args.proxy?.trim() || null;
+        if (args.proxyMode) previewSettings.proxy_mode = args.proxyMode;
+        previewSettings.effective_proxy = previewSettings.proxy_mode === "off"
+          ? null
+          : previewSettings.proxy_mode === "system"
+            ? previewSettings.detected_system_proxy ?? null
+            : previewSettings.proxy;
         previewSettings.lan_visible = args.lanVisible ?? true;
         previewSettings.dual_rendezvous = args.dualRendezvous ?? previewSettings.dual_rendezvous;
         previewSettings.agent_commands = args.agentCommands ?? {};

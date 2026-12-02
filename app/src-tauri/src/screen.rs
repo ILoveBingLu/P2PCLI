@@ -187,6 +187,8 @@ pub(crate) struct ScreenSettingsView {
     disconnect_lock_supported: bool,
     disconnect_lock_enabled: bool,
     disconnect_lock_delay_secs: u32,
+    /// 多台设备远控画面默认合并到单窗口分页（支持 Ctrl+Tab 切换与拖出拆分）
+    single_window_tabs: bool,
 }
 
 #[cfg(desktop)]
@@ -243,6 +245,7 @@ fn screen_settings_view(state: &AppState) -> ScreenSettingsView {
         disconnect_lock_supported: disconnect_lock_supported(),
         disconnect_lock_enabled: s.screen_disconnect_lock.enabled,
         disconnect_lock_delay_secs: s.screen_disconnect_lock.normalized().delay_secs,
+        single_window_tabs: !s.screen_single_window_off,
     }
 }
 
@@ -308,6 +311,15 @@ pub(crate) async fn set_screen_disconnect_lock(
     s.screen_disconnect_lock = cfg;
     save_settings(&state, s)?;
     state.node().host.set_disconnect_lock(cfg);
+    Ok(screen_settings_view(&state))
+}
+
+#[tauri::command]
+pub(crate) async fn screen_set_tabbed_mode(state: State<'_, AppState>, enabled: bool) -> Result<ScreenSettingsView, String> {
+    let _gate = state.config_gate.lock().await;
+    let mut s = state.settings.lock().unwrap().clone();
+    s.screen_single_window_off = !enabled;
+    save_settings(&state, s)?;
     Ok(screen_settings_view(&state))
 }
 
@@ -492,6 +504,43 @@ pub(crate) fn remote_supports_screen(state: State<'_, AppState>, conn_id: u64) -
     state.remote(conn_id).map(|r| r.supports_screen()).unwrap_or(false)
 }
 
+#[cfg(desktop)]
+pub(crate) const SCREEN_HUB_LABEL: &str = "screen-hub";
+#[cfg(desktop)]
+const SCREEN_HUB_BOUNDS_KEY: &str = "__hub__";
+#[cfg(desktop)]
+const PIP_MIN_WIDTH: f64 = 240.0;
+#[cfg(desktop)]
+const PIP_MIN_HEIGHT: f64 = 150.0;
+#[cfg(desktop)]
+const PIP_OPACITY_MIN: f64 = 0.35;
+#[cfg(desktop)]
+const PIP_OPACITY_MAX: f64 = 1.0;
+#[cfg(desktop)]
+const PIP_DEFAULT_OPACITY: f64 = 0.92;
+#[cfg(desktop)]
+const PIP_MARGIN: f64 = 20.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) struct ScreenTabEntry {
+    pub endpoint_id: String,
+    pub name: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) struct ScreenWindowStateView {
+    pub window_label: String,
+    pub is_hub: bool,
+    pub tabs: Vec<ScreenTabEntry>,
+    pub active_endpoint_id: String,
+    pub pip: bool,
+    pub pip_opacity: f64,
+    pub native_opacity_supported: bool,
+}
+
 pub(crate) struct ScreenWindow {
     endpoint_id: String,
     device_name: String,
@@ -500,6 +549,18 @@ pub(crate) struct ScreenWindow {
     display_name: Option<String>,
     #[cfg_attr(mobile, allow(dead_code))]
     fullscreen: bool,
+    #[cfg_attr(mobile, allow(dead_code))]
+    is_hub: bool,
+    #[cfg_attr(mobile, allow(dead_code))]
+    tabs: Vec<ScreenTabEntry>,
+    #[cfg_attr(mobile, allow(dead_code))]
+    active_endpoint_id: String,
+    #[cfg_attr(mobile, allow(dead_code))]
+    pip: bool,
+    #[cfg_attr(mobile, allow(dead_code))]
+    pip_opacity: f64,
+    #[cfg(desktop)]
+    pre_pip_bounds: Option<WindowBounds>,
 }
 
 #[cfg(desktop)]
@@ -644,19 +705,21 @@ fn bounds_on_screen(app: &AppHandle, b: WindowBounds) -> bool {
 #[cfg(desktop)]
 pub(crate) fn window_bounds_changed(state: &AppState, window: &tauri::Window, force_flush: bool) {
     let label = window.label();
-    let (endpoint_id, display, fullscreen) = {
+    let (bounds_ep, display, fullscreen, pip) = {
         let wins = state.screen_windows.lock().unwrap();
         let Some(w) = wins.get(label) else { return };
-        (w.endpoint_id.clone(), w.display.clone(), w.fullscreen)
+        let key_ep = if w.is_hub { SCREEN_HUB_BOUNDS_KEY.to_string() } else { w.endpoint_id.clone() };
+        (key_ep, w.display.clone(), w.fullscreen, w.pip)
     };
-    if fullscreen || window.is_fullscreen().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+    // 画中画缩小到角落时不覆盖正常远程画面保存的尺寸与位置
+    if pip || fullscreen || window.is_fullscreen().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
         return;
     }
     let maximized = window.is_maximized().unwrap_or(false);
     if maximized {
-        if let Some(mut prev) = state.screen_bounds.get(&endpoint_id, display.as_deref()) {
+        if let Some(mut prev) = state.screen_bounds.get(&bounds_ep, display.as_deref()) {
             prev.maximized = true;
-            state.screen_bounds.record(&endpoint_id, display.as_deref(), prev, force_flush);
+            state.screen_bounds.record(&bounds_ep, display.as_deref(), prev, force_flush);
         }
         return;
     }
@@ -672,7 +735,7 @@ pub(crate) fn window_bounds_changed(state: &AppState, window: &tauri::Window, fo
         height: ls.height,
         maximized: false,
     };
-    state.screen_bounds.record(&endpoint_id, display.as_deref(), bounds, force_flush);
+    state.screen_bounds.record(&bounds_ep, display.as_deref(), bounds, force_flush);
 }
 
 #[derive(Serialize)]
@@ -684,6 +747,9 @@ pub(crate) struct ScreenWindowInfo {
     /// 若从多屏分窗打开，指定初始锁定的显示器编号与名称
     display: Option<String>,
     display_name: Option<String>,
+    window_label: String,
+    is_hub: bool,
+    single_window_tabs: bool,
 }
 
 #[cfg(desktop)]
@@ -705,53 +771,277 @@ fn screen_label(endpoint_id: &str, display: Option<&str>) -> String {
     }
 }
 
-/// 打开（或叫到前面）某台设备的远程画面窗口。支持按显示器编号拆开成多个独立窗口。
-/// 必须是 async 命令：Windows 上在同步命令里建窗口会死锁（WebView2 的限制），新窗口卡住、关不掉
 #[cfg(desktop)]
-#[tauri::command]
-pub(crate) async fn open_screen_window(
+fn native_opacity_supported() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+}
+
+#[cfg(desktop)]
+fn state_view(label: &str, w: &ScreenWindow) -> ScreenWindowStateView {
+    ScreenWindowStateView {
+        window_label: label.to_string(),
+        is_hub: w.is_hub,
+        tabs: w.tabs.clone(),
+        active_endpoint_id: w.active_endpoint_id.clone(),
+        pip: w.pip,
+        pip_opacity: w.pip_opacity,
+        native_opacity_supported: native_opacity_supported(),
+    }
+}
+
+#[cfg(desktop)]
+fn emit_tabs_state(window: &tauri::WebviewWindow, view: &ScreenWindowStateView) {
+    let _ = window.emit("screen-tabs-updated", view);
+}
+
+#[cfg(desktop)]
+fn apply_window_opacity(window: &tauri::WebviewWindow, alpha: f64) {
+    let clamped = alpha.clamp(PIP_OPACITY_MIN, PIP_OPACITY_MAX);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ptr) = window.ns_window() {
+            let ns_win_ptr = ptr as usize;
+            let _ = window.run_on_main_thread(move || {
+                use objc2_app_kit::NSWindow;
+                if ns_win_ptr != 0 {
+                    // SAFETY: `ns_win_ptr` comes from Tauri's `WebviewWindow::ns_window()` on the main thread.
+                    unsafe { &*(ns_win_ptr as *const NSWindow) }.setAlphaValue(clamped);
+                }
+            });
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            #[cfg(target_pointer_width = "64")]
+            fn GetWindowLongPtrW(h_wnd: isize, n_index: i32) -> isize;
+            #[cfg(target_pointer_width = "64")]
+            fn SetWindowLongPtrW(h_wnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+            #[cfg(not(target_pointer_width = "64"))]
+            fn GetWindowLongW(h_wnd: isize, n_index: i32) -> i32;
+            #[cfg(not(target_pointer_width = "64"))]
+            fn SetWindowLongW(h_wnd: isize, n_index: i32, dw_new_long: i32) -> i32;
+            fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+        }
+        #[cfg(target_pointer_width = "64")]
+        unsafe fn get_ex_style(hwnd: isize, index: i32) -> isize {
+            unsafe { GetWindowLongPtrW(hwnd, index) }
+        }
+        #[cfg(target_pointer_width = "64")]
+        unsafe fn set_ex_style(hwnd: isize, index: i32, value: isize) -> isize {
+            unsafe { SetWindowLongPtrW(hwnd, index, value) }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        unsafe fn get_ex_style(hwnd: isize, index: i32) -> isize {
+            unsafe { GetWindowLongW(hwnd, index) as isize }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        unsafe fn set_ex_style(hwnd: isize, index: i32, value: isize) -> isize {
+            unsafe { SetWindowLongW(hwnd, index, value as i32) as isize }
+        }
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_LAYERED: isize = 0x0008_0000;
+        const LWA_ALPHA: u32 = 0x0000_0002;
+        if let Ok(hwnd) = window.hwnd() {
+            let raw = hwnd.0 as isize;
+            let byte = (clamped * 255.0).round().clamp(1.0, 255.0) as u8;
+            unsafe {
+                let style = get_ex_style(raw, GWL_EXSTYLE);
+                if clamped >= 0.999 {
+                    SetLayeredWindowAttributes(raw, 0, 255, LWA_ALPHA);
+                    if (style & WS_EX_LAYERED) != 0 {
+                        set_ex_style(raw, GWL_EXSTYLE, style & !WS_EX_LAYERED);
+                    }
+                } else {
+                    if (style & WS_EX_LAYERED) == 0 {
+                        set_ex_style(raw, GWL_EXSTYLE, style | WS_EX_LAYERED);
+                    }
+                    SetLayeredWindowAttributes(raw, 0, byte, LWA_ALPHA);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (window, clamped);
+}
+
+#[cfg(desktop)]
+fn clamp_pos_to_monitor(app: &AppHandle, x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
+    let Ok(monitors) = app.available_monitors() else {
+        return (x, y);
+    };
+    for m in monitors {
+        let scale = m.scale_factor().max(0.5);
+        let wa = m.work_area();
+        let mp = wa.position.to_logical::<f64>(scale);
+        let ms = wa.size.to_logical::<f64>(scale);
+        if x >= mp.x - 80.0 && x <= mp.x + ms.width && y >= mp.y - 80.0 && y <= mp.y + ms.height {
+            let cx = x.clamp(mp.x, (mp.x + ms.width - width.min(ms.width)).max(mp.x));
+            let cy = y.clamp(mp.y, (mp.y + ms.height - height.min(ms.height)).max(mp.y));
+            return (cx, cy);
+        }
+    }
+    (x.max(0.0), y.max(0.0))
+}
+
+#[cfg(desktop)]
+fn pip_corner_rect(window: &tauri::WebviewWindow) -> (f64, f64, f64, f64) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(m) = monitor {
+        let scale = m.scale_factor().max(0.5);
+        let wa = m.work_area();
+        let mp = wa.position.to_logical::<f64>(scale);
+        let ms = wa.size.to_logical::<f64>(scale);
+        let w = (ms.width * 0.30)
+            .clamp(320.0, 460.0)
+            .min((ms.width - 2.0 * PIP_MARGIN).max(PIP_MIN_WIDTH));
+        let h = (w * 9.0 / 16.0)
+            .clamp(180.0, 270.0)
+            .min((ms.height - 2.0 * PIP_MARGIN).max(PIP_MIN_HEIGHT));
+        let x = mp.x + (ms.width - w - PIP_MARGIN).max(0.0);
+        let y = mp.y + (ms.height - h - PIP_MARGIN).max(0.0);
+        return (x, y, w, h);
+    }
+    (60.0, 60.0, 420.0, 252.0)
+}
+
+#[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
+async fn open_screen_window_internal(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: &AppState,
     endpoint_id: String,
     device_name: String,
     platform: String,
     display: Option<String>,
     display_name: Option<String>,
+    standalone: Option<bool>,
+    force_hub: bool,
+    drop_pos: Option<(f64, f64)>,
 ) -> Result<(), String> {
     let display = display.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let display_name = display_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let label = screen_label(&endpoint_id, display.as_deref());
+    let tabbed_mode = !state.settings.lock().unwrap().screen_single_window_off;
+    let use_hub = display.is_none() && standalone != Some(true) && (force_hub || tabbed_mode);
+
+    if use_hub {
+        if !force_hub {
+            let standalone_label = screen_label(&endpoint_id, None);
+            if let Some(existing) = app.get_webview_window(&standalone_label) {
+                let _ = existing.unminimize();
+                let _ = existing.show();
+                let _ = existing.set_focus();
+                return Ok(());
+            }
+        }
+        if let Some(hub_win) = app.get_webview_window(SCREEN_HUB_LABEL) {
+            let view = {
+                let mut wins = state.screen_windows.lock().unwrap();
+                let w = wins
+                    .entry(SCREEN_HUB_LABEL.to_string())
+                    .or_insert_with(|| ScreenWindow {
+                        endpoint_id: endpoint_id.clone(),
+                        device_name: device_name.clone(),
+                        platform: platform.clone(),
+                        display: None,
+                        display_name: None,
+                        fullscreen: false,
+                        is_hub: true,
+                        tabs: Vec::new(),
+                        active_endpoint_id: endpoint_id.clone(),
+                        pip: false,
+                        pip_opacity: PIP_DEFAULT_OPACITY,
+                        pre_pip_bounds: None,
+                    });
+                if let Some(existing_tab) = w.tabs.iter_mut().find(|t| t.endpoint_id == endpoint_id) {
+                    existing_tab.name = device_name.clone();
+                    existing_tab.platform = platform.clone();
+                } else {
+                    w.tabs.push(ScreenTabEntry {
+                        endpoint_id: endpoint_id.clone(),
+                        name: device_name.clone(),
+                        platform: platform.clone(),
+                    });
+                }
+                w.is_hub = true;
+                w.endpoint_id = endpoint_id.clone();
+                w.device_name = device_name.clone();
+                w.platform = platform.clone();
+                w.active_endpoint_id = endpoint_id.clone();
+                state_view(SCREEN_HUB_LABEL, w)
+            };
+            let _ = hub_win.set_title(&format!("{device_name} — 远程画面"));
+            emit_tabs_state(&hub_win, &view);
+            let _ = hub_win.unminimize();
+            let _ = hub_win.show();
+            let _ = hub_win.set_focus();
+            return Ok(());
+        }
+    }
+
+    let label = if use_hub {
+        SCREEN_HUB_LABEL.to_string()
+    } else {
+        screen_label(&endpoint_id, display.as_deref())
+    };
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
         return Ok(());
     }
+
+    let bounds_ep = if use_hub {
+        SCREEN_HUB_BOUNDS_KEY
+    } else {
+        &endpoint_id
+    };
     let saved_bounds = state
         .screen_bounds
-        .get(&endpoint_id, display.as_deref())
+        .get(bounds_ep, display.as_deref())
         .filter(|b| bounds_on_screen(&app, *b));
+    let tabs = vec![ScreenTabEntry {
+        endpoint_id: endpoint_id.clone(),
+        name: device_name.clone(),
+        platform: platform.clone(),
+    }];
     state.screen_windows.lock().unwrap().insert(
         label.clone(),
         ScreenWindow {
-            endpoint_id,
+            endpoint_id: endpoint_id.clone(),
             device_name: device_name.clone(),
             platform,
             display,
             display_name: display_name.clone(),
             fullscreen: false,
+            is_hub: use_hub,
+            tabs,
+            active_endpoint_id: endpoint_id,
+            pip: false,
+            pip_opacity: PIP_DEFAULT_OPACITY,
+            pre_pip_bounds: None,
         },
     );
     let title = match &display_name {
         Some(dn) => format!("{device_name} · {dn} — 远程画面"),
         None => format!("{device_name} — 远程画面"),
     };
+    let width = saved_bounds.map_or(1280.0, |b| b.width);
+    let height = saved_bounds.map_or(800.0, |b| b.height);
     let mut builder = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html?window=screen".into()))
         .title(title)
-        .inner_size(saved_bounds.map_or(1280.0, |b| b.width), saved_bounds.map_or(800.0, |b| b.height))
+        .inner_size(width, height)
         .min_inner_size(480.0, 320.0)
         .zoom_hotkeys_enabled(false);
-    if let Some(b) = saved_bounds {
+    if let Some((dx, dy)) = drop_pos {
+        let (cx, cy) = clamp_pos_to_monitor(&app, dx - 200.0, dy - 24.0, width, height);
+        builder = builder.position(cx, cy);
+    } else if let Some(b) = saved_bounds {
         builder = builder.position(b.x, b.y);
         if b.maximized {
             builder = builder.maximized(true);
@@ -798,6 +1088,379 @@ pub(crate) async fn open_screen_window(
     #[cfg(not(target_os = "windows"))]
     let _ = win;
     Ok(())
+}
+
+/// 打开（或叫到前面）某台设备的远程画面窗口。支持单窗分页整合、多屏独立窗口与强制独立拆分。
+/// 必须是 async 命令：Windows 上在同步命令里建窗口会死锁（WebView2 的限制），新窗口卡住、关不掉
+#[cfg(desktop)]
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_screen_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    device_name: String,
+    platform: String,
+    display: Option<String>,
+    display_name: Option<String>,
+    standalone: Option<bool>,
+) -> Result<(), String> {
+    open_screen_window_internal(
+        app,
+        &state,
+        endpoint_id,
+        device_name,
+        platform,
+        display,
+        display_name,
+        standalone,
+        false,
+        None,
+    )
+    .await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn screen_get_window_tabs(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<ScreenWindowStateView, String> {
+    let wins = state.screen_windows.lock().unwrap();
+    let w = wins.get(window.label()).ok_or("这个画面窗口没有登记")?;
+    Ok(state_view(window.label(), w))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn screen_set_active_tab(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> Result<ScreenWindowStateView, String> {
+    let view = {
+        let mut wins = state.screen_windows.lock().unwrap();
+        let w = wins.get_mut(window.label()).ok_or("这个画面窗口没有登记")?;
+        let Some(tab) = w.tabs.iter().find(|t| t.endpoint_id == endpoint_id).cloned() else {
+            return Err("未找到对应的远控分页".into());
+        };
+        w.active_endpoint_id = tab.endpoint_id.clone();
+        w.endpoint_id = tab.endpoint_id;
+        w.device_name = tab.name;
+        w.platform = tab.platform;
+        state_view(window.label(), w)
+    };
+    if let Some(tab) = view.tabs.iter().find(|t| t.endpoint_id == view.active_endpoint_id) {
+        let _ = window.set_title(&format!("{} — 远程画面", tab.name));
+    }
+    emit_tabs_state(&window, &view);
+    Ok(view)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn screen_reorder_tabs(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    ordered_endpoint_ids: Vec<String>,
+) -> Result<ScreenWindowStateView, String> {
+    let view = {
+        let mut wins = state.screen_windows.lock().unwrap();
+        let w = wins.get_mut(window.label()).ok_or("这个画面窗口没有登记")?;
+        let mut reordered = Vec::with_capacity(w.tabs.len());
+        for id in &ordered_endpoint_ids {
+            if let Some(tab) = w.tabs.iter().find(|t| &t.endpoint_id == id) {
+                reordered.push(tab.clone());
+            }
+        }
+        for tab in &w.tabs {
+            if !reordered.iter().any(|t| t.endpoint_id == tab.endpoint_id) {
+                reordered.push(tab.clone());
+            }
+        }
+        w.tabs = reordered;
+        state_view(window.label(), w)
+    };
+    emit_tabs_state(&window, &view);
+    Ok(view)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn screen_close_tab(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> Result<Option<ScreenWindowStateView>, String> {
+    let outcome = {
+        let mut wins = state.screen_windows.lock().unwrap();
+        let w = wins.get_mut(window.label()).ok_or("这个画面窗口没有登记")?;
+        let Some(pos) = w.tabs.iter().position(|t| t.endpoint_id == endpoint_id) else {
+            return Ok(Some(state_view(window.label(), w)));
+        };
+        w.tabs.remove(pos);
+        if w.tabs.is_empty() {
+            None
+        } else {
+            if w.active_endpoint_id == endpoint_id {
+                let next = &w.tabs[pos.min(w.tabs.len() - 1)];
+                w.active_endpoint_id = next.endpoint_id.clone();
+                w.endpoint_id = next.endpoint_id.clone();
+                w.device_name = next.name.clone();
+                w.platform = next.platform.clone();
+            }
+            Some((w.device_name.clone(), state_view(window.label(), w)))
+        }
+    };
+    match outcome {
+        None => {
+            let _ = window.close();
+            Ok(None)
+        }
+        Some((title_name, view)) => {
+            let _ = window.set_title(&format!("{title_name} — 远程画面"));
+            emit_tabs_state(&window, &view);
+            Ok(Some(view))
+        }
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn screen_detach_tab(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    screen_x: Option<f64>,
+    screen_y: Option<f64>,
+) -> Result<(), String> {
+    let (tab, remain_title_view, should_close_hub) = {
+        let mut wins = state.screen_windows.lock().unwrap();
+        let w = wins.get_mut(window.label()).ok_or("这个画面窗口没有登记")?;
+        let Some(pos) = w.tabs.iter().position(|t| t.endpoint_id == endpoint_id) else {
+            return Err("未找到对应的远控分页".into());
+        };
+        let tab = w.tabs.remove(pos);
+        if w.tabs.is_empty() {
+            (tab, None, true)
+        } else {
+            if w.active_endpoint_id == endpoint_id {
+                let next = &w.tabs[pos.min(w.tabs.len() - 1)];
+                w.active_endpoint_id = next.endpoint_id.clone();
+                w.endpoint_id = next.endpoint_id.clone();
+                w.device_name = next.name.clone();
+                w.platform = next.platform.clone();
+            }
+            (tab, Some((w.device_name.clone(), state_view(window.label(), w))), false)
+        }
+    };
+    if let Some((title_name, view)) = remain_title_view {
+        let _ = window.set_title(&format!("{title_name} — 远程画面"));
+        emit_tabs_state(&window, &view);
+    }
+    let drop_pos = screen_x.zip(screen_y).filter(|(x, y)| x.is_finite() && y.is_finite());
+    open_screen_window_internal(
+        app,
+        &state,
+        tab.endpoint_id,
+        tab.name,
+        tab.platform,
+        None,
+        None,
+        Some(true),
+        false,
+        drop_pos,
+    )
+    .await?;
+    if should_close_hub {
+        let _ = window.close();
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn screen_merge_to_hub(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    device_name: String,
+    platform: String,
+) -> Result<(), String> {
+    if window.label() == SCREEN_HUB_LABEL {
+        return Ok(());
+    }
+    open_screen_window_internal(
+        app,
+        &state,
+        endpoint_id,
+        device_name,
+        platform,
+        None,
+        None,
+        Some(false),
+        true,
+        None,
+    )
+    .await?;
+    let _ = window.close();
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn screen_set_pip(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: bool,
+    opacity: Option<f64>,
+) -> Result<ScreenWindowStateView, String> {
+    let label = window.label().to_string();
+    let requested_opacity = opacity.map(|v| v.clamp(PIP_OPACITY_MIN, PIP_OPACITY_MAX));
+
+    if enabled {
+        let (already_pip, was_simple_fs) = {
+            let wins = state.screen_windows.lock().unwrap();
+            let w = wins.get(&label).ok_or("这个画面窗口没有登记")?;
+            (w.pip, w.fullscreen)
+        };
+        if !already_pip {
+            if window.is_fullscreen().unwrap_or(false) {
+                let _ = window.set_fullscreen(false);
+            }
+            #[cfg(target_os = "macos")]
+            if was_simple_fs {
+                let _ = window.set_simple_fullscreen(false);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = was_simple_fs;
+            let was_maximized = window.is_maximized().unwrap_or(false);
+            if was_maximized {
+                let _ = window.unmaximize();
+            }
+            let captured = {
+                let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                match (window.outer_position(), window.inner_size()) {
+                    (Ok(pos), Ok(size)) => {
+                        let lp = pos.to_logical::<f64>(scale);
+                        let ls = size.to_logical::<f64>(scale);
+                        Some(WindowBounds {
+                            x: lp.x,
+                            y: lp.y,
+                            width: ls.width.max(480.0),
+                            height: ls.height.max(320.0),
+                            maximized: was_maximized,
+                        })
+                    }
+                    _ => None,
+                }
+            };
+            let mut wins = state.screen_windows.lock().unwrap();
+            let w = wins.get_mut(&label).ok_or("这个画面窗口没有登记")?;
+            w.fullscreen = false;
+            w.pip = true;
+            if let Some(op) = requested_opacity {
+                w.pip_opacity = op;
+            }
+            if w.pre_pip_bounds.is_none() {
+                w.pre_pip_bounds = captured;
+            }
+        } else if let Some(op) = requested_opacity
+            && let Some(w) = state.screen_windows.lock().unwrap().get_mut(&label)
+        {
+            w.pip_opacity = op;
+        }
+
+        let (x, y, w_size, h_size) = pip_corner_rect(&window);
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(PIP_MIN_WIDTH, PIP_MIN_HEIGHT)));
+        let _ = window.set_resizable(true);
+        let _ = window.set_always_on_top(true);
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.set_decorations(false);
+        let _ = window.set_size(tauri::LogicalSize::new(w_size, h_size));
+        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+
+        let view = {
+            let wins = state.screen_windows.lock().unwrap();
+            let w = wins.get(&label).ok_or("这个画面窗口没有登记")?;
+            state_view(&label, w)
+        };
+        apply_window_opacity(&window, view.pip_opacity);
+        #[cfg(target_os = "macos")]
+        {
+            let win = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                if let Ok(ptr) = win.ns_window() {
+                    crate::apply_macos_controls_visible(ptr as usize, false);
+                }
+            });
+        }
+        emit_tabs_state(&window, &view);
+        return Ok(view);
+    }
+
+    // 退出画中画：先把窗口尺寸位置恢复，再清掉 w.pip，防止动画过程触发 bounds 覆写正常窗口尺寸
+    let pre_bounds = state
+        .screen_windows
+        .lock()
+        .unwrap()
+        .get_mut(&label)
+        .ok_or("这个画面窗口没有登记")?
+        .pre_pip_bounds
+        .take();
+
+    let _ = window.set_always_on_top(false);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window.set_decorations(true);
+    apply_window_opacity(&window, 1.0);
+    #[cfg(target_os = "macos")]
+    {
+        let win = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(ptr) = win.ns_window() {
+                crate::apply_macos_controls_visible(ptr as usize, true);
+            }
+        });
+    }
+    let _ = window.set_min_size(Some(tauri::LogicalSize::new(480.0, 320.0)));
+    if let Some(b) = pre_bounds {
+        let _ = window.set_size(tauri::LogicalSize::new(b.width, b.height));
+        let _ = window.set_position(tauri::LogicalPosition::new(b.x, b.y));
+        if b.maximized {
+            let _ = window.maximize();
+        }
+    }
+    let view = {
+        let mut wins = state.screen_windows.lock().unwrap();
+        let w = wins.get_mut(&label).ok_or("这个画面窗口没有登记")?;
+        w.pip = false;
+        state_view(&label, w)
+    };
+    emit_tabs_state(&window, &view);
+    Ok(view)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn screen_set_pip_opacity(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    opacity: f64,
+) -> Result<ScreenWindowStateView, String> {
+    let clamped = opacity.clamp(PIP_OPACITY_MIN, PIP_OPACITY_MAX);
+    let view = {
+        let mut wins = state.screen_windows.lock().unwrap();
+        let w = wins.get_mut(window.label()).ok_or("这个画面窗口没有登记")?;
+        w.pip_opacity = clamped;
+        state_view(window.label(), w)
+    };
+    if view.pip {
+        apply_window_opacity(&window, clamped);
+    }
+    emit_tabs_state(&window, &view);
+    Ok(view)
 }
 
 /// 画面窗口进出全屏，返回现在是不是全屏。
@@ -868,17 +1531,69 @@ pub(crate) fn open_screen_window() -> Result<(), String> {
     Err(crate::MOBILE_UNSUPPORTED.into())
 }
 
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_get_window_tabs() -> Result<ScreenWindowStateView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_set_active_tab() -> Result<ScreenWindowStateView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_reorder_tabs() -> Result<ScreenWindowStateView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_close_tab() -> Result<Option<ScreenWindowStateView>, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_detach_tab() -> Result<(), String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_merge_to_hub() -> Result<(), String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_set_pip() -> Result<ScreenWindowStateView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn screen_set_pip_opacity() -> Result<ScreenWindowStateView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
 /// 画面窗口启动时问自己是哪台设备的
 #[tauri::command]
 pub(crate) fn screen_window_info(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<ScreenWindowInfo, String> {
     let windows = state.screen_windows.lock().unwrap();
     let w = windows.get(window.label()).ok_or("这个画面窗口没有登记")?;
+    let single_window_tabs = !state.settings.lock().unwrap().screen_single_window_off;
     Ok(ScreenWindowInfo {
         endpoint_id: w.endpoint_id.clone(),
         device_name: w.device_name.clone(),
         platform: w.platform.clone(),
         display: w.display.clone(),
         display_name: w.display_name.clone(),
+        window_label: window.label().to_string(),
+        is_hub: w.is_hub,
+        single_window_tabs,
     })
 }
 
@@ -1175,11 +1890,13 @@ pub(crate) async fn screen_open(
         Some(p) if started.clipboard => Some(ViewerClip::new(p, remote.clone(), started.clip_token)),
         _ => None,
     };
+    let endpoint_id = remote.info.endpoint_id.clone();
     state.screens.lock().unwrap().insert(
         screen_id,
         ScreenEntry {
             window: window.label().to_string(),
             conn_id,
+            endpoint_id: endpoint_id.clone(),
             tx: tx.clone(),
             clip: clip.clone(),
             audio_token: started.audio_token,
@@ -1187,6 +1904,7 @@ pub(crate) async fn screen_open(
             audio: None,
         },
     );
+    sync_endpoint_clip_pause(&state, &endpoint_id);
     if let Some(clip) = &clip {
         spawn_clip_poll(clip.clone(), tx.downgrade());
         // 剪贴板内容走中继传：窗口里提示会比较慢
@@ -1293,7 +2011,10 @@ pub(crate) async fn screen_open(
         };
         let _ = events.send(json_event(&serde_json::json!({ "t": "closed", "reason": reason })));
         let state = app.state::<AppState>();
-        state.screens.lock().unwrap().remove(&screen_id);
+        let removed_ep = state.screens.lock().unwrap().remove(&screen_id).map(|e| e.endpoint_id.clone());
+        if let Some(ep) = removed_ep {
+            sync_endpoint_clip_pause(&state, &ep);
+        }
         // 主窗口早先要断这条连接：画面关了，别的也不用了就断
         crate::release_if_unused(&state, conn_id);
         info!(screen_id, "不再看对方画面");
@@ -1427,8 +2148,19 @@ pub(crate) fn screen_send(state: State<'_, AppState>, screen_id: u64, msgs: Vec<
 /// 观看窗口里开关剪贴板互通
 #[tauri::command]
 pub(crate) fn screen_set_clipboard(state: State<'_, AppState>, screen_id: u64, on: bool) {
-    if let Some(ScreenEntry { clip: Some(clip), .. }) = state.screens.lock().unwrap().get(&screen_id) {
-        clip.enabled.store(on, Ordering::Relaxed);
+    let endpoint_id = {
+        let screens = state.screens.lock().unwrap();
+        if let Some(entry) = screens.get(&screen_id) {
+            if let Some(clip) = &entry.clip {
+                clip.enabled.store(on, Ordering::Relaxed);
+            }
+            Some(entry.endpoint_id.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(ep) = endpoint_id {
+        sync_endpoint_clip_pause(&state, &ep);
     }
 }
 
@@ -1479,7 +2211,30 @@ async fn play_audio(remote: Arc<p2pcli_core::client::RemoteHost>, token: u64, ev
 #[tauri::command]
 pub(crate) fn screen_close(state: State<'_, AppState>, screen_id: u64) {
     // 丢掉发送端，对方读到流结束就停
-    state.screens.lock().unwrap().remove(&screen_id);
+    let removed_ep = state.screens.lock().unwrap().remove(&screen_id).map(|e| e.endpoint_id.clone());
+    if let Some(ep) = removed_ep {
+        sync_endpoint_clip_pause(&state, &ep);
+    }
+}
+
+#[cfg(desktop)]
+pub(crate) fn has_active_clip_for_endpoint(state: &AppState, endpoint_id: &str) -> bool {
+    state
+        .screens
+        .lock()
+        .unwrap()
+        .values()
+        .any(|e| e.endpoint_id == endpoint_id && e.clip.as_ref().is_some_and(|c| c.enabled()))
+}
+
+#[cfg(not(desktop))]
+#[allow(dead_code)]
+pub(crate) fn has_active_clip_for_endpoint(_state: &AppState, _endpoint_id: &str) -> bool {
+    false
+}
+
+fn sync_endpoint_clip_pause(state: &AppState, endpoint_id: &str) {
+    crate::sync_clip_pause_for_endpoint(state, endpoint_id, has_active_clip_for_endpoint(state, endpoint_id));
 }
 
 /// 桌面端启动时挂上本机的远程画面实现
@@ -1497,6 +2252,7 @@ pub(crate) struct ScreenEntry {
     window: String,
     /// 走的哪条连接：画面开着时这条连接不断
     conn_id: u64,
+    endpoint_id: String,
     /// 发给对方的消息（确认、键鼠）；丢掉就停
     tx: mpsc::UnboundedSender<ViewerMsg>,
     /// 剪贴板互通（对方同意了才有）
@@ -1525,7 +2281,21 @@ pub(crate) fn window_closed(state: &AppState, label: &str) {
     #[cfg(desktop)]
     state.screen_bounds.flush_if_dirty();
     state.screen_windows.lock().unwrap().remove(label);
-    state.screens.lock().unwrap().retain(|_, e| e.window != label);
+    let mut removed_eps = Vec::new();
+    {
+        let mut screens = state.screens.lock().unwrap();
+        screens.retain(|_, e| {
+            if e.window == label {
+                removed_eps.push(e.endpoint_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for ep in removed_eps {
+        sync_endpoint_clip_pause(state, &ep);
+    }
     #[cfg(desktop)]
     state.key_grab.remove_window(label);
 }

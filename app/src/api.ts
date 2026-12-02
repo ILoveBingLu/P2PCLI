@@ -418,6 +418,22 @@ export interface PrivacySettings {
   blackout?: boolean;
 }
 
+export interface ScreenTabEntry {
+  endpoint_id: string;
+  name: string;
+  platform: string;
+}
+
+export interface ScreenWindowStateView {
+  window_label: string;
+  is_hub: boolean;
+  tabs: ScreenTabEntry[];
+  active_endpoint_id: string;
+  pip: boolean;
+  pip_opacity: number;
+  native_opacity_supported: boolean;
+}
+
 export interface ScreenSettings {
   supported: boolean;
   enabled: boolean;
@@ -443,6 +459,8 @@ export interface ScreenSettings {
   disconnect_lock_supported?: boolean;
   disconnect_lock_enabled?: boolean;
   disconnect_lock_delay_secs?: number;
+  /** 多台设备远控画面合并到单窗口分页 */
+  single_window_tabs?: boolean;
 }
 
 export type DropTargetSource = "explorer" | "desktop" | "inbox";
@@ -951,8 +969,23 @@ export interface LendRelayResult {
   offer: RelayOfferCard;
 }
 
+export type ProxyMode = "off" | "system" | "manual";
+
+export interface SystemProxyInfo {
+  url: string | null;
+  source: string;
+}
+
 export interface SettingsView {
   proxy: string | null;
+  proxy_mode?: ProxyMode;
+  detected_system_proxy?: string | null;
+  detected_system_proxy_source?: string;
+  effective_proxy?: string | null;
+  autostart_supported?: boolean;
+  autostart_enabled?: boolean;
+  autostart_silent?: boolean;
+  autostart_registered?: boolean;
   server: string | null;
   device_name: string | null;
   relay: string | null;
@@ -973,6 +1006,39 @@ export interface SettingsView {
   dual_rendezvous?: boolean;
   /** 当前主选服务器是否支持伴随双活 */
   dual_rendezvous_available?: boolean;
+}
+
+function normalizeSettingsView(s: SettingsView): SettingsView {
+  const pool = s.relay_pool;
+  return {
+    ...s,
+    proxy_mode: s.proxy_mode ?? (s.proxy ? "manual" : "off"),
+    detected_system_proxy: s.detected_system_proxy ?? null,
+    detected_system_proxy_source: s.detected_system_proxy_source ?? "none",
+    effective_proxy: s.effective_proxy ?? null,
+    autostart_supported: s.autostart_supported ?? !isMobile,
+    autostart_enabled: s.autostart_enabled ?? true,
+    autostart_silent: s.autostart_silent ?? true,
+    autostart_registered: s.autostart_registered ?? false,
+    relay_pool: {
+      include_official: pool?.include_official ?? true,
+      entries: pool?.entries ?? [],
+      device_preferred: pool?.device_preferred ?? {},
+    },
+  };
+}
+
+function normalizeScreenSettingsView(s: ScreenSettings): ScreenSettings {
+  return {
+    ...s,
+    clip_hdrop_supported: s.clip_hdrop_supported ?? false,
+    clip_hdrop_enabled: s.clip_hdrop_enabled ?? true,
+    clip_hdrop_max_mb: s.clip_hdrop_max_mb ?? 100,
+    disconnect_lock_supported: s.disconnect_lock_supported ?? false,
+    disconnect_lock_enabled: s.disconnect_lock_enabled ?? false,
+    disconnect_lock_delay_secs: s.disconnect_lock_delay_secs ?? 30,
+    single_window_tabs: s.single_window_tabs ?? true,
+  };
 }
 
 export type SystemPermissionStatus = "granted" | "denied" | "unknown";
@@ -1369,21 +1435,15 @@ export const api = {
   writeFile: (connId: number, path: string, text: string, bom: boolean, expected: string | null, force = false) =>
     invoke<FileMeta>("write_file", { connId, path, text, bom, expected, force }),
   /** 远程画面：本机被看时的设置 */
-  screenSettings: async () => {
-    const s = await invoke<ScreenSettings>("screen_settings");
-    return {
-      ...s,
-      clip_hdrop_supported: s.clip_hdrop_supported ?? false,
-      clip_hdrop_enabled: s.clip_hdrop_enabled ?? true,
-      clip_hdrop_max_mb: s.clip_hdrop_max_mb ?? 100,
-      disconnect_lock_supported: s.disconnect_lock_supported ?? false,
-      disconnect_lock_enabled: s.disconnect_lock_enabled ?? false,
-      disconnect_lock_delay_secs: s.disconnect_lock_delay_secs ?? 30,
-    };
-  },
-  setScreenSettings: (enabled: boolean, viewOnly: boolean) => invoke<ScreenSettings>("set_screen_settings", { enabled, viewOnly }),
-  setScreenClipSettings: (enabled: boolean, maxMb: number) => invoke<ScreenSettings>("set_screen_clip_settings", { enabled, maxMb }),
-  setScreenDisconnectLock: (enabled: boolean, delaySecs: number) => invoke<ScreenSettings>("set_screen_disconnect_lock", { enabled, delaySecs }),
+  screenSettings: async () => normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_settings")),
+  setScreenSettings: async (enabled: boolean, viewOnly: boolean) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_settings", { enabled, viewOnly })),
+  setScreenClipSettings: async (enabled: boolean, maxMb: number) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_clip_settings", { enabled, maxMb })),
+  setScreenDisconnectLock: async (enabled: boolean, delaySecs: number) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_disconnect_lock", { enabled, delaySecs })),
+  screenSetTabbedMode: async (enabled: boolean) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_set_tabbed_mode", { enabled })),
   setScreenPrivacy: (privacy: PrivacySettings) => invoke<ScreenSettings>("set_screen_privacy", { privacy }),
   /** 弹选择框选背景图片；没选是 null */
   screenPrivacyPickImage: () => invoke<ScreenSettings | null>("screen_privacy_pick_image"),
@@ -1399,8 +1459,22 @@ export const api = {
   stopScreenShare: (id?: number) => invoke<void>("stop_screen_share", { id: id ?? null }),
   /** 远程画面：看别的设备 */
   remoteSupportsScreen: (connId: number) => invoke<boolean>("remote_supports_screen", { connId }),
-  openScreenWindow: (endpointId: string, deviceName: string, platform: string, display?: string | null, displayName?: string | null) =>
-    invoke<void>("open_screen_window", { endpointId, deviceName, platform, display: display ?? null, displayName: displayName ?? null }),
+  openScreenWindow: (
+    endpointId: string,
+    deviceName: string,
+    platform: string,
+    display?: string | null,
+    displayName?: string | null,
+    standalone?: boolean,
+  ) =>
+    invoke<void>("open_screen_window", {
+      endpointId,
+      deviceName,
+      platform,
+      display: display ?? null,
+      displayName: displayName ?? null,
+      standalone: standalone ?? null,
+    }),
   /** 画面窗口用哪条连接：在用的那条还活着就一直用它，断了才换成这台设备最新的一条 */
   screenConnection: (endpointId: string, current: number | null) => invoke<number | null>("screen_connection", { endpointId, current }),
   /** 远控断线无感重连：复用或按历史设备重连后返回新连接 */
@@ -1410,7 +1484,32 @@ export const api = {
   screenSetKeyGrab: (enabled: boolean, paused = false) => invoke<KeyGrabStatusView>("screen_set_key_grab", { enabled, paused }),
   screenLocalLockKeys: () => invoke<ScreenLockKeys | null>("screen_local_lock_keys"),
   screenWindowInfo: () =>
-    invoke<{ endpoint_id: string; device_name: string; platform: string; display?: string | null; display_name?: string | null }>("screen_window_info"),
+    invoke<{
+      endpoint_id: string;
+      device_name: string;
+      platform: string;
+      display?: string | null;
+      display_name?: string | null;
+      window_label?: string;
+      is_hub?: boolean;
+      single_window_tabs?: boolean;
+    }>("screen_window_info"),
+  screenGetWindowTabs: () => invoke<ScreenWindowStateView>("screen_get_window_tabs"),
+  screenSetActiveTab: (endpointId: string) => invoke<ScreenWindowStateView>("screen_set_active_tab", { endpointId }),
+  screenReorderTabs: (orderedEndpointIds: string[]) =>
+    invoke<ScreenWindowStateView>("screen_reorder_tabs", { orderedEndpointIds }),
+  screenCloseTab: (endpointId: string) => invoke<ScreenWindowStateView | null>("screen_close_tab", { endpointId }),
+  screenDetachTab: (endpointId: string, screenX?: number | null, screenY?: number | null) =>
+    invoke<void>("screen_detach_tab", { endpointId, screenX: screenX ?? null, screenY: screenY ?? null }),
+  screenMergeToHub: (endpointId: string, deviceName: string, platform: string) =>
+    invoke<void>("screen_merge_to_hub", { endpointId, deviceName, platform }),
+  screenSetPip: (enabled: boolean, opacity?: number | null) =>
+    invoke<ScreenWindowStateView>("screen_set_pip", { enabled, opacity: opacity ?? null }),
+  screenSetPipOpacity: (opacity: number) => invoke<ScreenWindowStateView>("screen_set_pip_opacity", { opacity }),
+  clipSyncList: () => invoke<string[]>("clip_sync_list"),
+  clipSyncStart: (endpointId: string, connId?: number | null) =>
+    invoke<string[]>("clip_sync_start", { endpointId, connId: connId ?? null }),
+  clipSyncStop: (endpointId: string) => invoke<string[]>("clip_sync_stop", { endpointId }),
   /** 对方点了同意才返回；画面和状态从 onEvent 送来 */
   /** keyboard：本机键盘是 Mac 的还是 PC 的；translateKeys：一开始要不要让对方转换快捷键 */
   screenOpen: (
@@ -1481,19 +1580,10 @@ export const api = {
   /** 每 5 秒报一次本机解码的情况，记进日志排查卡顿 */
   screenReport: (screenId: number, decoded: number, errors: number, queue: number, hardware: boolean, seconds: number) =>
     invoke<void>("screen_report", { screenId, decoded, errors, queue, hardware, seconds }),
-  getSettings: async () => {
-    const s = await invoke<SettingsView>("get_settings");
-    // 后端老版本在没有按设备指定中继时会省掉 device_preferred，界面直接读它会整页崩掉
-    const pool = s.relay_pool;
-    return {
-      ...s,
-      relay_pool: {
-        include_official: pool?.include_official ?? true,
-        entries: pool?.entries ?? [],
-        device_preferred: pool?.device_preferred ?? {},
-      },
-    };
-  },
+  getSettings: async () => normalizeSettingsView(await invoke<SettingsView>("get_settings")),
+  detectSystemProxy: () => invoke<SystemProxyInfo>("detect_system_proxy"),
+  setAutostart: async (enabled: boolean, silent: boolean) =>
+    normalizeSettingsView(await invoke<SettingsView>("set_autostart", { enabled, silent })),
   systemPermissions: () => invoke<SystemPermission[]>("system_permissions"),
   requestSystemPermission: (permission: string) => invoke<SystemPermission[]>("request_system_permission", { permission }),
   openSystemSettings: (permission: string) => invoke<void>("open_system_settings", { permission }),
@@ -1506,7 +1596,19 @@ export const api = {
     agentCommands: Record<string, string>,
     relayPool?: RelayPoolConfig | null,
     dualRendezvous?: boolean,
-  ) => invoke("save_settings", { server, deviceName, relay, relayPool: relayPool ?? null, proxy, lanVisible, agentCommands, dualRendezvous: dualRendezvous ?? null }),
+    proxyMode?: ProxyMode,
+  ) =>
+    invoke("save_settings", {
+      server,
+      deviceName,
+      relay,
+      relayPool: relayPool ?? null,
+      proxy,
+      proxyMode: proxyMode ?? null,
+      lanVisible,
+      agentCommands,
+      dualRendezvous: dualRendezvous ?? null,
+    }),
   relayProbePool: (pool?: RelayPoolConfig | null) => invoke<RelayProbeResult[]>("relay_probe_pool", { pool: pool ?? null }),
   relayParseLink: (text: string) => invoke<RelayEntry>("relay_parse_link", { text }),
   relayBuildLink: (entry: RelayEntry) => invoke<string>("relay_build_link", { entry }),

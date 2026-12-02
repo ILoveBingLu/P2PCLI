@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Popover } from "@heroui/react";
 import {
   Check,
+  ClipboardCopy,
   Copy,
   Eye,
   EyeOff,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { api, formatCode, type Overview } from "../api";
 import { writeClipboardText } from "../lib/clipboard";
+import { buildConnectPasscode } from "../lib/passcode";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip";
@@ -85,10 +87,10 @@ export function LocalDevicePopover({
   const [locking, setLocking] = useState(false);
   const fixed = !!ov?.password_fixed;
   const [showPassword, setShowPassword] = useState(false);
-  const [copied, setCopied] = useState<"code" | "password" | "ticket" | null>(null);
+  const [copied, setCopied] = useState<"code" | "password" | "passcode" | "ticket" | null>(null);
   const [ticketBusy, setTicketBusy] = useState(false);
 
-  const copy = async (text: string, id: "code" | "password" | "ticket") => {
+  const copy = async (text: string, id: "code" | "password" | "passcode" | "ticket") => {
     try {
       await writeClipboardText(text);
       setCopied(id);
@@ -97,7 +99,9 @@ export function LocalDevicePopover({
           ? t("设备码已复制")
           : id === "password"
             ? t("配对密码已复制")
-            : t("连接票据已复制（可脱离牵线服务器直连）"),
+            : id === "passcode"
+              ? t("完整连接口令已复制（含设备码和配对密码）")
+              : t("连接票据已复制（可脱离牵线服务器直连）"),
       );
       window.setTimeout(
         () => setCopied((value) => (value === id ? null : value)),
@@ -106,6 +110,11 @@ export function LocalDevicePopover({
     } catch {
       toast.error(t("复制失败，请手动选择并复制"));
     }
+  };
+
+  const copyPasscode = async () => {
+    if (!ov?.code || !ov?.password) return;
+    await copy(buildConnectPasscode(ov.code, ov.password), "passcode");
   };
 
   const copyTicket = async () => {
@@ -254,29 +263,46 @@ export function LocalDevicePopover({
               </div>
             </div>
           </div>
-          <div className="flex items-center justify-between gap-2 pt-1">
-            <div className="device-caption min-w-0 flex-1">
+          <div className="flex flex-col gap-2 pt-1">
+            <div className="device-caption min-w-0">
               <Laptop />
               <span className="truncate">{ov?.name ?? t("正在读取本机信息")}</span>
               {ov && <PlatformIcon platform={ov.platform} />}
             </div>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 shrink-0 px-2 text-xs"
-              disabled={!ov || ticketBusy}
-              title={t("复制包含直连地址的票据，牵线服务器不可用时也能让对方直连本机")}
-              onClick={() => void copyTicket()}
-            >
-              {ticketBusy ? (
-                <LoaderCircle className="size-3 animate-spin" />
-              ) : copied === "ticket" ? (
-                <Check className="size-3" />
-              ) : (
-                <Link className="size-3" />
-              )}
-              {t("复制连接票据")}
-            </Button>
+            <div className="flex items-center justify-end gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2 text-xs"
+                disabled={!ov?.code || !ov?.password}
+                title={t("一键复制设备码和配对密码，发给对方后可一贴即连")}
+                onClick={() => void copyPasscode()}
+              >
+                {copied === "passcode" ? (
+                  <Check className="size-3" />
+                ) : (
+                  <ClipboardCopy className="size-3" />
+                )}
+                {t("一键复制口令")}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2 text-xs"
+                disabled={!ov || ticketBusy}
+                title={t("复制包含直连地址的票据，牵线服务器不可用时也能让对方直连本机")}
+                onClick={() => void copyTicket()}
+              >
+                {ticketBusy ? (
+                  <LoaderCircle className="size-3 animate-spin" />
+                ) : copied === "ticket" ? (
+                  <Check className="size-3" />
+                ) : (
+                  <Link className="size-3" />
+                )}
+                {t("复制连接票据")}
+              </Button>
+            </div>
           </div>
         </Popover.Dialog>
       </Popover.Content>

@@ -2,7 +2,7 @@
 // 画面在对方电脑上用硬件编码（H.264），这里用 WebCodecs 交给显卡解码，解出来的帧直接画到 canvas 上。
 // 键盘按物理位置（KeyboardEvent.code）发过去，对方按它自己的键盘布局出字；鼠标坐标按画面的 0~1 发。
 // 画面只走直连：连接落到中继上时对方暂停发画面，终端照常能用，直连恢复后自动接着放。
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isTauri } from "@tauri-apps/api/core";
@@ -15,16 +15,20 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCopy,
+  Combine,
   Command,
   Crosshair,
   Expand,
+  GripHorizontal,
   Keyboard,
   LayoutGrid,
   LoaderCircle,
   Lock,
+  Maximize2,
   Monitor,
   MousePointer2,
   MousePointerClick,
+  PictureInPicture2,
   RefreshCw,
   Search,
   Send,
@@ -61,9 +65,17 @@ import {
   type ScreenQuality,
   type ScreenStarted,
   type ScreenStreamEvent,
+  type ScreenTabEntry,
   type ScreenVideoConfig,
   type ScreenViewerMsg,
+  type ScreenWindowStateView,
 } from "../api";
+import {
+  clampPipOpacity,
+  cycleScreenTab,
+  reorderScreenTabs,
+  shouldDetachFromDrag,
+} from "@/lib/screenTabs";
 import {
   DEFAULT_SCREEN_PREFS,
   loadScreenPrefs,
@@ -385,7 +397,489 @@ function loadAudioOn() {
   try { return localStorage.getItem(AUDIO_KEY) !== "off"; } catch { return true; }
 }
 
+interface ScreenSessionPaneProps {
+  tab: ScreenTabEntry;
+  initialDisplay: string | null;
+  initialDisplayName: string | null;
+  isHub: boolean;
+  canSwitchHubTabs: boolean;
+  active: boolean;
+  pip: boolean;
+  pipViewOnly: boolean;
+  fullscreen: boolean;
+  toolbarShown: boolean;
+  toolbarRef: React.RefObject<HTMLDivElement | null>;
+  tabBar: ReactNode;
+  onToggleFullscreen: () => Promise<void>;
+  onRevealToolbar: () => void;
+  onCancelHide: () => void;
+  onScheduleHide: (delay: number) => void;
+  onEnterPip: () => void;
+  onExitPip: () => void;
+  onMergeToHub: (endpointId: string, deviceName: string, platform: string) => void;
+  onRawGrabChange: (active: boolean) => void;
+}
+
+function defaultWindowState(info: {
+  endpoint_id: string;
+  device_name: string;
+  platform: string;
+  window_label?: string;
+  is_hub?: boolean;
+}): ScreenWindowStateView {
+  return {
+    window_label: info.window_label ?? "screen",
+    is_hub: info.is_hub ?? false,
+    tabs: [{ endpoint_id: info.endpoint_id, name: info.device_name, platform: info.platform }],
+    active_endpoint_id: info.endpoint_id,
+    pip: false,
+    pip_opacity: 0.92,
+    native_opacity_supported: true,
+  };
+}
+
 export default function ScreenWindow() {
+  const [winState, setWinState] = useState<ScreenWindowStateView | null>(null);
+  const [displayLock, setDisplayLock] = useState<{ display: string | null; displayName: string | null }>({
+    display: null,
+    displayName: null,
+  });
+  const [pipViewOnly, setPipViewOnly] = useState(true);
+  const prevPipRef = useRef(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const fullscreenRef = useRef(false);
+  fullscreenRef.current = fullscreen;
+  const ownFullscreen = useRef(false);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const [toolbarShown, setToolbarShown] = useState(false);
+  const hideTimer = useRef<number | null>(null);
+  const rawGrabMapRef = useRef(new Map<string, boolean>());
+  const tabBarRef = useRef<HTMLDivElement>(null);
+  const [dragState, setDragState] = useState<{ endpointId: string; name: string; detachReady: boolean } | null>(null);
+
+  const applyWinState = useCallback((next: ScreenWindowStateView | null | undefined) => {
+    if (!next) return;
+    if (next.pip && !prevPipRef.current) {
+      setPipViewOnly(true);
+      ownFullscreen.current = false;
+      setFullscreen(false);
+    }
+    prevPipRef.current = next.pip;
+    setWinState(next);
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    void Promise.all([
+      api.screenWindowInfo(),
+      api.screenGetWindowTabs().catch(() => null),
+    ]).then(([info, tabs]) => {
+      if (!alive) return;
+      setDisplayLock({ display: info.display ?? null, displayName: info.display_name ?? null });
+      applyWinState(tabs ?? defaultWindowState(info));
+    }).catch(() => {});
+    if (!isTauri()) return () => { alive = false; };
+    const unsub = listen<ScreenWindowStateView>("screen-tabs-updated", (ev) => {
+      if (alive) applyWinState(ev.payload);
+    });
+    return () => {
+      alive = false;
+      void unsub.then((u) => u());
+    };
+  }, [applyWinState]);
+
+  const activeTab = useMemo(() => {
+    if (!winState || winState.tabs.length === 0) return null;
+    return winState.tabs.find((t) => t.endpoint_id === winState.active_endpoint_id) ?? winState.tabs[0];
+  }, [winState]);
+
+  useEffect(() => {
+    if (!activeTab) return;
+    const title = displayLock.displayName
+      ? t("{{device}} · {{display}} — 远程画面", { device: activeTab.name, display: displayLock.displayName })
+      : t("{{device}} — 远程画面", { device: activeTab.name });
+    void getCurrentWindow().setTitle(title).catch(() => {});
+  }, [activeTab, displayLock.displayName]);
+
+  const toggleFullscreen = useCallback(async () => {
+    const on = await api.screenSetFullscreen(!fullscreenRef.current).catch(() => fullscreenRef.current);
+    ownFullscreen.current = on;
+    setFullscreen(on);
+  }, []);
+
+  useEffect(() => {
+    const w = getCurrentWindow();
+    let alive = true;
+    const unlisten = w.onResized(() => {
+      void w.isFullscreen().then((v) => { if (alive) setFullscreen(ownFullscreen.current || v); }).catch(() => {});
+    });
+    return () => { alive = false; void unlisten.then((f) => f()); };
+  }, []);
+
+  const cancelHide = useCallback(() => {
+    if (hideTimer.current != null) window.clearTimeout(hideTimer.current);
+    hideTimer.current = null;
+  }, []);
+
+  const scheduleHide = useCallback((delay: number) => {
+    cancelHide();
+    hideTimer.current = window.setTimeout(function check() {
+      const bar = toolbarRef.current;
+      if (bar && (bar.matches(":hover") || bar.querySelector('[aria-expanded="true"]'))) {
+        hideTimer.current = window.setTimeout(check, 500);
+        return;
+      }
+      hideTimer.current = null;
+      setToolbarShown(false);
+    }, delay);
+  }, [cancelHide]);
+
+  useEffect(() => {
+    if (!fullscreen || winState?.pip) {
+      cancelHide();
+      setToolbarShown(false);
+      return;
+    }
+    setToolbarShown(true);
+    scheduleHide(1500);
+    const onMove = (e: PointerEvent) => {
+      if (e.clientY > 4) return;
+      cancelHide();
+      setToolbarShown(true);
+    };
+    window.addEventListener("pointermove", onMove);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      cancelHide();
+    };
+  }, [fullscreen, winState?.pip, cancelHide, scheduleHide]);
+
+  const revealToolbar = useCallback(() => {
+    cancelHide();
+    setToolbarShown(true);
+  }, [cancelHide]);
+
+  const switchTab = useCallback(async (endpointId: string) => {
+    setWinState((prev) => (prev ? { ...prev, active_endpoint_id: endpointId } : prev));
+    try {
+      applyWinState(await api.screenSetActiveTab(endpointId));
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }, [applyWinState]);
+
+  const closeTab = useCallback(async (endpointId: string) => {
+    try {
+      const next = await api.screenCloseTab(endpointId);
+      if (next) applyWinState(next);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }, [applyWinState]);
+
+  const detachTab = useCallback(async (endpointId: string, screenX?: number, screenY?: number) => {
+    try {
+      await api.screenDetachTab(endpointId, screenX, screenY);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }, []);
+
+  const mergeToHub = useCallback(async (endpointId: string, name: string, platform: string) => {
+    try {
+      await api.screenMergeToHub(endpointId, name, platform);
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }, []);
+
+  const setPip = useCallback(async (enabled: boolean) => {
+    try {
+      applyWinState(await api.screenSetPip(enabled));
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }, [applyWinState]);
+
+  useEffect(() => {
+    if (!winState?.is_hub || winState.tabs.length <= 1) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.code !== "Tab" || e.metaKey || e.altKey) return;
+      if (rawGrabMapRef.current.get(winState.active_endpoint_id)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      const next = cycleScreenTab(winState.tabs, winState.active_endpoint_id, e.shiftKey ? -1 : 1);
+      if (next) void switchTab(next);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [winState?.is_hub, winState?.tabs, winState?.active_endpoint_id, switchTab]);
+
+  const startTabDrag = (e: React.PointerEvent, tab: ScreenTabEntry) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest(".screen-tab-actions")) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let moved = false;
+    let detachReady = false;
+    let reordered = false;
+    let latestTabs = winState?.tabs ?? [];
+    const onMove = (mv: PointerEvent) => {
+      if (!moved && Math.hypot(mv.clientX - startX, mv.clientY - startY) <= 6) return;
+      moved = true;
+      const barRect = tabBarRef.current?.getBoundingClientRect();
+      detachReady = barRect ? shouldDetachFromDrag(mv.clientY, barRect.top, barRect.bottom, 42) : false;
+      setDragState({ endpointId: tab.endpoint_id, name: tab.name, detachReady });
+      if (detachReady || !tabBarRef.current) return;
+      const nodes = [...tabBarRef.current.querySelectorAll<HTMLElement>("[data-ep]")];
+      const hovered = nodes.find((node) => {
+        const ep = node.dataset.ep;
+        if (!ep || ep === tab.endpoint_id) return false;
+        const r = node.getBoundingClientRect();
+        return mv.clientX >= r.left && mv.clientX <= r.right;
+      });
+      if (hovered?.dataset.ep) {
+        const nextTabs = reorderScreenTabs(latestTabs, tab.endpoint_id, hovered.dataset.ep);
+        if (nextTabs.map((t) => t.endpoint_id).join(",") !== latestTabs.map((t) => t.endpoint_id).join(",")) {
+          latestTabs = nextTabs;
+          reordered = true;
+          setWinState((prev) => (prev ? { ...prev, tabs: nextTabs } : prev));
+        }
+      }
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      setDragState(null);
+    };
+    const onCancel = () => cleanup();
+    const onUp = (up: PointerEvent) => {
+      cleanup();
+      if (!moved) {
+        void switchTab(tab.endpoint_id);
+        return;
+      }
+      if (detachReady) {
+        void detachTab(tab.endpoint_id, up.screenX, up.screenY);
+      } else if (reordered) {
+        void api.screenReorderTabs(latestTabs.map((t) => t.endpoint_id)).then(applyWinState).catch(() => {});
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  };
+
+  const tabs = winState?.tabs ?? [];
+  const isHub = !!winState?.is_hub;
+  const pip = !!winState?.pip;
+  const showTabBar = isHub && tabs.length > 1 && !pip && (!fullscreen || toolbarShown);
+  const tabBarNode = showTabBar ? (
+    <div ref={tabBarRef} className="screen-tab-bar" role="tablist" aria-label={t("远控设备分页")}>
+      {tabs.map((tab) => {
+        const isCurrent = tab.endpoint_id === (activeTab?.endpoint_id ?? "");
+        const draggingThis = dragState?.endpointId === tab.endpoint_id;
+        return (
+          <div
+            key={tab.endpoint_id}
+            data-ep={tab.endpoint_id}
+            role="tab"
+            aria-selected={isCurrent}
+            data-active={isCurrent ? "" : undefined}
+            data-dragging={draggingThis ? "" : undefined}
+            data-detach-ready={draggingThis && dragState?.detachReady ? "" : undefined}
+            className="screen-tab-item"
+            title={`${tab.name} (${t("支持拖出拆分或 Ctrl+Tab 切换")})`}
+            onPointerDown={(e) => startTabDrag(e, tab)}
+          >
+            <Monitor className="size-3.5 shrink-0 opacity-75" />
+            <span className="screen-tab-title">{tab.name}</span>
+            <span className="screen-tab-actions">
+              <button
+                type="button"
+                className="screen-tab-icon-btn"
+                title={t("拆分为独立窗口")}
+                aria-label={t("拆分为独立窗口")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void detachTab(tab.endpoint_id);
+                }}
+              >
+                <SquareArrowOutUpRight />
+              </button>
+              <button
+                type="button"
+                className="screen-tab-icon-btn"
+                title={t("关闭此分页")}
+                aria-label={t("关闭此分页")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void closeTab(tab.endpoint_id);
+                }}
+              >
+                <X />
+              </button>
+            </span>
+          </div>
+        );
+      })}
+      {dragState?.detachReady && (
+        <span className="screen-tab-detach-pill">
+          {t("松开拆分「{{name}}」为独立窗口", { name: dragState.name })}
+        </span>
+      )}
+    </div>
+  ) : null;
+
+  return (
+    <div
+      className="screen-window"
+      data-fullscreen={fullscreen ? "" : undefined}
+      data-toolbar-shown={toolbarShown ? "" : undefined}
+      data-pip={pip ? "" : undefined}
+      data-hub={isHub ? "" : undefined}
+      style={pip && winState && !winState.native_opacity_supported ? { opacity: winState.pip_opacity } : undefined}
+    >
+      {pip && activeTab && winState && (
+        <div className="screen-pip-overlay" data-tauri-drag-region>
+          <div className="screen-pip-drag" data-tauri-drag-region>
+            <GripHorizontal className="size-3.5 shrink-0" />
+            <span className="truncate font-medium">{activeTab.name}</span>
+          </div>
+          <div className="screen-pip-actions">
+            {tabs.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  className="screen-pip-btn"
+                  title={t("上一台设备")}
+                  aria-label={t("上一台设备")}
+                  onClick={() => {
+                    const next = cycleScreenTab(tabs, activeTab.endpoint_id, -1);
+                    if (next) void switchTab(next);
+                  }}
+                >
+                  <ChevronLeft />
+                </button>
+                <button
+                  type="button"
+                  className="screen-pip-btn"
+                  title={t("下一台设备")}
+                  aria-label={t("下一台设备")}
+                  onClick={() => {
+                    const next = cycleScreenTab(tabs, activeTab.endpoint_id, 1);
+                    if (next) void switchTab(next);
+                  }}
+                >
+                  <ChevronRight />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className={`screen-pip-btn${pipViewOnly ? " is-active" : ""}`}
+              title={pipViewOnly ? t("防误触只看中，点击解锁鼠标键盘操作") : t("可交互中，点击锁定防误触")}
+              aria-label={pipViewOnly ? t("解锁画中画操作") : t("锁定画中画只看")}
+              onClick={() => setPipViewOnly((v) => !v)}
+            >
+              {pipViewOnly ? <Lock /> : <MousePointerClick />}
+            </button>
+            <label className="screen-pip-opacity" title={t("调节画中画透明度")}>
+              <input
+                type="range"
+                min={35}
+                max={100}
+                value={Math.round(winState.pip_opacity * 100)}
+                aria-label={t("画中画透明度")}
+                onChange={(e) => {
+                  const val = clampPipOpacity(Number(e.target.value) / 100);
+                  setWinState((prev) => (prev ? { ...prev, pip_opacity: val } : prev));
+                  void api.screenSetPipOpacity(val).catch(() => {});
+                }}
+              />
+              <span>{Math.round(winState.pip_opacity * 100)}%</span>
+            </label>
+            <button
+              type="button"
+              className="screen-pip-btn"
+              title={t("恢复正常窗口")}
+              aria-label={t("恢复正常窗口")}
+              onClick={() => void setPip(false)}
+            >
+              <Maximize2 />
+            </button>
+          </div>
+        </div>
+      )}
+      {tabs.map((tab) => {
+        const isActive = tab.endpoint_id === (activeTab?.endpoint_id ?? "");
+        return (
+          <div
+            key={tab.endpoint_id}
+            className="screen-pane-slot"
+            data-active={isActive ? "" : undefined}
+            style={{ display: isActive ? "flex" : "none" }}
+          >
+            <ScreenSessionPane
+              tab={tab}
+              initialDisplay={displayLock.display}
+              initialDisplayName={displayLock.displayName}
+              isHub={isHub}
+              canSwitchHubTabs={isHub && tabs.length > 1}
+              active={isActive}
+              pip={pip}
+              pipViewOnly={pipViewOnly}
+              fullscreen={fullscreen}
+              toolbarShown={toolbarShown}
+              toolbarRef={toolbarRef}
+              tabBar={isActive ? tabBarNode : null}
+              onToggleFullscreen={toggleFullscreen}
+              onRevealToolbar={revealToolbar}
+              onCancelHide={cancelHide}
+              onScheduleHide={scheduleHide}
+              onEnterPip={() => void setPip(true)}
+              onExitPip={() => void setPip(false)}
+              onMergeToHub={(ep, nm, pf) => void mergeToHub(ep, nm, pf)}
+              onRawGrabChange={(v) => {
+                rawGrabMapRef.current.set(tab.endpoint_id, v);
+              }}
+            />
+          </div>
+        );
+      })}
+      <Toaster />
+    </div>
+  );
+}
+
+function ScreenSessionPane({
+  tab,
+  initialDisplay,
+  initialDisplayName,
+  isHub,
+  canSwitchHubTabs,
+  active,
+  pip,
+  pipViewOnly,
+  fullscreen,
+  toolbarShown,
+  toolbarRef,
+  tabBar,
+  onToggleFullscreen,
+  onRevealToolbar,
+  onCancelHide,
+  onScheduleHide,
+  onEnterPip,
+  onExitPip,
+  onMergeToHub,
+  onRawGrabChange,
+}: ScreenSessionPaneProps) {
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const pipBlockedRef = useRef(pip && pipViewOnly);
+  pipBlockedRef.current = pip && pipViewOnly;
   const [device, setDevice] = useState<{
     endpointId: string;
     name: string;
@@ -434,7 +928,6 @@ export default function ScreenWindow() {
   /** 浏览器不让自动出声（这个窗口还没被点过）：提示点一下 */
   const [audioBlocked, setAudioBlocked] = useState(false);
   const player = useRef<PcmPlayer | null>(null);
-  const [fullscreen, setFullscreen] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [hwNote, setHwNote] = useState<string | null>(null);
   // 连接详情：对方信息、线路，解码器在用的格式
@@ -491,7 +984,11 @@ export default function ScreenWindow() {
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
-    const update = () => setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
+    const update = () => {
+      if (stage.clientWidth > 0 && stage.clientHeight > 0) {
+        setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
+      }
+    };
     update();
     if (typeof ResizeObserver === "undefined") {
       window.addEventListener("resize", update);
@@ -500,7 +997,7 @@ export default function ScreenWindow() {
     const ro = new ResizeObserver(update);
     ro.observe(stage);
     return () => ro.disconnect();
-  }, []);
+  }, [active]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const screenId = useRef<number | null>(null);
@@ -546,10 +1043,12 @@ export default function ScreenWindow() {
   /** 下一次发消息前先把本机剪贴板发过去 */
   const syncClipboard = useRef(false);
 
-  // 自己是哪台设备的（以及分屏窗口锁定的显示器 & 本设备交互偏好）
+  const initedEndpointRef = useRef<string | null>(null);
+  // 初始化该分片的设备交互偏好、显示器和音视频状态（分片切后台保持挂载但静音）
   useEffect(() => {
-    void api.screenWindowInfo().then((info) => {
-      const loaded = loadScreenPrefs(info.endpoint_id);
+    if (initedEndpointRef.current !== tab.endpoint_id) {
+      initedEndpointRef.current = tab.endpoint_id;
+      const loaded = loadScreenPrefs(tab.endpoint_id);
       prefsRef.current = loaded;
       setPrefs(loaded);
       setQuality(loaded.quality);
@@ -560,10 +1059,10 @@ export default function ScreenWindow() {
       const translateOn = loaded.keyProfile !== "raw";
       setSwapMeta(translateOn);
       swapRef.current = translateOn;
-      if (info.display) {
-        openDisplayRef.current = info.display;
-        setDisplay(info.display);
-        displayRef.current = info.display;
+      if (initialDisplay) {
+        openDisplayRef.current = initialDisplay;
+        setDisplay(initialDisplay);
+        displayRef.current = initialDisplay;
         // 分屏辅窗口默认静音，避免多个窗口同时播放双倍声音
         setAudioOn(false);
         audioOnRef.current = false;
@@ -572,15 +1071,15 @@ export default function ScreenWindow() {
         setDisplay(loaded.lastDisplay);
         displayRef.current = loaded.lastDisplay;
       }
-      setDevice({
-        endpointId: info.endpoint_id,
-        name: info.device_name,
-        platform: info.platform,
-        display: info.display ?? null,
-        displayName: info.display_name ?? null,
-      });
-    }).catch(() => {});
-  }, []);
+    }
+    setDevice({
+      endpointId: tab.endpoint_id,
+      name: tab.name,
+      platform: tab.platform,
+      display: initialDisplay,
+      displayName: initialDisplayName,
+    });
+  }, [tab.endpoint_id, tab.name, tab.platform, initialDisplay, initialDisplayName]);
 
   // 这台设备现在用哪条连接
   useEffect(() => {
@@ -596,7 +1095,7 @@ export default function ScreenWindow() {
     const timer = window.setInterval(check, CONNECTION_POLL_MS);
     const unlisten = listen("remote-closed", () => void check());
     return () => { stop = true; window.clearInterval(timer); void unlisten.then((u) => u()); };
-  }, [device]);
+  }, [device?.endpointId]);
 
   // 标题栏连接按钮上的线路和延时：每 2 秒取一次；对方信息换连接时取一次
   useEffect(() => {
@@ -608,14 +1107,6 @@ export default function ScreenWindow() {
     const timer = window.setInterval(tick, 2000);
     return () => { stop = true; window.clearInterval(timer); };
   }, [connId]);
-
-  useEffect(() => {
-    if (!device) return;
-    const title = device.displayName
-      ? t("{{device}} · {{display}} — 远程画面", { device: device.name, display: device.displayName })
-      : t("{{device}} — 远程画面", { device: device.name });
-    void getCurrentWindow().setTitle(title).catch(() => {});
-  }, [device]);
 
   // ---------------------------------------------------------------- 发消息：鼠标移动和滚轮按帧合并，其他的按顺序马上发
 
@@ -1064,7 +1555,7 @@ export default function ScreenWindow() {
           player.current = new PcmPlayer();
           player.current.onBlocked = setAudioBlocked;
         }
-        player.current.setMuted(!audioOnRef.current);
+        player.current.setMuted(!activeRef.current || !audioOnRef.current);
         player.current.push(ev.pcm);
         return;
       }
@@ -1208,7 +1699,7 @@ export default function ScreenWindow() {
           setPrivacyBusy(true);
           void api.screenSend(opened.screen_id, [{ t: "privacy", on: true }]).catch(() => setPrivacyBusy(false));
         }
-        if (opened.started.clipboard && !shareClipboard) void api.screenSetClipboard(opened.screen_id, false).catch(() => {});
+        if (opened.started.clipboard && (!shareClipboard || !activeRef.current)) void api.screenSetClipboard(opened.screen_id, false).catch(() => {});
         clearReconnectTimer();
         manualEndedRef.current = false;
         reconnectAttemptRef.current = 0;
@@ -1302,6 +1793,7 @@ export default function ScreenWindow() {
   }, []);
 
   const onPointerMove = (e: React.PointerEvent) => {
+    if (!activeRef.current || pipBlockedRef.current) return;
     if (!lockedRef.current && stageRef.current) {
       const sr = stageRef.current.getBoundingClientRect();
       edgeCursorRef.current = { x: e.clientX - sr.left, y: e.clientY - sr.top };
@@ -1339,6 +1831,7 @@ export default function ScreenWindow() {
   };
 
   const onPointerButton = (e: React.PointerEvent, down: boolean) => {
+    if (!activeRef.current || pipBlockedRef.current) return;
     if (down) {
       if (e.button === 0 && !lockedRef.current && spacePanRef.current.onPointerDragStart()) {
         panDragRef.current = { mode: "space", moved: true, startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY };
@@ -1409,6 +1902,7 @@ export default function ScreenWindow() {
     const stage = stageRef.current;
     if (!stage) return;
     const onWheel = (e: WheelEvent) => {
+      if (!activeRef.current || pipBlockedRef.current) return;
       if (e.ctrlKey && !physicalCtrlRef.current && !lockedRef.current && frameSizeRef.current.width > 0) {
         e.preventDefault();
         const r = stage.getBoundingClientRect();
@@ -1450,7 +1944,7 @@ export default function ScreenWindow() {
 
   // 三指触屏轻扫切换远端虚拟桌面 / Space
   const onStageTouchStart = (e: React.TouchEvent) => {
-    if (!controlRef.current || lockedRef.current) return;
+    if (!activeRef.current || pipBlockedRef.current || !controlRef.current || lockedRef.current) return;
     if (e.touches.length === 3) {
       const avgX = (e.touches[0].clientX + e.touches[1].clientX + e.touches[2].clientX) / 3;
       const avgY = (e.touches[0].clientY + e.touches[1].clientY + e.touches[2].clientY) / 3;
@@ -1512,8 +2006,12 @@ export default function ScreenWindow() {
   }, [fullscreen, prefs.grabOnFullscreen, phase.kind, control, started?.control]);
 
   const modalPaused = textOpen || paletteOpen || menuOpen;
-  const wantGrab = phase.kind === "live" && control && !!started?.control && grabEnabled;
+  const wantGrab = active && !pip && phase.kind === "live" && control && !!started?.control && grabEnabled;
   useEffect(() => {
+    onRawGrabChange(active && !pip && grabEnabled);
+  }, [active, pip, grabEnabled, onRawGrabChange]);
+  useEffect(() => {
+    if (!active) return;
     if (isTauri()) {
       void api.screenSetKeyGrab(wantGrab, modalPaused).then(setGrabStatus).catch(() => {});
     }
@@ -1525,19 +2023,20 @@ export default function ScreenWindow() {
         try { kb.unlock?.(); } catch { /* 忽略 */ }
       }
     }
-  }, [wantGrab, modalPaused, fullscreen]);
+  }, [active, wantGrab, modalPaused, fullscreen]);
 
   useEffect(() => () => {
-    if (isTauri()) void api.screenSetKeyGrab(false, false).catch(() => {});
+    onRawGrabChange(false);
+    if (activeRef.current && isTauri()) void api.screenSetKeyGrab(false, false).catch(() => {});
     const kb = (navigator as Navigator & { keyboard?: { unlock?: () => void } }).keyboard;
     try { kb?.unlock?.(); } catch { /* 忽略 */ }
-  }, []);
+  }, [onRawGrabChange]);
 
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri() || !active) return;
     let alive = true;
     const unlisten = listen<KeyGrabEventPayload>("screen-grab-event", (event) => {
-      if (!alive) return;
+      if (!alive || !activeRef.current) return;
       const p = event.payload;
       if (p.kind === "escaped") {
         autoGrabRef.current = false;
@@ -1547,11 +2046,11 @@ export default function ScreenWindow() {
         toast.notice(t("已释放系统键锁定，本地快捷键已恢复"));
         return;
       }
-      if (!controlRef.current || screenId.current == null || modalOpenRef.current) return;
+      if (!controlRef.current || screenId.current == null || modalOpenRef.current || pipBlockedRef.current) return;
       const mapped = mapKeyCode(p.code);
       if (p.down) {
-        const ensureMod = (active: boolean, leftRaw: string, rightRaw: string) => {
-          if (!active) return;
+        const ensureMod = (activeMod: boolean, leftRaw: string, rightRaw: string) => {
+          if (!activeMod) return;
           const ml = mapKeyCode(leftRaw);
           const mr = mapKeyCode(rightRaw);
           if (mapped === ml || mapped === mr) return;
@@ -1571,23 +2070,24 @@ export default function ScreenWindow() {
       }
     });
     return () => { alive = false; void unlisten.then((f) => f()); };
-  }, [mapKeyCode, releaseAll, send]);
+  }, [active, mapKeyCode, releaseAll, send]);
 
   // 回到远控窗口焦点时重新对齐锁定键状态
   useEffect(() => {
+    if (!active) return;
     const onFocus = () => {
-      if (phase.kind === "live" && controlRef.current) {
+      if (phase.kind === "live" && controlRef.current && !pipBlockedRef.current) {
         void syncLocalLocks();
         if (!modalOpenRef.current) requestAnimationFrame(focusRemoteInput);
       }
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [phase.kind, syncLocalLocks, focusRemoteInput]);
+  }, [active, phase.kind, syncLocalLocks, focusRemoteInput]);
 
   // 点击外部关闭“快捷键与输入”弹出面板
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!active || !menuOpen) return;
     const onDown = (e: PointerEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
@@ -1595,18 +2095,23 @@ export default function ScreenWindow() {
     };
     window.addEventListener("pointerdown", onDown, true);
     return () => window.removeEventListener("pointerdown", onDown, true);
-  }, [menuOpen]);
+  }, [active, menuOpen]);
 
   const toggleRef = useRef<() => Promise<void>>(async () => {});
   // 键盘：支持指令面板热键、全屏热键、空格拖动画布、内嵌 IME 组字透传与物理按键发送
   useEffect(() => {
+    if (!active) return;
     const onKey = (e: KeyboardEvent, down: boolean) => {
+      if (pipBlockedRef.current) return;
+      if (canSwitchHubTabs && !grabEnabled && e.ctrlKey && e.code === "Tab" && !e.metaKey && !e.altKey) {
+        return;
+      }
       if (e.code === "ControlLeft" || e.code === "ControlRight") {
         physicalCtrlRef.current = down;
       }
       if (!e.code || e.code === "Unidentified") return;
       // 快捷指令面板：Cmd/Ctrl + Shift + K
-      if (down && !e.repeat && (isMac ? e.metaKey : e.ctrlKey) && e.shiftKey && e.code === "KeyK") {
+      if (!pip && down && !e.repeat && (isMac ? e.metaKey : e.ctrlKey) && e.shiftKey && e.code === "KeyK") {
         e.preventDefault();
         e.stopPropagation();
         setMenuOpen(false);
@@ -1616,7 +2121,7 @@ export default function ScreenWindow() {
         return;
       }
       // 进出全屏的快捷键本机自己处理，不发给对方：macOS ⌃⌘F，别的系统 F11
-      if (isMac ? e.code === "KeyF" && e.metaKey && e.ctrlKey : e.code === "F11") {
+      if (!pip && (isMac ? e.code === "KeyF" && e.metaKey && e.ctrlKey : e.code === "F11")) {
         e.preventDefault();
         e.stopPropagation();
         if (down && !e.repeat) void toggleRef.current();
@@ -1706,19 +2211,45 @@ export default function ScreenWindow() {
       canvas?.removeEventListener("blur", releaseAll);
       ime?.removeEventListener("blur", releaseAll);
     };
-  }, [device, send, releaseAll, mapKeyCode, isInputFocused, focusRemoteInput, menuOpen]);
+  }, [active, pip, canSwitchHubTabs, grabEnabled, device, send, releaseAll, mapKeyCode, isInputFocused, focusRemoteInput, menuOpen]);
+
+  // 切换分页或锁进画中画只看时立刻松开本端状态
+  useEffect(() => {
+    if (!active || (pip && pipViewOnly)) {
+      releaseAll();
+      setMenuOpen(false);
+      setPaletteOpen(false);
+      setTextOpen(false);
+    }
+  }, [active, pip, pipViewOnly, releaseAll]);
+
+  // 仅激活分页保持声音播放，后台分页自动静音；卸载时销毁播放器
+  useEffect(() => {
+    player.current?.setMuted(!active || !audioOn);
+    if (active && audioOn) player.current?.resume();
+  }, [active, audioOn]);
+
+  useEffect(() => {
+    if (screenId.current != null && started?.clipboard) {
+      void api.screenSetClipboard(screenId.current, active && shareClipboard && control && !!started.control).catch(() => {});
+    }
+  }, [active, shareClipboard, control, started]);
 
   // 浏览器要用户点过、按过键才让出声：窗口里随便点一下就开
   useEffect(() => {
+    if (!active) return;
     const wake = () => player.current?.resume();
     window.addEventListener("pointerdown", wake, true);
     window.addEventListener("keydown", wake, true);
     return () => {
       window.removeEventListener("pointerdown", wake, true);
       window.removeEventListener("keydown", wake, true);
-      player.current?.close();
-      player.current = null;
     };
+  }, [active]);
+
+  useEffect(() => () => {
+    player.current?.close();
+    player.current = null;
   }, []);
   const toggleAudio = () => {
     const on = !audioOn;
@@ -1746,6 +2277,7 @@ export default function ScreenWindow() {
 
   // 锁定鼠标：系统按 Esc 解锁，这里跟着系统的状态走
   useEffect(() => {
+    if (!active) return;
     const onChange = () => setLocked(!!canvasRef.current && document.pointerLockElement === canvasRef.current);
     const onError = () => toast.error(t("这个窗口锁定不了鼠标"));
     document.addEventListener("pointerlockchange", onChange);
@@ -1754,11 +2286,13 @@ export default function ScreenWindow() {
       document.removeEventListener("pointerlockchange", onChange);
       document.removeEventListener("pointerlockerror", onError);
     };
-  }, []);
-  // 不能操作了（切到只看、对方断了）就解锁
+  }, [active]);
+  // 不能操作了（切到只看、对方断了、切换分页）就解锁
   useEffect(() => {
-    if (!canExtraInput && document.pointerLockElement) document.exitPointerLock();
-  }, [canExtraInput]);
+    if ((!canExtraInput || !active || pip) && document.pointerLockElement === canvasRef.current) {
+      document.exitPointerLock();
+    }
+  }, [canExtraInput, active, pip]);
   const toggleLock = () => {
     if (locked) { document.exitPointerLock(); return; }
     const canvas = canvasRef.current;
@@ -1785,12 +2319,16 @@ export default function ScreenWindow() {
   const connIdRef = useRef(connId);
   connIdRef.current = connId;
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri() || !active) {
+      setDropZone(null);
+      return;
+    }
     let unlisten: (() => void) | undefined;
     let unlistenClip: (() => void) | undefined;
     let disposed = false;
     const timers: number[] = [];
     void getCurrentWebview().onDragDropEvent(async (event) => {
+      if (!activeRef.current) return;
       const e = event.payload;
       const target = deviceRef.current;
       if (e.type === "leave") return setDropZone(null);
@@ -1850,7 +2388,7 @@ export default function ScreenWindow() {
       }
     }).then((u) => { if (disposed) u(); else unlistenClip = u; }).catch(() => {});
     return () => { disposed = true; unlisten?.(); unlistenClip?.(); timers.forEach((x) => window.clearInterval(x)); };
-  }, []);
+  }, [active]);
 
   // ---------------------------------------------------------------- 工具栏
 
@@ -1875,72 +2413,9 @@ export default function ScreenWindow() {
     setDisplayBusy(true);
     send(msg);
   };
-  // macOS 的简单全屏系统不认作全屏（isFullscreen 是假），自己记着
-  const fullscreenRef = useRef(false);
-  fullscreenRef.current = fullscreen;
-  const ownFullscreen = useRef(false);
-  const toggleFullscreen = useCallback(async () => {
-    const on = await api.screenSetFullscreen(!fullscreenRef.current).catch(() => fullscreenRef.current);
-    ownFullscreen.current = on;
-    setFullscreen(on);
-  }, []);
-  // 按 macOS 的绿灯进出系统全屏也要跟上
-  useEffect(() => {
-    const w = getCurrentWindow();
-    let alive = true;
-    const unlisten = w.onResized(() => {
-      void w.isFullscreen().then((v) => { if (alive) setFullscreen(ownFullscreen.current || v); }).catch(() => {});
-    });
-    return () => { alive = false; void unlisten.then((f) => f()); };
-  }, []);
-
-  // 全屏时工具栏收起来，画面铺满；鼠标碰到屏幕顶端、或者碰到顶部正中的小拉手才滑下来，移开一会儿再收回去。
-  // 只靠顶端不可靠（Windows 上有人推到顶也出不来），拉手一直在，像 Windows 远程桌面的连接栏。
-  // 连接详情弹着的时候不收（弹窗不在工具栏里，鼠标移过去会算“离开”）
-  const toolbarRef = useRef<HTMLDivElement>(null);
-  const [toolbarShown, setToolbarShown] = useState(false);
-  const hideTimer = useRef<number | null>(null);
-  const cancelHide = useCallback(() => {
-    if (hideTimer.current != null) window.clearTimeout(hideTimer.current);
-    hideTimer.current = null;
-  }, []);
-  const scheduleHide = useCallback((delay: number) => {
-    cancelHide();
-    hideTimer.current = window.setTimeout(function check() {
-      const bar = toolbarRef.current;
-      if (bar && (bar.matches(":hover") || bar.querySelector('[aria-expanded="true"]'))) {
-        hideTimer.current = window.setTimeout(check, 500);
-        return;
-      }
-      hideTimer.current = null;
-      setToolbarShown(false);
-    }, delay);
-  }, [cancelHide]);
-  useEffect(() => {
-    if (!fullscreen) {
-      cancelHide();
-      setToolbarShown(false);
-      return;
-    }
-    // 刚进全屏先露一下，让人知道工具栏在上面
-    setToolbarShown(true);
-    scheduleHide(1500);
-    const onMove = (e: PointerEvent) => {
-      if (e.clientY > 4) return;
-      cancelHide();
-      setToolbarShown(true);
-    };
-    window.addEventListener("pointermove", onMove);
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      cancelHide();
-    };
-  }, [fullscreen, cancelHide, scheduleHide]);
-  const revealToolbar = useCallback(() => {
-    cancelHide();
-    setToolbarShown(true);
-  }, [cancelHide]);
-  toggleRef.current = toggleFullscreen;
+  const toggleFullscreen = onToggleFullscreen;
+  const revealToolbar = onRevealToolbar;
+  toggleRef.current = onToggleFullscreen;
   const reconnect = () => {
     manualEndedRef.current = false;
     reconnectAttemptRef.current = 0;
@@ -1987,6 +2462,13 @@ export default function ScreenWindow() {
         run: () => { autoGrabRef.current = false; setGrabEnabled((v) => !v); },
       });
     }
+    entries.push({
+      id: "act:pip",
+      group: "action",
+      label: pip ? t("退出画中画小窗") : t("画中画小窗"),
+      keywords: "pip picture in picture 画中画 置顶 小窗",
+      run: () => { if (pip) onExitPip(); else onEnterPip(); },
+    });
     entries.push({
       id: "act:fullscreen",
       group: "action",
@@ -2044,7 +2526,7 @@ export default function ScreenWindow() {
       run: () => updatePrefs({ wheelSpeed: 1, naturalScrollInvert: false }),
     });
     return entries;
-  }, [platformShortcuts, viewport.mode, viewport.zoom, toggleViewportMode, canControl, control, grabStatus.supported, grabEnabled, fullscreen, toggleFullscreen, syncLocalLocks, canExtraInput, started, privacy, send, expandAllDisplays, updatePrefs]);
+  }, [platformShortcuts, viewport.mode, viewport.zoom, toggleViewportMode, canControl, control, grabStatus.supported, grabEnabled, pip, onEnterPip, onExitPip, fullscreen, toggleFullscreen, syncLocalLocks, canExtraInput, started, privacy, send, expandAllDisplays, updatePrefs]);
 
   const filteredPalette = useMemo(() => filterPaletteCommands(paletteItems, paletteQuery), [paletteItems, paletteQuery]);
   const safePaletteIndex = filteredPalette.length === 0 ? 0 : Math.min(paletteIndex, filteredPalette.length - 1);
@@ -2079,11 +2561,12 @@ export default function ScreenWindow() {
   };
 
   return (
-    <div className="screen-window" data-fullscreen={fullscreen ? "" : undefined} data-toolbar-shown={toolbarShown ? "" : undefined}>
+    <>
+      {!pip && (
       <div ref={toolbarRef} className={`screen-toolbar${nativeMac ? " titlebar-macos" : ""}${nativeWindows ? " titlebar-windows" : ""}`}
         data-tauri-drag-region={fullscreen ? undefined : true}
-        onPointerEnter={() => { if (fullscreen) cancelHide(); }}
-        onPointerLeave={() => { if (fullscreen) scheduleHide(600); }}>
+        onPointerEnter={() => { if (fullscreen) onCancelHide(); }}
+        onPointerLeave={() => { if (fullscreen) onScheduleHide(600); }}>
         <div className="screen-toolbar-title" data-tauri-drag-region={fullscreen ? undefined : true}>
           <Monitor />
           <span className="truncate">{device?.displayName ? `${device.name} · ${device.displayName}` : (device?.name ?? "")}</span>
@@ -2385,11 +2868,35 @@ export default function ScreenWindow() {
             <Crosshair />
           </Button>
         )}
+        {!isHub && device && !device.display && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="screen-tool"
+            title={t("合并到分页窗口")}
+            aria-label={t("合并到分页窗口")}
+            onPress={() => onMergeToHub(device.endpointId, device.name, device.platform)}
+          >
+            <Combine />
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          className="screen-tool"
+          title={t("画中画小窗（置顶角落、可调透明度与防误触）")}
+          aria-label={t("画中画小窗")}
+          onPress={onEnterPip}
+        >
+          <PictureInPicture2 />
+        </Button>
         <Button variant="ghost" size="icon-sm" className="screen-tool" title={`${fullscreen ? t("退出全屏") : t("全屏")}（${isMac ? "⌃⌘F" : "F11"}）`} aria-label={t("全屏")} onPress={() => void toggleFullscreen()}>
           {fullscreen ? <Shrink /> : <Expand />}
         </Button>
       </div>
-      {fullscreen && !toolbarShown && (
+      )}
+      {tabBar}
+      {fullscreen && !pip && !toolbarShown && (
         <button type="button" className="screen-reveal-tab" aria-label={t("显示工具栏")} title={t("显示工具栏")}
           onPointerEnter={revealToolbar} onClick={revealToolbar}>
           <ChevronDown />
@@ -2427,11 +2934,12 @@ export default function ScreenWindow() {
             handleImeCommit(res.commit, res.clearInput);
           }} />
         <canvas ref={canvasRef} className="screen-canvas" tabIndex={0}
-          style={canvasStyle}
-          data-control={live && control && canControl ? "" : undefined}
+          style={pip && pipViewOnly ? { ...canvasStyle, cursor: "default" } : canvasStyle}
+          data-control={live && control && canControl && !(pip && pipViewOnly) ? "" : undefined}
           onPointerMove={onPointerMove}
           onPointerDown={(e) => onPointerButton(e, true)}
           onPointerUp={(e) => onPointerButton(e, false)}
+          onDoubleClick={() => { if (pip && pipViewOnly) onExitPip(); }}
           onPointerLeave={() => { insideRef.current = false; edgeCursorRef.current = null; applyCursor(); }}
           onContextMenu={(e) => e.preventDefault()} />
         {live && (!(control && canControl) || locked) && look && remoteCursor?.visible && frameSize.width > 0 && (() => {
@@ -2593,7 +3101,6 @@ export default function ScreenWindow() {
           </div>
         )}
       </div>
-      <Toaster />
-    </div>
+    </>
   );
 }

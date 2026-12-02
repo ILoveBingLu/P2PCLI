@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MacScreenPermissions, isMac } from "./ScreenPermissions";
 import { WinClipSettings } from "./WinClipSettings";
+import { isMobile } from "@/lib/platform";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { toast } from "@/components/ui/toast";
@@ -36,16 +37,41 @@ export function ScreenSettings() {
     }
   };
 
+  const saveTabbedMode = async (singleWindowTabs: boolean) => {
+    setBusy(true);
+    try {
+      setS(await api.screenSetTabbedMode(singleWindowTabs));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!s) return <div className="loading-state" role="status"><LoaderCircle className="animate-spin" /></div>;
+  const tabbedModeControl = !isMobile && (
+    <Checkbox isSelected={s.single_window_tabs ?? true} onChange={(on) => void saveTabbedMode(on)} isDisabled={busy}>
+      <Checkbox.Content className="gap-3 text-sm">
+        <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+        {t("多台远控画面合并到单窗口分页")}
+      </Checkbox.Content>
+      <Description className="pl-7 text-xs text-muted-foreground">
+        {t("开启后同时远控多台电脑会自动合并为同一窗口顶部标签页，可用 Ctrl+Tab 切换，拖出标签即可拆分为独立窗口。")}
+      </Description>
+    </Checkbox>
+  );
   if (!s.supported) {
     return (
-      <Empty>
-        <EmptyHeader>
-          <EmptyMedia variant="icon"><Monitor /></EmptyMedia>
-          <EmptyTitle>{t("这台电脑暂不支持被查看画面")}</EmptyTitle>
-          <EmptyDescription>{t("目前支持 macOS 和 Windows。这台电脑照样能查看别的电脑的画面。")}</EmptyDescription>
-        </EmptyHeader>
-      </Empty>
+      <div className="flex flex-col gap-5">
+        {tabbedModeControl}
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon"><Monitor /></EmptyMedia>
+            <EmptyTitle>{t("这台电脑暂不支持被查看画面")}</EmptyTitle>
+            <EmptyDescription>{t("目前支持 macOS 和 Windows。这台电脑照样能查看别的电脑的画面。")}</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      </div>
     );
   }
 
@@ -76,6 +102,8 @@ export function ScreenSettings() {
           {t("关掉以后别的设备只能看，不能点也不能打字。")}
         </Description>
       </Checkbox>
+
+      {tabbedModeControl}
 
       <WinClipSettings s={s} onChange={setS} />
 

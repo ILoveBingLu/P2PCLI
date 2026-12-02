@@ -835,6 +835,16 @@ pub async fn probe_pool(
     endpoint: Option<&Endpoint>,
     proxy: Option<&Url>,
 ) -> Vec<RelayProbeResult> {
+    probe_pool_with_http_proxy(pool, endpoint, proxy, None).await
+}
+
+/// 与 [`probe_pool`] 相同，但允许调用方传入已建立的本机 HTTP 桥接代理地址（供 SOCKS5 复用）。
+pub async fn probe_pool_with_http_proxy(
+    pool: &RelayPoolConfig,
+    endpoint: Option<&Endpoint>,
+    proxy: Option<&Url>,
+    http_proxy: Option<&Url>,
+) -> Vec<RelayProbeResult> {
     let mut normalized = pool.clone();
     normalized.normalize();
 
@@ -932,6 +942,20 @@ pub async fn probe_pool(
     };
 
     let proxy = proxy.cloned();
+    let (_temp_bridge, effective_http_proxy) = match (http_proxy.cloned(), proxy.as_ref()) {
+        (Some(hp), _) => (None, Some(hp)),
+        (None, Some(p)) if crate::proxy::is_socks5(p) => {
+            match crate::proxy::LocalHttpProxyBridge::start(p.clone()).await {
+                Ok(b) => {
+                    let u = b.http_url();
+                    (Some(b), Some(u))
+                }
+                Err(_) => (None, None),
+            }
+        }
+        (None, Some(p)) => (None, Some(p.clone())),
+        (None, None) => (None, None),
+    };
     let probe_key = endpoint.map(|ep| ep.secret_key().clone());
     let mut set = tokio::task::JoinSet::new();
     for (idx, target) in targets.into_iter().enumerate() {
@@ -941,9 +965,20 @@ pub async fn probe_pool(
         let fallback_rtt = net_latencies.get(&key).copied();
         let tls_cfg = tls_cfg.clone();
         let proxy = proxy.clone();
+        let http_proxy = effective_http_proxy.clone();
         let probe_key = probe_key.clone();
         set.spawn(async move {
-            let res = probe_one(target, home, live_state, fallback_rtt, tls_cfg, proxy, probe_key).await;
+            let res = probe_one(
+                target,
+                home,
+                live_state,
+                fallback_rtt,
+                tls_cfg,
+                proxy,
+                http_proxy,
+                probe_key,
+            )
+            .await;
             (idx, res)
         });
     }
@@ -958,6 +993,7 @@ pub async fn probe_pool(
     ordered.into_iter().map(|(_, r)| r).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn probe_one(
     target: ProbeTarget,
     home: bool,
@@ -965,6 +1001,7 @@ async fn probe_one(
     fallback_rtt: Option<u64>,
     tls_cfg: Arc<rustls::ClientConfig>,
     proxy: Option<Url>,
+    http_proxy: Option<Url>,
     probe_key: Option<SecretKey>,
 ) -> RelayProbeResult {
     let probe = tokio::time::timeout(PROBE_TIMEOUT, http_ping(&target.url, &tls_cfg, proxy.as_ref())).await;
@@ -980,7 +1017,7 @@ async fn probe_one(
         error = Some(format!("鉴权被拒绝：{denied}"));
         online = false;
     } else if online && (target.token.is_some() || !target.official) {
-        match verify_relay_token(&target.url, target.token.as_deref(), (*tls_cfg).clone(), proxy, probe_key).await {
+        match verify_relay_token(&target.url, target.token.as_deref(), (*tls_cfg).clone(), http_proxy, probe_key).await {
             Ok(()) => auth_ok = Some(true),
             Err(e) => {
                 auth_ok = Some(false);

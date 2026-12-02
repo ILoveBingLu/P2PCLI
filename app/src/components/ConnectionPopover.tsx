@@ -1,13 +1,16 @@
 import { Checkbox, Description, InputOTP, Popover, REGEXP_ONLY_DIGITS } from "@heroui/react";
 import { Fragment, useState } from "react";
-import { ArrowUpRight, Check, Link, LoaderCircle, LockKeyhole } from "lucide-react";
+import { ArrowUpRight, Check, ClipboardPaste, Link, LoaderCircle, LockKeyhole } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { toast } from "@/components/ui/toast";
 import { PlatformIcon } from "./PlatformIcon";
 import type { useConnection } from "./useConnection";
 import { isConnectTicket, normalizeConnectTicket, parseConnectTicketPreview } from "@/lib/connectTicket";
+import { readClipboardText } from "@/lib/clipboard";
+import { parseConnectPasscode } from "@/lib/passcode";
 import { t } from "@/i18n";
 
 // Let the popover paint before OTP focus/selection initialization runs.
@@ -34,10 +37,59 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
 }) {
   const { target, setTarget, password, setPassword, mutual, setMutual, busy, error, setError, pwRef, doConnect, lanTarget, setLanTarget } = connection;
   const [ticketMode, setTicketMode] = useState(false);
+  const [pasteBusy, setPasteBusy] = useState(false);
   const usingTicket = ticketMode || isConnectTicket(target);
   const ticketPreview = usingTicket ? parseConnectTicketPreview(target) : null;
   const isDeviceCodeComplete = /^\d{9}$/.test(target);
   const canSubmit = lanTarget !== null || (usingTicket ? ticketPreview !== null : isDeviceCodeComplete);
+
+  const pasteAndConnect = async () => {
+    if (busy || pasteBusy) return;
+    setPasteBusy(true);
+    try {
+      const raw = (await readClipboardText()).trim();
+      if (!raw) {
+        toast.notice(t("剪贴板里还没有内容"));
+        return;
+      }
+      const passcode = parseConnectPasscode(raw);
+      if (passcode) {
+        setLanTarget(null);
+        setTicketMode(false);
+        setError(null);
+        setTarget(passcode.target);
+        setPassword(passcode.password);
+        await doConnect(passcode.target, passcode.password, null);
+        return;
+      }
+      if (isConnectTicket(raw)) {
+        const ticket = normalizeConnectTicket(raw);
+        if (parseConnectTicketPreview(ticket)) {
+          setLanTarget(null);
+          setTicketMode(true);
+          setError(null);
+          setTarget(ticket);
+          await doConnect(ticket, password, null);
+          return;
+        }
+      }
+      const digits = raw.replace(/\D/g, "");
+      if (/^\d{9}$/.test(digits) && raw.length <= 24) {
+        setLanTarget(null);
+        setTicketMode(false);
+        setError(null);
+        setTarget(digits);
+        toast.notice(t("已填入设备码，请补充配对密码"));
+        window.setTimeout(() => pwRef.current?.focus(), 0);
+        return;
+      }
+      toast.notice(t("剪贴板里没有识别到设备码和配对密码"));
+    } catch {
+      toast.error(t("读取剪贴板失败"));
+    } finally {
+      setPasteBusy(false);
+    }
+  };
 
   return (
     <Popover isOpen={open} onOpenChange={onOpenChange}>
@@ -152,6 +204,17 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
                           e.preventDefault();
                           setTicketMode(true);
                           setTarget(normalizeConnectTicket(text));
+                          return;
+                        }
+                        const parsed = parseConnectPasscode(text);
+                        if (parsed) {
+                          e.preventDefault();
+                          setTicketMode(false);
+                          setLanTarget(null);
+                          setError(null);
+                          setTarget(parsed.target);
+                          setPassword(parsed.password);
+                          toast.success(t("已自动拆填设备码和配对密码"));
                         }
                       }}
                       pasteTransformer={(text) => text.replace(/[\s-]/g, "")}
@@ -184,6 +247,19 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
                     placeholder={t("输入对方的配对密码")}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
+                    onPaste={(e) => {
+                      const text = e.clipboardData?.getData("text") ?? "";
+                      const parsed = parseConnectPasscode(text);
+                      if (parsed) {
+                        e.preventDefault();
+                        setTicketMode(false);
+                        setLanTarget(null);
+                        setError(null);
+                        setTarget(parsed.target);
+                        setPassword(parsed.password);
+                        toast.success(t("已自动拆填设备码和配对密码"));
+                      }
+                    }}
                     disabled={busy}
                     spellCheck={false}
                     autoComplete="off"
@@ -203,21 +279,38 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
                     <AlertDescription>{error}</AlertDescription>
                   </Alert>
                 )}
-                <Button
-                  type="submit"
-                  className="w-full"
-                  disabled={busy || !canSubmit}
-                >
-                  {busy ? (
-                    <LoaderCircle
-                      data-icon="inline-start"
-                      className="animate-spin"
-                    />
-                  ) : (
-                    <ArrowUpRight data-icon="inline-start" />
-                  )}
-                  {busy ? t("等待对方同意…") : t("连接设备")}
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="shrink-0"
+                    disabled={busy || pasteBusy}
+                    title={t("读取剪贴板中的完整连接口令或票据并立即连接")}
+                    onClick={() => void pasteAndConnect()}
+                  >
+                    {pasteBusy ? (
+                      <LoaderCircle data-icon="inline-start" className="animate-spin" />
+                    ) : (
+                      <ClipboardPaste data-icon="inline-start" />
+                    )}
+                    {t("一贴即连")}
+                  </Button>
+                  <Button
+                    type="submit"
+                    className="flex-1"
+                    disabled={busy || !canSubmit}
+                  >
+                    {busy ? (
+                      <LoaderCircle
+                        data-icon="inline-start"
+                        className="animate-spin"
+                      />
+                    ) : (
+                      <ArrowUpRight data-icon="inline-start" />
+                    )}
+                    {busy ? t("等待对方同意…") : t("连接设备")}
+                  </Button>
+                </div>
               </FieldGroup>
             </form>
             <div className="connect-note">

@@ -22,7 +22,7 @@ use crate::lan::{Lan, NearbyDevice};
 use crate::path::{PathInfo, RelayPreferences};
 use crate::presence::{DeviceStatus, PresenceState, Prober};
 use crate::proto::RejectCode;
-use crate::relay::{RelayPoolConfig, RelayProbeResult, ScreenRelayPolicy, parse_relay_entry_str, probe_pool};
+use crate::relay::{RelayPoolConfig, RelayProbeResult, ScreenRelayPolicy, parse_relay_entry_str, probe_pool_with_http_proxy};
 use crate::rendezvous::{RdvClient, RdvPush, RdvResponse, normalize_code, parse_rdv_server};
 use crate::store::{RecentDevice, RecentStore, now_secs};
 use crate::{ALPN_FILE, ALPN_HOP, ALPN_PRESENCE, ALPN_PUNCH, ALPN_TERM, v6};
@@ -44,7 +44,7 @@ pub struct NodeConfig {
     pub server: Option<String>,
     /// 双活备选牵线服务器列表（主服务器失联或对方选了另一台内置服务器时自动容错）
     pub extra_servers: Vec<String>,
-    /// HTTP proxy for WebSocket rendezvous and HTTP(S) relay traffic.
+    /// HTTP/SOCKS5 proxy for WebSocket rendezvous, relay, and updater traffic.
     pub proxy: Option<String>,
     /// 测试中继用：完全不走直连
     pub relay_only: bool,
@@ -122,6 +122,10 @@ pub struct Node {
     connecting: tokio::sync::Mutex<()>,
     /// 当前自动直绑的物理网卡与 IP（开启 `bind_physical_nic` 时记录）
     bound_physical: Option<crate::net_env::PhysicalNicBinding>,
+    /// 当 `proxy` 为 SOCKS5 时，供 `iroh` / `iroh-relay` / `reqwest` 使用的本机回环 HTTP 桥接。
+    http_proxy_bridge: Option<Arc<crate::proxy::LocalHttpProxyBridge>>,
+    /// 传给仅支持 HTTP 代理的组件（`iroh`、`iroh-relay`、`updater`）的代理 URL。
+    http_proxy: Option<url::Url>,
 }
 
 fn effective_pool_checked(cfg: &NodeConfig) -> Result<RelayPoolConfig> {
@@ -157,13 +161,19 @@ fn effective_pool(cfg: &NodeConfig) -> RelayPoolConfig {
 
 impl Node {
     pub async fn start(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let node = Self::prepare(cfg, delegate, None, None, None, None, None, None, None).await?;
+        let node = Self::prepare(cfg, delegate, None, None, None, None, None, None, None, None).await?;
         node.activate();
         Ok(node)
     }
 
     pub fn config(&self) -> &NodeConfig {
         &self.config
+    }
+
+    /// 供 `iroh`、`iroh-relay`、`reqwest` 等仅支持 HTTP 代理的组件使用的代理 URL。
+    /// 当用户配置了 SOCKS5 代理时，自动返回本机回环 HTTP 桥接地址。
+    pub fn http_proxy_url(&self) -> Option<url::Url> {
+        self.http_proxy.clone()
     }
 
     /// 开了“绑定物理网卡”时，socket 绑的是启动时那张网卡的具体 IP，换网或 DHCP 换地址后就成了死 socket。
@@ -205,17 +215,30 @@ impl Node {
     }
 
     pub async fn prepare_update(&self, cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let (endpoint, lan, relay_prefs, hop) = if self.transport_changed(&cfg) {
-            (None, None, None, None)
+        let (endpoint, lan, relay_prefs, hop, http_proxy_bridge) = if self.transport_changed(&cfg) {
+            (None, None, None, None, None)
         } else {
             (
                 Some(self.endpoint.clone()),
                 self.lan.clone(),
                 Some(self.relay_prefs.clone()),
                 Some(self.hop.clone()),
+                self.http_proxy_bridge.clone(),
             )
         };
-        Self::prepare(cfg, delegate, Some(self.host.clone()), endpoint, lan, Some(self.recent.clone()), Some(self.files.clone()), relay_prefs, hop).await
+        Self::prepare(
+            cfg,
+            delegate,
+            Some(self.host.clone()),
+            endpoint,
+            lan,
+            Some(self.recent.clone()),
+            Some(self.files.clone()),
+            relay_prefs,
+            hop,
+            http_proxy_bridge,
+        )
+        .await
     }
 
     pub fn activate(self: &Arc<Self>) {
@@ -254,7 +277,7 @@ impl Node {
             .proxy
             .as_deref()
             .and_then(|p| crate::proxy::parse_proxy(p).ok());
-        probe_pool(&pool, Some(&self.endpoint), proxy.as_ref()).await
+        probe_pool_with_http_proxy(&pool, Some(&self.endpoint), proxy.as_ref(), self.http_proxy.as_ref()).await
     }
 
     fn apply_device_preferred_relay(&self, mut addr: EndpointAddr) -> EndpointAddr {
@@ -275,7 +298,7 @@ impl Node {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>, existing_relay_prefs: Option<Arc<std::sync::RwLock<RelayPreferences>>>, existing_hop: Option<Arc<crate::hop::HopManager>>) -> Result<Arc<Self>> {
+    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>, existing_relay_prefs: Option<Arc<std::sync::RwLock<RelayPreferences>>>, existing_hop: Option<Arc<crate::hop::HopManager>>, existing_http_proxy_bridge: Option<Arc<crate::proxy::LocalHttpProxyBridge>>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("建数据目录失败：{}", cfg.data_dir.display()))?;
         v6::set_trust_overlay_nics(cfg.trust_overlay_nics);
@@ -296,6 +319,18 @@ impl Node {
         let local_device = key.public().to_string();
         let hop = existing_hop.unwrap_or_else(|| crate::hop::HopManager::new(key.public()));
         let proxy = cfg.proxy.as_deref().map(crate::proxy::parse_proxy).transpose()?;
+        let (http_proxy_bridge, http_proxy) = match &proxy {
+            Some(p) if crate::proxy::is_socks5(p) => {
+                let bridge = match existing_http_proxy_bridge {
+                    Some(b) => b,
+                    None => Arc::new(crate::proxy::LocalHttpProxyBridge::start(p.clone()).await?),
+                };
+                let url = bridge.http_url();
+                (Some(bridge), Some(url))
+            }
+            Some(p) => (None, Some(p.clone())),
+            None => (None, None),
+        };
         let pool = effective_pool_checked(&cfg)?;
         let relay_prefs = existing_relay_prefs.unwrap_or_else(|| Arc::new(std::sync::RwLock::new(RelayPreferences::from_pool(&pool))));
         let mut builder = Endpoint::builder(presets::N0)
@@ -303,8 +338,8 @@ impl Node {
             .alpns(vec![ALPN_TERM.to_vec(), ALPN_PRESENCE.to_vec(), ALPN_FILE.to_vec(), ALPN_HOP.to_vec()])
             .path_selector(std::sync::Arc::new(crate::path::Ipv6First::with_preferences(relay_prefs.clone())))
             .transport_config(crate::quic::transport_config());
-        if let Some(proxy) = &proxy {
-            builder = builder.proxy_url(proxy.clone());
+        if let Some(proxy_url) = &http_proxy {
+            builder = builder.proxy_url(proxy_url.clone());
         }
         if cfg.relay_only {
             builder = builder.clear_ip_transports();
@@ -541,6 +576,8 @@ impl Node {
             remotes: Default::default(),
             connecting: Default::default(),
             bound_physical,
+            http_proxy_bridge,
+            http_proxy,
         }))
     }
 

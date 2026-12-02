@@ -5,6 +5,7 @@
       {
         "label": "main",
         "title": "P2PCLI",
+        "visible": false,
         "decorations": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
