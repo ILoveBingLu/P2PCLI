@@ -1007,6 +1007,42 @@ export interface FriendRelayUsageView {
   total_bytes: number;
 }
 
+export interface RescueApprovalRequest {
+  id: number;
+  viewer_id: number;
+  viewer_label: string;
+  remote_ip?: string | null;
+  sas_code: string;
+  view_only_forced: boolean;
+  requested_at: number;
+}
+
+export interface RescueActiveViewer {
+  viewer_id: number;
+  viewer_label: string;
+  remote_ip?: string | null;
+  sas_code: string;
+  control: boolean;
+  connected_at: number;
+}
+
+export interface RescueStatusView {
+  active: boolean;
+  server_url?: string | null;
+  viewer_url?: string | null;
+  passcode?: string | null;
+  room_id?: string | null;
+  created_at_unix?: number | null;
+  expires_at_unix?: number | null;
+  remaining_secs: number;
+  view_only: boolean;
+  viewers: RescueActiveViewer[];
+  pending: RescueApprovalRequest[];
+  error?: string | null;
+  default_server_url: string;
+  supported: boolean;
+}
+
 export interface HopSessionView {
   id: number;
   peer_a: string;
@@ -1732,6 +1768,18 @@ export const api = {
   friendHopRegisterStandby: (helper: string) => invoke<void>("friend_hop_register_standby", { helper }),
   connectViaHop: (helper: string, target: string, password: string | null, mutual = false) =>
     invoke<Connected>("connect_via_hop", { helper, target, password, mutual }),
+  rescueStatus: () => invoke<RescueStatusView>("rescue_status"),
+  rescueStart: (serverUrl: string | null, viewOnly: boolean, ttlSecs?: number | null) =>
+    invoke<RescueStatusView>("rescue_start", {
+      serverUrl,
+      viewOnly,
+      ttlSecs: ttlSecs ?? null,
+    }),
+  rescueRespond: (id: number, allow: boolean, control: boolean) =>
+    invoke<boolean>("rescue_respond", { id, allow, control }),
+  rescueKickViewer: (viewerId: number) =>
+    invoke<boolean>("rescue_kick_viewer", { viewerId }),
+  rescueRevoke: () => invoke<RescueStatusView>("rescue_revoke"),
   restart: () => invoke("restart"),
 };
 

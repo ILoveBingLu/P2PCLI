@@ -30,6 +30,7 @@ use rusqlite::{Connection as Db, OptionalExtension, params};
 use tracing::{debug, info, warn};
 
 pub mod relay;
+pub mod rescue;
 
 /// 每台设备每分钟最多查几次设备码（含请求发包），防被人挨个试
 const LOOKUPS_PER_MINUTE: usize = 20;
@@ -196,15 +197,71 @@ fn gone(state: &State, remote: EndpointId, me: &Peer) {
     }
 }
 
-/// WebSocket 入口：明文 ws，对外的 TLS 交给前面的反向代理或 Cloudflare
+/// WebSocket 与浏览器临时救援入口：明文 ws/http，对外的 TLS 交给前面的反向代理或 Cloudflare
 pub async fn serve_ws(listener: TcpListener, state: Arc<State>) {
+    let hub = rescue::RescueHub::new(rescue::RescueServerConfig::default());
+    serve_ws_with_rescue(listener, state, hub).await;
+}
+
+/// 同端口托管牵线 WebSocket (`/v1/ws`)、浏览器救援隧道 (`/v1/rescue/{host,viewer}`) 与救援静态资源 (`/rescue/`)
+pub async fn serve_ws_with_rescue(listener: TcpListener, state: Arc<State>, hub: Arc<rescue::RescueHub>) {
     while let Ok((tcp, from)) = listener.accept().await {
         let state = state.clone();
+        let hub = hub.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_ws_device(state, tcp).await {
-                debug!(%from, "WebSocket 连接结束：{e:#}");
+            if let Err(e) = dispatch_stream(state, hub, tcp, Some(from)).await {
+                debug!(%from, "连接处理结束：{e:#}");
             }
         });
+    }
+}
+
+/// 原生 HTTPS + WSS 入口（免额外反向代理直接为浏览器端提供安全上下文与 WebCrypto/WebCodecs 支持）
+pub async fn serve_tls_with_rescue(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    state: Arc<State>,
+    hub: Arc<rescue::RescueHub>,
+) {
+    while let Ok((tcp, from)) = listener.accept().await {
+        let state = state.clone();
+        let hub = hub.clone();
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let tls = match acceptor.accept(tcp).await {
+                Ok(t) => t,
+                Err(e) => {
+                    debug!(%from, "救援 TLS 握手失败：{e:#}");
+                    return;
+                }
+            };
+            if let Err(e) = dispatch_stream(state, hub, tls, Some(from)).await {
+                debug!(%from, "TLS 连接处理结束：{e:#}");
+            }
+        });
+    }
+}
+
+async fn dispatch_stream<S>(
+    state: Arc<State>,
+    hub: Arc<rescue::RescueHub>,
+    stream: S,
+    peer: Option<SocketAddr>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match rescue::route_connection(hub.clone(), stream, peer).await? {
+        rescue::IncomingRoute::WsRendezvous(prefixed, peer_addr) => {
+            serve_ws_device(state, prefixed, peer_addr).await
+        }
+        rescue::IncomingRoute::WsRescueHost(prefixed, peer_ip) => {
+            rescue::serve_host_ws(hub, prefixed, peer_ip).await
+        }
+        rescue::IncomingRoute::WsRescueViewer(prefixed, peer_ip) => {
+            rescue::serve_viewer_ws(hub, prefixed, peer_ip).await
+        }
+        rescue::IncomingRoute::Handled => Ok(()),
     }
 }
 
@@ -220,8 +277,14 @@ fn forwarded_client_ip(req: &Request) -> Option<IpAddr> {
 
 // 握手回调的错误类型是 WebSocket 库定的，大小改不了
 #[allow(clippy::result_large_err)]
-async fn serve_ws_device(state: Arc<State>, tcp: tokio::net::TcpStream) -> Result<()> {
-    let tcp_peer = tcp.peer_addr().ok();
+async fn serve_ws_device<S>(
+    state: Arc<State>,
+    stream: S,
+    tcp_peer: Option<SocketAddr>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let authed: Arc<Mutex<Option<(EndpointId, Option<SocketAddr>)>>> = Arc::default();
     let slot = authed.clone();
     let check = move |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
@@ -245,7 +308,7 @@ async fn serve_ws_device(state: Arc<State>, tcp: tokio::net::TcpStream) -> Resul
             _ => Err(reject("缺少鉴权信息")),
         }
     };
-    let ws = tokio_tungstenite::accept_hdr_async(tcp, check).await?;
+    let ws = tokio_tungstenite::accept_hdr_async(stream, check).await?;
     let (remote, peer_addr) = authed
         .lock()
         .unwrap()

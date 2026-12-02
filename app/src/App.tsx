@@ -30,6 +30,7 @@ import {
   type HopRequest,
   type RelayEntry,
   type RelayOfferRequest,
+  type RescueApprovalRequest,
   type ScreenRequest,
   type ScreenSettings,
   type ForwardView,
@@ -72,6 +73,7 @@ import {
   FileApproveDialog,
   HopApproveDialog,
   RelayOfferDialog,
+  RescueApproveDialog,
   ScreenApproveDialog,
 } from "./components/AppDialogs";
 import { RemoteSessions, type SessionTarget } from "./components/RemoteSessions";
@@ -162,6 +164,7 @@ export default function App() {
   const [screenRequests, setScreenRequests] = useState<ScreenRequest[]>([]);
   const [relayOffers, setRelayOffers] = useState<RelayOfferRequest[]>([]);
   const [hopRequests, setHopRequests] = useState<HopRequest[]>([]);
+  const [rescueRequests, setRescueRequests] = useState<RescueApprovalRequest[]>([]);
   // Mac 第一次打开：远程控制要的录屏、辅助功能权限还没给时，引导一次（等启动屏播完再查，不抢动画主线程）
   const [permGuide, setPermGuide] = useState<ScreenSettings | null>(null);
   useEffect(() => {
@@ -262,6 +265,12 @@ export default function App() {
       }),
       listen<HopRequest>("hop-request", (e) => {
         setHopRequests((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
+      }),
+      listen<RescueApprovalRequest>("rescue-request", (e) => {
+        setRescueRequests((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
+      }),
+      listen<number>("rescue-request-cancelled", (e) => {
+        setRescueRequests((r) => r.filter((x) => x.id !== e.payload));
       }),
       listen("settings-changed", refresh),
       listen<Transfer[]>("transfers", (e) => setTransfers(e.payload)),
@@ -1593,7 +1602,17 @@ export default function App() {
           }}
         />
       )}
-      {permGuide && requests.length === 0 && screenRequests.length === 0 && fileRequests.length === 0 && relayOffers.length === 0 && hopRequests.length === 0 && (
+      {requests.length === 0 && screenRequests.length === 0 && rescueRequests.length > 0 && (
+        <RescueApproveDialog
+          key={rescueRequests[0].id}
+          req={rescueRequests[0]}
+          onRespond={async (req, allow, control) => {
+            await api.rescueRespond(req.id, allow, control);
+            setRescueRequests((r) => r.filter((x) => x.id !== req.id));
+          }}
+        />
+      )}
+      {permGuide && requests.length === 0 && screenRequests.length === 0 && rescueRequests.length === 0 && fileRequests.length === 0 && relayOffers.length === 0 && hopRequests.length === 0 && (
         <ScreenPermissionGuide initial={permGuide} onClose={() => setPermGuide(null)} />
       )}
       {requests.length === 0 && screenRequests.length === 0 && fileRequests.length > 0 && (

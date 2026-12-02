@@ -458,7 +458,7 @@ impl Host {
         }
     }
 
-    fn screen_backend(&self) -> Option<Arc<dyn ScreenBackend>> {
+    pub fn screen_backend(&self) -> Option<Arc<dyn ScreenBackend>> {
         self.screen_backend.read().unwrap().clone()
     }
 

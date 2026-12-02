@@ -5,6 +5,7 @@ import {
   Check,
   FileDown,
   FileText,
+  Globe,
   KeyRound,
   Laptop,
   LoaderCircle,
@@ -25,6 +26,7 @@ import {
   type HopRequest,
   type IncomingRequest,
   type RelayOfferRequest,
+  type RescueApprovalRequest,
   type ScreenRequest,
 } from "../api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -621,6 +623,109 @@ export function HopApproveDialog({
             {busy && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
             {t("允许转发")}
           </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/** 临时浏览器请求通过端到端加密通道接入本机救火：60 秒内不点即自动拒绝，支持核对 6 位 SAS 校验码并选只看或完整远控 */
+export function RescueApproveDialog({
+  req,
+  onRespond,
+}: {
+  req: RescueApprovalRequest;
+  onRespond: (req: RescueApprovalRequest, allow: boolean, control: boolean) => Promise<void>;
+}) {
+  const [left, setLeft] = useState(60);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const deadline = useRef(Date.now() + 60000);
+  const sending = useRef(false);
+
+  const respond = useCallback(
+    async (allow: boolean, control: boolean) => {
+      if (sending.current) return;
+      sending.current = true;
+      setBusy(true);
+      setError(null);
+      try {
+        await onRespond(req, allow, control);
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        sending.current = false;
+        setBusy(false);
+      }
+    },
+    [onRespond, req],
+  );
+
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setLeft(Math.max(0, Math.ceil((deadline.current - Date.now()) / 1000))),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (left === 0) void respond(false, false);
+  }, [left, respond]);
+
+  return (
+    <AlertDialog open>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <div className="dialog-symbol">
+            <Globe />
+          </div>
+          <AlertDialogTitle>{t("临时浏览器请求接入本机")}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("有外部浏览器拿着你的 10 分钟临时救援口令发起了连接。请先核对下方 6 位安全校验码与对方屏幕上显示的一致，再决定是否放行。")}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+
+        <div className="request-device">
+          <div className="device-symbol">
+            <Globe />
+          </div>
+          <div className="min-w-0">
+            <strong className="block truncate">{req.viewer_label}</strong>
+            <span>{req.remote_ip ?? t("未知来源地址")}</span>
+          </div>
+          <Badge variant="outline">{req.view_only_forced ? t("会话限制只看") : t("浏览器救火")}</Badge>
+        </div>
+
+        <div className="flex flex-col items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-center">
+          <span className="text-xs text-muted-foreground">{t("端到端安全校验码（SAS）")}</span>
+          <code className="font-mono text-2xl font-bold tracking-[0.22em] text-amber-300">
+            {req.sas_code}
+          </code>
+          <span className="text-[11px] text-muted-foreground">
+            {t("若双方数字不一致，可能存在中间人拦截，请立即拒绝！")}
+          </span>
+        </div>
+
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        <AlertDialogFooter>
+          <Button variant="outline" disabled={busy} autoFocus onClick={() => void respond(false, false)}>
+            {t("拒绝")}{left > 0 ? `（${left}s）` : ""}
+          </Button>
+          <Button variant="outline" disabled={busy || left === 0} onClick={() => void respond(true, false)}>
+            {t("仅允许观看")}
+          </Button>
+          {!req.view_only_forced && (
+            <Button disabled={busy || left === 0} onClick={() => void respond(true, true)}>
+              {busy ? <LoaderCircle className="animate-spin" data-icon="inline-start" /> : <Check data-icon="inline-start" />}
+              {t("允许远控与终端")}
+            </Button>
+          )}
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

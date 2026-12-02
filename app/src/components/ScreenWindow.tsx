@@ -57,24 +57,32 @@ import {
   type KeyGrabStatusView,
   type ScreenDisplay,
   type ScreenDisplayMode,
-  type ScreenInput,
   type ScreenKeyProfile,
   type ScreenLockKeys,
   type PathInfo,
   type RemoteInfo,
-  type ScreenCodec,
-  type ScreenCursorShape,
   type ScreenDropClipboardEvent,
   type ScreenEncoderInfo,
-  type ScreenMouseButton,
   type ScreenQuality,
   type ScreenStarted,
   type ScreenStreamEvent,
   type ScreenTabEntry,
-  type ScreenVideoConfig,
   type ScreenViewerMsg,
   type ScreenWindowStateView,
 } from "../api";
+import {
+  buildCursorLook,
+  formatBitrateMbps,
+  is420PixelFormat,
+  mapCrossPlatformKeyCode,
+  MOUSE_BUTTON_MAP,
+  probeHevc444Support,
+  probeSupportedCodecs,
+  ScreenInputCoalescer,
+  videoCodecDisplayName,
+  WebCodecsScreenRenderer,
+  type CursorLook,
+} from "@/lib/screenCodecCore";
 import {
   clampPipOpacity,
   cycleScreenTab,
@@ -122,13 +130,8 @@ import { ConnectionCard, Row, Section } from "./ConnectionCard";
 import { pickScreenDropZone, type ScreenDropZone } from "@/lib/screenDropZone";
 import { t } from "@/i18n";
 
-/** 这台电脑的屏幕是广色域（Display P3） */
-const WIDE_GAMUT = typeof matchMedia === "function" && matchMedia("(color-gamut: p3)").matches;
-
 /** 隔这么久问一次这台设备现在用哪条连接（断开、重连都能跟上） */
 const CONNECTION_POLL_MS = 2000;
-/** 鼠标移动和滚轮最多这么久合并发一次（约一帧） */
-const INPUT_FLUSH_MS = 16;
 
 type Phase =
   | { kind: "waiting" } // 还没连上这台设备
@@ -320,96 +323,6 @@ function DisplayMenu({ started, display, busy, vddAutoMatch, vddPausePhysical, o
       </Dropdown.Popover>
     </Dropdown>
   );
-}
-
-function b64(s: string): Uint8Array {
-  const bin = atob(s);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-const BUTTONS: ScreenMouseButton[] = ["left", "middle", "right", "back", "forward"];
-
-/** 本机显卡能硬件解码的格式。H.265 只在显卡能解时才要（软件解 H.265 太费 CPU），H.264 总是能用 */
-let codecsProbe: Promise<ScreenCodec[]> | null = null;
-function supportedCodecs(): Promise<ScreenCodec[]> {
-  codecsProbe ??= (async () => {
-    if (typeof VideoDecoder === "undefined") return ["h264"];
-    try {
-      const s = await VideoDecoder.isConfigSupported({ codec: "hvc1.1.6.L123.B0", codedWidth: 1920, codedHeight: 1080, hardwareAcceleration: "prefer-hardware" });
-      return s.supported ? ["h265", "h264"] : ["h264"];
-    } catch {
-      return ["h264"];
-    }
-  })();
-  return codecsProbe;
-}
-
-/**
- * 显卡能不能解真正的 4:4:4（H.265 Range Extensions 档次，每个像素都有自己的颜色）。能才请对方用 4:4:4；
- * 不能就老老实实 4:2:0，不拿别的办法凑。解码器嘴上说能、实际解不了时记下来（见 hevc444Broken），这次运行里不再要
- */
-let hevc444Probe: Promise<boolean> | null = null;
-let hevc444Broken = false;
-function supportsHevc444(): Promise<boolean> {
-  hevc444Probe ??= (async () => {
-    if (typeof VideoDecoder === "undefined") return false;
-    if (!(await supportedCodecs()).includes("h265")) return false;
-    // 档次 4（Range Extensions），几种常见的等级写法都试一下
-    // 第一个是 NVIDIA 编码器实际出的 4:4:4 码流的写法（8 位、4:4:4 的限制标志），后面几个是别的常见写法
-    for (const codec of ["hvc1.4.10.L123.9E.8", "hvc1.4.10.L153.9E.8", "hvc1.4.10.L123.90", "hev1.4.10.L123.90"]) {
-      try {
-        const s = await VideoDecoder.isConfigSupported({ codec, codedWidth: 1920, codedHeight: 1080, hardwareAcceleration: "prefer-hardware" });
-        if (s.supported) return true;
-      } catch { /* 下一个 */ }
-    }
-    return false;
-  })();
-  return hevc444Probe.then((ok) => ok && !hevc444Broken);
-}
-
-/** 解码出来的画面像素格式是不是 4:2:0 的（解码器把 4:4:4 降了）；不知道（显存里的画面）时是 null */
-function is420Format(format: VideoPixelFormat | null): boolean | null {
-  if (!format) return null;
-  return format.startsWith("I420") || format.startsWith("NV12");
-}
-
-/** 解码配置里的 codec 字符串是哪种格式 */
-function codecName(codec: string) {
-  return codec.startsWith("hvc1") || codec.startsWith("hev1") ? "H.265" : "H.264";
-}
-
-/** 对方指针的样子做成本机能用的指针：按屏幕点的大小（Retina 的 2 倍图缩回 1 倍），热点也换算过去 */
-interface CursorLook { url: string; width: number; height: number; hotX: number; hotY: number; css: string }
-
-function cursorLook(s: ScreenCursorShape): CursorLook | null {
-  try {
-    const full = document.createElement("canvas");
-    full.width = s.width;
-    full.height = s.height;
-    full.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(b64(s.rgba)), s.width, s.height), 0, 0);
-    const scale = s.scale > 0 ? s.scale : 1;
-    const width = Math.max(1, Math.round(s.width / scale));
-    const height = Math.max(1, Math.round(s.height / scale));
-    const small = document.createElement("canvas");
-    small.width = width;
-    small.height = height;
-    const ctx = small.getContext("2d")!;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(full, 0, 0, width, height);
-    const url = small.toDataURL("image/png");
-    const hotX = Math.min(width - 1, Math.max(0, Math.round(s.hot_x / scale)));
-    const hotY = Math.min(height - 1, Math.max(0, Math.round(s.hot_y / scale)));
-    return { url, width, height, hotX, hotY, css: `url(${url}) ${hotX} ${hotY}, default` };
-  } catch {
-    return null;
-  }
-}
-
-/** 传输速率：小于 1 Mbps 时用 kbps，不然一直显示 0.0 */
-function formatMbps(mbps: number) {
-  return mbps < 1 ? `${Math.round(mbps * 1000)} kbps` : `${mbps.toFixed(1)} Mbps`;
 }
 
 /** 后端的错误文字带着“relay:”“denied:”这样的前缀，给人看时去掉 */
@@ -980,8 +893,6 @@ function ScreenSessionPane({
   const [path, setPath] = useState<PathInfo | null>(null);
   /** 解码器在解什么：chroma444 是对方说码流是 4:4:4；format 是解出来第一帧的像素格式（看解码器有没有偷偷降成 4:2:0） */
   const [decode, setDecode] = useState<{ codec: string; width: number; height: number; hardware: boolean; chroma444: boolean; format?: VideoPixelFormat | null } | null>(null);
-  const formatSeen = useRef(false);
-  const chroma444Ref = useRef(false);
   // 对方单独报来的指针：样子和位置。对方是老版本时收不到，那时指针画在画面里
   const [look, setLook] = useState<CursorLook | null>(null);
   const [remoteCursor, setRemoteCursor] = useState<{ x: number; y: number; visible: boolean } | null>(null);
@@ -1046,14 +957,6 @@ function ScreenSessionPane({
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const screenId = useRef<number | null>(null);
-  const decoder = useRef<VideoDecoder | null>(null);
-  const needKey = useRef(true);
-  const queue = useRef<ScreenViewerMsg[]>([]);
-  const pendingMove = useRef<ScreenInput | null>(null);
-  const pendingWheel = useRef<{ dx: number; dy: number; x: number; y: number } | null>(null);
-  /** 锁定鼠标时攒着的相对移动和滚轮，和普通的移动一样按帧合并 */
-  const pendingRel = useRef<{ dx: number; dy: number } | null>(null);
-  const pendingWheelHere = useRef<{ dx: number; dy: number } | null>(null);
   /** 鼠标锁定在画面里（玩游戏用）：发移动量，不发位置 */
   const [locked, setLocked] = useState(false);
   const lockedRef = useRef(false);
@@ -1073,8 +976,6 @@ function ScreenSessionPane({
   const [firstFrameMs, setFirstFrameMs] = useState<number | null>(null);
   /** 对方同意了，过了一会儿还没收到第一帧：多半是对方显示器关了或在睡眠 */
   const [noFrame, setNoFrame] = useState(false);
-  const flushScheduled = useRef(false);
-  const lastFlush = useRef(0);
   const controlRef = useRef(control);
   controlRef.current = control && !!started?.control;
   const swapRef = useRef(swapMeta);
@@ -1155,37 +1056,31 @@ function ScreenSessionPane({
 
   // ---------------------------------------------------------------- 发消息：鼠标移动和滚轮按帧合并，其他的按顺序马上发
 
-  const flush = useCallback(() => {
-    flushScheduled.current = false;
-    lastFlush.current = performance.now();
-    const id = screenId.current;
-    const msgs = queue.current;
-    if (pendingMove.current) { msgs.push({ t: "input", ev: pendingMove.current }); pendingMove.current = null; }
-    if (pendingWheel.current) { msgs.push({ t: "input", ev: { k: "wheel", ...pendingWheel.current } }); pendingWheel.current = null; }
-    if (pendingRel.current) { msgs.push({ t: "input", ev: { k: "relative_move", ...pendingRel.current } }); pendingRel.current = null; }
-    if (pendingWheelHere.current) { msgs.push({ t: "input", ev: { k: "wheel_here", ...pendingWheelHere.current } }); pendingWheelHere.current = null; }
-    queue.current = [];
-    const clipboard = syncClipboard.current;
-    syncClipboard.current = false;
-    if (id == null || (msgs.length === 0 && !clipboard)) return;
-    void api.screenSend(id, msgs, clipboard).catch(() => {});
-  }, []);
+  const coalescerRef = useRef<ScreenInputCoalescer | null>(null);
+  if (!coalescerRef.current) {
+    coalescerRef.current = new ScreenInputCoalescer((events) => {
+      const id = screenId.current;
+      const clipboard = syncClipboard.current;
+      syncClipboard.current = false;
+      if (id == null || (events.length === 0 && !clipboard)) return;
+      void api.screenSend(id, events.map((ev) => ({ t: "input", ev })), clipboard).catch(() => {});
+    });
+  }
 
-  const send = useCallback((msg: ScreenViewerMsg, coalesce = false) => {
-    if (!coalesce) {
-      // 先把攒着的移动发掉，保证顺序：先移到那儿再按下
-      if (pendingMove.current) { queue.current.push({ t: "input", ev: pendingMove.current }); pendingMove.current = null; }
-      queue.current.push(msg);
-      flush();
+  const send = useCallback((msg: ScreenViewerMsg) => {
+    if (msg.t === "input") {
+      coalescerRef.current?.pushImmediate(msg.ev);
       return;
     }
-    // 按 16 毫秒合并一次。不用 requestAnimationFrame：窗口被系统当成不可见、不出新帧时它根本不触发，
-    // 移动和滚轮就一直攒着发不出去（画面照样在动，因为画面是解码回调画的），对面只收到点击
-    if (!flushScheduled.current) {
-      flushScheduled.current = true;
-      window.setTimeout(flush, Math.max(0, INPUT_FLUSH_MS - (performance.now() - lastFlush.current)));
-    }
-  }, [flush]);
+    coalescerRef.current?.flushNow();
+    const id = screenId.current;
+    const clipboard = syncClipboard.current;
+    syncClipboard.current = false;
+    if (id == null) return;
+    void api.screenSend(id, [msg], clipboard).catch(() => {});
+  }, []);
+  const sendRef = useRef(send);
+  sendRef.current = send;
 
   const deviceRef = useRef(device);
   deviceRef.current = device;
@@ -1400,10 +1295,9 @@ function ScreenSessionPane({
 
   // ---------------------------------------------------------------- 解码
 
+  const rendererRef = useRef<WebCodecsScreenRenderer | null>(null);
   const resetDecoder = useCallback(() => {
-    try { decoder.current?.close(); } catch { /* 已经关了 */ }
-    decoder.current = null;
-    needKey.current = true;
+    rendererRef.current?.reset();
   }, []);
 
   // 本机实际收到的：每秒多少帧、多少字节。对方报的码率是编码器的目标（上限），画面不动时实际传得少得多
@@ -1432,13 +1326,52 @@ function ScreenSessionPane({
   const decodedCount = useRef(0);
   const errorCount = useRef(0);
   const hardwareRef = useRef(false);
+  if (!rendererRef.current) {
+    rendererRef.current = new WebCodecsScreenRenderer({
+      onConfigured: ({ codec, width, height, hardware, chroma444, usedSystemFallback }) => {
+        hardwareRef.current = hardware;
+        setHwNote(usedSystemFallback ? t("显卡不支持这个画面，改用系统解码") : null);
+        setDecode({ codec, width, height, hardware, chroma444 });
+      },
+      onFrameDrawn: ({ width, height, timestamp, format }) => {
+        decodedCount.current += 1;
+        const now = performance.now();
+        const seq = Math.round(timestamp / 1000);
+        const at = recvAt.current.get(seq);
+        if (at != null) {
+          recvAt.current.delete(seq);
+          decodeMs.current = decodeMs.current == null ? now - at : decodeMs.current * 0.9 + (now - at) * 0.1;
+        }
+        if (!firstFrameDone.current && liveAt.current != null) {
+          firstFrameDone.current = true;
+          setFirstFrameMs(Math.round(now - liveAt.current));
+          setNoFrame(false);
+        }
+        setDecode((d) => (d && d.format === undefined ? { ...d, format } : d));
+        setFrameSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+        hasDecodedFrameRef.current = true;
+      },
+      onRequestKeyFrame: () => sendRef.current({ t: "key_frame" }),
+      onHevc444Fallback: () => setAttempt((n) => n + 1),
+      onDecoderRuntimeError: () => { errorCount.current += 1; },
+      onError: (msg) => setPhase({ kind: "error", message: t("解码器配置失败：{{message}}", { message: msg }) }),
+    });
+  }
+  useEffect(() => {
+    rendererRef.current?.setCanvas(canvasRef.current);
+  });
+  useEffect(() => () => {
+    rendererRef.current?.destroy();
+    coalescerRef.current?.destroy();
+  }, []);
+
   useEffect(() => {
     let last = performance.now();
     const timer = window.setInterval(() => {
       const id = screenId.current;
       const now = performance.now();
       if (id != null) {
-        void api.screenReport(id, decodedCount.current, errorCount.current, decoder.current?.decodeQueueSize ?? 0, hardwareRef.current, (now - last) / 1000).catch(() => {});
+        void api.screenReport(id, decodedCount.current, errorCount.current, rendererRef.current?.decodeQueueSize ?? 0, hardwareRef.current, (now - last) / 1000).catch(() => {});
       }
       decodedCount.current = 0;
       errorCount.current = 0;
@@ -1447,153 +1380,14 @@ function ScreenSessionPane({
     return () => window.clearInterval(timer);
   }, []);
 
-  const draw = useCallback((frame: VideoFrame) => {
-    decodedCount.current += 1;
-    // 从收到这帧到画出来用了多久（平滑一下）；时间戳就是序号 × 1000
-    const now = performance.now();
-    const seq = Math.round(frame.timestamp / 1000);
-    const at = recvAt.current.get(seq);
-    if (at != null) {
-      recvAt.current.delete(seq);
-      decodeMs.current = decodeMs.current == null ? now - at : decodeMs.current * 0.9 + (now - at) * 0.1;
-    }
-    if (!firstFrameDone.current && liveAt.current != null) {
-      firstFrameDone.current = true;
-      setFirstFrameMs(Math.round(now - liveAt.current));
-      setNoFrame(false);
-    }
-    // 记下解出来的像素格式：诊断面板按实际解出来的说 4:4:4 还是 4:2:0
-    if (!formatSeen.current) {
-      formatSeen.current = true;
-      const format = frame.format;
-      setDecode((d) => (d ? { ...d, format } : d));
-    }
-    const canvas = canvasRef.current;
-    if (canvas) {
-      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-        canvas.width = frame.displayWidth;
-        canvas.height = frame.displayHeight;
-        setFrameSize({ width: frame.displayWidth, height: frame.displayHeight });
-      }
-      // 画布按屏幕的色域开：广色域屏幕上 P3 的画面不会被压回 sRGB；sRGB 的画面浏览器自己换算
-      canvas.getContext("2d", { colorSpace: WIDE_GAMUT ? "display-p3" : "srgb" })?.drawImage(frame, 0, 0);
-      hasDecodedFrameRef.current = true;
-    }
-    frame.close();
-  }, []);
-
-  const configure = useCallback(async (config: ScreenVideoConfig) => {
-    resetDecoder();
-    if (typeof VideoDecoder === "undefined") {
-      setPhase({ kind: "error", message: t("这台电脑的系统版本太旧，不支持硬件解码画面，请更新系统") });
-      return;
-    }
-    const chroma444 = config.chroma444 === true;
-    chroma444Ref.current = chroma444;
-    formatSeen.current = false;
-    const base: VideoDecoderConfig = {
-      codec: config.codec,
-      codedWidth: config.width,
-      codedHeight: config.height,
-      description: b64(config.description),
-      optimizeForLatency: true,
-      // 电脑屏幕的颜色：sRGB 曲线、BT.709 矩阵；范围和色域按对方解码配置里标的（老版本不标，是视频范围、sRGB）。
-      // 明确告诉解码器，不让它按电视的 BT.709 曲线去猜，颜色和对方屏幕上一致
-      colorSpace: {
-        primaries: (config.primaries === "p3" ? "smpte432" : "bt709") as VideoColorPrimaries,
-        transfer: "iec61966-2-1",
-        matrix: "bt709",
-        fullRange: config.full_range === true,
-      },
-    };
-    // 先要显卡解码，不行再让系统自己挑
-    let chosen: VideoDecoderConfig = { ...base, hardwareAcceleration: "prefer-hardware" };
-    try {
-      const support = await VideoDecoder.isConfigSupported(chosen);
-      if (!support.supported && chroma444) {
-        // 探测时说能解 4:4:4，真到这个码流又不行：记下来，重新打开画面，这次只要 4:2:0
-        hevc444Broken = true;
-        setAttempt((n) => n + 1);
-        return;
-      }
-      if (!support.supported) {
-        chosen = base;
-        setHwNote(t("显卡不支持这个画面，改用系统解码"));
-      } else {
-        setHwNote(null);
-      }
-    } catch {
-      chosen = base;
-    }
-    setDecode({ codec: config.codec, width: config.width, height: config.height, hardware: chosen.hardwareAcceleration === "prefer-hardware", chroma444 });
-    hardwareRef.current = chosen.hardwareAcceleration === "prefer-hardware";
-    const d = new VideoDecoder({
-      output: draw,
-      error: () => {
-        // 4:4:4 一帧都没解出来就出错：这块显卡其实解不了，重新打开画面，这次只要 4:2:0
-        if (chroma444Ref.current && !formatSeen.current) {
-          hevc444Broken = true;
-          resetDecoder();
-          setAttempt((n) => n + 1);
-          return;
-        }
-        // 解码出错：重建解码器，要一个关键帧
-        errorCount.current += 1;
-        resetDecoder();
-        send({ t: "key_frame" });
-      },
-    });
-    try {
-      d.configure(chosen);
-    } catch (e) {
-      setPhase({ kind: "error", message: t("解码器配置失败：{{message}}", { message: String(e) }) });
-      return;
-    }
-    decoder.current = d;
-    needKey.current = true;
-  }, [draw, resetDecoder, send]);
-
-  // 配置解码器要先异步问显卡支不支持；这期间紧跟着到的关键帧先存着，配好再按顺序喂进去，不然会一直等不到关键帧
-  const configuring = useRef<Promise<void>>(Promise.resolve());
-  const configPending = useRef(0);
-  const held = useRef<Extract<ScreenStreamEvent, { t: "frame" }>[]>([]);
-  const lastKeyAsk = useRef(0);
-
-  const decodeFrame = useCallback((ev: Extract<ScreenStreamEvent, { t: "frame" }>) => {
-    const d = decoder.current;
-    if (!d || d.state !== "configured" || (needKey.current && !ev.key)) {
-      // 解不了这帧：跟对方要一个关键帧，一秒最多要一次
-      if (Date.now() - lastKeyAsk.current > 1000) {
-        lastKeyAsk.current = Date.now();
-        send({ t: "key_frame" });
-      }
-      return;
-    }
-    needKey.current = false;
-    recvAt.current.set(ev.seq, performance.now());
-    // 解码出错丢掉的帧不会画出来，别一直攒着
-    if (recvAt.current.size > 240) recvAt.current.delete(recvAt.current.keys().next().value!);
-    try {
-      d.decode(new EncodedVideoChunk({ type: ev.key ? "key" : "delta", timestamp: ev.seq * 1000, data: ev.data }));
-    } catch {
-      resetDecoder();
-      send({ t: "key_frame" });
-    }
-  }, [resetDecoder, send]);
-
   const onEvent = useCallback((ev: ScreenStreamEvent) => {
     switch (ev.t) {
       case "config":
-        configPending.current += 1;
-        configuring.current = configuring.current.then(async () => {
-          await configure(ev.config);
-          configPending.current -= 1;
-          if (configPending.current === 0) {
-            const frames = held.current;
-            held.current = [];
-            frames.forEach(decodeFrame);
-          }
-        });
+        if (typeof VideoDecoder === "undefined") {
+          setPhase({ kind: "error", message: t("这台电脑的系统版本太旧，不支持硬件解码画面，请更新系统") });
+          return;
+        }
+        void rendererRef.current?.configure(ev.config, canvasRef.current);
         return;
       case "audio": {
         if (!player.current) {
@@ -1607,11 +1401,9 @@ function ScreenSessionPane({
       case "frame":
         recvFrames.current += 1;
         recvBytes.current += ev.data.byteLength;
-        if (configPending.current > 0) {
-          held.current.push(ev);
-          return;
-        }
-        decodeFrame(ev);
+        recvAt.current.set(ev.seq, performance.now());
+        if (recvAt.current.size > 240) recvAt.current.delete(recvAt.current.keys().next().value!);
+        rendererRef.current?.decodeFrame(ev.data, ev.seq * 1000, ev.key);
         return;
       case "host":
         if (ev.msg.t === "paused") setPaused(ev.msg.reason);
@@ -1619,7 +1411,7 @@ function ScreenSessionPane({
         else if (ev.msg.t === "switched") setDisplay(ev.msg.display);
         else if (ev.msg.t === "stats") setStats({ fps: ev.msg.fps, bitrate: ev.msg.bitrate, target: ev.msg.target_fps, encoder: ev.msg.encoder, encodeMs: ev.msg.encode_us ? ev.msg.encode_us / 1000 : undefined, scalePercent: ev.msg.scale_percent });
         else if (ev.msg.t === "cursor") setRemoteCursor({ x: ev.msg.x, y: ev.msg.y, visible: ev.msg.visible });
-        else if (ev.msg.t === "cursor_shape") setLook(cursorLook(ev.msg.shape));
+        else if (ev.msg.t === "cursor_shape") setLook(buildCursorLook(ev.msg.shape));
         else if (ev.msg.t === "lock_keys") setRemoteLocks(ev.msg.state);
         else if (ev.msg.t === "privacy") {
           setPrivacy(ev.msg.on);
@@ -1659,7 +1451,7 @@ function ScreenSessionPane({
         return;
       }
     }
-  }, [clearReconnectTimer, configure, decodeFrame, resetDecoder, stopMic]);
+  }, [clearReconnectTimer, resetDecoder, stopMic]);
 
   // ---------------------------------------------------------------- 开始看：连上设备就开，断了等重连再开
 
@@ -1699,8 +1491,8 @@ function ScreenSessionPane({
       }
       try {
         const [codecs, chroma444, refreshHz] = await Promise.all([
-          supportedCodecs(),
-          supportsHevc444(),
+          probeSupportedCodecs(),
+          probeHevc444Support(),
           displayRefreshHz(),
         ]);
         if (cancelled) return;
@@ -1888,10 +1680,7 @@ function ScreenSessionPane({
     if (lockedRef.current) {
       if (!controlRef.current) return;
       const k = remotePerCss();
-      const r = pendingRel.current ?? { dx: 0, dy: 0 };
-      r.dx += e.movementX * k; r.dy += e.movementY * k;
-      pendingRel.current = r;
-      send({ t: "input", ev: { k: "relative_move", ...r } }, true);
+      coalescerRef.current?.enqueueRelativeMove(e.movementX * k, e.movementY * k);
       return;
     }
     const p = pos(e);
@@ -1900,8 +1689,7 @@ function ScreenSessionPane({
       applyCursor();
     }
     if (!controlRef.current || !p) return;
-    pendingMove.current = { k: "move", x: p.x, y: p.y };
-    send({ t: "input", ev: pendingMove.current }, true);
+    coalescerRef.current?.enqueueMove(p.x, p.y);
   };
 
   const onPointerButton = (e: React.PointerEvent, down: boolean) => {
@@ -1940,7 +1728,7 @@ function ScreenSessionPane({
     }
     if (!controlRef.current) return;
     if (lockedRef.current) {
-      const button = BUTTONS[e.button];
+      const button = MOUSE_BUTTON_MAP[e.button];
       if (!button) return;
       e.preventDefault();
       send({ t: "input", ev: { k: "button_here", button, down } });
@@ -1948,7 +1736,7 @@ function ScreenSessionPane({
     }
     const p = pos(e);
     if (!p || (down && !p.inside)) return;
-    const button = BUTTONS[e.button];
+    const button = MOUSE_BUTTON_MAP[e.button];
     if (!button) return;
     e.preventDefault();
     if (down) { (e.target as HTMLElement).setPointerCapture?.(e.pointerId); focusRemoteInput(); }
@@ -1999,18 +1787,12 @@ function ScreenSessionPane({
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? stage.clientHeight : 1;
       const scaled = transformWheelDelta(e.deltaX * unit, e.deltaY * unit, prefsRef.current);
       if (lockedRef.current) {
-        const w = pendingWheelHere.current ?? { dx: 0, dy: 0 };
-        w.dx += scaled.dx; w.dy += scaled.dy;
-        pendingWheelHere.current = w;
-        send({ t: "input", ev: { k: "wheel_here", ...w } }, true);
+        coalescerRef.current?.enqueueWheelHere(scaled.dx, scaled.dy);
         return;
       }
       const p = pos(e);
       if (!p) return;
-      const w = pendingWheel.current ?? { dx: 0, dy: 0, x: p.x, y: p.y };
-      w.dx += scaled.dx; w.dy += scaled.dy; w.x = p.x; w.y = p.y;
-      pendingWheel.current = w;
-      send({ t: "input", ev: { k: "wheel", ...w } }, true);
+      coalescerRef.current?.enqueueWheel(scaled.dx, scaled.dy, p.x, p.y);
     };
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
@@ -2062,10 +1844,8 @@ function ScreenSessionPane({
   }, [send]);
 
   const mapKeyCode = useCallback((code: string) => {
-    const remoteMac = deviceRef.current?.platform === "macos";
-    if (translateRef.current || !swapRef.current || isMac === remoteMac) return code;
-    const swap: Record<string, string> = { MetaLeft: "ControlLeft", MetaRight: "ControlRight", ControlLeft: "MetaLeft", ControlRight: "MetaRight" };
-    return swap[code] ?? code;
+    const effectiveProfile = translateRef.current || !swapRef.current ? "raw" : prefsRef.current.keyProfile;
+    return mapCrossPlatformKeyCode(code, effectiveProfile, isMac, deviceRef.current?.platform ?? "");
   }, []);
 
   const autoGrabRef = useRef(false);
@@ -2761,7 +2541,7 @@ function ScreenSessionPane({
         )}
         {live && recv && !paused && (
           <span className="screen-stats" title={t("每秒收到的帧数 · 画面实际传输速率")}>
-            {t("{{fps}} 帧/秒", { fps: recv.fps })} · {formatMbps(recv.mbps)}
+            {t("{{fps}} 帧/秒", { fps: recv.fps })} · {formatBitrateMbps(recv.mbps * 1e6)}
           </span>
         )}
         {connId != null && info && (
@@ -2780,10 +2560,10 @@ function ScreenSessionPane({
                 />
                 <Row label={t("帧率")} value={recv && !paused ? t("{{fps}} 帧/秒", { fps: recv.fps }) : "—"} hint={t("本机每秒收到的画面帧数。对方画面不动时会发得少")} />
                 {stats?.target ? <Row label={t("帧率上限")} value={t("{{fps}} 帧/秒", { fps: stats.target })} hint={t("按两边屏幕的刷新率定，取小的那个；流畅档固定 30")} /> : null}
-                <Row label={t("传输速率")} value={recv && !paused ? formatMbps(recv.mbps) : "—"} hint={t("画面每秒实际传过来的数据量")} />
+                <Row label={t("传输速率")} value={recv && !paused ? formatBitrateMbps(recv.mbps * 1e6) : "—"} hint={t("画面每秒实际传过来的数据量")} />
                 <Row label={t("码率上限")} value={stats && !paused ? `${(stats.bitrate / 1e6).toFixed(1)} Mbps` : "—"} hint={t("对方编码器最多用到的码率，网络差时会自动往下降；画面变化少时实际用不到这么多")} />
-                <Row label={t("编码")} value={decode ? `${codecName(decode.codec)} · ${decode.codec}` : "—"} mono />
-                <Row label={t("色彩")} value={!decode ? "—" : !decode.chroma444 ? "4:2:0" : is420Format(decode.format ?? null) ? t("4:2:0（本机解码器把 4:4:4 降成了 4:2:0）") : "4:4:4"}
+                <Row label={t("编码")} value={decode ? `${videoCodecDisplayName(decode.codec)} · ${decode.codec}` : "—"} mono />
+                <Row label={t("色彩")} value={!decode ? "—" : !decode.chroma444 ? "4:2:0" : is420PixelFormat(decode.format ?? null) ? t("4:2:0（本机解码器把 4:4:4 降成了 4:2:0）") : "4:4:4"}
                   hint={t("4:4:4 是每个像素都有自己的颜色，彩色小字、细线清楚；4:2:0 是四个像素共用一份颜色。两边显卡都支持 H.265 的 4:4:4 时才有，不支持就是 4:2:0")} />
                 <Row label={t("解码")} value={decode ? (decode.hardware && !hwNote ? t("显卡硬件解码") : t("系统解码")) : "—"} />
                 <Row label={t("对方编码")} value={stats?.encoder ? `${stats.encoder.name} · ${stats.encoder.hardware ? t("硬件") : t("软件")}` : "—"}

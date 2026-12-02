@@ -9,6 +9,7 @@ mod links;
 mod permissions;
 mod forwards;
 mod relay;
+mod rescue;
 mod screen;
 mod ssh;
 #[cfg(desktop)]
@@ -172,6 +173,9 @@ pub(crate) struct Settings {
     #[cfg(desktop)]
     #[serde(default)]
     pub(crate) friend_relay: Option<p2pcli_core::friend_relay::FriendRelayConfig>,
+    /// 临时浏览器救援默认使用的服务器地址
+    #[serde(default)]
+    pub(crate) rescue_server: Option<String>,
 }
 
 pub(crate) fn settings_path(dir: &Path) -> PathBuf {
@@ -238,7 +242,7 @@ fn default_server() -> &'static str {
 }
 
 /// 牵线服务器：环境变量 > 配置文件 > 编译时默认
-fn effective_server(s: &Settings) -> Option<String> {
+pub(crate) fn effective_server(s: &Settings) -> Option<String> {
     std::env::var("P2PCLI_SERVER")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -550,6 +554,9 @@ pub(crate) struct AppState {
     /// 不开远程画面时的独立双向剪贴板同步会话（key = endpoint_id）
     #[cfg(desktop)]
     clip_syncs: Mutex<HashMap<String, ClipSyncEntry>>,
+    /// 临时浏览器救援会话管理器（仅桌面端可用）
+    #[cfg(desktop)]
+    pub(crate) rescue: p2pcli_core::rescue_host::RescueHostManager,
     /// 主窗口已经不要、但画面、端口转发、反向转发还在用的连接：都不用了再断（见 release_if_unused）
     pub(crate) held: Mutex<std::collections::HashSet<u64>>,
     next: AtomicU64,
@@ -2660,6 +2667,7 @@ async fn save_settings(
         screen_mic_device: cur.screen_mic_device,
         #[cfg(desktop)]
         friend_relay: cur.friend_relay,
+        rescue_server: cur.rescue_server,
     };
     if matches!(effective_proxy_mode(&s), ProxyMode::Manual)
         && let Some(proxy) = &s.proxy
@@ -2881,6 +2889,8 @@ pub fn run() {
                 key_grab: screen::KeyGrabManager::default(),
                 #[cfg(desktop)]
                 clip_syncs: Mutex::new(HashMap::new()),
+                #[cfg(desktop)]
+                rescue: rescue::create_manager(app.handle().clone()),
                 held: Mutex::new(Default::default()),
                 next: AtomicU64::new(1),
                 local_conn: AtomicU64::new(0),
@@ -3021,6 +3031,8 @@ pub fn run() {
                     "show" => show_main(app),
                     "quit" => {
                         let state = app.state::<AppState>();
+                        #[cfg(desktop)]
+                        state.rescue.revoke();
                         tauri::async_runtime::block_on(state.node().shutdown());
                         win_service::notify_gui_exiting();
                         app.exit(0);
@@ -3273,6 +3285,11 @@ pub fn run() {
             friend_relay::friend_hop_stop_session,
             friend_relay::friend_hop_register_standby,
             friend_relay::connect_via_hop,
+            rescue::rescue_status,
+            rescue::rescue_start,
+            rescue::rescue_respond,
+            rescue::rescue_kick_viewer,
+            rescue::rescue_revoke,
             restart,
             selftest_config,
             selftest_report,
@@ -3282,6 +3299,8 @@ pub fn run() {
 
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = &event {
+            #[cfg(desktop)]
+            app.state::<AppState>().rescue.revoke();
             win_service::notify_gui_exiting();
             info!(pid = std::process::id(), "应用进程正常退出；保留后台会话");
         }
