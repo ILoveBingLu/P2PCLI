@@ -814,9 +814,31 @@ fn apply_window_opacity(window: &tauri::WebviewWindow, alpha: f64) {
     {
         #[link(name = "user32")]
         unsafe extern "system" {
+            #[cfg(target_pointer_width = "64")]
             fn GetWindowLongPtrW(h_wnd: isize, n_index: i32) -> isize;
+            #[cfg(target_pointer_width = "64")]
             fn SetWindowLongPtrW(h_wnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+            #[cfg(not(target_pointer_width = "64"))]
+            fn GetWindowLongW(h_wnd: isize, n_index: i32) -> i32;
+            #[cfg(not(target_pointer_width = "64"))]
+            fn SetWindowLongW(h_wnd: isize, n_index: i32, dw_new_long: i32) -> i32;
             fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+        }
+        #[cfg(target_pointer_width = "64")]
+        unsafe fn get_ex_style(hwnd: isize, index: i32) -> isize {
+            unsafe { GetWindowLongPtrW(hwnd, index) }
+        }
+        #[cfg(target_pointer_width = "64")]
+        unsafe fn set_ex_style(hwnd: isize, index: i32, value: isize) -> isize {
+            unsafe { SetWindowLongPtrW(hwnd, index, value) }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        unsafe fn get_ex_style(hwnd: isize, index: i32) -> isize {
+            unsafe { GetWindowLongW(hwnd, index) as isize }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        unsafe fn set_ex_style(hwnd: isize, index: i32, value: isize) -> isize {
+            unsafe { SetWindowLongW(hwnd, index, value as i32) as isize }
         }
         const GWL_EXSTYLE: i32 = -20;
         const WS_EX_LAYERED: isize = 0x0008_0000;
@@ -825,15 +847,15 @@ fn apply_window_opacity(window: &tauri::WebviewWindow, alpha: f64) {
             let raw = hwnd.0 as isize;
             let byte = (clamped * 255.0).round().clamp(1.0, 255.0) as u8;
             unsafe {
-                let style = GetWindowLongPtrW(raw, GWL_EXSTYLE);
+                let style = get_ex_style(raw, GWL_EXSTYLE);
                 if clamped >= 0.999 {
                     SetLayeredWindowAttributes(raw, 0, 255, LWA_ALPHA);
                     if (style & WS_EX_LAYERED) != 0 {
-                        SetWindowLongPtrW(raw, GWL_EXSTYLE, style & !WS_EX_LAYERED);
+                        set_ex_style(raw, GWL_EXSTYLE, style & !WS_EX_LAYERED);
                     }
                 } else {
                     if (style & WS_EX_LAYERED) == 0 {
-                        SetWindowLongPtrW(raw, GWL_EXSTYLE, style | WS_EX_LAYERED);
+                        set_ex_style(raw, GWL_EXSTYLE, style | WS_EX_LAYERED);
                     }
                     SetLayeredWindowAttributes(raw, 0, byte, LWA_ALPHA);
                 }
