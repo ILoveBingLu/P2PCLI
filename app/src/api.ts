@@ -562,6 +562,79 @@ export interface ScreenStarted {
   virtual_displays?: boolean;
   /** 对方支持动态调整静止补清晰与弱网降分辨率（老版本没有这项，不能发送 adaptive_config） */
   adaptive_quality?: boolean;
+  /** 反向麦克风接收 token（0 表示不支持，且默认不启用发送） */
+  mic_token?: number;
+  mic_driver_ready?: boolean;
+  mic_device_name?: string | null;
+  /** Windows VDD 依窗口动态匹配分辨率与比例 */
+  vdd_dynamic_match?: boolean;
+  vdd_matched_display?: string | null;
+  /** Windows 可选高权限系统服务 */
+  service_control?: boolean;
+  host_privilege?: HostPrivilegeStatus | null;
+}
+
+export interface VddMatchRequest {
+  width: number;
+  height: number;
+  scale_percent: number;
+  refresh_hz: number;
+  pause_physical: boolean;
+}
+
+export type VddDriverState = "not_installed" | "disabled" | "ready";
+
+export interface VddStatusView {
+  supported: boolean;
+  state: VddDriverState;
+  driver_name: string | null;
+  pipe_connected: boolean;
+  config_path: string | null;
+  virtual_display_ids: string[];
+  release_url: string;
+  arch: string;
+  note: string | null;
+}
+
+export interface HostPrivilegeStatus {
+  elevated: boolean;
+  service_installed: boolean;
+  service_running: boolean;
+  secure_desktop: boolean;
+  uipi_blocked: boolean;
+  blocked_process?: string | null;
+  can_install_service: boolean;
+}
+
+export interface WinServiceStatusView {
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+  auto_start: boolean;
+  helper_connected: boolean;
+  standby_active: boolean;
+  elevated: boolean;
+  bundled_available: boolean;
+  can_install: boolean;
+  data_dir: string | null;
+  note: string | null;
+}
+
+export interface WinMicCandidateView {
+  id: string;
+  name: string;
+  is_default: boolean;
+  is_virtual: boolean;
+  driver_kind: string;
+}
+
+export interface WinMicEndpointView {
+  supported: boolean;
+  driver_ready: boolean;
+  selected_device: string | null;
+  active_device: string | null;
+  devices: WinMicCandidateView[];
+  install_hint: string | null;
 }
 
 /** 对方在用的编码器 */
@@ -618,7 +691,12 @@ export type ScreenViewerMsg =
   | { t: "add_virtual"; mode: ScreenDisplayMode }
   | { t: "remove_virtual"; display: string }
   /** 只在 ScreenStarted.adaptive_quality 为真时发 */
-  | { t: "adaptive_config"; still_crisp: boolean; adaptive_resolution: boolean };
+  | { t: "adaptive_config"; still_crisp: boolean; adaptive_resolution: boolean }
+  /** 只在 ScreenStarted.vdd_dynamic_match 为真时发 */
+  | { t: "match_virtual_display"; req: VddMatchRequest }
+  | { t: "disable_matched_virtual_display" }
+  /** 只在 ScreenStarted.service_control 为真且权限受阻时由用户手动点击触发 */
+  | { t: "prompt_service_install" };
 
 export type ScreenHostMsg =
   | { t: "paused"; reason: "relay" | "connecting" }
@@ -632,7 +710,9 @@ export type ScreenHostMsg =
   /** 隐私屏现在盖没盖着；note 是没盖成或被撤掉的原因 */
   | { t: "privacy"; on: boolean; note?: string }
   /** 屏幕列表变了（换了分辨率、建了或删了虚拟屏）；note 是没办成的原因 */
-  | { t: "displays"; displays: ScreenDisplay[]; note?: string };
+  | { t: "displays"; displays: ScreenDisplay[]; note?: string }
+  /** 被控端遇 UIPI / UAC / 安全桌面拦截 */
+  | { t: "privilege_blocked"; reason: string; status: HostPrivilegeStatus };
 
 /** 对方指针的样子：RGBA（base64），热点按图片像素，scale 是图片像素和屏幕点的比例 */
 export interface ScreenCursorShape {
@@ -986,6 +1066,7 @@ export interface SettingsView {
   autostart_enabled?: boolean;
   autostart_silent?: boolean;
   autostart_registered?: boolean;
+  autostart_managed_by_service?: boolean;
   server: string | null;
   device_name: string | null;
   relay: string | null;
@@ -1020,6 +1101,7 @@ function normalizeSettingsView(s: SettingsView): SettingsView {
     autostart_enabled: s.autostart_enabled ?? true,
     autostart_silent: s.autostart_silent ?? true,
     autostart_registered: s.autostart_registered ?? false,
+    autostart_managed_by_service: s.autostart_managed_by_service ?? false,
     relay_pool: {
       include_official: pool?.include_official ?? true,
       entries: pool?.entries ?? [],
@@ -1527,6 +1609,7 @@ export const api = {
     audioOn: boolean,
     onEvent: (ev: ScreenStreamEvent) => void,
     adaptiveOpts?: { stillCrisp?: boolean; adaptiveResolution?: boolean },
+    vddMatch?: VddMatchRequest | null,
   ) => {
     const events = new Channel<ArrayBuffer>();
     const decoder = new TextDecoder();
@@ -1568,6 +1651,7 @@ export const api = {
         audioOn,
         stillCrisp: adaptiveOpts?.stillCrisp ?? true,
         adaptiveResolution: adaptiveOpts?.adaptiveResolution ?? true,
+        vddMatch: vddMatch ?? null,
         events,
       }));
   },
@@ -1576,6 +1660,21 @@ export const api = {
   screenSetClipboard: (screenId: number, on: boolean) => invoke<void>("screen_set_clipboard", { screenId, on }),
   /** 开关对方的声音：关的时候对方就不录了 */
   screenSetAudio: (screenId: number, on: boolean) => invoke<void>("screen_set_audio", { screenId, on }),
+  /** 开关反向麦克风发送（严格默认关闭，手动切换开启） */
+  screenSetMic: (screenId: number, on: boolean) => invoke<void>("screen_set_mic", { screenId, on }),
+  /** 推送本机采集的 48 kHz 立体声 f32 PCM（前 8 字节为小端 u64 screenId） */
+  screenPushMicPcm: (screenId: number, pcm: Float32Array) =>
+    invoke<void>("screen_push_mic_pcm", encodeMicPcmFrame(screenId, pcm)),
+  winServiceStatus: () => invoke<WinServiceStatusView>("win_service_status"),
+  winServiceInstall: () => invoke<WinServiceStatusView>("win_service_install"),
+  winServiceUninstall: () => invoke<WinServiceStatusView>("win_service_uninstall"),
+  winServiceStart: () => invoke<WinServiceStatusView>("win_service_start"),
+  winServiceStop: () => invoke<WinServiceStatusView>("win_service_stop"),
+  winVddStatus: () => invoke<VddStatusView>("win_vdd_status"),
+  winVddInstall: () => invoke<VddStatusView>("win_vdd_install"),
+  winVddSetEnabled: (enabled: boolean) => invoke<VddStatusView>("win_vdd_set_enabled", { enabled }),
+  winMicStatus: () => invoke<WinMicEndpointView>("win_mic_status"),
+  winMicSelect: (device: string | null) => invoke<WinMicEndpointView>("win_mic_select", { device }),
   screenClose: (screenId: number) => invoke<void>("screen_close", { screenId }),
   /** 每 5 秒报一次本机解码的情况，记进日志排查卡顿 */
   screenReport: (screenId: number, decoded: number, errors: number, queue: number, hardware: boolean, seconds: number) =>
@@ -1635,6 +1734,14 @@ export const api = {
     invoke<Connected>("connect_via_hop", { helper, target, password, mutual }),
   restart: () => invoke("restart"),
 };
+
+/** 将 screenId 与 48 kHz 立体声交错 f32 PCM 打包为 `screen_push_mic_pcm` 原始二进制负载 */
+export function encodeMicPcmFrame(screenId: number, pcm: Float32Array): ArrayBuffer {
+  const buf = new ArrayBuffer(8 + pcm.byteLength);
+  new DataView(buf).setBigUint64(0, BigInt(screenId), true);
+  new Uint8Array(buf, 8).set(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+  return buf;
+}
 
 export function formatCode(code: string | null | undefined): string {
   if (!code || code.length !== 9) return code ?? "";

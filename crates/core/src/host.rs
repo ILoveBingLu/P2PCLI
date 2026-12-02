@@ -892,6 +892,10 @@ impl Host {
             crate::screen_audio::handle_stream(conn.remote_id(), token, send).await;
             return;
         }
+        if let Msg::ScreenMicAudio { token } = request {
+            crate::screen_audio::handle_mic_stream(conn.remote_id(), token, send, recv).await;
+            return;
+        }
         let result: Result<()> = async {
             match request {
                 Msg::CollabRequest { request } => {

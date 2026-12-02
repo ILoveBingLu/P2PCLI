@@ -178,6 +178,7 @@ runs:
           cp "target/${{ inputs.target }}/release/p2pcli-app.exe" "$p/p2pcli-app.exe"
           cp "app/src-tauri/binaries/p2pcli-${{ inputs.target }}.exe" "$p/p2pcli.exe"
           cp "app/src-tauri/binaries/psmux-${{ inputs.target }}.exe" "$p/psmux.exe"
+          cp "app/src-tauri/binaries/p2pcli-service-${{ inputs.target }}.exe" "$p/p2pcli-service.exe"
           cp -R app/src-tauri/resources/session-tools/windows/. "$p/session-tools/"
           : > "$p/portable"
           printf '%s\r\n' \
@@ -191,8 +192,8 @@ runs:
             "需要系统自带的 WebView2（Windows 11 和更新过的 Windows 10 都有）。" > "$p/便携版说明.txt"
           (cd target/portable && 7z a -tzip -mx=9 "../../dist/P2PCLI_${ver}_${{ inputs.arch }}-portable.zip" P2PCLI > /dev/null)
           7z l "dist/P2PCLI_${ver}_${{ inputs.arch }}-portable.zip"
-          # 四样东西都要在（主程序、命令行、psmux、标记），少一个这次就不发
-          for f in p2pcli-app.exe p2pcli.exe psmux.exe portable; do
+          # 五样东西都要在（主程序、命令行、psmux、系统服务组件、标记），少一个这次就不发
+          for f in p2pcli-app.exe p2pcli.exe psmux.exe p2pcli-service.exe portable; do
             test -f "$p/$f" || { echo "::error::便携版里缺 $f"; exit 1; }
           done
         fi

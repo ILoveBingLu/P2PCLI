@@ -58,6 +58,7 @@ pub mod sessions;
 mod session_diagnostics;
 pub mod ticket;
 pub mod v6;
+pub mod vdd;
 pub mod web_ide;
 
 /// 终端连接用的协议号

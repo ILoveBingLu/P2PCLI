@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MacScreenPermissions, isMac } from "./ScreenPermissions";
 import { WinClipSettings } from "./WinClipSettings";
+import { WinRemoteAdvancedSettings } from "./WinRemoteAdvancedSettings";
 import { isMobile } from "@/lib/platform";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
@@ -106,6 +107,8 @@ export function ScreenSettings() {
       {tabbedModeControl}
 
       <WinClipSettings s={s} onChange={setS} />
+
+      <WinRemoteAdvancedSettings />
 
       <DisconnectLockSection s={s} onChange={setS} />
 

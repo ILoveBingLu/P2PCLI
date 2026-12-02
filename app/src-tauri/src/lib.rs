@@ -16,6 +16,7 @@ mod update;
 mod logging;
 mod net_fix;
 mod web_ide;
+mod win_service;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -164,6 +165,9 @@ pub(crate) struct Settings {
     /// 将 Tailscale / EasyTier / WireGuard 等覆盖组网虚拟网卡纳入直连候选
     #[serde(default)]
     trust_overlay_nics: bool,
+    /// Windows 被控端默认写入的虚拟麦克风设备标识或名称
+    #[serde(default)]
+    pub(crate) screen_mic_device: Option<String>,
     /// 好友本机共享中继配置（仅桌面端可用，默认关闭且严格白名单护栏）
     #[cfg(desktop)]
     #[serde(default)]
@@ -2262,6 +2266,7 @@ struct SettingsView {
     autostart_enabled: bool,
     autostart_silent: bool,
     autostart_registered: bool,
+    autostart_managed_by_service: bool,
     server: Option<String>,
     device_name: Option<String>,
     relay: Option<String>,
@@ -2287,11 +2292,16 @@ struct SettingsView {
 async fn build_settings_view(state: &AppState) -> SettingsView {
     let s = state.settings.lock().unwrap().clone();
     let node = state.node();
-    let (sys_proxy, autostart_registered) = tokio::task::spawn_blocking(|| {
-        (p2pcli_core::proxy::detect_system_proxy(), desktop_autostart_registered())
-    })
-    .await
-    .unwrap_or_default();
+    let (sys_proxy, autostart_registered, autostart_managed_by_service) =
+        tokio::task::spawn_blocking(|| {
+            (
+                p2pcli_core::proxy::detect_system_proxy(),
+                desktop_autostart_registered(),
+                win_service::is_service_autostart_active(),
+            )
+        })
+        .await
+        .unwrap_or_default();
     let mode = effective_proxy_mode(&s);
     let effective_proxy = node
         .config()
@@ -2309,6 +2319,7 @@ async fn build_settings_view(state: &AppState) -> SettingsView {
         autostart_enabled: !s.autostart_off,
         autostart_silent: !s.autostart_show_window,
         autostart_registered,
+        autostart_managed_by_service,
         effective_server: effective_server(&s),
         effective_relay: effective_relay(&s),
         relay_pool: effective_relay_pool(&s),
@@ -2366,6 +2377,78 @@ async fn set_autostart(
 #[cfg(mobile)]
 #[tauri::command]
 async fn set_autostart() -> Result<SettingsView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[tauri::command]
+async fn win_service_status(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || win_service::status(&dir))
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn win_service_install(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || win_service::install(&dir))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn win_service_install() -> Result<win_service::WinServiceStatusView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn win_service_uninstall(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    let (restore, silent) = {
+        let s = state.settings.lock().unwrap();
+        (!s.autostart_off, !s.autostart_show_window)
+    };
+    tokio::task::spawn_blocking(move || win_service::uninstall(&dir, restore, silent))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn win_service_uninstall() -> Result<win_service::WinServiceStatusView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn win_service_start(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || win_service::start(&dir))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn win_service_start() -> Result<win_service::WinServiceStatusView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn win_service_stop(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || win_service::stop(&dir))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn win_service_stop() -> Result<win_service::WinServiceStatusView, String> {
     Err(MOBILE_UNSUPPORTED.into())
 }
 
@@ -2574,6 +2657,7 @@ async fn save_settings(
         screen_clip_hdrop_max_mb: cur.screen_clip_hdrop_max_mb,
         bind_physical_nic: cur.bind_physical_nic,
         trust_overlay_nics: cur.trust_overlay_nics,
+        screen_mic_device: cur.screen_mic_device,
         #[cfg(desktop)]
         friend_relay: cur.friend_relay,
     };
@@ -2721,6 +2805,12 @@ pub fn run() {
             info!(pid = std::process::id(), version = env!("CARGO_PKG_VERSION"),
                 development = cfg!(debug_assertions), executable = ?std::env::current_exe(), "应用进程启动（新一次运行）");
             let settings = load_settings(&data_dir);
+            #[cfg(desktop)]
+            {
+                let _ = p2pcli_screen::win_mic_select(settings.screen_mic_device.clone());
+                // 若启用了 Windows 系统服务，先通知其停止无人值守待命 Node，确保单一 Node 互不冲突
+                win_service::notify_gui_started(&data_dir);
+            }
             #[cfg(desktop)]
             let (autostart_enabled, autostart_silent, silent_launch) = {
                 let args: Vec<String> = std::env::args().collect();
@@ -2932,6 +3022,7 @@ pub fn run() {
                     "quit" => {
                         let state = app.state::<AppState>();
                         tauri::async_runtime::block_on(state.node().shutdown());
+                        win_service::notify_gui_exiting();
                         app.exit(0);
                     }
                     _ => {}
@@ -3045,6 +3136,13 @@ pub fn run() {
             screen::screen_send,
             screen::screen_set_clipboard,
             screen::screen_set_audio,
+            screen::screen_set_mic,
+            screen::screen_push_mic_pcm,
+            screen::win_vdd_status,
+            screen::win_vdd_install,
+            screen::win_vdd_set_enabled,
+            screen::win_mic_status,
+            screen::win_mic_select,
             screen::screen_close,
             screen::screen_connection,
             screen::screen_report,
@@ -3150,6 +3248,11 @@ pub fn run() {
             save_settings,
             detect_system_proxy,
             set_autostart,
+            win_service_status,
+            win_service_install,
+            win_service_uninstall,
+            win_service_start,
+            win_service_stop,
             relay::relay_probe_pool,
             relay::relay_parse_link,
             relay::relay_build_link,
@@ -3179,6 +3282,7 @@ pub fn run() {
 
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = &event {
+            win_service::notify_gui_exiting();
             info!(pid = std::process::id(), "应用进程正常退出；保留后台会话");
         }
         #[cfg(target_os = "macos")]

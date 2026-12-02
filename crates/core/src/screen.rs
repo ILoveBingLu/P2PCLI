@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -454,6 +454,38 @@ pub trait ScreenBackend: Send + Sync + 'static {
     fn lock_screen(&self) -> Result<()> {
         bail!("这台电脑暂不支持自动锁屏")
     }
+    /// 是否支持依观看端视窗比例动态创建与回收专属虚拟显示器（Windows VDD）
+    fn dynamic_virtual_display_supported(&self) -> bool {
+        false
+    }
+    /// 建立并套用匹配观看端视窗比例的专属虚拟屏，返回 `(display_id, guard)`；丢掉 `guard` 时自动恢复原桌面布局并移除虚拟屏
+    fn open_matched_virtual_display(&self, _req: &crate::vdd::VddMatchRequest) -> Result<(String, Box<dyn std::any::Any + Send + Sync>)> {
+        bail!("这台电脑不支持动态匹配虚拟屏")
+    }
+    /// 动态调整既有所匹配虚拟屏的解析度、DPI 缩放与实体屏暂停状态
+    fn resize_matched_virtual_display(&self, _display: &str, _req: &crate::vdd::VddMatchRequest) -> Result<()> {
+        bail!("这台电脑不支持动态调整虚拟屏分辨率")
+    }
+    /// 本机是否已就绪可将观看端麦克风注入的系统虚拟麦克风驱动
+    fn mic_playback_supported(&self) -> bool {
+        false
+    }
+    /// 当前选中的虚拟麦克风输出设备名称
+    fn mic_device_name(&self) -> Option<String> {
+        None
+    }
+    /// 打开虚拟麦克风播放通道（接收 48kHz 立体声交错 f32 PCM）
+    fn start_mic_playback(&self) -> Result<crate::screen_audio::MicPlaybackHandle> {
+        bail!("这台电脑未就绪虚拟麦克风驱动")
+    }
+    /// 探测当前被控端权限、系统服务运行态与 UIPI / 安全桌面阻塞状态
+    fn privilege_status(&self) -> Option<crate::vdd::HostPrivilegeStatus> {
+        None
+    }
+    /// 弹出被控端本机提权窗口引导安装系统服务
+    fn prompt_service_install(&self) -> Result<()> {
+        bail!("这台电脑不支持一键安装系统服务")
+    }
 }
 
 /// 远控结束或断线超时自动锁屏默认延迟（秒）
@@ -743,6 +775,15 @@ pub struct ScreenOpen {
     /// 弱网拥堵时自动暂降分辨率保流畅（None 时默认开启；显式传 Some(false) 时关闭）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_resolution: Option<bool>,
+    /// 观看方支持双向麦克风穿透（认得 `ScreenStarted.mic_token` 与 `Msg::ScreenMicAudio`）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic_audio: bool,
+    /// 观看方认得 `HostMsg::PrivilegeBlocked` 与系统服务安装引导（老版本不带时不发送新 HostMsg）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privilege_hints: bool,
+    /// 可选：会话启动即创建匹配观看端比例与 DPI 的专属虚拟显示器
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vdd_match: Option<crate::vdd::VddMatchRequest>,
 }
 
 impl ScreenOpen {
@@ -808,6 +849,27 @@ pub struct ScreenStarted {
     /// 被连方认得动态画质开关 [`ViewerMsg::AdaptiveConfig`]（老版本不认得，观看方不得发送）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adaptive_quality: bool,
+    /// 观看方手动开麦时携带的反向麦克风流令牌；0 表示不可用（无控制权或未安装虚拟麦克风驱动）
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mic_token: u64,
+    /// 被连方是否已检测到可用的虚拟麦克风驱动（即使暂时只看也可告知状态）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic_driver_ready: bool,
+    /// 被连方选定的虚拟麦克风输出设备名
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device_name: Option<String>,
+    /// 被连方支持依观看端视窗比例动态建立/调整专属虚拟屏
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vdd_dynamic_match: bool,
+    /// 若本次会话开屏时已建立专属虚拟屏，返回其显示编号
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vdd_matched_display: Option<String>,
+    /// 被连方支持远程触发系统服务安装提示
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub service_control: bool,
+    /// 初始被控端权限与服务状态
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_privilege: Option<crate::vdd::HostPrivilegeStatus>,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -867,6 +929,12 @@ pub enum ViewerMsg {
         #[serde(default = "default_true")]
         adaptive_resolution: bool,
     },
+    /// 按观看端视窗几何与 HiDPI 比例动态建立或调整专属虚拟屏；仅在 [`ScreenStarted::vdd_dynamic_match`] 为真时发
+    MatchVirtualDisplay { req: crate::vdd::VddMatchRequest },
+    /// 关闭动态匹配虚拟屏，优先恢复实体显示器布局并切回主实体屏
+    DisableMatchedVirtualDisplay,
+    /// 在被控端拉起系统服务一键安装提权引导；仅在 [`ScreenStarted::service_control`] 为真时发
+    PromptServiceInstall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -925,6 +993,8 @@ pub enum HostMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// 被连方出现 UIPI 管理员窗口 / UAC / 安全桌面输入拦截变化时推给支持 `privilege_hints` 的观看方
+    PrivilegeBlocked { status: crate::vdd::HostPrivilegeStatus },
     /// 出错了，画面结束
     Error { message: String },
 }
@@ -1755,11 +1825,27 @@ where
     S: AsyncWrite + Unpin + Send + 'static,
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let displays = backend.displays()?;
-    let mut display = open
-        .display
+    let mut matched_vdd_guard: Option<Box<dyn std::any::Any + Send + Sync>> = None;
+    let mut matched_vdd_display: Option<String> = None;
+    let mut startup_vdd_note: Option<String> = None;
+    if control && let Some(req) = open.vdd_match && backend.dynamic_virtual_display_supported() {
+        match blocking(&backend, move |b| b.open_matched_virtual_display(&req)).await {
+            Ok((id, guard)) => {
+                matched_vdd_display = Some(id);
+                matched_vdd_guard = Some(guard);
+            }
+            Err(e) => {
+                warn!("启动时动态匹配虚拟屏失败，回退默认屏幕：{e:#}");
+                startup_vdd_note = Some(format!("动态虚拟屏未启用，已使用默认屏幕：{e:#}"));
+            }
+        }
+    }
+
+    let displays = blocking(&backend, |b| b.displays()).await?;
+    let mut display = matched_vdd_display
         .as_ref()
         .and_then(|want| displays.iter().find(|d| &d.id == want))
+        .or_else(|| open.display.as_ref().and_then(|want| displays.iter().find(|d| &d.id == want)))
         .or_else(|| displays.iter().find(|d| d.primary))
         .or(displays.first())
         .map(|d| d.id.clone())
@@ -1820,23 +1906,43 @@ where
     drop(clip_tx);
     // 声音：观看方能放、本机能抓才有。观看方另开一条流来收
     let host_audio = (open.audio && backend.audio_supported()).then(|| crate::screen_audio::HostAudio::register(conn.remote_id(), backend.clone()));
+    // 双向麦克风：允许操作、观看方支持、被控端已就绪虚拟麦克风驱动才发放令牌
+    let mic_driver_ready = blocking(&backend, |b| Ok(b.mic_playback_supported())).await.unwrap_or(false);
+    let mic_device_name = if mic_driver_ready {
+        blocking(&backend, |b| Ok(b.mic_device_name())).await.ok().flatten()
+    } else {
+        None
+    };
+    let host_mic = (control && open.mic_audio && mic_driver_ready)
+        .then(|| crate::screen_audio::HostMic::register(conn.remote_id(), backend.clone()));
     let mut still_crisp = StillCrispController::new(open.still_crisp_enabled());
     let mut adaptive_scale = AdaptiveScaleController::new(open.adaptive_resolution_enabled());
     let mut current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
     let mut running = match Running::start(&backend, &display, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
-        Ok(r) => r,
+        Ok(r) => Some(r),
         Err(e) => {
+            if let Some(guard) = matched_vdd_guard.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            }
             let _ = crate::proto::write_msg(&mut send, &crate::proto::Msg::Error { message: format!("{e:#}") }).await;
             let _ = send.shutdown().await;
             return Err(e);
         }
     };
-    rate.set_fps(running.fps);
+    rate.set_fps(running.as_ref().unwrap().fps);
 
-    // 能操作时带上能选的分辨率与锁定键初始状态
+    // 能操作时带上能选的分辨率、锁定键、VDD 与权限状态
     let shown = blocking(&backend, move |b| describe(b, control)).await.unwrap_or_else(|_| displays.clone());
-    let display_modes = control && (shown.iter().any(|d| !d.modes.is_empty()) || backend.virtual_displays_supported());
+    let vdd_dynamic_match = control && blocking(&backend, |b| Ok(b.dynamic_virtual_display_supported())).await.unwrap_or(false);
+    let vdd_supported = control && blocking(&backend, |b| Ok(b.virtual_displays_supported())).await.unwrap_or(false);
+    let display_modes = control && (shown.iter().any(|d| !d.modes.is_empty()) || vdd_supported || vdd_dynamic_match);
     let initial_locks = if control && open.lock_sync { blocking(&backend, |b| Ok(b.lock_keys())).await.ok().flatten() } else { None };
+    let host_privilege = if control && open.privilege_hints {
+        blocking(&backend, |b| Ok(b.privilege_status())).await.ok().flatten()
+    } else {
+        None
+    };
+    let service_control = control && open.privilege_hints && host_privilege.as_ref().is_some_and(|p| p.can_install_service);
     let initial_profile = open.key_profile.unwrap_or(if open.translate_keys {
         crate::screen_keys::KeyProfile::Auto
     } else {
@@ -1847,7 +1953,7 @@ where
         &mut send,
         &crate::proto::Msg::ScreenStarted {
             started: ScreenStarted {
-                displays: shown,
+                displays: shown.clone(),
                 display: display.clone(),
                 control,
                 control_note,
@@ -1860,8 +1966,15 @@ where
                 audio_token: host_audio.as_ref().map_or(0, |a| a.token()),
                 privacy: privacy.is_some(),
                 display_modes,
-                virtual_displays: control && backend.virtual_displays_supported(),
+                virtual_displays: vdd_supported,
                 adaptive_quality: true,
+                mic_token: host_mic.as_ref().map_or(0, |m| m.token()),
+                mic_driver_ready,
+                mic_device_name,
+                vdd_dynamic_match,
+                vdd_matched_display: matched_vdd_display.clone(),
+                service_control,
+                host_privilege: host_privilege.clone(),
             },
         },
     )
@@ -1877,11 +1990,13 @@ where
     let served_at = Instant::now();
     let last_input_us = Arc::new(AtomicU64::new(0));
     let mut last_seen_input_us = 0u64;
+    let inject_failed = Arc::new(AtomicBool::new(false));
     let reader = {
         let backend = backend.clone();
         let current_display = current_display.clone();
         let clip = clip.clone();
         let last_input_us = last_input_us.clone();
+        let inject_failed = inject_failed.clone();
         // 快捷键转换：观看方报了键盘习惯才做，同系统开了替代映射也会处理
         let mut keys = open.keyboard.filter(|_| control).map(|kind| {
             crate::screen_keys::KeyTranslator::with_options(
@@ -1923,6 +2038,7 @@ where
                         };
                         for ev in &events {
                             if let Err(e) = backend.inject(&display, ev) {
+                                inject_failed.store(true, Ordering::Relaxed);
                                 debug!("注入键鼠事件失败：{e:#}");
                             }
                         }
@@ -1959,11 +2075,13 @@ where
                         let limited: Vec<&str> = codes.iter().take(8).map(|s| s.as_str()).collect();
                         for code in &limited {
                             if let Err(e) = backend.inject(&display, &InputEvent::Key { code: (*code).to_string(), down: true }) {
+                                inject_failed.store(true, Ordering::Relaxed);
                                 debug!("注入组合键按下失败：{e:#}");
                             }
                         }
                         for code in limited.iter().rev() {
                             if let Err(e) = backend.inject(&display, &InputEvent::Key { code: (*code).to_string(), down: false }) {
+                                inject_failed.store(true, Ordering::Relaxed);
                                 debug!("注入组合键松开失败：{e:#}");
                             }
                         }
@@ -2071,24 +2189,39 @@ where
         paused = Some(reason);
         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Paused { reason } })).await;
     }
-    // 声音跟着画面暂停、恢复
+    if let Some(note) = startup_vdd_note {
+        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays: shown, note: Some(note) } })).await;
+    }
+    // 声音（上下行）跟着画面暂停、恢复
     let set_audio_paused = |p: bool| {
         if let Some(a) = &host_audio {
             a.set_paused(p);
         }
+        if let Some(m) = &host_mic {
+            m.set_paused(p);
+        }
     };
     set_audio_paused(paused.is_some());
+    let mut last_priv_alert: Option<(bool, bool, Option<String>)> = host_privilege
+        .as_ref()
+        .filter(|p| p.uipi_blocked || p.secure_desktop)
+        .map(|p| (p.uipi_blocked, p.secure_desktop, p.blocked_process.clone()));
+    let mut last_priv_check = Instant::now();
 
     let result: Result<()> = loop {
         // 能发就要下一帧
         let oldest = inflight.front().map(|f| f.sent.elapsed());
-        if paused.is_none() && !running.waiting && rate.may_send(oldest) {
+        if let Some(r) = running.as_mut()
+            && paused.is_none()
+            && !r.waiting
+            && rate.may_send(oldest)
+        {
             if need_key {
-                running.capture.request_keyframe();
+                r.capture.request_keyframe();
                 need_key = false;
             }
-            if running.demand.try_send(()).is_ok() {
-                running.waiting = true;
+            if r.demand.try_send(()).is_ok() {
+                r.waiting = true;
             }
         }
         let cur_input = last_input_us.load(Ordering::Relaxed);
@@ -2102,6 +2235,12 @@ where
                 None => std::future::pending::<()>().await,
             }
         };
+        let next_frame = async {
+            match running.as_mut() {
+                Some(r) => r.frames.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = crisp_sleep => {
                 let now = Instant::now();
@@ -2110,13 +2249,16 @@ where
                     last_seen_input_us = cur_input;
                     still_crisp.on_input(now);
                 }
-                if let Some(boost) = still_crisp.poll(now, paused.is_some(), rate.bitrate, rate.effective_max()) {
+                if let Some(boost) = still_crisp.poll(now, paused.is_some(), rate.bitrate, rate.effective_max())
+                    && let Some(r) = running.as_ref()
+                {
                     debug!(boost, "画面静止补清晰关键帧");
-                    running.capture.request_crisp_frame(boost);
+                    r.capture.request_crisp_frame(boost);
                 }
             }
-            frame = running.frames.recv() => {
-                running.waiting = false;
+            frame = next_frame => {
+                let Some(r) = running.as_mut() else { continue };
+                r.waiting = false;
                 let frame = match frame {
                     Some(Ok(f)) => f,
                     Some(Err(e)) => break Err(e.context("抓屏或编码失败")),
@@ -2128,7 +2270,7 @@ where
                     continue;
                 }
                 let config = frame.config.map(|mut c| {
-                    let color = running.capture.color();
+                    let color = r.capture.color();
                     c.full_range = color.full_range;
                     c.primaries = color.primaries;
                     c.chroma444 = color.chroma444;
@@ -2182,16 +2324,34 @@ where
                 }
                 Some(ViewerMsg::Switch { display: want }) => {
                     if want == display { continue; }
-                    let Some(target) = backend.displays().ok().and_then(|ds| ds.into_iter().find(|d| d.id == want)) else {
+                    let Some(target) = blocking(&backend, |b| b.displays()).await.ok().and_then(|ds| ds.into_iter().find(|d| d.id == want)) else {
                         // 没有这块屏幕（可能刚拔掉）：告诉观看方还在看原来那块
                         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
                         continue;
                     };
+                    let mut released_matched = false;
+                    if matched_vdd_display.as_deref() != Some(want.as_str()) && matched_vdd_guard.is_some() {
+                        let _ = running.take();
+                        matched_vdd_display = None;
+                        if let Some(guard) = matched_vdd_guard.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                        }
+                        released_matched = true;
+                    }
                     host_long_edge = target.width.max(target.height);
                     adaptive_scale.reset_to_full(Instant::now());
                     current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
-                    if let Err(e) = running.restart(&backend, &want, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await {
-                        break Err(e);
+                    if let Some(r) = running.as_mut() {
+                        if let Err(e) = r.restart(&backend, &want, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await {
+                            break Err(e);
+                        }
+                    } else {
+                        let next = match Running::start(&backend, &want, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
+                            Ok(r) => r,
+                            Err(e) => break Err(e),
+                        };
+                        rate.set_fps(next.fps);
+                        running = Some(next);
                     }
                     last_capture = None;
                     display = want;
@@ -2200,6 +2360,10 @@ where
                     still_crisp.reset();
                     need_key = true;
                     last_config = None;
+                    if released_matched {
+                        let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note: None } })).await;
+                    }
                     let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
                 }
                 Some(ViewerMsg::SetQuality { quality: q }) => {
@@ -2208,7 +2372,9 @@ where
                     rate.set_quality(q);
                     adaptive_scale.reset_to_full(Instant::now());
                     current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
-                    if let Err(e) = running.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await {
+                    if let Some(r) = running.as_mut()
+                        && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
+                    {
                         break Err(e);
                     }
                     last_capture = None;
@@ -2236,7 +2402,9 @@ where
                         host_long_edge = displays.iter().find(|d| d.id == display).map_or(host_long_edge, |d| d.width.max(d.height));
                         current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
                         // 尺寸变了：重新开抓屏，观看方按新的解码配置解
-                        if let Err(e) = running.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await {
+                        if let Some(r) = running.as_mut()
+                            && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
+                        {
                             break Err(e);
                         }
                         last_capture = None;
@@ -2257,23 +2425,36 @@ where
                     let note = match blocking(&backend, move |b| b.add_virtual_display(&mode)).await {
                         Err(e) => Some(format!("{e:#}")),
                         // 建好就切过去看；抓不了它就还看原来的
-                        Ok(id) => match running.restart(&backend, &id, quality, next_edge, &mut rate, !separate_cursor, format).await {
-                            Err(e) => Some(format!("虚拟屏建好了，但抓不了它的画面：{e:#}")),
-                            Ok(()) => {
-                                host_long_edge = next_host_edge;
-                                adaptive_scale = next_adaptive;
-                                current_max_long_edge = next_edge;
-                                last_capture = None;
-                                inflight.clear();
-                                still_crisp.reset();
-                                need_key = true;
-                                last_config = None;
-                                display = id;
-                                *current_display.lock().unwrap() = display.clone();
-                                switched = true;
-                                None
+                        Ok(id) => {
+                            let res = match running.as_mut() {
+                                Some(r) => r.restart(&backend, &id, quality, next_edge, &mut rate, !separate_cursor, format).await,
+                                None => match Running::start(&backend, &id, quality, next_edge, rate.bitrate, !separate_cursor, format).await {
+                                    Ok(r) => {
+                                        rate.set_fps(r.fps);
+                                        running = Some(r);
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                            };
+                            match res {
+                                Err(e) => Some(format!("虚拟屏建好了，但抓不了它的画面：{e:#}")),
+                                Ok(()) => {
+                                    host_long_edge = next_host_edge;
+                                    adaptive_scale = next_adaptive;
+                                    current_max_long_edge = next_edge;
+                                    last_capture = None;
+                                    inflight.clear();
+                                    still_crisp.reset();
+                                    need_key = true;
+                                    last_config = None;
+                                    display = id;
+                                    *current_display.lock().unwrap() = display.clone();
+                                    switched = true;
+                                    None
+                                }
                             }
-                        },
+                        }
                     };
                     let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
                     let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
@@ -2302,7 +2483,18 @@ where
                                 let mut next_adaptive = adaptive_scale.clone();
                                 next_adaptive.reset_to_full(Instant::now());
                                 let next_max_edge = next_adaptive.effective_long_edge(quality, format.codec, to_edge);
-                                match running.restart(&backend, &to.id, quality, next_max_edge, &mut rate, !separate_cursor, format).await {
+                                let res = match running.as_mut() {
+                                    Some(r) => r.restart(&backend, &to.id, quality, next_max_edge, &mut rate, !separate_cursor, format).await,
+                                    None => match Running::start(&backend, &to.id, quality, next_max_edge, rate.bitrate, !separate_cursor, format).await {
+                                        Ok(r) => {
+                                            rate.set_fps(r.fps);
+                                            running = Some(r);
+                                            Ok(())
+                                        }
+                                        Err(e) => Err(e),
+                                    },
+                                };
+                                match res {
                                     Err(e) => note = Some(format!("切不到别的屏幕，先不删：{e:#}")),
                                     Ok(()) => {
                                         host_long_edge = to_edge;
@@ -2322,12 +2514,164 @@ where
                         }
                     }
                     if note.is_none() {
-                        note = blocking(&backend, move |b| b.remove_virtual_display(&which)).await.err().map(|e| format!("{e:#}"));
+                        if matched_vdd_display.as_deref() == Some(which.as_str()) && matched_vdd_guard.is_some() {
+                            matched_vdd_display = None;
+                            if let Some(guard) = matched_vdd_guard.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                            }
+                        } else {
+                            note = blocking(&backend, move |b| b.remove_virtual_display(&which)).await.err().map(|e| format!("{e:#}"));
+                        }
                     }
                     let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
                     let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
                     if switched {
                         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
+                    }
+                }
+                Some(ViewerMsg::MatchVirtualDisplay { req }) => {
+                    if !control || !vdd_dynamic_match { continue; }
+                    let planned = crate::vdd::plan_vdd_mode(&req);
+                    let mut switched = false;
+                    let note = if matched_vdd_guard.is_some() && matched_vdd_display.as_deref() == Some(display.as_str()) {
+                        let target = display.clone();
+                        match blocking(&backend, move |b| b.resize_matched_virtual_display(&target, &req)).await {
+                            Err(e) => Some(format!("{e:#}")),
+                            Ok(()) => {
+                                let next_edge = planned.width.max(planned.height);
+                                adaptive_scale.reset_to_full(Instant::now());
+                                host_long_edge = next_edge;
+                                current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
+                                if let Some(r) = running.as_mut()
+                                    && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
+                                {
+                                    break Err(e);
+                                }
+                                last_capture = None;
+                                inflight.clear();
+                                still_crisp.reset();
+                                need_key = true;
+                                last_config = None;
+                                None
+                            }
+                        }
+                    } else {
+                        let _ = running.take();
+                        matched_vdd_display = None;
+                        if let Some(guard) = matched_vdd_guard.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                        }
+                        match blocking(&backend, move |b| b.open_matched_virtual_display(&req)).await {
+                            Err(e) => {
+                                if let Ok(r) = Running::start(&backend, &display, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
+                                    rate.set_fps(r.fps);
+                                    running = Some(r);
+                                }
+                                Some(format!("{e:#}"))
+                            }
+                            Ok((id, guard)) => {
+                                matched_vdd_guard = Some(guard);
+                                matched_vdd_display = Some(id.clone());
+                                let next_edge = planned.width.max(planned.height);
+                                let mut next_adaptive = adaptive_scale.clone();
+                                next_adaptive.reset_to_full(Instant::now());
+                                let next_max_edge = next_adaptive.effective_long_edge(quality, format.codec, next_edge);
+                                match Running::start(&backend, &id, quality, next_max_edge, rate.bitrate, !separate_cursor, format).await {
+                                    Err(e) => {
+                                        if let Some(guard) = matched_vdd_guard.take() {
+                                            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                                        }
+                                        matched_vdd_display = None;
+                                        if let Ok(r) = Running::start(&backend, &display, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
+                                            rate.set_fps(r.fps);
+                                            running = Some(r);
+                                        }
+                                        Some(format!("动态虚拟屏已建立但无法抓屏：{e:#}"))
+                                    }
+                                    Ok(r) => {
+                                        rate.set_fps(r.fps);
+                                        running = Some(r);
+                                        host_long_edge = next_edge;
+                                        adaptive_scale = next_adaptive;
+                                        current_max_long_edge = next_max_edge;
+                                        last_capture = None;
+                                        inflight.clear();
+                                        still_crisp.reset();
+                                        need_key = true;
+                                        last_config = None;
+                                        display = id;
+                                        *current_display.lock().unwrap() = display.clone();
+                                        switched = true;
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
+                    if switched {
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
+                    }
+                }
+                Some(ViewerMsg::DisableMatchedVirtualDisplay) => {
+                    if !control || matched_vdd_guard.is_none() { continue; }
+                    let prev_vdd = matched_vdd_display.take();
+                    let _ = running.take();
+                    if let Some(guard) = matched_vdd_guard.take() {
+                        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                    }
+                    let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                    let fallback = displays
+                        .iter()
+                        .find(|d| d.primary && !d.is_virtual && Some(&d.id) != prev_vdd.as_ref())
+                        .or_else(|| displays.iter().find(|d| !d.is_virtual && Some(&d.id) != prev_vdd.as_ref()))
+                        .or_else(|| displays.first());
+                    let mut switched = false;
+                    let note = match fallback {
+                        None => Some("已移除动态虚拟屏，但未检测到可切换的实体显示器".to_string()),
+                        Some(to) => {
+                            let to_edge = to.width.max(to.height);
+                            let mut next_adaptive = adaptive_scale.clone();
+                            next_adaptive.reset_to_full(Instant::now());
+                            let next_max_edge = next_adaptive.effective_long_edge(quality, format.codec, to_edge);
+                            match Running::start(&backend, &to.id, quality, next_max_edge, rate.bitrate, !separate_cursor, format).await {
+                                Err(e) => Some(format!("已恢复实体桌面但抓屏失败：{e:#}")),
+                                Ok(r) => {
+                                    rate.set_fps(r.fps);
+                                    running = Some(r);
+                                    host_long_edge = to_edge;
+                                    adaptive_scale = next_adaptive;
+                                    current_max_long_edge = next_max_edge;
+                                    last_capture = None;
+                                    inflight.clear();
+                                    still_crisp.reset();
+                                    need_key = true;
+                                    last_config = None;
+                                    display = to.id.clone();
+                                    *current_display.lock().unwrap() = display.clone();
+                                    switched = true;
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
+                    if switched {
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
+                    }
+                }
+                Some(ViewerMsg::PromptServiceInstall) => {
+                    if !control || !service_control { continue; }
+                    if let Err(e) = blocking(&backend, |b| b.prompt_service_install()).await {
+                        warn!("拉起系统服务安装引导失败：{e:#}");
+                    }
+                    if open.privilege_hints
+                        && let Ok(Some(status)) = blocking(&backend, |b| Ok(b.privilege_status())).await
+                    {
+                        last_priv_alert = (status.uipi_blocked || status.secure_desktop)
+                            .then(|| (status.uipi_blocked, status.secure_desktop, status.blocked_process.clone()));
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::PrivilegeBlocked { status } })).await;
                     }
                 }
                 Some(ViewerMsg::SyncLockKeys { state: want }) => {
@@ -2341,9 +2685,10 @@ where
                 }
                 Some(ViewerMsg::AdaptiveConfig { still_crisp: sc, adaptive_resolution: ar }) => {
                     still_crisp.set_enabled(sc);
-                    if adaptive_scale.set_enabled(ar, Instant::now()).is_some()
+                    if let Some(r) = running.as_mut()
+                        && adaptive_scale.set_enabled(ar, Instant::now()).is_some()
                         && let Err(e) = apply_adaptive_scale(
-                            &mut running,
+                            r,
                             &backend,
                             &display,
                             quality,
@@ -2384,6 +2729,20 @@ where
                     last_locks = Some(now_locks);
                     let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::LockKeys { state: now_locks } })).await;
                 }
+                if open.privilege_hints
+                    && control
+                    && (inject_failed.swap(false, Ordering::Relaxed) || last_priv_check.elapsed() >= Duration::from_secs(1))
+                {
+                    last_priv_check = Instant::now();
+                    if let Ok(Some(status)) = blocking(&backend, |b| Ok(b.privilege_status())).await {
+                        let key = (status.uipi_blocked || status.secure_desktop)
+                            .then(|| (status.uipi_blocked, status.secure_desktop, status.blocked_process.clone()));
+                        if key != last_priv_alert {
+                            last_priv_alert = key;
+                            let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::PrivilegeBlocked { status } })).await;
+                        }
+                    }
+                }
                 // 路：官方公共中继或禁用画面的中继暂停；直连或自建/授权中继放行并按上限调整码率
                 let eval = policy.read().unwrap().check(&path::current(&conn));
                 let (now_path, next_relay_cap) = match eval {
@@ -2393,9 +2752,11 @@ where
                 };
                 if next_relay_cap != current_relay_cap {
                     current_relay_cap = next_relay_cap;
-                    if let Some(b) = rate.set_relay_cap(next_relay_cap) {
+                    if let Some(b) = rate.set_relay_cap(next_relay_cap)
+                        && let Some(r) = running.as_ref()
+                    {
                         debug!(bitrate = b, ?next_relay_cap, "按中继上限调整画面码率");
-                        running.capture.set_bitrate(b);
+                        r.capture.set_bitrate(b);
                     }
                 }
                 if now_path != paused {
@@ -2432,21 +2793,25 @@ where
                 }
                 if diag.since.elapsed() >= HOST_DIAG_EVERY {
                     // 每秒读计数时已经把“最慢的一帧”读走了，这里补回这一段里最慢的
-                    let capture = running.capture.stats().map(|mut s| {
+                    let capture = running.as_ref().and_then(|r| r.capture.stats()).map(|mut s| {
                         s.max_us = s.max_us.max(std::mem::take(&mut slowest_us));
                         s
                     });
                     diag.log(&conn, rate.bitrate, inflight.len(), capture);
                 }
-                if let Some(b) = rate.tick(oldest) {
+                if let Some(b) = rate.tick(oldest)
+                    && let Some(r) = running.as_ref()
+                {
                     debug!(bitrate = b, "远程画面调码率");
-                    running.capture.set_bitrate(b);
+                    r.capture.set_bitrate(b);
                 }
                 let now = Instant::now();
-                if let Some(new_tier) = adaptive_scale.tick(now, rate.bitrate, rate.effective_max(), rate.is_congested_recently(now), paused.is_some()) {
+                if let Some(r) = running.as_mut()
+                    && let Some(new_tier) = adaptive_scale.tick(now, rate.bitrate, rate.effective_max(), rate.is_congested_recently(now), paused.is_some())
+                {
                     info!(percent = new_tier.percent(), bitrate = rate.bitrate, "弱网自适应调整捕获分辨率");
                     if let Err(e) = apply_adaptive_scale(
-                        &mut running,
+                        r,
                         &backend,
                         &display,
                         quality,
@@ -2474,7 +2839,7 @@ where
                     last_stats = Instant::now();
                     // 这一秒里平均每帧编了多久：累计数的差
                     let mut encode_us = 0;
-                    if let Some(now) = running.capture.stats() {
+                    if let Some(now) = running.as_ref().and_then(|r| r.capture.stats()) {
                         slowest_us = slowest_us.max(now.max_us);
                         if let Some(before) = last_capture
                             && now.encoded_frames > before.encoded_frames
@@ -2487,8 +2852,8 @@ where
                     let msg = HostMsg::Stats {
                         bitrate: rate.bitrate,
                         fps,
-                        target_fps: running.fps,
-                        encoder: running.capture.encoder(),
+                        target_fps: running.as_ref().map_or(DEFAULT_REFRESH_HZ, |r| r.fps),
+                        encoder: running.as_ref().and_then(|r| r.capture.encoder()),
                         encode_us,
                         scale_percent: adaptive_scale.tier().percent(),
                     };
@@ -2521,11 +2886,18 @@ where
         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Error { message: format!("{e:#}") } })).await;
     }
     drop(running);
+    drop(host_mic);
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     reader.abort();
     if control {
         let _ = backend.inject(&display, &InputEvent::ReleaseAll);
+    }
+    if let Some(guard) = privacy_guard.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+    }
+    if let Some(guard) = matched_vdd_guard.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
     }
     Ok(())
 }

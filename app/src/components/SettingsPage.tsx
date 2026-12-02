@@ -625,12 +625,19 @@ export function SettingsPage({
                       <div className="rounded-lg border border-border bg-muted-surface/40 p-3.5 flex flex-col gap-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-sm font-medium">{t("开机自动启动")}</span>
-                          <Badge variant={autostartEnabled ? (autostartRegistered ? "success" : "secondary") : "outline"}>
-                            {autostartEnabled
-                              ? (autostartRegistered ? t("已写入系统启动项") : t("默认开启"))
-                              : t("已关闭")}
+                          <Badge variant={settings.autostart_managed_by_service ? "success" : autostartEnabled ? (autostartRegistered ? "success" : "secondary") : "outline"}>
+                            {settings.autostart_managed_by_service
+                              ? t("已由系统服务接管")
+                              : autostartEnabled
+                                ? (autostartRegistered ? t("已写入系统启动项") : t("默认开启"))
+                                : t("已关闭")}
                           </Badge>
                         </div>
+                        {settings.autostart_managed_by_service && (
+                          <p className="text-xs text-muted-foreground">
+                            {t("已启用 P2PCLI Windows 系统服务：开机与锁屏待命由服务接管，不再重复写入当前用户启动项。")}
+                          </p>
+                        )}
                         <Checkbox
                           isSelected={autostartEnabled}
                           onChange={(enabled) => void updateAutostart(enabled, autostartSilent)}
