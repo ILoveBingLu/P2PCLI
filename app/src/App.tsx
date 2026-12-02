@@ -27,7 +27,9 @@ import {
   api,
   shellQuote,
   type FileRequest,
+  type HopRequest,
   type RelayEntry,
+  type RelayOfferRequest,
   type ScreenRequest,
   type ScreenSettings,
   type ForwardView,
@@ -68,6 +70,8 @@ import {
   ApproveDialog,
   DiagDialog,
   FileApproveDialog,
+  HopApproveDialog,
+  RelayOfferDialog,
   ScreenApproveDialog,
 } from "./components/AppDialogs";
 import { RemoteSessions, type SessionTarget } from "./components/RemoteSessions";
@@ -155,6 +159,8 @@ export default function App() {
   const [requests, setRequests] = useState<IncomingRequest[]>([]);
   const [fileRequests, setFileRequests] = useState<FileRequest[]>([]);
   const [screenRequests, setScreenRequests] = useState<ScreenRequest[]>([]);
+  const [relayOffers, setRelayOffers] = useState<RelayOfferRequest[]>([]);
+  const [hopRequests, setHopRequests] = useState<HopRequest[]>([]);
   // Mac 第一次打开：远程控制要的录屏、辅助功能权限还没给时，引导一次（等启动屏播完再查，不抢动画主线程）
   const [permGuide, setPermGuide] = useState<ScreenSettings | null>(null);
   useEffect(() => {
@@ -238,6 +244,8 @@ export default function App() {
           setRequests((r) => r.filter((x) => x.id !== ev.id));
           setFileRequests((r) => r.filter((x) => x.id !== ev.id));
           setScreenRequests((r) => r.filter((x) => x.id !== ev.id));
+          setRelayOffers((r) => r.filter((x) => x.id !== ev.id));
+          setHopRequests((r) => r.filter((x) => x.id !== ev.id));
         }
         if (ev.type === "files_received") toast.success(t("收到 {{from_name}} 发来的 {{files}} 个文件", { from_name: ev.from_name, files: ev.files }));
         refresh();
@@ -248,6 +256,13 @@ export default function App() {
       listen<FileRequest>("file-request", (e) => {
         setFileRequests((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
       }),
+      listen<RelayOfferRequest>("relay-offer-request", (e) => {
+        setRelayOffers((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
+      }),
+      listen<HopRequest>("hop-request", (e) => {
+        setHopRequests((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
+      }),
+      listen("settings-changed", refresh),
       listen<Transfer[]>("transfers", (e) => setTransfers(e.payload)),
       listen("server-status", refresh),
       listen<{ conn_id: number; reason: string }>("remote-closed", (e) => {
@@ -1209,6 +1224,7 @@ export default function App() {
         }}
         onConnect={(code) => void connection.doConnect(code, connection.password)}
         onConnectLan={(device) => void connection.connectLan(device)}
+        onHopConnected={(res) => onConnected(res.conn_id, res.info, res.code, res.path)}
         onRefresh={refresh}
       />}
       <main className={cn("workspace", showSettings && "workspace-full-width")}>
@@ -1538,7 +1554,7 @@ export default function App() {
           }}
         />
       )}
-      {permGuide && requests.length === 0 && screenRequests.length === 0 && fileRequests.length === 0 && (
+      {permGuide && requests.length === 0 && screenRequests.length === 0 && fileRequests.length === 0 && relayOffers.length === 0 && hopRequests.length === 0 && (
         <ScreenPermissionGuide initial={permGuide} onClose={() => setPermGuide(null)} />
       )}
       {requests.length === 0 && screenRequests.length === 0 && fileRequests.length > 0 && (
@@ -1549,6 +1565,41 @@ export default function App() {
           onRespond={async (req, accept) => {
             await api.respondFiles(req.id, accept);
             setFileRequests((r) => r.filter((x) => x.id !== req.id));
+          }}
+        />
+      )}
+      {requests.length === 0 && screenRequests.length === 0 && fileRequests.length === 0 && relayOffers.length > 0 && (
+        <RelayOfferDialog
+          key={relayOffers[0].id}
+          req={relayOffers[0]}
+          onRespond={async (req, accept) => {
+            try {
+              await api.respondRelayOffer(req.id, accept);
+              setRelayOffers((r) => r.filter((x) => x.id !== req.id));
+              if (accept) {
+                toast.success(t("已采用「{{name}}」的中继「{{relay}}」，画面与连接已立即启用", { name: req.name, relay: req.offer.name }));
+                refresh();
+              }
+            } catch (e) {
+              setRelayOffers((r) => r.filter((x) => x.id !== req.id));
+              toast.error(String(e));
+            }
+          }}
+        />
+      )}
+      {requests.length === 0 && screenRequests.length === 0 && fileRequests.length === 0 && relayOffers.length === 0 && hopRequests.length > 0 && (
+        <HopApproveDialog
+          key={hopRequests[0].id}
+          req={hopRequests[0]}
+          onRespond={async (req, allow) => {
+            await api.respondHopRequest(req.id, allow);
+            setHopRequests((r) => r.filter((x) => x.id !== req.id));
+            if (allow) {
+              toast.success(t("已允许「{{requester}}」通过本机加密跳板连向「{{target}}」", {
+                requester: req.requester_name,
+                target: req.target_name,
+              }));
+            }
           }}
         />
       )}

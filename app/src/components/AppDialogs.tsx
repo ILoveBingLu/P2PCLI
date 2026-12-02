@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowRightLeft,
   Check,
   FileDown,
   FileText,
+  KeyRound,
   Laptop,
   LoaderCircle,
+  Lock,
   Monitor,
   RefreshCw,
+  Share2,
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
@@ -18,7 +22,9 @@ import {
   platformLabel,
   type Diagnosis,
   type FileRequest,
+  type HopRequest,
   type IncomingRequest,
+  type RelayOfferRequest,
   type ScreenRequest,
 } from "../api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -479,5 +485,144 @@ export function DiagDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** 好友主动借出他的共享中继名片给本机：点“立即采用”写进中继池并立即生效、解封画面 */
+export function RelayOfferDialog({
+  req,
+  onRespond,
+}: {
+  req: RelayOfferRequest;
+  onRespond: (req: RelayOfferRequest, accept: boolean) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const respond = async (accept: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onRespond(req, accept);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AlertDialog open>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <div className="dialog-symbol">
+            <Share2 />
+          </div>
+          <AlertDialogTitle>{t("好友「{{name}}」向你借出中继", { name: req.name })}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("对方（{{platform}}）发来一张加密中继授权名片。采用后将加入本机中继池并优先用于你们之间的连接。", {
+              platform: platformLabel(req.platform),
+            })}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-sm font-medium">{req.offer.name}</span>
+            <Badge variant={req.offer.allow_screen ? "success" : "outline"}>
+              <Monitor className="mr-1 size-3" />
+              {req.offer.allow_screen ? t("允许远程画面") : t("仅终端")}
+            </Badge>
+            <Badge variant="outline">
+              <KeyRound className="mr-1 size-3" />
+              {t("绑定短期 Token")}
+            </Badge>
+            {req.offer.tls_fingerprint && (
+              <Badge variant="outline">
+                <ShieldCheck className="mr-1 size-3" />
+                {t("TLS 指纹钉选")}
+              </Badge>
+            )}
+          </div>
+          <code className="break-all font-mono text-[11px] text-muted-foreground">{req.offer.url}</code>
+          {req.offer.expires_at_unix && (
+            <span className="text-[11px] text-muted-foreground">
+              {t("授权有效期至")}：{new Date(req.offer.expires_at_unix * 1000).toLocaleString(intlLocale())}
+            </span>
+          )}
+        </div>
+
+        <Alert>
+          <Lock className="size-4" />
+          <AlertDescription>
+            {t("端到端 QUIC 零知识隐私保护：好友只帮忙转发密文数据包，看不到你的屏幕内容与终端输入。")}
+          </AlertDescription>
+        </Alert>
+
+        <AlertDialogFooter>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => void respond(false)}>
+            {t("暂不采用")}
+          </Button>
+          <Button type="button" disabled={busy} onClick={() => void respond(true)}>
+            {busy && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
+            {t("立即采用")}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/** 两位对称 NAT 好友请求通过本机充当免开埠应用层加密跳板（ALPN_HOP） */
+export function HopApproveDialog({
+  req,
+  onRespond,
+}: {
+  req: HopRequest;
+  onRespond: (req: HopRequest, allow: boolean) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const respond = async (allow: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onRespond(req, allow);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AlertDialog open>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <div className="dialog-symbol">
+            <ArrowRightLeft />
+          </div>
+          <AlertDialogTitle>{t("允许好友通过本机加密跳板连接吗？")}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("好友「{{requester}}」（{{platform}}）处于严格对称 NAT 后，希望通过本机转发加密数据包连向「{{target}}」。", {
+              requester: req.requester_name,
+              platform: platformLabel(req.requester_platform),
+              target: req.target_name,
+            })}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+
+        <Alert>
+          <Lock className="size-4" />
+          <AlertTitle>{t("零知识转发 · 免开端口")}</AlertTitle>
+          <AlertDescription>
+            {t("本机仅在应用层转发 QUIC 密文，看不到双方的屏幕与终端内容，也无需路由器开埠；可随时在好友中继面板一键终止。")}
+          </AlertDescription>
+        </Alert>
+
+        <AlertDialogFooter>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => void respond(false)}>
+            {t("拒绝")}
+          </Button>
+          <Button type="button" disabled={busy} onClick={() => void respond(true)}>
+            {busy && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
+            {t("允许转发")}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }

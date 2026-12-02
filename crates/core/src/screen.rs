@@ -784,7 +784,7 @@ async fn read_json<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> Resu
 fn direct(kind: PathKind) -> Result<(), PauseReason> {
     match kind {
         PathKind::Ipv4 | PathKind::Ipv6 => Ok(()),
-        PathKind::Relay => Err(PauseReason::Relay),
+        PathKind::Relay | PathKind::Hop => Err(PauseReason::Relay),
         PathKind::Local | PathKind::Unknown => Err(PauseReason::Connecting),
     }
 }
@@ -2212,6 +2212,11 @@ mod tests {
             kind: PathKind::Relay,
             rtt_ms: Some(25),
             remote: Some("https://self-relay.example.com".into()),
+        }, &policy).is_ok());
+        assert!(check_path_with_policy(&path::PathInfo {
+            kind: PathKind::Hop,
+            rtt_ms: Some(30),
+            remote: Some("hop:friend".into()),
         }, &policy).is_ok());
 
         let mut rate = RateControl::new(Quality::Sharp, Duration::from_millis(20));

@@ -262,6 +262,9 @@
 .status-dot[data-kind="relay"] {
   background: var(--warning);
 }
+.status-dot[data-kind="hop"] {
+  background: var(--accent);
+}
 .status-dot[data-kind="off"] {
   background: var(--destructive);
 }
@@ -645,6 +648,9 @@
 }
 .presence-label[data-kind="relay"] {
   color: var(--warning);
+}
+.presence-label[data-kind="hop"] {
+  color: var(--accent);
 }
 /* 在同一个局域网：设备名后面一个小房子 */
 .lan-mark {

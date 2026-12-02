@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { ArrowDownUp, BookOpen, ImagePlus, Bot, Check, Download, FolderOpen, Globe2, Info, Monitor, Network, LoaderCircle, LockKeyhole, RefreshCw, Save, ShieldCheck, SquareTerminal, Trash2 } from "lucide-react";
 import { Tabs, Checkbox, Description, Radio, RadioGroup, Switch } from "@heroui/react";
 import { api, platformLabel, type CliStatus, type InstalledAgent, type Overview, type RelayPoolConfig, type SettingsView, type SystemPermission } from "../api";
 import { AboutPanel } from "./AboutPanel";
 import { AiHintSettings } from "./AiHintSettings";
+import { FriendRelaySection } from "./FriendRelaySection";
 import { RelayPoolSection } from "./RelayPoolSection";
 import { ScreenSettings } from "./ScreenSettings";
 import { RendezvousDualSection } from "./RendezvousDualSection";
@@ -349,9 +351,17 @@ export function SettingsPage({
   }, []);
   useEffect(() => {
     void load();
-    if (isMobile) return;
+    const unsub = listen("settings-changed", () => void load());
+    if (isMobile) {
+      return () => {
+        void unsub.then((fn) => fn());
+      };
+    }
     void loadAgents();
     void loadPermissions();
+    return () => {
+      void unsub.then((fn) => fn());
+    };
   }, [load, loadAgents, loadPermissions]);
   useEffect(() => {
     if (!mac || tab !== "permissions") return;
@@ -550,6 +560,7 @@ export function SettingsPage({
                       }}
                       disabled={saving}
                     />
+                    {!isMobile && <FriendRelaySection ov={ov} disabled={saving} />}
                     {/* 手机不能被连，不用让附近的设备看到 */}
                     {!isMobile && <Checkbox isSelected={lanVisible} onChange={setLanVisible} isDisabled={saving}>
                       <Checkbox.Content className="gap-3 text-sm">

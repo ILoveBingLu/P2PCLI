@@ -33,6 +33,8 @@ pub const SSH_V1: &str = "ssh_v1";
 pub const WEB_IDE_V1: &str = "web_ide_v1";
 /// 远控拖放落点感知：查询当前焦点资源管理器/桌面落点、将落地文件填入远程系统剪贴板
 pub const SMART_DROP_V1: &str = "smart_drop_v1";
+/// 好友中继一键借出与采纳名片
+pub const RELAY_OFFER_V1: &str = "relay_offer_v1";
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
 pub const MAX_FRAME: usize = 1 << 20;
@@ -309,6 +311,15 @@ pub enum Msg {
     },
     WebIdeStop,
     WebIdeStopped,
+    /// P2P 好友圈推送中继授权名片，对方点击“立即采用”后直接入池并解锁画面
+    OfferRelay {
+        offer: crate::relay::RelayOfferCard,
+    },
+    RelayOfferResult {
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     Error {
         message: String,
     },
@@ -524,6 +535,23 @@ mod tests {
             Msg::PutFiles {
                 dest: "/tmp".into(),
                 overwrite: false,
+            },
+            Msg::OfferRelay {
+                offer: crate::relay::RelayOfferCard {
+                    url: "https://friend.example.com:18443".into(),
+                    name: "好友中继".into(),
+                    token: "frt1.abc.def".into(),
+                    tls_fingerprint: Some("01".repeat(32)),
+                    allow_screen: true,
+                    max_screen_mbps: Some(12),
+                    quic_port: Some(17842),
+                    expires_at_unix: Some(1_900_000_000),
+                    lender_name: Some("Alice Mac".into()),
+                },
+            },
+            Msg::RelayOfferResult {
+                accepted: true,
+                message: Some("已采纳".into()),
             },
         ];
         for msg in msgs {
