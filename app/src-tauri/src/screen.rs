@@ -1855,6 +1855,7 @@ pub(crate) async fn screen_open(
     audio_on: Option<bool>,
     still_crisp: Option<bool>,
     adaptive_resolution: Option<bool>,
+    vdd_match: Option<p2pcli_core::vdd::VddMatchRequest>,
     events: Channel<InvokeResponseBody>,
 ) -> Result<ScreenOpened, String> {
     let remote = state.remote(conn_id)?;
@@ -1875,6 +1876,10 @@ pub(crate) async fn screen_open(
         lock_sync: lock_sync.unwrap_or(false),
         // Opus 用纯 Rust 解，哪个平台都能放
         audio: true,
+        // 反向麦克风能力按按需开流协商（默认关闭，只有用户在工具栏手动开麦才建流）
+        mic_audio: true,
+        privilege_hints: true,
+        vdd_match,
         still_crisp,
         adaptive_resolution,
     };
@@ -1900,8 +1905,11 @@ pub(crate) async fn screen_open(
             tx: tx.clone(),
             clip: clip.clone(),
             audio_token: started.audio_token,
+            mic_token: started.mic_token,
             events: events.clone(),
             audio: None,
+            mic_tx: None,
+            mic_task: None,
         },
     );
     sync_endpoint_clip_pause(&state, &endpoint_id);
@@ -2208,6 +2216,219 @@ async fn play_audio(remote: Arc<p2pcli_core::client::RemoteHost>, token: u64, ev
     Ok(())
 }
 
+/// 观看方手动开关反向麦克风：开启时建双向流并编码 48kHz 立体声 Opus 送往被控端虚拟麦克风
+#[tauri::command]
+pub(crate) async fn screen_set_mic(state: State<'_, AppState>, screen_id: u64, on: bool) -> Result<(), String> {
+    let (conn_id, token, prev_task) = {
+        let mut screens = state.screens.lock().unwrap();
+        let Some(entry) = screens.get_mut(&screen_id) else {
+            return Err("当前远控会话已关闭".into());
+        };
+        let prev = entry.mic_task.take();
+        entry.mic_tx = None;
+        (entry.conn_id, entry.mic_token, prev)
+    };
+    if let Some(task) = prev_task {
+        task.abort();
+    }
+    if !on {
+        return Ok(());
+    }
+    if token == 0 {
+        return Err("被控端暂不支持或未开启远程麦克风接收".into());
+    }
+    let remote = state.remote(conn_id)?;
+    let mut sender = remote
+        .open_screen_mic(token)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let mut encoder = p2pcli_core::screen_audio::Encoder::new_mic().map_err(|e| format!("{e:#}"))?;
+    let (tx, mut rx) = mpsc::channel::<Vec<f32>>(64);
+    let task = tauri::async_runtime::spawn(async move {
+        let frame_samples = p2pcli_core::screen_audio::FRAME * p2pcli_core::screen_audio::CHANNELS;
+        let mut pending = Vec::<f32>::with_capacity(frame_samples * 2);
+        let mut ts_us = 0u64;
+        while let Some(pcm) = rx.recv().await {
+            pending.extend_from_slice(&pcm);
+            while pending.len() >= frame_samples {
+                let frame: Vec<f32> = pending.drain(..frame_samples).collect();
+                if let Err(e) = sender.send_pcm(&mut encoder, ts_us, &frame).await {
+                    warn!("发送远程麦克风音频失败：{e:#}");
+                    sender.close().await;
+                    return;
+                }
+                ts_us = ts_us.saturating_add(20_000);
+            }
+        }
+        sender.close().await;
+    });
+    let mut screens = state.screens.lock().unwrap();
+    if let Some(entry) = screens.get_mut(&screen_id) {
+        entry.mic_tx = Some(tx);
+        entry.mic_task = Some(task);
+        Ok(())
+    } else {
+        task.abort();
+        Err("当前远控会话已结束".into())
+    }
+}
+
+/// 接收前端采集的 48kHz 立体声 f32 PCM（前 8 字节为小端 u64 screen_id，后接交错 f32 样本）
+#[tauri::command]
+pub(crate) fn screen_push_mic_pcm(state: State<'_, AppState>, req: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = req.body() else {
+        return Ok(());
+    };
+    if bytes.len() < 12 {
+        return Ok(());
+    }
+    let screen_id = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| "mic payload header invalid".to_string())?);
+    let mut samples = Vec::with_capacity((bytes.len() - 8) / 4);
+    for chunk in bytes[8..].chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    if let Some(tx) = state
+        .screens
+        .lock()
+        .unwrap()
+        .get(&screen_id)
+        .and_then(|e| e.mic_tx.clone())
+    {
+        let _ = tx.try_send(samples);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct WinMicCandidateView {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_virtual: bool,
+    pub driver_kind: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct WinMicEndpointView {
+    pub supported: bool,
+    pub driver_ready: bool,
+    pub selected_device: Option<String>,
+    pub active_device: Option<String>,
+    pub devices: Vec<WinMicCandidateView>,
+    pub install_hint: Option<String>,
+}
+
+#[cfg(desktop)]
+fn map_mic_view(v: p2pcli_screen::MicEndpointView) -> WinMicEndpointView {
+    WinMicEndpointView {
+        supported: v.supported,
+        driver_ready: v.driver_ready,
+        selected_device: v.selected_device,
+        active_device: v.active_device,
+        devices: v
+            .devices
+            .into_iter()
+            .map(|d| WinMicCandidateView {
+                id: d.id,
+                name: d.name,
+                is_default: d.is_default,
+                is_virtual: d.is_virtual,
+                driver_kind: match d.driver_kind {
+                    p2pcli_screen::VirtualMicDriverKind::VirtualDriversAudio => "virtual_drivers_audio",
+                    p2pcli_screen::VirtualMicDriverKind::VbCable => "vb_cable",
+                    p2pcli_screen::VirtualMicDriverKind::VoiceMeeter => "voicemeeter",
+                    p2pcli_screen::VirtualMicDriverKind::OtherVirtual => "other_virtual",
+                    p2pcli_screen::VirtualMicDriverKind::Physical => "physical",
+                }
+                .to_string(),
+            })
+            .collect(),
+        install_hint: v.install_hint,
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn win_vdd_status() -> Result<p2pcli_core::vdd::VddStatusView, String> {
+    tokio::task::spawn_blocking(p2pcli_screen::win_vdd_status)
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) async fn win_vdd_status() -> Result<p2pcli_core::vdd::VddStatusView, String> {
+    Ok(p2pcli_core::vdd::VddStatusView::default())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn win_vdd_install() -> Result<p2pcli_core::vdd::VddStatusView, String> {
+    tokio::task::spawn_blocking(p2pcli_screen::win_vdd_install)
+        .await
+        .map_err(|e| format!("{e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) async fn win_vdd_install() -> Result<p2pcli_core::vdd::VddStatusView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn win_vdd_set_enabled(enabled: bool) -> Result<p2pcli_core::vdd::VddStatusView, String> {
+    tokio::task::spawn_blocking(move || p2pcli_screen::win_vdd_set_enabled(enabled))
+        .await
+        .map_err(|e| format!("{e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) async fn win_vdd_set_enabled(_enabled: bool) -> Result<p2pcli_core::vdd::VddStatusView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn win_mic_status() -> Result<WinMicEndpointView, String> {
+    tokio::task::spawn_blocking(|| map_mic_view(p2pcli_screen::win_mic_status()))
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) async fn win_mic_status() -> Result<WinMicEndpointView, String> {
+    Ok(WinMicEndpointView::default())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) async fn win_mic_select(state: State<'_, AppState>, device: Option<String>) -> Result<WinMicEndpointView, String> {
+    let cleaned = device.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    {
+        let _gate = state.config_gate.lock().await;
+        let mut s = state.settings.lock().unwrap().clone();
+        s.screen_mic_device = cleaned.clone();
+        let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+        p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes)
+            .map_err(|e| format!("保存虚拟麦克风设备选择失败：{e:#}"))?;
+        *state.settings.lock().unwrap() = s;
+    }
+    tokio::task::spawn_blocking(move || map_mic_view(p2pcli_screen::win_mic_select(cleaned)))
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) async fn win_mic_select(_device: Option<String>) -> Result<WinMicEndpointView, String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
 #[tauri::command]
 pub(crate) fn screen_close(state: State<'_, AppState>, screen_id: u64) {
     // 丢掉发送端，对方读到流结束就停
@@ -2259,16 +2480,24 @@ pub(crate) struct ScreenEntry {
     clip: Option<Arc<ViewerClip>>,
     /// 对方给的声音号：0 是对方不传声音
     audio_token: u64,
+    /// 对方给的反向麦克风接收号：0 是不支持或未开启
+    mic_token: u64,
     /// 往窗口送画面、声音的通道
     events: Channel<InvokeResponseBody>,
     /// 正在收声音的任务（静音时没有）
     audio: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// 反向麦克风 PCM 上行通道（默认关闭，手动开麦才分配）
+    mic_tx: Option<mpsc::Sender<Vec<f32>>>,
+    mic_task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
 impl Drop for ScreenEntry {
     fn drop(&mut self) {
-        // 不看了：声音也停
+        // 不看了：声音和反向麦克风流也一并停掉
         if let Some(task) = self.audio.take() {
+            task.abort();
+        }
+        if let Some(task) = self.mic_task.take() {
             task.abort();
         }
     }

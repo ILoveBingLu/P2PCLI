@@ -930,6 +930,13 @@ impl RemoteHost {
         Ok(crate::screen_audio::AudioReceiver::new(send, recv))
     }
 
+    /// 往远程被控端送本机麦克风声音：token 是对方 ScreenStarted.mic_token
+    pub async fn open_screen_mic(&self, token: u64) -> Result<crate::screen_audio::MicSender> {
+        let (send, recv) = self.open_stream(&Msg::ScreenMicAudio { token }).await?;
+        let _ = send.set_priority(crate::screen_audio::AUDIO_PRIORITY);
+        Ok(crate::screen_audio::MicSender::new(send, recv))
+    }
+
     /// 在对方电脑上跑一条命令，不开终端；用返回的流收输出和退出码。
     /// 流被丢掉就等于取消，对方会结束这条命令。
     pub async fn exec(&self, command: &str, cwd: Option<String>, timeout_secs: Option<u64>) -> Result<ExecStream> {

@@ -85,6 +85,19 @@ struct Fake {
     /// 模拟锁屏支持与触发记录
     lock_supported: bool,
     locked: Arc<std::sync::atomic::AtomicBool>,
+    /// 双向麦克风穿透测试状态
+    mic_supported: bool,
+    mic_device: Option<String>,
+    mic_running: Arc<std::sync::atomic::AtomicBool>,
+    mic_received: Arc<Mutex<Vec<f32>>>,
+    /// 动态虚拟屏（VDD）匹配测试状态
+    vdd_dynamic: bool,
+    matched_vdd_reqs: Arc<Mutex<Vec<p2pcli_core::vdd::VddMatchRequest>>>,
+    physical_paused: Arc<std::sync::atomic::AtomicBool>,
+    matched_guard_alive: Arc<std::sync::atomic::AtomicBool>,
+    /// UIPI / 系统服务状态测试
+    priv_status: Mutex<Option<p2pcli_core::vdd::HostPrivilegeStatus>>,
+    service_prompt_calls: AtomicUsize,
 }
 
 const FHD: DisplayMode = DisplayMode { width: 1920, height: 1080, hidpi: false };
@@ -104,6 +117,31 @@ impl Drop for FakePrivacy {
 struct FakeAudio(Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for FakeAudio {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 假的动态匹配虚拟屏守卫：丢掉时模拟先恢复实体屏，再移除动态虚拟屏
+struct FakeMatchedVddGuard {
+    physical_paused: Arc<std::sync::atomic::AtomicBool>,
+    guard_alive: Arc<std::sync::atomic::AtomicBool>,
+    virtuals: Arc<Fake>,
+    id: String,
+}
+
+impl Drop for FakeMatchedVddGuard {
+    fn drop(&mut self) {
+        self.physical_paused.store(false, Ordering::SeqCst);
+        self.virtuals.virtuals.lock().unwrap().retain(|d| d != &self.id);
+        self.guard_alive.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 假的虚拟麦克风输出端：丢掉就停
+struct FakeMicOut(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for FakeMicOut {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
@@ -314,6 +352,66 @@ impl ScreenBackend for FakeBackend {
     }
     fn lock_screen(&self) -> Result<()> {
         self.0.locked.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn dynamic_virtual_display_supported(&self) -> bool {
+        self.0.vdd_dynamic
+    }
+    fn open_matched_virtual_display(&self, req: &p2pcli_core::vdd::VddMatchRequest) -> Result<(String, Box<dyn std::any::Any + Send + Sync>)> {
+        self.0.matched_vdd_reqs.lock().unwrap().push(*req);
+        let id = "v_dyn".to_string();
+        let mut v = self.0.virtuals.lock().unwrap();
+        if !v.contains(&id) {
+            v.push(id.clone());
+        }
+        drop(v);
+        self.0.physical_paused.store(req.pause_physical, Ordering::SeqCst);
+        self.0.matched_guard_alive.store(true, Ordering::SeqCst);
+        Ok((
+            id.clone(),
+            Box::new(FakeMatchedVddGuard {
+                physical_paused: self.0.physical_paused.clone(),
+                guard_alive: self.0.matched_guard_alive.clone(),
+                virtuals: self.0.clone(),
+                id,
+            }),
+        ))
+    }
+    fn resize_matched_virtual_display(&self, display: &str, req: &p2pcli_core::vdd::VddMatchRequest) -> Result<()> {
+        if display != "v_dyn" {
+            anyhow::bail!("不是动态虚拟屏");
+        }
+        self.0.matched_vdd_reqs.lock().unwrap().push(*req);
+        self.0.physical_paused.store(req.pause_physical, Ordering::SeqCst);
+        Ok(())
+    }
+    fn mic_playback_supported(&self) -> bool {
+        self.0.mic_supported
+    }
+    fn mic_device_name(&self) -> Option<String> {
+        self.0.mic_device.clone()
+    }
+    fn start_mic_playback(&self) -> Result<p2pcli_core::screen_audio::MicPlaybackHandle> {
+        let (sink, mut rx) = tokio::sync::mpsc::channel::<Vec<f32>>(64);
+        self.0.mic_running.store(true, Ordering::SeqCst);
+        let running = self.0.mic_running.clone();
+        let received = self.0.mic_received.clone();
+        std::thread::spawn(move || {
+            while let Some(chunk) = rx.blocking_recv() {
+                received.lock().unwrap().extend_from_slice(&chunk);
+            }
+            running.store(false, Ordering::SeqCst);
+        });
+        Ok(p2pcli_core::screen_audio::MicPlaybackHandle {
+            sink,
+            _guard: Box::new(FakeMicOut(self.0.mic_running.clone())),
+        })
+    }
+    fn privilege_status(&self) -> Option<p2pcli_core::vdd::HostPrivilegeStatus> {
+        self.0.priv_status.lock().unwrap().clone()
+    }
+    fn prompt_service_install(&self) -> Result<()> {
+        self.0.service_prompt_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -1363,5 +1461,191 @@ async fn disconnect_auto_lock_fires_and_cancels_on_reconnect() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(fake.locked.load(Ordering::SeqCst), "超时无人重连应当锁定本机屏幕");
+    n.shutdown().await;
+}
+
+/// 双向麦克风穿透：观看端手动开启麦克风流后写入 48kHz Opus，被控端虚拟麦克风收到正确 PCM；关流后立即停止
+#[tokio::test(flavor = "multi_thread")]
+async fn mic_audio_streams_and_stops() {
+    use p2pcli_core::screen_audio::{Encoder, SAMPLE_RATE};
+    let fake = Arc::new(Fake {
+        mic_supported: true,
+        mic_device: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
+        ..Default::default()
+    });
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    let (started, _input, _output) = n
+        .remote
+        .open_screen(ScreenOpen { control: true, mic_audio: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert_ne!(started.mic_token, 0);
+    assert!(started.mic_driver_ready);
+    assert_eq!(started.mic_device_name.as_deref(), Some("CABLE Input (VB-Audio Virtual Cable)"));
+
+    let mut mic_tx = n.remote.open_screen_mic(started.mic_token).await.unwrap();
+    let mut enc = Encoder::new_mic().unwrap();
+    let pcm: Vec<f32> = (0..(SAMPLE_RATE as usize / 2))
+        .flat_map(|i| {
+            let v = 0.4 * (2.0 * std::f32::consts::PI * 660.0 * i as f32 / SAMPLE_RATE as f32).sin();
+            [v, v]
+        })
+        .collect();
+    mic_tx.send_pcm(&mut enc, 20_000, &pcm).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fake.mic_received.lock().unwrap().len() < 4800 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let got = fake.mic_received.lock().unwrap().clone();
+    assert!(got.len() >= 4800, "收到的麦克风采样太少：{}", got.len());
+    let rms = (got.iter().map(|v| v * v).sum::<f32>() / got.len() as f32).sqrt();
+    assert!(rms > 0.1, "麦克风输出音量过低：{rms}");
+
+    mic_tx.close().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fake.mic_running.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!fake.mic_running.load(Ordering::SeqCst), "关流后应释放被控端虚拟麦克风");
+    n.shutdown().await;
+
+    // 只看（control=false）不发放 mic_token
+    let (n, _) = pair(ScreenDecision { allow: true, control: false, privacy: false }, Some(fake.clone())).await;
+    let (started, _input, _output) = n
+        .remote
+        .open_screen(ScreenOpen { control: true, mic_audio: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(started.mic_token, 0);
+    n.shutdown().await;
+}
+
+/// 动态匹配虚拟屏生命周期：按比例开启并暂停实体屏、窗口缩放重配、显式关闭或断开连接自动恢复实体屏
+#[tokio::test(flavor = "multi_thread")]
+async fn dynamic_vdd_match_and_disconnect_restore() {
+    use p2pcli_core::vdd::VddMatchRequest;
+    let fake = Arc::new(Fake { vdd_dynamic: true, ..Default::default() });
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    let req1 = VddMatchRequest { width: 1512, height: 982, scale_percent: 200, refresh_hz: 120, pause_physical: true };
+    let (started, mut input, mut output) = n
+        .remote
+        .open_screen(ScreenOpen { control: true, vdd_match: Some(req1), privilege_hints: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert!(started.vdd_dynamic_match);
+    assert_eq!(started.vdd_matched_display.as_deref(), Some("v_dyn"));
+    assert_eq!(started.display, "v_dyn");
+    assert!(fake.physical_paused.load(Ordering::SeqCst));
+    assert!(fake.matched_guard_alive.load(Ordering::SeqCst));
+
+    // 动态缩放调整
+    let req2 = VddMatchRequest { width: 1728, height: 1117, scale_percent: 200, refresh_hz: 120, pause_physical: true };
+    input.send(&ViewerMsg::MatchVirtualDisplay { req: req2 }).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fake.matched_vdd_reqs.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fake.matched_vdd_reqs.lock().unwrap().last().copied(), Some(req2));
+
+    // 显式关闭动态虚拟屏：先恢复实体屏再移除虚拟屏，并切回主屏 "1"
+    input.send(&ViewerMsg::DisableMatchedVirtualDisplay).await.unwrap();
+    let switched = loop {
+        match timeout(Duration::from_secs(5), output.next()).await.unwrap().unwrap().unwrap() {
+            ScreenEvent::Host(HostMsg::Switched { display }) => break display,
+            ScreenEvent::Frame { seq, .. } => input.send(&ViewerMsg::Ack { seq }).await.unwrap(),
+            _ => {}
+        }
+    };
+    assert_eq!(switched, "1");
+    assert!(!fake.physical_paused.load(Ordering::SeqCst));
+    assert!(!fake.matched_guard_alive.load(Ordering::SeqCst));
+
+    // 重新开启动态虚拟屏，然后直接断开连接，必须自动还原
+    input.send(&ViewerMsg::MatchVirtualDisplay { req: req1 }).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !fake.matched_guard_alive.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(fake.physical_paused.load(Ordering::SeqCst));
+    input.close().await;
+    drop(output);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (fake.matched_guard_alive.load(Ordering::SeqCst) || fake.physical_paused.load(Ordering::SeqCst))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!fake.matched_guard_alive.load(Ordering::SeqCst));
+    assert!(!fake.physical_paused.load(Ordering::SeqCst));
+    n.shutdown().await;
+}
+
+/// UIPI 权限受阻通知、远端安装引导触发与旧版本观看方向下兼容测试
+#[tokio::test(flavor = "multi_thread")]
+async fn uipi_privilege_hint_and_legacy_viewer_compatibility() {
+    use p2pcli_core::vdd::HostPrivilegeStatus;
+    let fake = Arc::new(Fake {
+        mic_supported: true,
+        vdd_dynamic: true,
+        priv_status: Mutex::new(Some(HostPrivilegeStatus {
+            elevated: false,
+            service_installed: false,
+            service_running: false,
+            secure_desktop: false,
+            uipi_blocked: false,
+            blocked_process: None,
+            can_install_service: true,
+        })),
+        ..Default::default()
+    });
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    let (started, mut input, mut output) = n
+        .remote
+        .open_screen(ScreenOpen { control: true, privilege_hints: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert!(started.service_control);
+    assert_eq!(started.mic_token, 0, "未请求 mic_audio 时不发放令牌");
+
+    // 模拟前台出现以管理员运行的窗口（UIPI 拦截）
+    *fake.priv_status.lock().unwrap() = Some(HostPrivilegeStatus {
+        elevated: false,
+        service_installed: false,
+        service_running: false,
+        secure_desktop: false,
+        uipi_blocked: true,
+        blocked_process: Some("taskmgr.exe".into()),
+        can_install_service: true,
+    });
+    let blocked = loop {
+        match timeout(Duration::from_secs(5), output.next()).await.unwrap().unwrap().unwrap() {
+            ScreenEvent::Host(HostMsg::PrivilegeBlocked { status }) => break status,
+            ScreenEvent::Frame { seq, .. } => input.send(&ViewerMsg::Ack { seq }).await.unwrap(),
+            _ => {}
+        }
+    };
+    assert!(blocked.uipi_blocked);
+    assert_eq!(blocked.blocked_process.as_deref(), Some("taskmgr.exe"));
+
+    input.send(&ViewerMsg::PromptServiceInstall).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fake.service_prompt_calls.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fake.service_prompt_calls.load(Ordering::SeqCst), 1);
+    n.shutdown().await;
+
+    // 老版本观看方：未携带 privilege_hints / mic_audio / vdd_match 时不发新消息
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake)).await;
+    let (started, _input, _output) = n
+        .remote
+        .open_screen(ScreenOpen { control: true, ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(started.mic_token, 0);
+    assert!(!started.service_control);
+    assert_eq!(started.host_privilege, None);
+    assert_eq!(started.vdd_matched_display, None);
     n.shutdown().await;
 }

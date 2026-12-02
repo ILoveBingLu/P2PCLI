@@ -32,6 +32,10 @@ export interface ScreenDevicePrefs {
   adaptiveResolution: boolean;
   /** 短暂断网时保留最后一帧并后台无感重连（默认开启） */
   seamlessReconnect: boolean;
+  /** 仿 Apollo：连接 Windows 端时按本地窗口动态匹配虚拟显示器比例与缩放（默认关闭） */
+  vddAutoMatch: boolean;
+  /** 启用动态虚拟屏时暂停对方物理显示器输出并在断开时强制还原（默认关闭） */
+  vddPausePhysical: boolean;
 }
 
 const PREFS_PREFIX = "p2pcli.screen.prefs.";
@@ -54,6 +58,8 @@ export const DEFAULT_SCREEN_PREFS: ScreenDevicePrefs = {
   stillCrispRefresh: true,
   adaptiveResolution: true,
   seamlessReconnect: true,
+  vddAutoMatch: false,
+  vddPausePhysical: false,
 };
 
 export function clampWheelSpeed(value: number): number {
@@ -90,6 +96,8 @@ export function migrateScreenPrefs(raw: Record<string, unknown> | Partial<Screen
     stillCrispRefresh: src.stillCrispRefresh === undefined ? DEFAULT_SCREEN_PREFS.stillCrispRefresh : Boolean(src.stillCrispRefresh),
     adaptiveResolution: src.adaptiveResolution === undefined ? DEFAULT_SCREEN_PREFS.adaptiveResolution : Boolean(src.adaptiveResolution),
     seamlessReconnect: src.seamlessReconnect === undefined ? DEFAULT_SCREEN_PREFS.seamlessReconnect : Boolean(src.seamlessReconnect),
+    vddAutoMatch: src.vddAutoMatch === undefined ? DEFAULT_SCREEN_PREFS.vddAutoMatch : Boolean(src.vddAutoMatch),
+    vddPausePhysical: src.vddPausePhysical === undefined ? DEFAULT_SCREEN_PREFS.vddPausePhysical : Boolean(src.vddPausePhysical),
   };
 }
 

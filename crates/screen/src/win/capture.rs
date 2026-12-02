@@ -35,7 +35,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HGDIOBJ,
+    HMONITOR, ReleaseDC, SRCCOPY, SelectObject,
+};
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -273,6 +277,15 @@ enum Source {
     },
     /// 合成屏幕：定时往 latest 里放 (时刻, 第几帧)，取的时候把 frames 里对应的那张拷进输入纹理
     Synthetic(Synthetic),
+    /// 安全桌面（Winlogon / 锁屏 / UAC）或 WGC 不可用时的 GDI BitBlt 抓屏回退
+    GdiFallback {
+        rect: RECT,
+        tex: ID3D11Texture2D,
+        size: (u32, u32),
+        pixels: Vec<u8>,
+        last_capture: Option<Instant>,
+        interval: Duration,
+    },
 }
 
 pub(super) struct Synthetic {
@@ -370,71 +383,115 @@ fn encoder_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
 }
 
 impl State {
+    fn open_gdi_fallback(
+        monitor: &super::Monitor,
+        device: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+        opts: &CaptureOptions,
+        shared: Arc<Shared>,
+        tx: Sender<Ev>,
+    ) -> Result<Self> {
+        let w = (monitor.rect.right - monitor.rect.left).max(2) as u32;
+        let h = (monitor.rect.bottom - monitor.rect.top).max(2) as u32;
+        let tex = texture_2d(
+            &device,
+            w,
+            h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET.0 as u32 | D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        )?;
+        let fps = opts.fps.clamp(10, 60);
+        let interval = Duration::from_millis((1_000 / fps) as u64);
+        info!(display = %opts.display, width = w, height = h, "启用 GDI 安全桌面抓屏回退通道");
+        let source = Source::GdiFallback {
+            rect: monitor.rect,
+            tex,
+            size: (w, h),
+            pixels: vec![0u8; (w * h * 4) as usize],
+            last_capture: None,
+            interval,
+        };
+        Self::with_source(device, ctx, source, opts, shared, tx, PIPELINED)
+    }
+
     fn new(opts: &CaptureOptions, shared: Arc<Shared>, tx: Sender<Ev>) -> Result<Self> {
         let monitor = super::find_monitor(&opts.display)?;
         let (device, ctx) = create_device()?;
 
-        let dxgi: IDXGIDevice = device.cast()?;
-        let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
-        let winrt_device: IDirect3DDevice = inspectable.cast()?;
-
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }.context("抓不了这块屏幕")?;
-        let size = item.Size()?;
-        let hdr = detect_monitor_hdr(&device, monitor.handle);
-        let pixel_format = if hdr.enabled {
-            DirectXPixelFormat::R16G16B16A16Float
-        } else {
-            DirectXPixelFormat::B8G8R8A8UIntNormalized
-        };
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, pixel_format, 2, size)?;
-        // 新画面一到就把帧池取空、只留最新一帧：帧池只有两块缓冲，不取空的话后来的画面会被丢掉，
-        // 观看方就会看到旧画面，还漏掉最后一次变化
-        let latest: Arc<Mutex<Option<Direct3D11CaptureFrame>>> = Arc::default();
-        let (slot, wake, counter) = (latest.clone(), tx.clone(), shared.clone());
-        pool.FrameArrived(&TypedEventHandler::new(move |sender: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
-            let Some(pool) = sender.as_ref() else { return Ok(()) };
-            let mut newest = None;
-            while let Ok(f) = pool.TryGetNextFrame() {
-                if let Some(old) = newest.replace(f) {
-                    counter.arrived(true);
-                    let _ = old.Close();
-                }
-            }
-            if let Some(f) = newest {
-                let old = slot.lock().unwrap().replace(f);
-                counter.arrived(old.is_some());
-                if let Some(old) = old {
-                    let _ = old.Close();
-                }
-                let _ = wake.send(Ev::Wake);
-            }
-            Ok(())
-        }))?;
-        let session = pool.CreateCaptureSession(&item)?;
-        // 能单独读指针时不画进画面：观看方用本机的系统指针画，跟手
-        let _ = session.SetIsCursorCaptureEnabled(opts.show_cursor);
-        // Windows 11 上去掉黄色边框；老系统不支持就算了
-        let _ = session.SetIsBorderRequired(false);
-        // 系统默认最多 60 帧。高刷屏要按目标帧率放开（Windows 11 24H2 起才有这个设置，老系统还是 60）。
-        // 间隔比一帧短一成：正好卡在一帧的长度上时，稍早一点到的画面会被扔掉，帧率反而掉一截
-        let interval = (10_000_000.0 * 0.9 / opts.fps.max(1) as f64) as i64;
-        if let Err(e) = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval }) {
-            debug!("这个系统不能调抓屏的帧率上限（老于 Windows 11 24H2），最多 60 帧：{e}");
+        if super::service_bridge::active_desktop_name().eq_ignore_ascii_case("Winlogon") {
+            return Self::open_gdi_fallback(&monitor, device, ctx, opts, shared, tx);
         }
-        session.StartCapture().context("开始抓屏失败")?;
-        info!(display = %opts.display, width = size.Width, height = size.Height, hdr = hdr.enabled, sdr_white_nits = hdr.sdr_white_nits, "开始抓屏");
-        let source = Source::Wgc {
-            winrt_device,
-            pool,
-            session,
-            latest,
-            size,
-            monitor: monitor.handle,
-            hdr,
-            hdr_checked: Instant::now(),
-        };
-        Self::with_source(device, ctx, source, opts, shared, tx, PIPELINED)
+
+        let wgc_res = (|| -> Result<Source> {
+            let dxgi: IDXGIDevice = device.cast()?;
+            let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
+            let winrt_device: IDirect3DDevice = inspectable.cast()?;
+
+            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }.context("抓不了这块屏幕")?;
+            let size = item.Size()?;
+            let hdr = detect_monitor_hdr(&device, monitor.handle);
+            let pixel_format = if hdr.enabled {
+                DirectXPixelFormat::R16G16B16A16Float
+            } else {
+                DirectXPixelFormat::B8G8R8A8UIntNormalized
+            };
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, pixel_format, 2, size)?;
+            // 新画面一到就把帧池取空、只留最新一帧：帧池只有两块缓冲，不取空的话后来的画面会被丢掉，
+            // 观看方就会看到旧画面，还漏掉最后一次变化
+            let latest: Arc<Mutex<Option<Direct3D11CaptureFrame>>> = Arc::default();
+            let (slot, wake, counter) = (latest.clone(), tx.clone(), shared.clone());
+            pool.FrameArrived(&TypedEventHandler::new(move |sender: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+                let Some(pool) = sender.as_ref() else { return Ok(()) };
+                let mut newest = None;
+                while let Ok(f) = pool.TryGetNextFrame() {
+                    if let Some(old) = newest.replace(f) {
+                        counter.arrived(true);
+                        let _ = old.Close();
+                    }
+                }
+                if let Some(f) = newest {
+                    let old = slot.lock().unwrap().replace(f);
+                    counter.arrived(old.is_some());
+                    if let Some(old) = old {
+                        let _ = old.Close();
+                    }
+                    let _ = wake.send(Ev::Wake);
+                }
+                Ok(())
+            }))?;
+            let session = pool.CreateCaptureSession(&item)?;
+            // 能单独读指针时不画进画面：观看方用本机的系统指针画，跟手
+            let _ = session.SetIsCursorCaptureEnabled(opts.show_cursor);
+            // Windows 11 上去掉黄色边框；老系统不支持就算了
+            let _ = session.SetIsBorderRequired(false);
+            // 系统默认最多 60 帧。高刷屏要按目标帧率放开（Windows 11 24H2 起才有这个设置，老系统还是 60）。
+            // 间隔比一帧短一成：正好卡在一帧的长度上时，稍早一点到的画面会被扔掉，帧率反而掉一截
+            let interval = (10_000_000.0 * 0.9 / opts.fps.max(1) as f64) as i64;
+            if let Err(e) = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval }) {
+                debug!("这个系统不能调抓屏的帧率上限（老于 Windows 11 24H2），最多 60 帧：{e}");
+            }
+            session.StartCapture().context("开始抓屏失败")?;
+            info!(display = %opts.display, width = size.Width, height = size.Height, hdr = hdr.enabled, sdr_white_nits = hdr.sdr_white_nits, "开始抓屏");
+            Ok(Source::Wgc {
+                winrt_device,
+                pool,
+                session,
+                latest,
+                size,
+                monitor: monitor.handle,
+                hdr,
+                hdr_checked: Instant::now(),
+            })
+        })();
+
+        match wgc_res {
+            Ok(source) => Self::with_source(device, ctx, source, opts, shared, tx, PIPELINED),
+            Err(wgc_err) => {
+                warn!("Windows.Graphics.Capture 初始化失败，切换 GDI 安全桌面回退：{wgc_err:#}");
+                Self::open_gdi_fallback(&monitor, device, ctx, opts, shared, tx)
+            }
+        }
     }
 
     /// 合成屏幕：画面由定时线程放进 latest
@@ -484,6 +541,7 @@ impl State {
             }
             // 定时线程丢掉就停
             Source::Synthetic(s) => s.ticker = None,
+            Source::GdiFallback { .. } => {}
         }
     }
 
@@ -530,6 +588,15 @@ impl State {
     /// 最多睡多久：要关键帧时到点就拿上一帧重编，别的事都会把线程叫醒
     fn wait_time(&self, has_pending: bool) -> Duration {
         let mut wait = Duration::from_millis(200);
+        if let Source::GdiFallback { last_capture, interval, .. } = &self.source
+            && self.has_room(has_pending)
+        {
+            let due = match last_capture {
+                Some(t) => (*t + *interval).saturating_duration_since(Instant::now()),
+                None => Duration::ZERO,
+            };
+            wait = wait.min(due);
+        }
         if let Some(since) = self.key_since
             && self.input.is_some()
             && self.staged.is_none()
@@ -789,6 +856,88 @@ impl State {
                 .unwrap()
                 .take()
                 .map(|(at, i)| (s.frames[i % s.frames.len()].clone(), s.size, at, None)),
+            Source::GdiFallback { rect, tex, size, pixels, last_capture, interval } => {
+                if let Some(prev) = last_capture
+                    && prev.elapsed() < *interval
+                {
+                    None
+                } else {
+                    let (sw, sh) = *size;
+                    let captured = unsafe {
+                        let screen = GetDC(None);
+                        if screen.is_invalid() {
+                            false
+                        } else {
+                            let mem = CreateCompatibleDC(Some(screen));
+                            let bmp = CreateCompatibleBitmap(screen, sw as i32, sh as i32);
+                            let old = SelectObject(mem, HGDIOBJ(bmp.0));
+                            let ok = BitBlt(
+                                mem,
+                                0,
+                                0,
+                                sw as i32,
+                                sh as i32,
+                                Some(screen),
+                                rect.left,
+                                rect.top,
+                                SRCCOPY | CAPTUREBLT,
+                            )
+                            .is_ok();
+                            let mut info = BITMAPINFO {
+                                bmiHeader: BITMAPINFOHEADER {
+                                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                    biWidth: sw as i32,
+                                    biHeight: -(sh as i32),
+                                    biPlanes: 1,
+                                    biBitCount: 32,
+                                    biCompression: BI_RGB.0,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            };
+                            SelectObject(mem, old);
+                            let lines = if ok {
+                                GetDIBits(
+                                    mem,
+                                    bmp,
+                                    0,
+                                    sh,
+                                    Some(pixels.as_mut_ptr().cast()),
+                                    &mut info,
+                                    DIB_RGB_COLORS,
+                                )
+                            } else {
+                                0
+                            };
+                            let _ = DeleteObject(HGDIOBJ(bmp.0));
+                            let _ = DeleteDC(mem);
+                            ReleaseDC(None, screen);
+                            ok && lines == sh as i32
+                        }
+                    };
+                    *last_capture = Some(taken);
+                    if captured {
+                        for chunk in pixels.chunks_exact_mut(4) {
+                            chunk[3] = 255;
+                        }
+                        let res: ID3D11Resource = tex.cast()?;
+                        unsafe {
+                            self.ctx.UpdateSubresource(
+                                &res,
+                                0,
+                                None,
+                                pixels.as_ptr().cast(),
+                                sw * 4,
+                                0,
+                            );
+                        }
+                        self.shared.arrived(false);
+                        Some((tex.clone(), (sw, sh), taken, None))
+                    } else {
+                        None
+                    }
+                }
+            }
         };
         if reset_for_hdr {
             self.input = None;

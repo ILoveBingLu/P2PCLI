@@ -4689,6 +4689,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webview2-com",
+ "windows",
  "windows-core",
 ]
 
@@ -4820,6 +4821,8 @@ dependencies = [
  "objc2-video-toolbox",
  "p2pcli-core",
  "png",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4851,6 +4854,23 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "p2pcli-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "p2pcli-core",
+ "p2pcli-screen",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

@@ -15,6 +15,12 @@ pub(crate) fn should_launch_silent<S: AsRef<str>>(args: &[S], autostart_silent: 
     autostart_silent && is_autostart_arg_present(args)
 }
 
+/// 当 Windows 可选系统服务接管开机自启与锁屏待命时，不再写入登录用户注册表自启，避免双开冲突。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_register_user_autostart(enabled: bool, service_managed: bool) -> bool {
+    enabled && !service_managed
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
@@ -170,7 +176,9 @@ pub(crate) fn apply(enabled: bool, silent: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
-        if !enabled {
+        let effective_enabled =
+            should_register_user_autostart(enabled, crate::win_service::is_service_autostart_active());
+        if !effective_enabled {
             let out = std::process::Command::new("reg.exe")
                 .args(["delete", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -317,5 +325,13 @@ mod tests {
         let visible = build_linux_desktop_entry("/usr/bin/p2pcli", false);
         assert!(visible.contains("Exec=\"/usr/bin/p2pcli\"\n"));
         assert!(!visible.contains("--autostart"));
+    }
+
+    #[test]
+    fn service_managed_autostart_disables_duplicate_user_run() {
+        assert!(should_register_user_autostart(true, false));
+        assert!(!should_register_user_autostart(false, false));
+        assert!(!should_register_user_autostart(true, true));
+        assert!(!should_register_user_autostart(false, true));
     }
 }

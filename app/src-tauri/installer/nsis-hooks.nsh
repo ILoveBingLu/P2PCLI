@@ -16,18 +16,31 @@
   p2pcli_psmux_ready:
 !macroend
 
+; 如果用户开启了可选的 Windows 系统服务，安装版覆盖升级时仅将旧 p2pcli-service.exe 改名，
+; 不在普通用户安装器里强杀 SYSTEM 服务。
+!macro P2PCLI_RELEASE_SERVICE
+  IfFileExists "$INSTDIR\p2pcli-service.exe" 0 p2pcli_service_ready
+    ClearErrors
+    Rename "$INSTDIR\p2pcli-service.exe" "$INSTDIR\p2pcli-service.exe.old"
+  p2pcli_service_ready:
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro P2PCLI_RELEASE_PSMUX
+  !insertmacro P2PCLI_RELEASE_SERVICE
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro P2PCLI_RELEASE_PSMUX
+  !insertmacro P2PCLI_RELEASE_SERVICE
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   Delete "$INSTDIR\psmux.exe.old"
+  Delete "$INSTDIR\p2pcli-service.exe.old"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   Delete "$INSTDIR\psmux.exe.old"
+  Delete "$INSTDIR\p2pcli-service.exe.old"
 !macroend

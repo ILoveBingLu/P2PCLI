@@ -1,0 +1,373 @@
+//! Optional Windows Session-0 system service (`p2pcli-service.exe`) control,
+//! GUI/standby-host mutual-exclusion handoff, and autostart coordination.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct WinServiceStatusView {
+    pub supported: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub auto_start: bool,
+    pub helper_connected: bool,
+    pub standby_active: bool,
+    pub elevated: bool,
+    pub bundled_available: bool,
+    pub can_install: bool,
+    pub data_dir: Option<String>,
+    pub note: Option<String>,
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use serde::{Deserialize, Serialize};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+        FlushFileBuffers, OPEN_EXISTING, ReadFile, WriteFile,
+    };
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+        QueryServiceConfigW, SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_QUERY_CONFIG,
+    };
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows_core::PCWSTR;
+
+    use super::WinServiceStatusView;
+
+    const SERVICE_CTL_PIPE: &str = r"\\.\pipe\p2pcli-service-ctl";
+    const SERVICE_NAME: &str = "P2PCLIService";
+
+    #[derive(Serialize)]
+    #[serde(tag = "cmd", rename_all = "snake_case")]
+    enum ServiceCtlReq {
+        Status,
+        GuiStarted {
+            pid: u32,
+            data_dir: Option<String>,
+        },
+        GuiExiting {
+            pid: u32,
+        },
+    }
+
+    #[derive(Default, Deserialize)]
+    struct ServiceStatusSnapshot {
+        #[serde(default)]
+        standby_active: bool,
+        #[serde(default)]
+        helper_alive: bool,
+        #[serde(default)]
+        data_dir: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum ServiceCtlResp {
+        Status(ServiceStatusSnapshot),
+        #[allow(dead_code)]
+        Ok,
+        #[allow(dead_code)]
+        Error {
+            #[allow(dead_code)]
+            message: String,
+        },
+    }
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn bundled_service_exe() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        let candidate = dir.join("p2pcli-service.exe");
+        candidate.is_file().then_some(candidate)
+    }
+
+    fn pipe_call(req: &ServiceCtlReq) -> Option<ServiceCtlResp> {
+        let pipe_w = to_wide(SERVICE_CTL_PIPE);
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_w.as_ptr()),
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .ok()?;
+        let _h = OwnedHandle(h);
+        let mut wire = serde_json::to_vec(req).ok()?;
+        wire.push(b'\n');
+        let mut off = 0usize;
+        while off < wire.len() {
+            let mut written = 0u32;
+            if unsafe { WriteFile(h, Some(&wire[off..]), Some(&mut written), None) }.is_err()
+                || written == 0
+            {
+                return None;
+            }
+            off += written as usize;
+        }
+        unsafe {
+            let _ = FlushFileBuffers(h);
+        }
+        let mut line = Vec::with_capacity(256);
+        let mut b = [0u8; 1];
+        loop {
+            let mut read = 0u32;
+            if unsafe { ReadFile(h, Some(&mut b), Some(&mut read), None) }.is_err() || read == 0 {
+                break;
+            }
+            line.push(b[0]);
+            if b[0] == b'\n' || line.len() >= 1_048_576 {
+                break;
+            }
+        }
+        let text = std::str::from_utf8(&line).ok()?.trim();
+        serde_json::from_str(text).ok()
+    }
+
+    fn query_service_auto_start() -> bool {
+        let Ok(scm) = (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }) else {
+            return false;
+        };
+        let name_w = to_wide(SERVICE_NAME);
+        let auto = if let Ok(svc) = unsafe {
+            OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG)
+        } {
+            let mut needed = 0u32;
+            let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
+            let mut is_auto = false;
+            if needed > 0 {
+                let mut buf = vec![0u8; needed as usize];
+                if unsafe {
+                    QueryServiceConfigW(
+                        svc,
+                        Some(buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
+                        needed,
+                        &mut needed,
+                    )
+                }
+                .is_ok()
+                {
+                    let cfg = unsafe { &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW) };
+                    is_auto = cfg.dwStartType == SERVICE_AUTO_START;
+                }
+            }
+            unsafe {
+                let _ = CloseServiceHandle(svc);
+            }
+            is_auto
+        } else {
+            false
+        };
+        unsafe {
+            let _ = CloseServiceHandle(scm);
+        }
+        auto
+    }
+
+    fn run_service_cli_elevated(args: &str) -> Result<(), String> {
+        let exe = bundled_service_exe()
+            .ok_or_else(|| "当前安装包目录未包含 p2pcli-service.exe，请重新安装完整版本。".to_string())?;
+        let op = to_wide("runas");
+        let file = to_wide(&exe.display().to_string());
+        let params = to_wide(args);
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(params.as_ptr()),
+                PCWSTR::null(),
+                SW_HIDE,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err(format!(
+                "需要管理员权限才能操作 Windows 系统服务（UAC 已取消或被阻止，错误码 {}）",
+                res.0 as isize
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_service_autostart_active() -> bool {
+        let priv_st = p2pcli_screen::win_service_probe();
+        priv_st.service_installed && query_service_auto_start()
+    }
+
+    pub fn notify_gui_started(data_dir: &Path) {
+        let req = ServiceCtlReq::GuiStarted {
+            pid: std::process::id(),
+            data_dir: Some(data_dir.display().to_string()),
+        };
+        let _ = pipe_call(&req);
+    }
+
+    pub fn notify_gui_exiting() {
+        let req = ServiceCtlReq::GuiExiting {
+            pid: std::process::id(),
+        };
+        let _ = pipe_call(&req);
+    }
+
+    pub fn status(data_dir: &Path) -> WinServiceStatusView {
+        let probe = p2pcli_screen::win_service_probe();
+        let bundled = bundled_service_exe().is_some();
+        let auto_start = if probe.service_installed {
+            query_service_auto_start()
+        } else {
+            false
+        };
+        let snap = if probe.service_running {
+            match pipe_call(&ServiceCtlReq::Status) {
+                Some(ServiceCtlResp::Status(s)) => Some(s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let helper_connected = snap
+            .as_ref()
+            .map(|s| s.helper_alive)
+            .unwrap_or(probe.elevated || (probe.service_running && !probe.uipi_blocked));
+        let note = if crate::portable() {
+            Some("当前为便携版运行；建议在安装版中启用系统服务（便携版启用时也会固定绑定当前目录路径）。".to_string())
+        } else if !bundled && !probe.service_installed {
+            Some("开发或精简目录中未找到 p2pcli-service.exe，请使用标准安装包。".to_string())
+        } else if !probe.service_installed {
+            Some("默认以普通用户权限运行（零 UAC 门槛）。安装可选系统服务后，可操作 UAC 弹窗、管理员窗口，并在重启或锁屏后直接远程接入。".to_string())
+        } else {
+            None
+        };
+
+        WinServiceStatusView {
+            supported: true,
+            installed: probe.service_installed,
+            running: probe.service_running,
+            auto_start,
+            helper_connected,
+            standby_active: snap.as_ref().is_some_and(|s| s.standby_active),
+            elevated: probe.elevated,
+            bundled_available: bundled,
+            can_install: bundled && !crate::portable(),
+            data_dir: snap
+                .and_then(|s| s.data_dir)
+                .or_else(|| Some(data_dir.display().to_string())),
+            note,
+        }
+    }
+
+    fn wait_until<F: Fn() -> WinServiceStatusView>(pred: F, done: impl Fn(&WinServiceStatusView) -> bool) -> WinServiceStatusView {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let st = pred();
+            if done(&st) || Instant::now() >= deadline {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn install(data_dir: &Path) -> Result<WinServiceStatusView, String> {
+        let args = format!("install --data-dir \"{}\"", data_dir.display());
+        run_service_cli_elevated(&args)?;
+        let view = wait_until(|| status(data_dir), |s| s.installed && s.running);
+        notify_gui_started(data_dir);
+        if view.auto_start {
+            let _ = crate::autostart::apply(true, true);
+        }
+        Ok(view)
+    }
+
+    pub fn uninstall(data_dir: &Path, restore_user_autostart: bool, silent: bool) -> Result<WinServiceStatusView, String> {
+        run_service_cli_elevated("uninstall")?;
+        let view = wait_until(|| status(data_dir), |s| !s.installed);
+        if !view.installed && restore_user_autostart && !(cfg!(debug_assertions) || crate::portable()) {
+            let _ = crate::autostart::apply(true, silent);
+        }
+        Ok(view)
+    }
+
+    pub fn start(data_dir: &Path) -> Result<WinServiceStatusView, String> {
+        run_service_cli_elevated("start")?;
+        let view = wait_until(|| status(data_dir), |s| s.running);
+        notify_gui_started(data_dir);
+        Ok(view)
+    }
+
+    pub fn stop(data_dir: &Path) -> Result<WinServiceStatusView, String> {
+        run_service_cli_elevated("stop")?;
+        Ok(wait_until(|| status(data_dir), |s| !s.running))
+    }
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(mobile, allow(dead_code))]
+mod imp {
+    use std::path::Path;
+
+    use super::WinServiceStatusView;
+
+    pub fn is_service_autostart_active() -> bool {
+        false
+    }
+
+    pub fn notify_gui_started(_data_dir: &Path) {}
+
+    pub fn notify_gui_exiting() {}
+
+    pub fn status(_data_dir: &Path) -> WinServiceStatusView {
+        WinServiceStatusView {
+            supported: false,
+            note: Some("Windows 系统服务模式仅适用于 Windows 端。".to_string()),
+            ..Default::default()
+        }
+    }
+
+    pub fn install(_data_dir: &Path) -> Result<WinServiceStatusView, String> {
+        Err("仅 Windows 支持安装 P2PCLI 系统服务".to_string())
+    }
+
+    pub fn uninstall(
+        _data_dir: &Path,
+        _restore_user_autostart: bool,
+        _silent: bool,
+    ) -> Result<WinServiceStatusView, String> {
+        Err("仅 Windows 支持卸载 P2PCLI 系统服务".to_string())
+    }
+
+    pub fn start(_data_dir: &Path) -> Result<WinServiceStatusView, String> {
+        Err("仅 Windows 支持启动 P2PCLI 系统服务".to_string())
+    }
+
+    pub fn stop(_data_dir: &Path) -> Result<WinServiceStatusView, String> {
+        Err("仅 Windows 支持停止 P2PCLI 系统服务".to_string())
+    }
+}
+
+#[cfg_attr(mobile, allow(unused_imports))]
+pub(crate) use imp::{
+    install, is_service_autostart_active, notify_gui_exiting, notify_gui_started, start, status,
+    stop, uninstall,
+};

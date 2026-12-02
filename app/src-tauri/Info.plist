@@ -4,5 +4,7 @@
 <dict>
   <key>NSLocalNetworkUsageDescription</key>
   <string>P2PCLI 需要访问局域网，才能和同一网络里的电脑直接连接。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>P2PCLI 仅在你手动开启远程麦克风穿透时使用麦克风，将声音传给对方电脑的虚拟麦克风。</string>
 </dict>
 </plist>

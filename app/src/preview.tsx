@@ -82,6 +82,7 @@ const previewSettings: SettingsView = {
   autostart_enabled: true,
   autostart_silent: true,
   autostart_registered: false,
+  autostart_managed_by_service: false,
   relay_pool: { include_official: true, entries: [], device_preferred: {} },
   official_relays: previewOfficialRelays,
   effective_relay: null, effective_server: "wss://p2pcli.aiqji.cn",
@@ -1269,6 +1270,51 @@ mockIPC(
       case "screen_set_tabbed_mode":
         previewScreen.single_window_tabs = (args as { enabled: boolean }).enabled;
         return { ...previewScreen };
+      case "win_service_status":
+      case "win_service_install":
+      case "win_service_uninstall":
+      case "win_service_start":
+      case "win_service_stop":
+        return {
+          supported: false,
+          installed: false,
+          running: false,
+          auto_start: false,
+          helper_connected: false,
+          standby_active: false,
+          elevated: false,
+          bundled_available: false,
+          can_install: false,
+          data_dir: null,
+          note: null,
+        };
+      case "win_vdd_status":
+      case "win_vdd_install":
+      case "win_vdd_set_enabled":
+        return {
+          supported: false,
+          state: "not_installed",
+          driver_name: null,
+          pipe_connected: false,
+          config_path: null,
+          virtual_display_ids: [],
+          release_url: "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest",
+          arch: "x86_64",
+          note: null,
+        };
+      case "win_mic_status":
+      case "win_mic_select":
+        return {
+          supported: false,
+          driver_ready: false,
+          selected_device: null,
+          active_device: null,
+          devices: [],
+          install_hint: null,
+        };
+      case "screen_set_mic":
+      case "screen_push_mic_pcm":
+        return null;
       case "screen_reconnect":
         return {
           conn_id: 1,

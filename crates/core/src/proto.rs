@@ -235,6 +235,8 @@ pub enum Msg {
     /// 远程画面的声音：观看方开，带上 ScreenStarted.audio_token，被连方往这条流里写 Opus 包（见 screen_audio）。
     /// 只在 audio_token 不是 0 时用
     ScreenAudio { token: u64 },
+    /// 双向远程麦克风穿透：观看方手动开启麦克风后开流，带上 ScreenStarted.mic_token，持续写入 48kHz Opus 包
+    ScreenMicAudio { token: u64 },
     /// 不开远程画面，在独立控制流上双向实时同步剪贴板（零画面流量）。需要 clipboard_sync_v1
     ClipSyncOpen,
     /// 被连方就绪后返回其 HostClip 注册令牌，双方随后可在同一条流收发 ClipSyncMsg

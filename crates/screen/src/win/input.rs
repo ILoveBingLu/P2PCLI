@@ -2,8 +2,9 @@
 //! 以管理员身份运行的窗口（UIPI）、UAC 弹窗和锁屏界面收不到普通程序注入的事件，这是系统的限制。
 
 use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use p2pcli_core::screen::{InputEvent, LockKeys, MouseButton};
 use p2pcli_core::screen_keys::lock_key_toggles;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,10 +36,25 @@ pub struct Injector {
 /// 注入的键鼠都打上这个标记：隐私屏拦本机键鼠时认它放行
 const TAG: usize = crate::privacy::INPUT_TAG as usize;
 
-fn send(inputs: &[INPUT]) {
-    unsafe {
-        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+fn send(inputs: &[INPUT]) -> u32 {
+    unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) }
+}
+
+fn send_checked(inputs: &[INPUT]) -> Result<()> {
+    let sent = send(inputs);
+    if !inputs.is_empty() && sent == 0 {
+        if let Some(msg) = super::service_bridge::detect_uipi_foreground_block() {
+            bail!("{msg}");
+        }
     }
+    Ok(())
+}
+
+pub fn inject_direct(display: &str, ev: &InputEvent) -> Result<()> {
+    static DIRECT: OnceLock<Mutex<Injector>> = OnceLock::new();
+    let mutex = DIRECT.get_or_init(|| Mutex::new(Injector::default()));
+    let mut guard = mutex.lock().unwrap();
+    guard.inject_local(display, ev)
 }
 
 fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -155,18 +171,48 @@ impl Injector {
     }
 
     pub fn inject(&mut self, display: &str, ev: &InputEvent) -> Result<()> {
+        if let InputEvent::Key { ref code, down: true } = *ev
+            && code == "Delete"
+            && self.keys.iter().any(|(s, _)| *s == 0x1D)
+            && self.keys.iter().any(|(s, _)| *s == 0x38)
+            && super::service_bridge::try_helper_send_sas().is_ok()
+        {
+            return Ok(());
+        }
+        if let Ok(true) = super::service_bridge::try_helper_inject(display, ev) {
+            match *ev {
+                InputEvent::Key { ref code, down } => {
+                    if let Some((scan, extended)) = crate::keymap::windows(code) {
+                        if down {
+                            self.keys.insert((scan, extended));
+                        } else {
+                            self.keys.remove(&(scan, extended));
+                        }
+                    }
+                }
+                InputEvent::ReleaseAll => {
+                    self.keys.clear();
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        self.inject_local(display, ev)
+    }
+
+    pub fn inject_local(&mut self, display: &str, ev: &InputEvent) -> Result<()> {
         let abs = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         match *ev {
             InputEvent::Move { x, y } => {
                 let (ax, ay) = self.absolute(display, x, y)?;
-                send(&[mouse(ax, ay, 0, abs)]);
+                send_checked(&[mouse(ax, ay, 0, abs)])?;
             }
             InputEvent::Button { button, down, x, y } => {
                 let (ax, ay) = self.absolute(display, x, y)?;
                 let (flags, data) = button_flags(button, down);
                 self.buttons[button as usize] = down;
                 // 先移过去再按，同一批发出去
-                send(&[mouse(ax, ay, 0, abs), mouse(ax, ay, data, flags | abs)]);
+                send_checked(&[mouse(ax, ay, 0, abs), mouse(ax, ay, data, flags | abs)])?;
             }
             InputEvent::Wheel { dx, dy, x, y } => {
                 // 滚轮落在鼠标下面的窗口上：鼠标不在滚轮的位置（移动事件丢了、还没到）就先移过去，同一批发出去
@@ -191,7 +237,7 @@ impl Injector {
                     inputs.push(mouse(0, 0, h, MOUSEEVENTF_HWHEEL));
                 }
                 if !inputs.is_empty() {
-                    send(&inputs);
+                    send_checked(&inputs)?;
                 }
             }
             InputEvent::Key { ref code, down } => {
@@ -201,27 +247,27 @@ impl Injector {
                     } else {
                         self.keys.remove(&(scan, extended));
                     }
-                    send(&[key(scan, extended, down)]);
+                    send_checked(&[key(scan, extended, down)])?;
                 }
             }
             InputEvent::Text { ref text } => {
                 // 按着的修饰键会把字变成快捷键：先松开
-                self.inject(display, &InputEvent::ReleaseAll)?;
+                self.inject_local(display, &InputEvent::ReleaseAll)?;
                 for chunk in text_inputs(text).chunks(200) {
-                    send(chunk);
+                    send_checked(chunk)?;
                 }
             }
             InputEvent::RelativeMove { dx, dy } => {
                 // 不带 ABSOLUTE 就是相对移动；用 Raw Input 的游戏收到的就是这个移动量
                 let (x, y) = (dx.round() as i32, dy.round() as i32);
                 if x != 0 || y != 0 {
-                    send(&[mouse(x, y, 0, MOUSEEVENTF_MOVE)]);
+                    send_checked(&[mouse(x, y, 0, MOUSEEVENTF_MOVE)])?;
                 }
             }
             InputEvent::ButtonHere { button, down } => {
                 let (flags, data) = button_flags(button, down);
                 self.buttons[button as usize] = down;
-                send(&[mouse(0, 0, data, flags)]);
+                send_checked(&[mouse(0, 0, data, flags)])?;
             }
             InputEvent::WheelHere { dx, dy } => {
                 self.wheel.0 += -dy * WHEEL_PER_PIXEL;
@@ -238,7 +284,7 @@ impl Injector {
                     inputs.push(mouse(0, 0, h, MOUSEEVENTF_HWHEEL));
                 }
                 if !inputs.is_empty() {
-                    send(&inputs);
+                    send_checked(&inputs)?;
                 }
             }
             InputEvent::ReleaseAll => {

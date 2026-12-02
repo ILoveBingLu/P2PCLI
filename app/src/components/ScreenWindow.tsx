@@ -25,6 +25,8 @@ import {
   LoaderCircle,
   Lock,
   Maximize2,
+  Mic,
+  MicOff,
   Monitor,
   MousePointer2,
   MousePointerClick,
@@ -46,8 +48,11 @@ import {
   X,
 } from "lucide-react";
 import { PcmPlayer } from "./audioPlayer";
+import { MicCapturer } from "./micCapturer";
 import {
   api,
+  displayRefreshHz,
+  type HostPrivilegeStatus,
   type KeyGrabEventPayload,
   type KeyGrabStatusView,
   type ScreenDisplay,
@@ -179,16 +184,20 @@ function shortcutNote(item: SystemShortcutAction): string | undefined {
 }
 
 /** 工具栏的屏幕菜单：切屏幕、分屏独立窗口、换分辨率、建删虚拟屏 */
-function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove, onOpenNewWindow, onExpandAll }: {
+function DisplayMenu({ started, display, busy, vddAutoMatch, vddPausePhysical, onSwitch, onMode, onAdd, onRemove, onOpenNewWindow, onExpandAll, onToggleVddAutoMatch, onToggleVddPausePhysical }: {
   started: ScreenStarted;
   display: string | null;
   busy: boolean;
+  vddAutoMatch: boolean;
+  vddPausePhysical: boolean;
   onSwitch: (d: ScreenDisplay) => void;
   onMode: (d: ScreenDisplay, mode: ScreenDisplayMode) => void;
   onAdd: (mode: ScreenDisplayMode) => void;
   onRemove: (d: ScreenDisplay) => void;
   onOpenNewWindow: (d: ScreenDisplay) => void;
   onExpandAll: () => void;
+  onToggleVddAutoMatch: (on: boolean) => void;
+  onToggleVddPausePhysical: (on: boolean) => void;
 }) {
   const displays = started.displays;
   const cur = displays.find((d) => d.id === display);
@@ -211,6 +220,8 @@ function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove
       if (m && !sameMode(m, cur.mode)) onMode(cur, m);
     } else if (kind === "add") onAdd(arg === "hidpi" ? VIRTUAL_HIDPI : VIRTUAL_PLAIN);
     else if (kind === "remove" && cur) onRemove(cur);
+    else if (kind === "vdd-match") onToggleVddAutoMatch(!vddAutoMatch);
+    else if (kind === "vdd-pause") onToggleVddPausePhysical(!vddPausePhysical);
   };
   return (
     <Dropdown>
@@ -279,6 +290,25 @@ function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove
                   <Label>{t("删除这块虚拟屏")}</Label>
                 </Dropdown.Item>
               ) : null}
+            </Dropdown.Section>
+          ) : null}
+          {started.vdd_dynamic_match ? (
+            <Dropdown.Section>
+              <Header>{t("自适应虚拟屏 (Apollo)")}</Header>
+              <Dropdown.Item key="vdd-match" id="vdd-match" textValue={t("按窗口比例动态匹配虚拟屏")}>
+                <div className="flex min-w-0 flex-col">
+                  <Label>{t("按窗口比例动态匹配虚拟屏")}</Label>
+                  <Description>{t("连接时自动创建贴合本机窗口比例与 HiDPI 的虚拟屏")}</Description>
+                </div>
+                {vddAutoMatch && <Check className="ml-auto size-4" aria-hidden="true" />}
+              </Dropdown.Item>
+              <Dropdown.Item key="vdd-pause" id="vdd-pause" textValue={t("开启时暂停对方物理显示器")}>
+                <div className="flex min-w-0 flex-col">
+                  <Label>{t("开启时暂停对方物理显示器")}</Label>
+                  <Description>{t("仅保留虚拟屏输出，断开时强制恢复原桌面布局")}</Description>
+                </div>
+                {vddPausePhysical && <Check className="ml-auto size-4" aria-hidden="true" />}
+              </Dropdown.Item>
             </Dropdown.Section>
           ) : null}
         </Dropdown.Menu>
@@ -928,6 +958,21 @@ function ScreenSessionPane({
   /** 浏览器不让自动出声（这个窗口还没被点过）：提示点一下 */
   const [audioBlocked, setAudioBlocked] = useState(false);
   const player = useRef<PcmPlayer | null>(null);
+  /** 双向远程麦克风穿透：严格默认关闭，仅本次会话手动开启且绝不持久化 */
+  const [micOn, setMicOn] = useState(false);
+  const micOnRef = useRef(false);
+  micOnRef.current = micOn;
+  const [micBusy, setMicBusy] = useState(false);
+  const micCapturer = useRef<MicCapturer | null>(null);
+  const stopMic = useCallback(() => {
+    micCapturer.current?.stop();
+    micCapturer.current = null;
+    micOnRef.current = false;
+    setMicOn(false);
+    setMicBusy(false);
+  }, []);
+  /** 被控端遇 UIPI / UAC / 安全桌面拦截提示 */
+  const [privilegeAlert, setPrivilegeAlert] = useState<{ reason: string; status: HostPrivilegeStatus } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [hwNote, setHwNote] = useState<string | null>(null);
   // 连接详情：对方信息、线路，解码器在用的格式
@@ -1586,6 +1631,8 @@ function ScreenSessionPane({
           setStarted((s) => (s ? { ...s, displays } : s));
           setDisplayBusy(false);
           if (ev.msg.note) toast.notice(ev.msg.note);
+        } else if (ev.msg.t === "privilege_blocked") {
+          setPrivilegeAlert({ reason: ev.msg.reason, status: ev.msg.status });
         }
         return;
       case "notice":
@@ -1594,6 +1641,7 @@ function ScreenSessionPane({
         return;
       case "closed": {
         screenId.current = null;
+        stopMic();
         resetDecoder();
         setStats(null);
         setRecv(null);
@@ -1611,7 +1659,7 @@ function ScreenSessionPane({
         return;
       }
     }
-  }, [clearReconnectTimer, configure, decodeFrame, resetDecoder]);
+  }, [clearReconnectTimer, configure, decodeFrame, resetDecoder, stopMic]);
 
   // ---------------------------------------------------------------- 开始看：连上设备就开，断了等重连再开
 
@@ -1650,8 +1698,23 @@ function ScreenSessionPane({
         setPhase({ kind: "asking" });
       }
       try {
-        const [codecs, chroma444] = await Promise.all([supportedCodecs(), supportsHevc444()]);
+        const [codecs, chroma444, refreshHz] = await Promise.all([
+          supportedCodecs(),
+          supportsHevc444(),
+          displayRefreshHz(),
+        ]);
         if (cancelled) return;
+        const sSize = stageSizeRef.current;
+        const vddMatch =
+          prefsRef.current.vddAutoMatch && sSize.width > 0 && sSize.height > 0
+            ? {
+                width: Math.max(640, Math.round(sSize.width * dpr)),
+                height: Math.max(480, Math.round(sSize.height * dpr)),
+                scale_percent: Math.round(dpr * 100),
+                refresh_hz: refreshHz || 60,
+                pause_physical: prefsRef.current.vddPausePhysical,
+              }
+            : null;
         const opened = await api.screenOpen(
           connId,
           qualityRef.current,
@@ -1670,10 +1733,20 @@ function ScreenSessionPane({
             stillCrisp: prefsRef.current.stillCrispRefresh,
             adaptiveResolution: prefsRef.current.adaptiveResolution,
           },
+          vddMatch,
         );
         if (cancelled) { void api.screenClose(opened.screen_id); return; }
         screenId.current = opened.screen_id;
         setStarted(opened.started);
+        if (opened.started.host_privilege?.uipi_blocked) {
+          setPrivilegeAlert({
+            reason: opened.started.host_privilege.blocked_process
+              ?? t("被控端当前前台窗口正以管理员或高权限身份运行（UIPI 隔离），未启用系统服务时鼠标与键盘可能无法穿透。"),
+            status: opened.started.host_privilege,
+          });
+        } else {
+          setPrivilegeAlert(null);
+        }
         setRemoteLocks(opened.started.lock_keys ?? null);
         setDisplayBusy(false);
         setDisplay(opened.started.display);
@@ -1731,6 +1804,7 @@ function ScreenSessionPane({
     })();
     return () => {
       cancelled = true;
+      stopMic();
       if (screenId.current != null) void api.screenClose(screenId.current);
       screenId.current = null;
       resetDecoder();
@@ -2248,9 +2322,10 @@ function ScreenSessionPane({
   }, [active]);
 
   useEffect(() => () => {
+    stopMic();
     player.current?.close();
     player.current = null;
-  }, []);
+  }, [stopMic]);
   const toggleAudio = () => {
     const on = !audioOn;
     setAudioOn(on);
@@ -2258,6 +2333,46 @@ function ScreenSessionPane({
     player.current?.setMuted(!on);
     if (on) player.current?.resume();
     if (screenId.current != null) void api.screenSetAudio(screenId.current, on).catch(() => {});
+  };
+  const toggleMic = async () => {
+    const sid = screenId.current;
+    if (sid == null || micBusy || !started?.mic_token) return;
+    if (!started.mic_driver_ready) {
+      toast.notice(t("被控端未检测到虚拟麦克风驱动（推荐在被控端安装 VB-Audio Virtual Cable 后于「设置 → 远程画面」选择 CABLE Input）。"));
+    }
+    if (micOnRef.current) {
+      stopMic();
+      await api.screenSetMic(sid, false).catch(() => {});
+      return;
+    }
+    setMicBusy(true);
+    let remoteEnabled = false;
+    try {
+      await api.screenSetMic(sid, true);
+      remoteEnabled = true;
+      const capturer = await MicCapturer.start((pcm) => {
+        const curId = screenId.current;
+        if (curId != null && micOnRef.current) {
+          void api.screenPushMicPcm(curId, pcm).catch(() => {});
+        }
+      });
+      if (screenId.current !== sid) {
+        capturer.stop();
+        await api.screenSetMic(sid, false).catch(() => {});
+        return;
+      }
+      micCapturer.current = capturer;
+      micOnRef.current = true;
+      setMicOn(true);
+    } catch (e) {
+      if (remoteEnabled) {
+        await api.screenSetMic(sid, false).catch(() => {});
+      }
+      stopMic();
+      toast.error(String(e));
+    } finally {
+      setMicBusy(false);
+    }
   };
   const hasAudio = !!started?.audio_token;
 
@@ -2429,6 +2544,56 @@ function ScreenSessionPane({
   const platformsDiffer = !!device?.platform && (device.platform === "macos") !== isMac;
   const live = phase.kind === "live";
   const canControl = !!started?.control;
+  const vddResizeTimer = useRef<number | null>(null);
+  const lastVddSig = useRef<string>("");
+  useEffect(() => {
+    if (vddResizeTimer.current != null) {
+      window.clearTimeout(vddResizeTimer.current);
+      vddResizeTimer.current = null;
+    }
+    if (!live || !canControl || !started?.vdd_dynamic_match || !prefs.vddAutoMatch) {
+      lastVddSig.current = "";
+      return;
+    }
+    if (stageSize.width <= 0 || stageSize.height <= 0 || screenId.current == null) return;
+    const w = Math.max(640, Math.round(stageSize.width * dpr));
+    const h = Math.max(480, Math.round(stageSize.height * dpr));
+    const scale = Math.round(dpr * 100);
+    const sig = `${w}x${h}@${scale}:${prefs.vddPausePhysical ? 1 : 0}`;
+    if (sig === lastVddSig.current) return;
+    vddResizeTimer.current = window.setTimeout(() => {
+      vddResizeTimer.current = null;
+      void displayRefreshHz().then((refreshHz) => {
+        if (screenId.current == null || !prefsRef.current.vddAutoMatch) return;
+        lastVddSig.current = sig;
+        send({
+          t: "match_virtual_display",
+          req: {
+            width: w,
+            height: h,
+            scale_percent: scale,
+            refresh_hz: refreshHz || 60,
+            pause_physical: prefsRef.current.vddPausePhysical,
+          },
+        });
+      });
+    }, 500);
+    return () => {
+      if (vddResizeTimer.current != null) {
+        window.clearTimeout(vddResizeTimer.current);
+        vddResizeTimer.current = null;
+      }
+    };
+  }, [live, canControl, started?.vdd_dynamic_match, prefs.vddAutoMatch, prefs.vddPausePhysical, stageSize.width, stageSize.height, dpr, send]);
+  const toggleVddAutoMatch = (on: boolean) => {
+    updatePrefs({ vddAutoMatch: on });
+    if (screenId.current != null && started?.vdd_dynamic_match && !on) {
+      send({ t: "disable_matched_virtual_display" });
+    }
+  };
+  const toggleVddPausePhysical = (on: boolean) => {
+    updatePrefs({ vddPausePhysical: on });
+  };
   const latency = stats?.encodeMs != null && path?.rtt_ms != null && decodeShown != null ? stats.encodeMs + path.rtt_ms / 2 + decodeShown : null;
   const platformShortcuts = useMemo(() => shortcutsForPlatform(device?.platform), [device?.platform]);
 
@@ -2631,16 +2796,20 @@ function ScreenSessionPane({
               </Section>
             ) : undefined} />
         )}
-        {live && started && canControl && (started.display_modes || started.virtual_displays) && (
+        {live && started && canControl && (started.display_modes || started.virtual_displays || started.vdd_dynamic_match) && (
           <DisplayMenu started={started} display={display} busy={displayBusy}
+            vddAutoMatch={prefs.vddAutoMatch}
+            vddPausePhysical={prefs.vddPausePhysical}
             onSwitch={changeDisplay}
             onMode={(d, mode) => displayAction({ t: "set_mode", display: d.id, mode })}
             onAdd={(mode) => displayAction({ t: "add_virtual", mode })}
             onRemove={(d) => displayAction({ t: "remove_virtual", display: d.id })}
             onOpenNewWindow={openDisplayWindow}
-            onExpandAll={expandAllDisplays} />
+            onExpandAll={expandAllDisplays}
+            onToggleVddAutoMatch={toggleVddAutoMatch}
+            onToggleVddPausePhysical={toggleVddPausePhysical} />
         )}
-        {live && started && !(canControl && (started.display_modes || started.virtual_displays)) && started.displays.length > 1 && (
+        {live && started && !(canControl && (started.display_modes || started.virtual_displays || started.vdd_dynamic_match)) && started.displays.length > 1 && (
           <>
             <div className="screen-segment" role="group" aria-label={t("屏幕")}>
               {started.displays.map((d) => (
@@ -2852,6 +3021,20 @@ function ScreenSessionPane({
             {audioOn ? <Volume2 /> : <VolumeX />}
           </Button>
         )}
+        {live && !!started?.mic_token && (
+          <Button variant="ghost" size="icon-sm" className="screen-tool"
+            data-active={micOn ? "" : undefined}
+            disabled={micBusy}
+            title={!started.mic_driver_ready
+              ? t("被控端未检测到虚拟麦克风驱动（点此查看配置提示）")
+              : micOn
+                ? t("正在向对方发送本机麦克风声音，点一下关闭（默认关闭）")
+                : t("开启双向麦克风穿透：将本机语音实时送入对方虚拟麦克风（默认关闭）")}
+            aria-label={micOn ? t("关闭麦克风") : t("开启麦克风")}
+            onPress={() => void toggleMic()}>
+            {micOn ? <Mic /> : <MicOff />}
+          </Button>
+        )}
         {canExtraInput && (
           <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={textOpen ? "" : undefined}
             title={t("送一段文字过去：用本机的输入法打，对方没装中文输入法也能输入")}
@@ -3035,6 +3218,36 @@ function ScreenSessionPane({
                 ))}
               </div>
             </div>
+          </div>
+        )}
+        {privilegeAlert && (
+          <div
+            role="status"
+            className="absolute top-3 left-1/2 z-20 flex max-w-[min(640px,calc(100%-24px))] -translate-x-1/2 items-center gap-2.5 rounded-lg border border-amber-500/50 bg-amber-950/90 px-3 py-2 text-xs text-amber-100 shadow-lg backdrop-blur"
+          >
+            <TriangleAlert className="size-4 shrink-0 text-amber-400" aria-hidden="true" />
+            <span className="min-w-0 flex-1 leading-snug">{privilegeAlert.reason}</span>
+            {privilegeAlert.status.can_install_service && !privilegeAlert.status.service_running && (
+              <Button
+                size="xs"
+                variant="outline"
+                className="border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                onPress={() => {
+                  send({ t: "prompt_service_install" });
+                  toast.notice(t("已在被控端拉起系统服务安装授权窗口"));
+                }}
+              >
+                {t("一键安装系统服务")}
+              </Button>
+            )}
+            <button
+              type="button"
+              className="rounded p-0.5 text-amber-200/80 hover:bg-amber-500/20 hover:text-amber-100"
+              aria-label={t("关闭提示")}
+              onClick={() => setPrivilegeAlert(null)}
+            >
+              <X className="size-3.5" />
+            </button>
           </div>
         )}
         {live && hasAudio && audioOn && audioBlocked && (
