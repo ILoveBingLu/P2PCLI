@@ -3876,6 +3876,192 @@ html[data-mobile] [role="dialog"] {
 .screen-reveal-tab:focus-visible { opacity: 1; }
 .screen-reveal-tab > svg { width: 12px; height: 12px; }
 
+/* 单窗口多远控分页容器与顶部标签条 */
+.screen-pane-slot {
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+.screen-tab-bar {
+  position: relative;
+  z-index: 18;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--sidebar) 92%, #000);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+.screen-window[data-fullscreen][data-toolbar-shown] .screen-tab-bar {
+  position: absolute;
+  top: 44px;
+  left: 0;
+  right: 0;
+}
+.screen-tab-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  min-width: 112px;
+  max-width: 220px;
+  padding: 0 6px 0 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+.screen-tab-item:hover {
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  color: var(--foreground);
+}
+.screen-tab-item[data-active] {
+  background: var(--surface);
+  color: var(--foreground);
+  border-color: color-mix(in srgb, var(--border) 90%, transparent);
+  font-weight: 500;
+}
+.screen-tab-item[data-dragging] {
+  opacity: 0.7;
+}
+.screen-tab-item[data-detach-ready] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+}
+.screen-tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.screen-tab-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0.65;
+  transition: opacity 120ms ease;
+}
+.screen-tab-item:hover .screen-tab-actions,
+.screen-tab-item[data-active] .screen-tab-actions {
+  opacity: 1;
+}
+.screen-tab-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: inherit;
+  cursor: pointer;
+}
+.screen-tab-icon-btn:hover {
+  background: color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+.screen-tab-icon-btn > svg {
+  width: 12px;
+  height: 12px;
+}
+.screen-tab-detach-pill {
+  position: fixed;
+  top: 86px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.4);
+}
+
+/* 画中画悬浮控制条：平时隐匿，悬停/聚焦显露，可拖动窗口、防误触开关、透明度滑块与还原 */
+.screen-pip-overlay {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  border: 1px solid rgb(255 255 255 / 0.16);
+  background: rgb(14 16 20 / 0.78);
+  color: #fff;
+  font-size: 12px;
+  backdrop-filter: blur(10px);
+  opacity: 0.12;
+  transition: opacity 160ms ease;
+}
+.screen-window[data-pip]:hover .screen-pip-overlay,
+.screen-pip-overlay:focus-within {
+  opacity: 1;
+}
+.screen-pip-drag {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  cursor: move;
+}
+.screen-pip-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.screen-pip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: rgb(255 255 255 / 0.88);
+  cursor: pointer;
+}
+.screen-pip-btn:hover {
+  background: rgb(255 255 255 / 0.14);
+}
+.screen-pip-btn.is-active {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: #fff;
+}
+.screen-pip-btn > svg {
+  width: 13px;
+  height: 13px;
+}
+.screen-pip-opacity {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: rgb(255 255 255 / 0.85);
+}
+.screen-pip-opacity input[type="range"] {
+  width: 60px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 
 /* === 主窗口启动屏动画 === */
 .splash-screen {

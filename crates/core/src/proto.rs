@@ -35,6 +35,8 @@ pub const WEB_IDE_V1: &str = "web_ide_v1";
 pub const SMART_DROP_V1: &str = "smart_drop_v1";
 /// 好友中继一键借出与采纳名片
 pub const RELAY_OFFER_V1: &str = "relay_offer_v1";
+/// 不开远程画面，仅经由低开销控制流独立双向同步剪贴板
+pub const CLIPBOARD_SYNC_V1: &str = "clipboard_sync_v1";
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
 pub const MAX_FRAME: usize = 1 << 20;
@@ -233,6 +235,10 @@ pub enum Msg {
     /// 远程画面的声音：观看方开，带上 ScreenStarted.audio_token，被连方往这条流里写 Opus 包（见 screen_audio）。
     /// 只在 audio_token 不是 0 时用
     ScreenAudio { token: u64 },
+    /// 不开远程画面，在独立控制流上双向实时同步剪贴板（零画面流量）。需要 clipboard_sync_v1
+    ClipSyncOpen,
+    /// 被连方就绪后返回其 HostClip 注册令牌，双方随后可在同一条流收发 ClipSyncMsg
+    ClipSyncStarted { token: u64 },
     /// 在对方电脑上跑一条命令，不开终端：输出走原始字节帧，第一个字节是 1（标准输出）或 2（标准错误）
     Exec {
         command: String,
@@ -553,6 +559,8 @@ mod tests {
                 accepted: true,
                 message: Some("已采纳".into()),
             },
+            Msg::ClipSyncOpen,
+            Msg::ClipSyncStarted { token: 0x1234_5678 },
         ];
         for msg in msgs {
             let json = serde_json::to_string(&msg).unwrap();

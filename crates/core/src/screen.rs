@@ -1807,7 +1807,7 @@ where
         tokio::task::spawn_blocking(move || backend.cursor(&display).is_some()).await.unwrap_or(false)
     };
     // 剪贴板互通只在能操作时开：只给看的人拿不到这边复制的东西。只发会话里新复制的，不把原有的塞给观看方
-    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<HostMsg>();
+    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<crate::screen_clip::ClipSyncMsg>();
     let clip = match backend.clipboard() {
         Some(platform) if open.clipboard && control => {
             let sync = tokio::task::spawn_blocking(move || crate::screen_clip::ClipSync::new(platform, tokio::runtime::Handle::current(), false)).await?;
@@ -2497,7 +2497,7 @@ where
             }
             // 剪贴板：本机新复制的清单、要观看方剪贴板里的内容
             Some(msg) = clip_rx.recv() => {
-                if out_tx.send(json(&Wire::Host { msg })).await.is_err() { break Ok(()); }
+                if out_tx.send(json(&Wire::Host { msg: msg.into_screen_host_msg() })).await.is_err() { break Ok(()); }
             }
             Some(c) = cursor_rx.recv() => {
                 // 暂停时画面整个不发，指针也不发

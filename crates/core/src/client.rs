@@ -18,7 +18,7 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
 use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
@@ -119,7 +119,7 @@ pub async fn handshake(
             password,
             version: me.version.clone(),
             os: me.os.clone(),
-            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), RELAY_OFFER_V1.into(), SMART_DROP_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
+            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), RELAY_OFFER_V1.into(), SMART_DROP_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), CLIPBOARD_SYNC_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
         },
     )
     .await?;
@@ -614,6 +614,38 @@ impl RemoteHost {
 
     pub fn supports_screen(&self) -> bool {
         matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == crate::screen::SCREEN_V1))
+    }
+
+    pub fn supports_clipboard_sync(&self) -> bool {
+        matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == CLIPBOARD_SYNC_V1))
+    }
+
+    /// 不开远程画面，在独立低开销控制流上建立双向剪贴板同步（零画面流量）
+    pub async fn open_clipboard_sync(
+        self: &Arc<Self>,
+        platform: Arc<dyn crate::screen_clip::ClipPlatform>,
+    ) -> Result<crate::screen_clip::StandaloneClipClient> {
+        if self.is_local() {
+            bail!("这是本机，无需同步剪贴板");
+        }
+        if !self.supports_clipboard_sync() {
+            bail!("对方的 P2PCLI 版本较旧或系统不支持独立剪贴板同步，请更新对方的 P2PCLI");
+        }
+        let (send, mut recv) = self.open_stream(&Msg::ClipSyncOpen).await?;
+        match timeout(Duration::from_secs(15), read_msg(&mut recv))
+            .await
+            .map_err(|_| anyhow!("对方响应独立剪贴板同步超时"))??
+        {
+            Msg::ClipSyncStarted { token } => Ok(crate::screen_clip::StandaloneClipClient::start(
+                self.clone(),
+                token,
+                platform,
+                send,
+                recv,
+            )),
+            Msg::Error { message } => bail!("{message}"),
+            other => bail!("意外的回复：{other:?}"),
+        }
     }
 
     /// 看对方的画面。走中继时直接不开；对方要点同意（受信设备按对方的设置可以直接放行）

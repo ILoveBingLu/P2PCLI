@@ -139,6 +139,8 @@ mod tests {
     #[test]
     fn validates_like_desktop() {
         assert!(validate(MobileSettings { proxy: Some("socks5://x".into()), ..Default::default() }).is_err());
+        assert!(validate(MobileSettings { proxy: Some("socks5://127.0.0.1:1080".into()), ..Default::default() }).is_ok());
+        assert!(validate(MobileSettings { proxy: Some("socks5h://u:p@127.0.0.1:1080".into()), ..Default::default() }).is_ok());
         assert!(validate(MobileSettings { relay: Some("not a url".into()), ..Default::default() }).is_err());
         let ok = validate(MobileSettings {
             device_name: Some("  我的手机 ".into()),

@@ -37,6 +37,55 @@ pub const POLL: Duration = Duration::from_millis(300);
 /// 记住自己最近几份清单：对方粘贴到一半时本机又复制了别的，前一份的文件照样能传完
 const KEEP_MINE: usize = 4;
 
+/// 一份剪贴板清单；后面可能跟多个文件/大图片懒传输
+pub const MAX_CLIP_SYNC_FRAME: usize = 8 << 20;
+
+/// 剪贴板实时同步控制流上的双向消息（同时供远程画面控制流与独立剪贴板同步流复用）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClipSyncMsg {
+    Offer { offer: ClipOffer },
+    Want { req: u64, offer: u64, what: ClipWhat },
+}
+
+impl ClipSyncMsg {
+    pub fn into_screen_host_msg(self) -> crate::screen::HostMsg {
+        match self {
+            Self::Offer { offer } => crate::screen::HostMsg::ClipOffer { offer },
+            Self::Want { req, offer, what } => crate::screen::HostMsg::ClipWant { req, offer, what },
+        }
+    }
+}
+
+pub async fn write_clip_sync_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &ClipSyncMsg) -> Result<()> {
+    let body = serde_json::to_vec(msg)?;
+    if body.len() > MAX_CLIP_SYNC_FRAME {
+        bail!("剪贴板控制消息过大：{} 字节", body.len());
+    }
+    let mut head = [0u8; 5];
+    head[0] = crate::proto::KIND_MSG;
+    head[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
+    w.write_all(&head).await?;
+    w.write_all(&body).await?;
+    Ok(())
+}
+
+pub async fn read_clip_sync_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<ClipSyncMsg>> {
+    let mut head = [0u8; 5];
+    match r.read_exact(&mut head).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+    if head[0] != crate::proto::KIND_MSG || len > MAX_CLIP_SYNC_FRAME {
+        bail!("剪贴板控制帧格式不对");
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).await.context("剪贴板控制帧没读完连接就断了")?;
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
 /// 一份剪贴板清单
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipOffer {
@@ -190,6 +239,11 @@ impl ClipSync {
         clean_staging();
         let seen = if push_existing { None } else { Some(platform.change_count()) };
         Arc::new(Self { platform, rt, seen: Mutex::new(seen), next_id: AtomicU64::new(1), mine: Mutex::new(VecDeque::new()) })
+    }
+
+    /// 把当前本机剪贴板版本号记为已处理（从暂停恢复时调用，避免重发旧内容）。
+    pub fn sync_seen(&self) {
+        *self.seen.lock().unwrap() = Some(self.platform.change_count());
     }
 
     /// 本机剪贴板变了就读出清单（会读剪贴板，别在异步任务里调）。没变、是对方的、空的返回空
@@ -686,7 +740,7 @@ impl ClipSource for RemoteSource {
 
 // ---------------------------------------------------------------- 被连方
 
-/// 被连方这一路画面的剪贴板：观看方开来的内容流按 token 找到它
+/// 被连方这一路或独立通道的剪贴板：观看方开来的内容流按 token 找到它
 pub struct HostClip {
     remote: iroh::EndpointId,
     /// 这一路画面的连接：要观看方的内容前看一眼线路，直连优先
@@ -695,14 +749,15 @@ pub struct HostClip {
     token: u64,
     next_req: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<iroh::endpoint::RecvStream>>>,
-    /// 要发给观看方的 ClipOffer、ClipWant
-    out: mpsc::UnboundedSender<crate::screen::HostMsg>,
+    /// 要发给对端的 ClipSyncMsg（Offer / Want）
+    out: mpsc::UnboundedSender<ClipSyncMsg>,
+    closed: Arc<tokio::sync::Notify>,
 }
 
 static HOST_CLIPS: Mutex<Option<HashMap<u64, Weak<HostClip>>>> = Mutex::new(None);
 
 impl HostClip {
-    pub fn register(conn: iroh::endpoint::Connection, sync: Arc<ClipSync>, out: mpsc::UnboundedSender<crate::screen::HostMsg>) -> Arc<Self> {
+    pub fn register(conn: iroh::endpoint::Connection, sync: Arc<ClipSync>, out: mpsc::UnboundedSender<ClipSyncMsg>) -> Arc<Self> {
         let remote = conn.remote_id();
         let token = loop {
             let t: u64 = rand::random();
@@ -710,7 +765,16 @@ impl HostClip {
                 break t;
             }
         };
-        let clip = Arc::new(Self { remote, conn, sync, token, next_req: AtomicU64::new(1), pending: Mutex::new(HashMap::new()), out });
+        let clip = Arc::new(Self {
+            remote,
+            conn,
+            sync,
+            token,
+            next_req: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            out,
+            closed: Arc::new(tokio::sync::Notify::new()),
+        });
         HOST_CLIPS.lock().unwrap().get_or_insert_with(HashMap::new).insert(token, Arc::downgrade(&clip));
         clip
     }
@@ -719,17 +783,21 @@ impl HostClip {
         self.token
     }
 
-    /// 每隔一会儿看一眼本机剪贴板，变了就把清单发给观看方；画面结束（HostClip 丢掉）就停
+    /// 每隔一会儿看一眼本机剪贴板，变了就把清单发给对端；通道或画面结束（HostClip 丢掉）就停
     pub fn spawn_poll(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
+        let closed = self.closed.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(POLL).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL) => {}
+                    _ = closed.notified() => return,
+                }
                 let Some(clip) = weak.upgrade() else { return };
                 let sync = clip.sync.clone();
                 match tokio::task::spawn_blocking(move || sync.poll()).await {
                     Ok(Ok(Some(offer))) => {
-                        if clip.out.send(crate::screen::HostMsg::ClipOffer { offer }).is_err() {
+                        if clip.out.send(ClipSyncMsg::Offer { offer }).is_err() {
                             return;
                         }
                     }
@@ -748,13 +816,14 @@ impl HostClip {
         let clip = HOST_CLIPS.lock().unwrap().as_ref().and_then(|m| m.get(&token)).and_then(Weak::upgrade);
         match clip {
             Some(c) if c.remote == remote => Ok(c),
-            _ => bail!("这一路画面已经结束了"),
+            _ => bail!("这一路剪贴板同步已经结束了"),
         }
     }
 }
 
 impl Drop for HostClip {
     fn drop(&mut self) {
+        self.closed.notify_waiters();
         if let Some(m) = HOST_CLIPS.lock().unwrap().as_mut() {
             m.remove(&self.token);
         }
@@ -767,7 +836,7 @@ impl ClipFetch for HostFetch {
     fn fetch(&self, offer: u64, what: ClipWhat) -> BoxFuture<Result<Box<dyn AsyncRead + Send + Unpin>>> {
         let clip = self.0.upgrade();
         Box::pin(async move {
-            let clip = clip.ok_or_else(|| anyhow!("远程画面已经结束了，对方剪贴板里的内容拿不到了"))?;
+            let clip = clip.ok_or_else(|| anyhow!("远程剪贴板同步已经结束了，对方剪贴板里的内容拿不到了"))?;
             // 直连优先：要传的是大内容或文件，还在中继上的话先等一会儿直连
             let path = crate::path::wait_direct(&clip.conn, crate::path::DIRECT_WAIT).await;
             if path.kind == crate::path::PathKind::Relay {
@@ -776,15 +845,83 @@ impl ClipFetch for HostFetch {
             let req = clip.next_req.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
             clip.pending.lock().unwrap().insert(req, tx);
-            clip.out.send(crate::screen::HostMsg::ClipWant { req, offer, what }).map_err(|_| anyhow!("远程画面已经结束了"))?;
+            clip.out.send(ClipSyncMsg::Want { req, offer, what }).map_err(|_| anyhow!("远程剪贴板同步已经结束了"))?;
             drop(clip);
             let recv = tokio::time::timeout(Duration::from_secs(30), rx)
                 .await
                 .map_err(|_| anyhow!("对方一直没有送来剪贴板内容"))?
-                .map_err(|_| anyhow!("远程画面已经结束了"))?;
+                .map_err(|_| anyhow!("远程剪贴板同步已经结束了"))?;
             Ok(Box::new(recv) as Box<dyn AsyncRead + Send + Unpin>)
         })
     }
+}
+
+/// 被连方独立剪贴板控制流服务端：零视频捕获、零画面带宽，仅跑剪贴板双向清单与懒传输。
+pub async fn serve_standalone(
+    conn: iroh::endpoint::Connection,
+    platform: Arc<dyn ClipPlatform>,
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) -> Result<()> {
+    let sync = tokio::task::spawn_blocking(move || ClipSync::new(platform, Handle::current(), false)).await?;
+    let (tx, mut rx) = mpsc::unbounded_channel::<ClipSyncMsg>();
+    let clip = HostClip::register(conn.clone(), sync, tx);
+    crate::proto::write_msg(&mut send, &crate::proto::Msg::ClipSyncStarted { token: clip.token() }).await?;
+    clip.spawn_poll();
+
+    let (apply_tx, mut apply_rx) = mpsc::unbounded_channel::<ClipOffer>();
+    let apply_clip = clip.clone();
+    let apply_task = tokio::spawn(async move {
+        while let Some(offer) = apply_rx.recv().await {
+            let (sync, fetch) = (apply_clip.sync.clone(), apply_clip.fetcher());
+            match tokio::task::spawn_blocking(move || sync.apply(offer, fetch)).await {
+                Ok(Err(e)) => debug!("独立剪贴板写入本机失败：{e:#}"),
+                Err(e) => debug!("独立剪贴板写入任务失败：{e}"),
+                Ok(Ok(())) => {}
+            }
+        }
+    });
+
+    // 单独任务独占 recv 读取，避免在 select! 中被取消丢失半截帧
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Result<Option<ClipSyncMsg>>>();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_clip_sync_msg(&mut recv).await;
+            let stop = matches!(res, Ok(None) | Err(_));
+            if in_tx.send(res).is_err() || stop {
+                break;
+            }
+        }
+    });
+
+    let res = loop {
+        tokio::select! {
+            outbound = rx.recv() => {
+                let Some(msg) = outbound else { break Ok(()) };
+                if let Err(e) = write_clip_sync_msg(&mut send, &msg).await {
+                    break Err(e);
+                }
+            }
+            inbound = in_rx.recv() => match inbound {
+                Some(Ok(Some(ClipSyncMsg::Offer { offer }))) => {
+                    if apply_tx.send(offer).is_err() {
+                        break Ok(());
+                    }
+                }
+                Some(Ok(Some(ClipSyncMsg::Want { .. }))) => {}
+                Some(Ok(None)) | None => break Ok(()),
+                Some(Err(e)) => break Err(e),
+            },
+            _ = conn.closed() => break Ok(()),
+        }
+    };
+
+    drop(apply_tx);
+    apply_task.abort();
+    reader_task.abort();
+    drop(clip);
+    let _ = send.finish();
+    res
 }
 
 /// 被连方：观看方开来的剪贴板内容流
@@ -911,6 +1048,203 @@ impl ClipFetch for ViewerFetch {
             let _ = send.finish();
             Ok(Box::new(recv) as Box<dyn AsyncRead + Send + Unpin>)
         })
+    }
+}
+
+/// 控制端独立剪贴板同步会话（零视频流、零画面带宽），可由主控端与远程画面并发共存并在激活时自动暂停防重复写入。
+pub struct StandaloneClipClient {
+    viewer: Arc<ViewerClip>,
+    paused: Arc<AtomicBool>,
+    resync_seen: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
+}
+
+impl StandaloneClipClient {
+    pub fn start(
+        remote: Arc<crate::client::RemoteHost>,
+        peer_token: u64,
+        platform: Arc<dyn ClipPlatform>,
+        mut send: iroh::endpoint::SendStream,
+        mut recv: iroh::endpoint::RecvStream,
+    ) -> Self {
+        let viewer = ViewerClip::new(platform, remote.clone(), peer_token);
+        let paused = Arc::new(AtomicBool::new(false));
+        let resync_seen = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClipSyncMsg>();
+        let (apply_tx, mut apply_rx) = mpsc::unbounded_channel::<ClipOffer>();
+
+        let apply_viewer = viewer.clone();
+        let apply_paused = paused.clone();
+        let apply_task = tokio::spawn(async move {
+            while let Some(offer) = apply_rx.recv().await {
+                if apply_paused.load(Ordering::Acquire) || !apply_viewer.enabled() {
+                    continue;
+                }
+                let (sync, fetch) = (apply_viewer.sync.clone(), apply_viewer.fetcher());
+                match tokio::task::spawn_blocking(move || sync.apply(offer, fetch)).await {
+                    Ok(Err(e)) => debug!("独立剪贴板写入本机失败：{e:#}"),
+                    Err(e) => debug!("独立剪贴板写入任务失败：{e}"),
+                    Ok(Ok(())) => {}
+                }
+            }
+        });
+
+        let poll_viewer = viewer.clone();
+        let poll_paused = paused.clone();
+        let poll_resync = resync_seen.clone();
+        let poll_stop_flag = stop_flag.clone();
+        let poll_stop_notify = stop_notify.clone();
+        let poll_out = out_tx.clone();
+        let poll_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL) => {}
+                    _ = poll_stop_notify.notified() => {}
+                }
+                if poll_stop_flag.load(Ordering::Acquire) || poll_out.is_closed() {
+                    return;
+                }
+                if poll_paused.load(Ordering::Acquire) || !poll_viewer.enabled() {
+                    continue;
+                }
+                let sync = poll_viewer.sync.clone();
+                let need_resync = poll_resync.swap(false, Ordering::AcqRel);
+                match tokio::task::spawn_blocking(move || {
+                    if need_resync {
+                        sync.sync_seen();
+                        return Ok(None);
+                    }
+                    sync.poll()
+                })
+                .await
+                {
+                    Ok(Ok(Some(offer))) => {
+                        if poll_out.send(ClipSyncMsg::Offer { offer }).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Err(e)) => debug!("独立剪贴板轮询失败：{e:#}"),
+                    _ => {}
+                }
+            }
+        });
+
+        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Result<Option<ClipSyncMsg>>>();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let res = read_clip_sync_msg(&mut recv).await;
+                let stop = matches!(res, Ok(None) | Err(_));
+                if in_tx.send(res).is_err() || stop {
+                    break;
+                }
+            }
+        });
+
+        let main_viewer = viewer.clone();
+        let main_finished = finished.clone();
+        let main_stop_flag = stop_flag.clone();
+        let main_stop_notify = stop_notify.clone();
+        let main_remote = remote;
+        tokio::spawn(async move {
+            loop {
+                if main_stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::select! {
+                    outbound = out_rx.recv() => {
+                        let Some(msg) = outbound else { break };
+                        if let Err(e) = write_clip_sync_msg(&mut send, &msg).await {
+                            debug!("独立剪贴板发送控制消息失败：{e:#}");
+                            break;
+                        }
+                    }
+                    inbound = in_rx.recv() => match inbound {
+                        Some(Ok(Some(ClipSyncMsg::Offer { offer }))) => {
+                            if apply_tx.send(offer).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Some(ClipSyncMsg::Want { req, offer, what }))) => {
+                            let clip = main_viewer.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = clip.put(req, offer, what).await {
+                                    debug!("独立剪贴板回传内容失败：{e:#}");
+                                }
+                            });
+                        }
+                        Some(Ok(None)) | None => break,
+                        Some(Err(e)) => {
+                            debug!("独立剪贴板接收控制消息失败：{e:#}");
+                            break;
+                        }
+                    },
+                    _ = main_stop_notify.notified() => {
+                        if main_stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    _ = main_remote.closed() => break,
+                }
+            }
+            main_stop_flag.store(true, Ordering::Release);
+            main_stop_notify.notify_waiters();
+            drop(apply_tx);
+            poll_task.abort();
+            reader_task.abort();
+            apply_task.abort();
+            let _ = send.finish();
+            main_finished.store(true, Ordering::Release);
+        });
+
+        Self {
+            viewer,
+            paused,
+            resync_seen,
+            finished,
+            stop_flag,
+            stop_notify,
+        }
+    }
+
+    /// 剪贴板内容走中继时回调提示（十秒内最多触发一次）
+    pub fn on_relay(&self, callback: impl Fn() + Send + Sync + 'static) {
+        self.viewer.on_relay(callback);
+    }
+
+    /// 当同一设备的远程画面窗口开启剪贴板互通时暂停独立通道轮询与写入，避免双方重复广播
+    pub fn set_paused(&self, paused: bool) {
+        let prev = self.paused.swap(paused, Ordering::AcqRel);
+        self.viewer.enabled.store(!paused, Ordering::Relaxed);
+        if prev && !paused {
+            self.resync_seen.store(true, Ordering::Release);
+        } else if paused {
+            self.resync_seen.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+    }
+}
+
+impl Drop for StandaloneClipClient {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

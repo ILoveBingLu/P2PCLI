@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Accordion } from "@heroui/react";
-import { ArrowRightLeft, ArrowUpRight, Cable, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Share2, Square, Trash2 } from "lucide-react";
+import { ArrowRightLeft, ArrowUpRight, Cable, ClipboardCopy, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Share2, Square, Trash2 } from "lucide-react";
 import { api, pathLabel, type Connected, type DeviceStatus, type ForwardView, type NearbyDevice, type Overview, type PathInfo, type ReverseView, type TerminalSession, type TerminalSessionSnapshot } from "../api";
 import { lendProxy } from "../lib/lending";
 import { isMobile } from "@/lib/platform";
@@ -26,7 +26,7 @@ const EXPANDED_DEVICES_KEY = "p2pcli.sidebar.expanded-devices";
 /** 本机那一行第一次出现时默认展开，之后听用户的 */
 const LOCAL_SEEDED_KEY = "p2pcli.sidebar.local-seeded";
 
-export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
+export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, clipSyncEndpoints = [], onToggleClipSync, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
   ov: Overview | null;
   liveSessions: Record<number, TerminalSessionSnapshot>;
   busy: boolean;
@@ -41,6 +41,8 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   /** 端口转发、反向转发（借网）：设备的右键菜单里也能开、能停 */
   forwards: ForwardView[];
   reverses: ReverseView[];
+  clipSyncEndpoints?: string[];
+  onToggleClipSync?: (endpointId: string, connId?: number, deviceName?: string) => void;
   onForwardsChanged: () => void;
   onConnect: (code: string) => void;
   /** 局域网里的设备按公钥连，不经过牵线服务器 */
@@ -165,8 +167,8 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
           openRemoteControl({ endpoint_id: device.endpoint_id, name: deviceLabel(device), platform: device.platform });
         } }]
       : [];
-  // 借网、端口转发：要一条连上的连接。没连上就先连，连上以后接着做
-  type DeviceAction = "lend" | "lendRelay" | "ports" | "editor" | "webide";
+  // 借网、端口转发、独立剪贴板同步：要一条连上的连接。没连上就先连，连上以后接着做
+  type DeviceAction = "lend" | "lendRelay" | "ports" | "editor" | "webide" | "clipSync";
   const pendingAction = useRef<{ endpointId: string; name: string; kind: DeviceAction; at: number } | null>(null);
   const [portsTarget, setPortsTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
   const [editorTarget, setEditorTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
@@ -183,6 +185,10 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
     if (kind === "ports") return setPortsTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     if (kind === "editor") return setEditorTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     if (kind === "webide") return setWebIdeTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
+    if (kind === "clipSync") {
+      onToggleClipSync?.(target.info.endpoint_id, target.connId, name);
+      return;
+    }
     if (kind === "lendRelay") {
       void api.friendRelayLendToPeer(target.connId, name, 86_400)
         .then((res) => {
@@ -212,6 +218,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   });
   const networkActions = (endpointId: string, name: string, platform: string, connect: () => void, disabled: boolean): MenuAction[] => {
     const lending = lendingFor(endpointId);
+    const clipSyncActive = clipSyncEndpoints.includes(endpointId);
     const target = openTarget(endpointId);
     const act = (kind: DeviceAction) => {
       if (target) return runAction(kind, target, name);
@@ -225,6 +232,24 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         : { id: "lend", label: t("把本机代理借给这台设备"), icon: <Globe className="size-4" />, separated: true, disabled, onAction: () => act("lend") },
       ...(!isMobile
         ? [{ id: "lend-relay", label: t("把我的中继借给这台设备"), icon: <Share2 className="size-4" />, disabled, onAction: () => act("lendRelay") }]
+        : []),
+      ...(!isMobile && onToggleClipSync
+        ? [
+            clipSyncActive
+              ? {
+                  id: "clip-sync-stop",
+                  label: t("停止同步剪贴板"),
+                  icon: <Square className="size-4" />,
+                  onAction: () => onToggleClipSync(endpointId, target?.connId, name),
+                }
+              : {
+                  id: "clip-sync-start",
+                  label: t("同步剪贴板（零画面流量）"),
+                  icon: <ClipboardCopy className="size-4" />,
+                  disabled,
+                  onAction: () => act("clipSync"),
+                },
+          ]
         : []),
       { id: "hop-connect", label: t("通过此好友跳板连接…"), icon: <ArrowRightLeft className="size-4" />, disabled: busy, onAction: () => setHopTarget({ endpointId, name }) },
       { id: "ports", label: t("端口转发…"), icon: <Cable className="size-4" />, disabled, onAction: () => act("ports") },
@@ -427,6 +452,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
                   title={device.online ? t("连接 {{value}}", { value: deviceLabel(device) }) : t("{{value}} · 离线", { value: deviceLabel(device) })} onClick={() => onConnectLan(device)}>
                   {deviceIcon(device.endpoint_id, device.platform)}
                   <span className="min-w-0 flex-1 truncate text-left">{deviceLabel(device)}</span>
+                  {clipSyncEndpoints.includes(device.endpoint_id) && (
+                    <span className="lan-mark lend-mark" title={t("正在与这台设备双向同步剪贴板（零画面流量），右键可以停止")}>
+                      <ClipboardCopy aria-hidden="true" /><span className="sr-only">{t("剪贴板同步中")}</span>
+                    </span>
+                  )}
                 </Button>
                 </CollaborationAnchor>
                 </div>
@@ -485,6 +515,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
                         {lendingFor(device.endpoint_id) && (
                           <span className="lan-mark lend-mark" title={t("正在把本机代理借给这台设备，右键可以停止")}>
                             <Globe aria-hidden="true" /><span className="sr-only">{t("借网中")}</span>
+                          </span>
+                        )}
+                        {clipSyncEndpoints.includes(device.endpoint_id) && (
+                          <span className="lan-mark lend-mark" title={t("正在与这台设备双向同步剪贴板（零画面流量），右键可以停止")}>
+                            <ClipboardCopy aria-hidden="true" /><span className="sr-only">{t("剪贴板同步中")}</span>
                           </span>
                         )}
                         <PresenceLabel status={status} connected={!!pathTarget} path={pathTarget ? paths[pathTarget.connId] : undefined} />
