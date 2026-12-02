@@ -44,6 +44,9 @@ pub mod tmux_control;
 pub mod rdv_ws;
 pub mod relay;
 pub mod rendezvous;
+pub mod rescue;
+#[cfg(feature = "host")]
+pub mod rescue_host;
 pub mod reverse;
 pub mod router_oui;
 /// 被连方给连过来的设备一个 SSH 服务（用户态 sshd）

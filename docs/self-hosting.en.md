@@ -60,3 +60,20 @@ The rendezvous server only issues device codes, exchanges addresses, and forward
 - `--ws-port` serves plain WebSocket for reverse proxies (Caddy/nginx) or CDNs.
 - For serverless Cloudflare Workers deployment of rendezvous only, see [cloudflare/README.md](../cloudflare/README.md).
 - Desktop and CLI also accept `P2PCLI_RELAY` with comma-separated URLs or `p2pcli://relay?...` links.
+
+---
+
+## Temporary Browser Rescue Hosting (`/rescue/`)
+
+To let emergency helpers connect from any modern browser without installing P2PCLI, `p2pcli-server` acts as both a **zero-plaintext blind relay** and an optional static host for the standalone rescue web bundle:
+
+- Build the standalone WebCodecs + WebCrypto viewer bundle:
+  ```sh
+  pnpm build:rescue   # outputs app/dist-rescue/ (zero Tauri, zero Monaco, zero localStorage)
+  ```
+- Host it directly from `p2pcli-server`:
+  - Place `app/dist-rescue/` alongside the server executable as `rescue-web/`, or pass `--rescue-web-dir /path/to/dist-rescue`;
+  - Optionally expose a dedicated TLS HTTPS + WebSocket listener with `--rescue-https-port <port>`, or terminate TLS behind Caddy/Nginx;
+  - Optionally cap active rescue rooms with `--rescue-max-rooms <N>` (default 32) and max passcode TTL with `--rescue-max-ttl <secs>` (default/max 600s);
+  - Endpoints: `GET /v1/rescue/health` and `GET /rescue/`.
+- **Standalone static deployment**: Because all crypto runs in browser WebCrypto using ephemeral P-256 + AES-256-GCM keys and the passcode is passed strictly via `#code=` URL fragment, you may also deploy `app/dist-rescue/` to GitHub Pages, Cloudflare Pages, or Nginx and point it at your self-hosted `p2pcli-server` `https://` / `wss://` URL.

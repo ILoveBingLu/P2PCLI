@@ -10,6 +10,7 @@ import { InUseIndicator } from "./InUseIndicator";
 import { FriendRelayIndicator } from "./FriendRelayIndicator";
 import { LocalDevicePopover } from "./LocalDevicePopover";
 import { PhonePairPopover } from "./PhonePairPopover";
+import { RescueHostPopover } from "./RescueHostPopover";
 import { sidebarShortcut } from "./useSidebar";
 import { useAppVersion } from "./useAppVersion";
 import { t } from "@/i18n";
@@ -90,6 +91,7 @@ export function Titlebar({
           onStopScreen={(v) => void api.stopScreenShare(v.id).then(onRefresh)} />
         <Badge variant="outline">{terminalCount} {t("个终端")}</Badge>
         {connectionAction}
+        <RescueHostPopover />
         <PhonePairPopover ov={ov} />
         <LocalDevicePopover ov={ov} onRefresh={onRefresh} open={localDeviceOpen} onOpenChange={onLocalDeviceOpenChange} />
         <Button
