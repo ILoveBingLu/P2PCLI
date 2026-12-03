@@ -48,6 +48,8 @@ pnpm run build --bundles nsis       # Windows 正式包
 pnpm run build --bundles appimage,deb,rpm  # Linux 本机架构正式包
 ```
 
+兼容性规范、跨版本互通与多分支合并测试要求见 [兼容性、跨版本与分支合并测试最佳实践](testing-best-practices.md)。
+
 ## 发布
 
 发布软件：改好 `app/src-tauri/tauri.conf.json` 的版本号，推一个同版本的 `vX.Y.Z` 标签（标签附带的说明会成为更新说明），GitHub Actions 会同时编译 Mac（Apple 芯片、Intel）、Windows（x64、ARM64、32 位）和 Linux（x64、ARM64）七个目标。Linux 各输出 AppImage、DEB、RPM，所有安装包、更新包、签名、`latest.json` 和 `SHA256SUMS` 汇总到发布页（`.github/workflows/app-release.yml`）。Linux 更新按架构及安装格式匹配，DEB/RPM 更新需要管理员授权。改了打包配置可以推 `ci/` 分支，或在 Actions 手动运行“安装包发布”，只编不发，产物在 Artifacts 中；只有推版本标签才发布。普通 `main` 推送不会打包。
