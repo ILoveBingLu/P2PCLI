@@ -21,26 +21,29 @@ pub(crate) struct WinServiceStatusView {
 #[cfg(windows)]
 mod imp {
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use serde::{Deserialize, Serialize};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, HANDLE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
         FlushFileBuffers, OPEN_EXISTING, ReadFile, WriteFile,
     };
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
     use windows::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
         QueryServiceConfigW, SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_QUERY_CONFIG,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    use windows_core::PCWSTR;
+    use windows_core::{HRESULT, PCWSTR};
 
     use super::WinServiceStatusView;
 
     const SERVICE_CTL_PIPE: &str = r"\\.\pipe\p2pcli-service-ctl";
     const SERVICE_NAME: &str = "P2PCLIService";
+    static SERVICE_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     #[derive(Serialize)]
     #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -49,10 +52,23 @@ mod imp {
         GuiStarted {
             pid: u32,
             data_dir: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            auth_token: Option<String>,
         },
         GuiExiting {
             pid: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            auth_token: Option<String>,
         },
+    }
+
+    fn current_auth_token() -> Option<String> {
+        SERVICE_DATA_DIR
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(p2pcli_core::control::data_dir)
+            .and_then(|dir| p2pcli_core::vdd::read_service_ipc_token(&dir))
     }
 
     #[derive(Default, Deserialize)]
@@ -102,18 +118,30 @@ mod imp {
 
     fn pipe_call(req: &ServiceCtlReq) -> Option<ServiceCtlResp> {
         let pipe_w = to_wide(SERVICE_CTL_PIPE);
-        let h = unsafe {
-            CreateFileW(
-                PCWSTR(pipe_w.as_ptr()),
-                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
+        let mut handle = None;
+        for attempt in 0..3 {
+            match unsafe {
+                CreateFileW(
+                    PCWSTR(pipe_w.as_ptr()),
+                    (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            } {
+                Ok(h) => {
+                    handle = Some(h);
+                    break;
+                }
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_PIPE_BUSY.0) && attempt < 2 => {
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 1500) };
+                }
+                Err(_) => return None,
+            }
         }
-        .ok()?;
+        let h = handle?;
         let _h = OwnedHandle(h);
         let mut wire = serde_json::to_vec(req).ok()?;
         wire.push(b'\n');
@@ -217,9 +245,12 @@ mod imp {
     }
 
     pub fn notify_gui_started(data_dir: &Path) {
+        *SERVICE_DATA_DIR.lock().unwrap() = Some(data_dir.to_path_buf());
+        p2pcli_screen::set_win_service_data_dir(data_dir.to_path_buf());
         let req = ServiceCtlReq::GuiStarted {
             pid: std::process::id(),
-            data_dir: Some(data_dir.display().to_string()),
+            data_dir: None,
+            auth_token: current_auth_token(),
         };
         let _ = pipe_call(&req);
     }
@@ -227,6 +258,7 @@ mod imp {
     pub fn notify_gui_exiting() {
         let req = ServiceCtlReq::GuiExiting {
             pid: std::process::id(),
+            auth_token: current_auth_token(),
         };
         let _ = pipe_call(&req);
     }

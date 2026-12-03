@@ -359,6 +359,20 @@ struct ActiveHopSession {
     cancel: Arc<tokio::sync::Notify>,
 }
 
+fn format_hop_connect_err(prefix: &str, err: impl std::fmt::Display) -> anyhow::Error {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("alpn")
+        || lower.contains("application closed")
+        || lower.contains("connection refused")
+        || lower.contains("unsupported")
+    {
+        anyhow!("{prefix}：{msg}（对方可能使用的是旧版本 P2PCLI，尚不支持好友加密跳板）")
+    } else {
+        anyhow!("{prefix}：{msg}")
+    }
+}
+
 /// 好友双直连免开埠跳板管理器（既可作为发起端 A / 接收端 B，也可作为中间好友跳板 C）。
 pub struct HopManager {
     state: Arc<HopState>,
@@ -467,7 +481,8 @@ impl HopManager {
         }
         let conn = timeout(Duration::from_secs(15), endpoint.connect(helper, ALPN_HOP))
             .await
-            .map_err(|_| anyhow!("连接跳板好友超时"))??;
+            .map_err(|_| anyhow!("连接跳板好友超时"))?
+            .map_err(|e| format_hop_connect_err("连接跳板好友失败", e))?;
         let (mut send, mut recv) = conn.open_bi().await?;
         write_json(
             &mut send,
@@ -571,7 +586,8 @@ impl HopManager {
                         conns.remove(&helper_id);
                         let fresh = timeout(Duration::from_secs(15), endpoint.connect(helper, ALPN_HOP))
                             .await
-                            .map_err(|_| anyhow!("连接跳板好友超时"))??;
+                            .map_err(|_| anyhow!("连接跳板好友超时"))?
+                            .map_err(|e| format_hop_connect_err("连接跳板好友失败", e))?;
                         let streams = fresh.open_bi().await?;
                         conns.insert(helper_id, fresh);
                         streams
@@ -580,7 +596,8 @@ impl HopManager {
             } else {
                 let fresh = timeout(Duration::from_secs(15), endpoint.connect(helper, ALPN_HOP))
                     .await
-                    .map_err(|_| anyhow!("连接跳板好友超时"))??;
+                    .map_err(|_| anyhow!("连接跳板好友超时"))?
+                    .map_err(|e| format_hop_connect_err("连接跳板好友失败", e))?;
                 let streams = fresh.open_bi().await?;
                 conns.insert(helper_id, fresh);
                 streams
@@ -954,7 +971,7 @@ impl HopManager {
         let conn_b = timeout(Duration::from_secs(8), endpoint.connect(addr, ALPN_HOP))
             .await
             .map_err(|_| "直连目标好友打开跳板超时".to_string())?
-            .map_err(|e| format!("直连目标好友打开跳板失败：{e}"))?;
+            .map_err(|e| format_hop_connect_err("直连目标好友打开跳板失败", e).to_string())?;
         conn_b
             .open_bi()
             .await

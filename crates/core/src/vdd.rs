@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// 官方 Virtual-Display-Driver 發佈頁面
@@ -496,6 +496,79 @@ impl VddLifecycleStateMachine {
     }
 }
 
+/// 命名管道 IPC 共享認證權杖檔案名稱（寫於固定資料目錄內，僅本機使用者與 SYSTEM 可讀寫）
+pub const SERVICE_IPC_TOKEN_FILE: &str = "service-ipc.token";
+
+/// 檢查 Windows 服務命名管道認證權杖格式（32–256 位可見 ASCII 字元）
+pub fn is_valid_service_ipc_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    (32..=256).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// 讀取資料目錄中的 Windows 服務命名管道認證權杖；檔案不存在或格式無效則回傳 `None`
+pub fn read_service_ipc_token(data_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir.join(SERVICE_IPC_TOKEN_FILE)).ok()?;
+    let trimmed = raw.trim();
+    is_valid_service_ipc_token(trimmed).then(|| trimmed.to_string())
+}
+
+/// 確保資料目錄存在有效且私密的 Windows 服務命名管道認證權杖
+pub fn ensure_service_ipc_token(data_dir: &Path) -> Result<String> {
+    if let Some(existing) = read_service_ipc_token(data_dir) {
+        return Ok(existing);
+    }
+    let secret: [u8; 32] = rand::random();
+    let token = hex::encode(secret);
+    let path = data_dir.join(SERVICE_IPC_TOKEN_FILE);
+    crate::store::write_private(&path, format!("{token}\n").as_bytes())?;
+    Ok(token)
+}
+
+/// 常數時間比較兩段敏感權杖字串，避免時序側信道洩漏
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..ab.len().min(bb.len()) {
+        diff |= (ab[i] ^ bb[i]) as usize;
+    }
+    diff == 0
+}
+
+/// 檢查連線至系統服務命名管道的進程檔名是否屬於 P2PCLI 發行套件二進位
+pub fn is_allowed_ipc_client_exe_name(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let name = raw.rsplit(['\\', '/']).next().unwrap_or("");
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "p2pcli.exe" | "p2pcli-app.exe" | "p2pcli-service.exe"
+    )
+}
+
+/// 在提權助手寫入 `C:\VirtualDisplayDriver\vdd_settings.xml` 前做嚴格 XML 安全與大小校驗
+pub fn validate_vdd_settings_xml(xml: &str) -> Result<()> {
+    const MAX_VDD_XML_BYTES: usize = 256 * 1024;
+    if xml.trim().is_empty() {
+        bail!("VDD 設定 XML 不可為空");
+    }
+    if xml.len() > MAX_VDD_XML_BYTES {
+        bail!("VDD 設定 XML 超過大小上限（{MAX_VDD_XML_BYTES} 位元組）");
+    }
+    if xml.contains('\0') {
+        bail!("VDD 設定 XML 包含非法字元");
+    }
+    let lower = xml.to_ascii_lowercase();
+    if lower.contains("<!doctype") || lower.contains("<!entity") || lower.contains("<?import") {
+        bail!("VDD 設定 XML 不可包含 DTD 或外部實體宣告");
+    }
+    if !lower.contains("<vdd_settings")
+        || (!lower.contains("</vdd_settings>") && !lower.contains("<vdd_settings/>"))
+    {
+        bail!("VDD 設定 XML 缺少必要的 <vdd_settings> 根節點");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,5 +684,48 @@ mod tests {
         assert_eq!(p2.detach_virtual_display.as_deref(), Some(r"\\.\DISPLAY4"));
         assert!(p2.disable_driver_if_was_disabled);
         assert_eq!(sm.active_count(), 0);
+    }
+
+    #[test]
+    fn service_ipc_token_generation_validation_and_constant_time_eq() {
+        let dir = std::env::temp_dir().join(format!(
+            "p2pcli-vdd-tok-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_service_ipc_token(&dir).is_none());
+
+        let tok = ensure_service_ipc_token(&dir).unwrap();
+        assert_eq!(tok.len(), 64);
+        assert!(is_valid_service_ipc_token(&tok));
+        assert_eq!(read_service_ipc_token(&dir).as_deref(), Some(tok.as_str()));
+        // 再次呼叫應重用同一個 token，不任意輪換導致既有用戶端失效
+        assert_eq!(ensure_service_ipc_token(&dir).unwrap(), tok);
+
+        assert!(constant_time_eq(&tok, &tok));
+        assert!(!constant_time_eq(&tok, "short"));
+        let mut altered = tok.clone();
+        let last = altered.pop().unwrap();
+        altered.push(if last == '0' { '1' } else { '0' });
+        assert!(!constant_time_eq(&tok, &altered));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_vdd_xml_and_client_exe_guards() {
+        assert!(validate_vdd_settings_xml("<vdd_settings><monitors><count>1</count></monitors></vdd_settings>").is_ok());
+        assert!(validate_vdd_settings_xml("<vdd_settings/>").is_ok());
+        assert!(validate_vdd_settings_xml("").is_err());
+        assert!(validate_vdd_settings_xml("<other/>").is_err());
+        assert!(validate_vdd_settings_xml("<!DOCTYPE foo><vdd_settings/>").is_err());
+        assert!(validate_vdd_settings_xml("<!ENTITY x SYSTEM 'file:///etc/passwd'><vdd_settings/>").is_err());
+        assert!(validate_vdd_settings_xml("<vdd_settings>\0</vdd_settings>").is_err());
+
+        assert!(is_allowed_ipc_client_exe_name(Path::new(r"C:\Program Files\P2PCLI\P2PCLI.exe")));
+        assert!(is_allowed_ipc_client_exe_name(Path::new(r"C:\dev\p2pcli-app.exe")));
+        assert!(is_allowed_ipc_client_exe_name(Path::new(r"C:\dev\p2pcli-service.exe")));
+        assert!(!is_allowed_ipc_client_exe_name(Path::new(r"C:\Users\Public\evil.exe")));
     }
 }

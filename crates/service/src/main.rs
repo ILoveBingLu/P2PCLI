@@ -34,7 +34,10 @@ enum Command {
         data_dir: Option<PathBuf>,
     },
     /// Run as the Session-0 spawned active-console elevated desktop helper.
-    RunWorker,
+    RunWorker {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Install the optional LocalSystem service (`P2PCLIService`).
     Install {
         #[arg(long)]
@@ -76,7 +79,7 @@ mod runtime {
     };
 
     enum InternalMsg {
-        Ctl(ServiceCtlReq, std::sync::mpsc::Sender<ServiceCtlResp>),
+        Ctl(ServiceCtlReq, u32, std::sync::mpsc::Sender<ServiceCtlResp>),
         Scm(ScmEvent),
         Tick,
     }
@@ -106,20 +109,25 @@ mod runtime {
         mut stop_rx: watch::Receiver<bool>,
         scm_rx: &mut mpsc::UnboundedReceiver<ScmEvent>,
     ) {
-        let mut active_data_dir = initial_data_dir
+        let active_data_dir = initial_data_dir
             .or_else(p2pcli_core::control::data_dir)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\P2PCLI"));
+        if let Err(e) = p2pcli_core::vdd::ensure_service_ipc_token(&active_data_dir) {
+            warn!("初始化服务 IPC 认证令牌失败：{e:#}");
+        }
+        p2pcli_screen::set_win_service_data_dir(active_data_dir.clone());
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = mpsc::unbounded_channel::<InternalMsg>();
 
         let ctl_tx = tx.clone();
         let ctl_stop = stop_flag.clone();
+        let ctl_data_dir = active_data_dir.clone();
         std::thread::Builder::new()
             .name("p2pcli-svc-ctl".into())
             .spawn(move || {
-                serve_control_pipe(ctl_stop, move |req| {
+                serve_control_pipe(ctl_stop, ctl_data_dir, move |req, client_pid| {
                     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-                    if ctl_tx.send(InternalMsg::Ctl(req, reply_tx)).is_err() {
+                    if ctl_tx.send(InternalMsg::Ctl(req, client_pid, reply_tx)).is_err() {
                         return ServiceCtlResp::Error {
                             message: "服务正在关闭".into(),
                         };
@@ -225,7 +233,7 @@ mod runtime {
                     )
                     .await;
                 }
-                InternalMsg::Ctl(req, reply) => {
+                InternalMsg::Ctl(req, client_pid, reply) => {
                     let resp = match req {
                         ServiceCtlReq::Ping => ServiceCtlResp::Pong {
                             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -249,13 +257,8 @@ mod runtime {
                             data_dir: Some(active_data_dir.display().to_string()),
                             last_error: last_error.clone(),
                         }),
-                        ServiceCtlReq::GuiStarted { pid, data_dir } => {
-                            if let Some(dir) = data_dir
-                                && !dir.trim().is_empty()
-                            {
-                                active_data_dir = PathBuf::from(dir);
-                            }
-                            let acts = machine.handle(HandoffEvent::GuiAttached { pid });
+                        ServiceCtlReq::GuiStarted { .. } => {
+                            let acts = machine.handle(HandoffEvent::GuiAttached { pid: client_pid });
                             apply_actions(
                                 &exe,
                                 &active_data_dir,
@@ -269,8 +272,8 @@ mod runtime {
                             .await;
                             ServiceCtlResp::Ok
                         }
-                        ServiceCtlReq::GuiExiting { pid } => {
-                            let acts = machine.handle(HandoffEvent::GuiDetached { pid });
+                        ServiceCtlReq::GuiExiting { .. } => {
+                            let acts = machine.handle(HandoffEvent::GuiDetached { pid: client_pid });
                             apply_actions(
                                 &exe,
                                 &active_data_dir,
@@ -409,14 +412,14 @@ mod runtime {
                     *pending_worker_at = None;
                     let taken = worker.lock().unwrap().take();
                     if let Some(w) = taken {
-                        call_helper_shutdown();
+                        call_helper_shutdown(data_dir);
                         std::thread::sleep(Duration::from_millis(120));
                         w.kill();
                     }
                 }
                 HandoffAction::SpawnWorker { session_id } => {
                     if worker.lock().unwrap().is_none() {
-                        match win_session::spawn_helper_worker(exe, session_id) {
+                        match win_session::spawn_helper_worker(exe, session_id, data_dir) {
                             Ok(w) => {
                                 info!(session_id, pid = w.pid, "已在活动控制台会话启动提权助手");
                                 *worker.lock().unwrap() = Some(w);
@@ -451,11 +454,16 @@ fn main() -> Result<()> {
             Command::RunService { data_dir } => {
                 runtime::run_service_main(data_dir.or(cli.data_dir))
             }
-            Command::RunWorker => win_session::run_helper_worker(),
+            Command::RunWorker { data_dir } => {
+                win_session::run_helper_worker(data_dir.or(cli.data_dir))
+            }
             Command::Install { data_dir, no_start } => {
                 let effective_dir = data_dir
                     .or(cli.data_dir)
                     .or_else(p2pcli_core::control::data_dir);
+                if let Some(dir) = effective_dir.as_deref() {
+                    let _ = p2pcli_core::vdd::ensure_service_ipc_token(dir);
+                }
                 win_scm::install_service(&exe, effective_dir.as_deref(), !no_start)
             }
             Command::Uninstall => win_scm::uninstall_service(),

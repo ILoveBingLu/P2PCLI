@@ -327,12 +327,20 @@ async fn main() -> Result<()> {
     info!("牵线服务器已启动，客户端配置填：{id}@{ip}:{}", args.port);
     println!("{id}@{ip}:{}", args.port);
 
+    let trust_proxy_headers = matches!(
+        std::env::var("P2PCLI_TRUST_PROXY_HEADERS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
     let rescue_hub = RescueHub::new(RescueServerConfig {
         web_dir: discover_rescue_web_dir(&args),
         max_rooms: args.rescue_max_rooms.max(1),
         max_ttl_secs: args.rescue_max_ttl.clamp(1, RESCUE_MAX_TTL_SECS),
         max_viewers_per_room: 4,
         host_auth_token: None,
+        trust_proxy_headers,
     });
 
     if let Some(port) = args.ws_port {

@@ -11,6 +11,7 @@
   Pop $0
   Sleep 500
   IfFileExists "$INSTDIR\psmux.exe" 0 p2pcli_psmux_ready
+    Delete "$INSTDIR\psmux.exe.old"
     ClearErrors
     Rename "$INSTDIR\psmux.exe" "$INSTDIR\psmux.exe.old"
   p2pcli_psmux_ready:
@@ -20,6 +21,7 @@
 ; 不在普通用户安装器里强杀 SYSTEM 服务。
 !macro P2PCLI_RELEASE_SERVICE
   IfFileExists "$INSTDIR\p2pcli-service.exe" 0 p2pcli_service_ready
+    Delete "$INSTDIR\p2pcli-service.exe.old"
     ClearErrors
     Rename "$INSTDIR\p2pcli-service.exe" "$INSTDIR\p2pcli-service.exe.old"
   p2pcli_service_ready:
@@ -36,11 +38,11 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  Delete "$INSTDIR\psmux.exe.old"
-  Delete "$INSTDIR\p2pcli-service.exe.old"
+  Delete /REBOOTOK "$INSTDIR\psmux.exe.old"
+  Delete /REBOOTOK "$INSTDIR\p2pcli-service.exe.old"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  Delete "$INSTDIR\psmux.exe.old"
-  Delete "$INSTDIR\p2pcli-service.exe.old"
+  Delete /REBOOTOK "$INSTDIR\psmux.exe.old"
+  Delete /REBOOTOK "$INSTDIR\p2pcli-service.exe.old"
 !macroend

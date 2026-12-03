@@ -40,6 +40,11 @@ use super::service_bridge::{self, to_wide};
 
 const VDD_DIR: &str = r"C:\VirtualDisplayDriver";
 const VDD_RELEASE_VERSION: &str = "25.7.23";
+const VDD_X86_SHA256: &str = "e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a";
+const VDD_ARM64_SHA256: &str = "dcd487161469c726bab60f174a7e7f70ee02afd437cad0d5c0e6755953de5a25";
+const NEFCON_VERSION: &str = "v1.14.0";
+const NEFCON_ASSET: &str = "nefcon_v1.14.0.zip";
+const NEFCON_SHA256: &str = "a15557da24a9efca203158de3b43b0eaf982db231f0194031f1ed428bc13e669";
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
 const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
 const BACKUP_FILE_NAME: &str = "vdd-topology-backup.json";
@@ -69,6 +74,7 @@ struct VddManagerState {
     topology_backup: Option<TopologySnapshot>,
     backup_path: Option<PathBuf>,
     had_existing_virtual_before: bool,
+    manual_guards: Vec<(String, VddSessionGuard)>,
 }
 
 static MANAGER: Mutex<Option<VddManagerState>> = Mutex::new(None);
@@ -540,12 +546,31 @@ pub fn add_virtual_display(mode: &p2pcli_core::screen::DisplayMode) -> Result<St
         refresh_hz: 60,
         pause_physical: false,
     };
-    let (id, guard) = open_matched_virtual_display(&req)?;
-    std::mem::forget(guard);
+    let (id, guard) = open_matched_virtual_display_guard(&req)?;
+    with_manager(|st| st.manual_guards.push((id.clone(), guard)));
     Ok(id)
 }
 
 pub fn remove_virtual_display(display: &str) -> Result<()> {
+    // Drop manual guards AFTER releasing MANAGER mutex to avoid re-entrancy deadlock in teardown().
+    let extracted: Vec<VddSessionGuard> = with_manager(|st| {
+        let mut kept = Vec::new();
+        let mut taken = Vec::new();
+        for (id, g) in std::mem::take(&mut st.manual_guards) {
+            if id == display {
+                taken.push(g);
+            } else {
+                kept.push((id, g));
+            }
+        }
+        st.manual_guards = kept;
+        taken
+    });
+    if !extracted.is_empty() {
+        drop(extracted);
+        return Ok(());
+    }
+
     let sid_opt = with_manager(|st| {
         st.machine
             .virtual_display_id()
@@ -565,6 +590,12 @@ pub fn remove_virtual_display(display: &str) -> Result<()> {
 pub fn open_matched_virtual_display(
     req: &VddMatchRequest,
 ) -> Result<(String, Box<dyn std::any::Any + Send + Sync>)> {
+    let (id, guard) = open_matched_virtual_display_guard(req)?;
+    let boxed: Box<dyn std::any::Any + Send + Sync> = Box::new(guard);
+    Ok((id, boxed))
+}
+
+fn open_matched_virtual_display_guard(req: &VddMatchRequest) -> Result<(String, VddSessionGuard)> {
     let st = status();
     if st.state == VddDriverState::NotInstalled {
         bail!("尚未安装 Virtual-Display-Driver，请先在设置 → 远程画面中进行一键安装");
@@ -633,11 +664,13 @@ pub fn open_matched_virtual_display(
         "已就绪动态匹配虚拟显示器"
     );
 
-    let guard: Box<dyn std::any::Any + Send + Sync> = Box::new(VddSessionGuard {
-        session_id,
-        released: false,
-    });
-    Ok((display_id, guard))
+    Ok((
+        display_id,
+        VddSessionGuard {
+            session_id,
+            released: false,
+        },
+    ))
 }
 
 pub fn resize_matched_virtual_display(display: &str, req: &VddMatchRequest) -> Result<()> {
@@ -653,10 +686,10 @@ pub fn resize_matched_virtual_display(display: &str, req: &VddMatchRequest) -> R
 }
 
 pub fn launch_guided_install() -> Result<VddStatusView> {
-    let asset = if cfg!(target_arch = "aarch64") {
-        "VirtualDisplayDriver-ARM64.Driver.Only.zip"
+    let (asset, expected_vdd_sha256) = if cfg!(target_arch = "aarch64") {
+        ("VirtualDisplayDriver-ARM64.Driver.Only.zip", VDD_ARM64_SHA256)
     } else {
-        "VirtualDisplayDriver-x86.Driver.Only.zip"
+        ("VirtualDisplayDriver-x86.Driver.Only.zip", VDD_X86_SHA256)
     };
     let nefcon_arch = if cfg!(target_arch = "aarch64") {
         "ARM64"
@@ -670,36 +703,65 @@ pub fn launch_guided_install() -> Result<VddStatusView> {
         r#"$ErrorActionPreference = 'Stop'
 $vddDir = 'C:\VirtualDisplayDriver'
 $tmp = Join-Path $env:TEMP ('p2pcli-vdd-setup-' + $PID)
-New-Item -ItemType Directory -Force -Path $vddDir, $tmp | Out-Null
+try {{
+  New-Item -ItemType Directory -Force -Path $vddDir, $tmp | Out-Null
 
-Write-Host 'Downloading Virtual-Display-Driver ({VDD_RELEASE_VERSION}, {asset})...'
-$vddZip = Join-Path $tmp '{asset}'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{VDD_RELEASE_VERSION}/{asset}' -OutFile $vddZip
-Expand-Archive -Force -Path $vddZip -DestinationPath $vddDir
-
-$cat = Get-ChildItem -Path $vddDir -Filter '*.cat' -Recurse | Select-Object -First 1
-if ($cat) {{
-  $sig = Get-AuthenticodeSignature $cat.FullName
-  if ($sig.SignerCertificate) {{
-    $cerPath = Join-Path $tmp 'vdd-signer.cer'
-    Export-Certificate -Cert $sig.SignerCertificate -FilePath $cerPath -Force | Out-Null
-    Import-Certificate -FilePath $cerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
-    Import-Certificate -FilePath $cerPath -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+  Write-Host 'Downloading Virtual-Display-Driver ({VDD_RELEASE_VERSION}, {asset})...'
+  $vddZip = Join-Path $tmp '{asset}'
+  Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{VDD_RELEASE_VERSION}/{asset}' -OutFile $vddZip
+  $vddActualHash = (Get-FileHash -Path $vddZip -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($vddActualHash -ne '{expected_vdd_sha256}') {{
+    throw "Virtual-Display-Driver SHA-256 mismatch: expected {expected_vdd_sha256}, got $vddActualHash"
   }}
+
+  $vddExtract = Join-Path $tmp 'vdd-extract'
+  Expand-Archive -Force -Path $vddZip -DestinationPath $vddExtract
+  $inf = Get-ChildItem -Path $vddExtract -Filter 'MttVDD.inf' -Recurse | Select-Object -First 1
+  if (-not $inf) {{ throw 'MttVDD.inf not found inside archive' }}
+
+  Get-ChildItem -Path $inf.Directory.FullName | ForEach-Object {{
+    if (-not $_.PSIsContainer -and ($_.Name -ieq 'vdd_settings.xml') -and (Test-Path (Join-Path $vddDir 'vdd_settings.xml'))) {{
+      return
+    }}
+    Copy-Item -Path $_.FullName -Destination (Join-Path $vddDir $_.Name) -Recurse -Force
+  }}
+
+  $infTarget = Join-Path $vddDir 'MttVDD.inf'
+  if (-not (Test-Path $infTarget)) {{
+    throw 'MttVDD.inf missing after staging into C:\VirtualDisplayDriver'
+  }}
+
+  $cat = Get-ChildItem -Path $vddDir -Filter '*.cat' -Recurse | Select-Object -First 1
+  if ($cat) {{
+    $sig = Get-AuthenticodeSignature $cat.FullName
+    if ($sig.SignerCertificate) {{
+      $cerPath = Join-Path $tmp 'vdd-signer.cer'
+      Export-Certificate -Cert $sig.SignerCertificate -FilePath $cerPath -Force | Out-Null
+      Import-Certificate -FilePath $cerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
+    }}
+  }}
+
+  Write-Host 'Downloading nefcon ({NEFCON_VERSION}, {nefcon_arch})...'
+  $nefZip = Join-Path $tmp '{NEFCON_ASSET}'
+  Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/nefarius/nefcon/releases/download/{NEFCON_VERSION}/{NEFCON_ASSET}' -OutFile $nefZip
+  $nefActualHash = (Get-FileHash -Path $nefZip -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($nefActualHash -ne '{NEFCON_SHA256}') {{
+    throw "nefcon SHA-256 mismatch: expected {NEFCON_SHA256}, got $nefActualHash"
+  }}
+
+  Expand-Archive -Force -Path $nefZip -DestinationPath (Join-Path $tmp 'nefcon')
+  $nefExe = Join-Path $tmp 'nefcon\{nefcon_arch}\nefconw.exe'
+  if (-not (Test-Path $nefExe)) {{
+    throw "nefconw.exe missing for arch {nefcon_arch}"
+  }}
+
+  & $nefExe --remove-device-node --hardware-id Root\MttVDD --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 | Out-Null
+  & $nefExe --create-device-node --hardware-id Root\MttVDD --class-name Display --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 | Out-Null
+  & $nefExe --install-driver --inf-path $infTarget
+  Write-Host 'Virtual Display Driver installed. Returning to P2PCLI...'
+}} finally {{
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
 }}
-
-Write-Host 'Downloading nefcon ({nefcon_arch})...'
-$nefZip = Join-Path $tmp 'nefcon.zip'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/nefarius/nefcon/releases/download/v1.14.0/nefcon.zip' -OutFile $nefZip
-Expand-Archive -Force -Path $nefZip -DestinationPath (Join-Path $tmp 'nefcon')
-$nefExe = Join-Path $tmp 'nefcon\{nefcon_arch}\nefconw.exe'
-$inf = Get-ChildItem -Path $vddDir -Filter 'MttVDD.inf' -Recurse | Select-Object -First 1
-if (-not $inf) {{ throw 'MttVDD.inf not found inside archive' }}
-
-& $nefExe --remove-device-node --hardware-id Root\MttVDD --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 | Out-Null
-& $nefExe --create-device-node --hardware-id Root\MttVDD --class-name Display --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 | Out-Null
-& $nefExe --install-driver --inf-path $inf.FullName
-Write-Host 'Virtual Display Driver installed. Returning to P2PCLI...'
 "#
     );
 
@@ -716,12 +778,14 @@ pub fn set_enabled(enabled: bool) -> Result<VddStatusView> {
             &[],
         );
         if !service_bridge::try_helper_vdd_reload(&xml, Some(count))? {
+            let action_flag = if enabled {
+                "/enable-device"
+            } else {
+                "/disable-device"
+            };
             let ps = format!(
-                "$action = if ({enabled}) {{ '--enable' }} else {{ '--disable' }}\n\
-                 Get-PnpDevice -FriendlyName '*Virtual Display*','*MttVDD*' -ErrorAction SilentlyContinue | ForEach-Object {{ pnputil $action-device $_.InstanceId }}\n"
-            )
-            .replace("if (true)", "if ($true)")
-            .replace("if (false)", "if ($false)");
+                "Get-PnpDevice -FriendlyName '*Virtual Display*','*MttVDD*' -ErrorAction SilentlyContinue | ForEach-Object {{ pnputil {action_flag} $_.InstanceId }}\n"
+            );
             service_bridge::run_elevated_powershell(&ps, true)?;
         }
     }

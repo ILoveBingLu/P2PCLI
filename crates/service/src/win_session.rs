@@ -2,14 +2,15 @@
 //! switching (`winsta0\default` / `Winlogon`), `SendSAS`, VDD XML reload, and UIPI input.
 
 use std::ffi::c_void;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, FreeLibrary, HANDLE, HLOCAL,
-    LocalFree, STILL_ACTIVE,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FreeLibrary, HANDLE,
+    HLOCAL, LocalFree, STILL_ACTIVE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -26,8 +27,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::StationsAndDesktops::{
@@ -37,8 +38,8 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
-    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
-    TerminateProcess,
+    OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, STARTUPINFOW, TerminateProcess,
 };
 use windows_core::{BOOL, HRESULT, PCWSTR, PWSTR, s, w};
 
@@ -53,7 +54,11 @@ const VDD_PIPE_NAME: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
 const VDD_SETTINGS_DIR: &str = r"C:\VirtualDisplayDriver";
 const VDD_SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
 
+const MAX_CONCURRENT_PIPE_CLIENTS: usize = 16;
+const MAX_VDD_DISPLAY_COUNT: u32 = 8;
+
 /// LocalSystem (SY) + Administrators (BA) get full control; Authenticated Users (AU) get R/W.
+/// Mutating / privileged operations additionally require process identity + `service-ipc.token`.
 const PIPE_SDDL: PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
 
 struct OwnedHandle(HANDLE);
@@ -64,6 +69,14 @@ impl Drop for OwnedHandle {
                 let _ = CloseHandle(self.0);
             }
         }
+    }
+}
+unsafe impl Send for OwnedHandle {}
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -136,9 +149,9 @@ pub fn active_console_session_id() -> Option<u32> {
     if id == 0xFFFF_FFFF { None } else { Some(id) }
 }
 
-pub fn is_process_elevated() -> bool {
+fn is_handle_elevated(proc: HANDLE) -> bool {
     let mut tok = HANDLE::default();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) }.is_err() {
+    if unsafe { OpenProcessToken(proc, TOKEN_QUERY, &mut tok) }.is_err() {
         return false;
     }
     let _tok = OwnedHandle(tok);
@@ -155,6 +168,121 @@ pub fn is_process_elevated() -> bool {
     }
     .is_ok()
         && elev.TokenIsElevated != 0
+}
+
+pub fn is_process_elevated() -> bool {
+    is_handle_elevated(unsafe { GetCurrentProcess() })
+}
+
+fn normalize_win_path_str(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn clean_windows_cli_dir(dir: &Path) -> String {
+    let mut s = dir.to_string_lossy().to_string();
+    while s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
+        s.pop();
+    }
+    s
+}
+
+fn is_client_process_authorized(client_pid: u32, expected_dir: Option<&Path>) -> bool {
+    if client_pid == 0 {
+        return false;
+    }
+    let Ok(proc) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }) else {
+        return false;
+    };
+    let _proc = OwnedHandle(proc);
+    if is_handle_elevated(proc) {
+        return true;
+    }
+    let mut buf = vec![0u16; 4096];
+    let mut len = buf.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(
+            proc,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    let exe_path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+    if !p2pcli_core::vdd::is_allowed_ipc_client_exe_name(&exe_path) {
+        return false;
+    }
+    if let Some(dir) = expected_dir {
+        let Some(parent) = exe_path.parent() else {
+            return false;
+        };
+        return normalize_win_path_str(&parent.to_string_lossy())
+            == normalize_win_path_str(&dir.to_string_lossy());
+    }
+    true
+}
+
+fn verify_ipc_auth(
+    client_pid: u32,
+    expected_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+    provided_token: Option<&str>,
+) -> Result<()> {
+    if !is_client_process_authorized(client_pid, expected_dir) {
+        bail!("未授权的命名管道客户端进程（PID {client_pid}）");
+    }
+    let Some(dir) = data_dir else {
+        bail!("服务未配置固定数据目录，拒绝特权 IPC 请求");
+    };
+    let Some(expected) = p2pcli_core::vdd::read_service_ipc_token(dir) else {
+        bail!("服务认证令牌尚未就绪");
+    };
+    let provided = provided_token.map(str::trim).unwrap_or("");
+    if provided.is_empty() || !p2pcli_core::vdd::constant_time_eq(&expected, provided) {
+        bail!("命名管道 IPC 认证令牌校验失败");
+    }
+    Ok(())
+}
+
+fn get_pipe_client_pid(handle: HANDLE) -> Result<u32> {
+    let mut pid = 0u32;
+    unsafe { GetNamedPipeClientProcessId(handle, &mut pid) }
+        .context("获取命名管道客户端进程 ID 失败")?;
+    Ok(pid)
+}
+
+fn open_pipe_with_retry(name: &str) -> Result<OwnedHandle> {
+    let name_w = to_wide(name);
+    for attempt in 0..3 {
+        match unsafe {
+            CreateFileW(
+                PCWSTR(name_w.as_ptr()),
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        } {
+            Ok(h) => return Ok(OwnedHandle(h)),
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_PIPE_BUSY.0) && attempt < 2 => {
+                let _ = unsafe { WaitNamedPipeW(PCWSTR(name_w.as_ptr()), 1500) };
+            }
+            Err(e) => return Err(e).with_context(|| format!("连接管道失败：{name}")),
+        }
+    }
+    bail!("连接管道超时：{name}")
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
@@ -253,7 +381,7 @@ fn switch_to_input_desktop(prev_desk: &mut Option<HDESK>) -> String {
     name
 }
 
-pub fn spawn_helper_worker(exe: &Path, session_id: u32) -> Result<WorkerProcess> {
+pub fn spawn_helper_worker(exe: &Path, session_id: u32, data_dir: &Path) -> Result<WorkerProcess> {
     let mut sys_tok = HANDLE::default();
     let access = TOKEN_DUPLICATE
         | TOKEN_QUERY
@@ -288,7 +416,11 @@ pub fn spawn_helper_worker(exe: &Path, session_id: u32) -> Result<WorkerProcess>
     }
     .context("设置助手令牌会话 ID 失败")?;
 
-    let mut cmd_w = to_wide(&format!("\"{}\" run-worker", exe.display()));
+    let mut cmd_w = to_wide(&format!(
+        "\"{}\" run-worker --data-dir \"{}\"",
+        exe.display(),
+        clean_windows_cli_dir(data_dir)
+    ));
     let mut desktop_w = to_wide(r"winsta0\default");
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -367,6 +499,12 @@ fn send_vdd_pipe_command(cmd: &str) -> Result<()> {
 }
 
 fn apply_vdd_xml_and_reload(xml_content: &str, display_count: Option<u32>) -> Result<()> {
+    p2pcli_core::vdd::validate_vdd_settings_xml(xml_content)?;
+    if let Some(count) = display_count
+        && count > MAX_VDD_DISPLAY_COUNT
+    {
+        bail!("虚拟显示器数量超出上限（最大 {MAX_VDD_DISPLAY_COUNT}）");
+    }
     std::fs::create_dir_all(VDD_SETTINGS_DIR)
         .with_context(|| format!("创建 {VDD_SETTINGS_DIR} 失败"))?;
     std::fs::write(VDD_SETTINGS_PATH, xml_content)
@@ -448,102 +586,138 @@ fn write_pipe_bytes(handle: HANDLE, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn call_helper_shutdown() {
-    let name_w = to_wide(ELEVATED_HELPER_PIPE);
-    let Ok(h) = (unsafe {
-        CreateFileW(
-            PCWSTR(name_w.as_ptr()),
-            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-    }) else {
+pub fn call_helper_shutdown(data_dir: &Path) {
+    let Ok(h) = open_pipe_with_retry(ELEVATED_HELPER_PIPE) else {
         return;
     };
-    let _h = OwnedHandle(h);
-    if let Ok(req) = encode_json_line(&HelperReq::Shutdown) {
-        let _ = write_pipe_bytes(h, &req);
-        let _ = read_pipe_line(h);
+    let auth_token = p2pcli_core::vdd::read_service_ipc_token(data_dir);
+    if let Ok(req) = encode_json_line(&HelperReq::Shutdown { auth_token }) {
+        let _ = write_pipe_bytes(h.0, &req);
+        let _ = read_pipe_line(h.0);
     }
 }
 
-pub fn run_helper_worker() -> Result<()> {
-    let sec = PipeSecurity::create()?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let elevated = is_process_elevated();
+fn handle_helper_client(
+    pipe: OwnedHandle,
+    stop: Arc<AtomicBool>,
+    elevated: bool,
+    data_dir: Option<PathBuf>,
+    service_dir: Option<PathBuf>,
+) {
+    let client_pid = get_pipe_client_pid(pipe.0).unwrap_or(0);
     let mut thread_desktop: Option<HDESK> = None;
-
-    while !stop.load(Ordering::Relaxed) {
-        let pipe = create_pipe_server(ELEVATED_HELPER_PIPE, &sec.sa)?;
-        let _pipe = OwnedHandle(pipe);
-        if accept_pipe_client(pipe).is_err() {
-            continue;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
         }
-        loop {
-            let line = match read_pipe_line(pipe) {
-                Ok(Some(v)) => v,
-                Ok(None) | Err(_) => break,
-            };
-            let desktop = switch_to_input_desktop(&mut thread_desktop);
-            let session_id = active_console_session_id().unwrap_or(0);
-            let resp = match decode_json_line::<HelperReq>(&line) {
-                Ok(HelperReq::Ping) => HelperResp::Pong {
-                    pid: std::process::id(),
-                    session_id,
-                    desktop,
-                    elevated,
-                },
-                Ok(HelperReq::DesktopInfo) => HelperResp::DesktopInfo {
-                    session_id,
-                    is_secure_desktop: is_secure_desktop_name(&desktop),
-                    desktop,
-                    elevated,
-                },
-                Ok(HelperReq::InjectInput { display, event }) => {
-                    match p2pcli_screen::win_inject_direct(&display, &event) {
+        let line = match read_pipe_line(pipe.0) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(_) => break,
+        };
+        let desktop = switch_to_input_desktop(&mut thread_desktop);
+        let session_id = active_console_session_id().unwrap_or(0);
+        let resp = match decode_json_line::<HelperReq>(&line) {
+            Ok(HelperReq::Ping) => HelperResp::Pong {
+                pid: std::process::id(),
+                session_id,
+                desktop,
+                elevated,
+            },
+            Ok(HelperReq::DesktopInfo) => HelperResp::DesktopInfo {
+                session_id,
+                is_secure_desktop: is_secure_desktop_name(&desktop),
+                desktop,
+                elevated,
+            },
+            Ok(HelperReq::InjectInput {
+                display,
+                event,
+                auth_token,
+            }) => {
+                match verify_ipc_auth(
+                    client_pid,
+                    service_dir.as_deref(),
+                    data_dir.as_deref(),
+                    auth_token.as_deref(),
+                ) {
+                    Ok(()) => match p2pcli_screen::win_inject_direct(&display, &event) {
                         Ok(()) => HelperResp::Ok,
                         Err(e) => HelperResp::Error {
                             message: format!("{e:#}"),
                         },
-                    }
-                }
-                Ok(HelperReq::SendSas) => match send_sas_ctrl_alt_del() {
-                    Ok(()) => HelperResp::Ok,
+                    },
                     Err(e) => HelperResp::Error {
                         message: format!("{e:#}"),
                     },
-                },
-                Ok(HelperReq::VddApplyXmlAndReload {
-                    xml_content,
-                    display_count,
-                }) => match apply_vdd_xml_and_reload(&xml_content, display_count) {
-                    Ok(()) => HelperResp::Ok,
-                    Err(e) => HelperResp::Error {
-                        message: format!("{e:#}"),
-                    },
-                },
-                Ok(HelperReq::Shutdown) => {
-                    stop.store(true, Ordering::Relaxed);
-                    HelperResp::Ok
-                }
-                Err(e) => HelperResp::Error {
-                    message: format!("助手请求解析失败：{e:#}"),
-                },
-            };
-            if let Ok(bytes) = encode_json_line(&resp) {
-                if write_pipe_bytes(pipe, &bytes).is_err() {
-                    break;
                 }
             }
-            if stop.load(Ordering::Relaxed) {
+            Ok(HelperReq::SendSas { auth_token }) => {
+                match verify_ipc_auth(
+                    client_pid,
+                    service_dir.as_deref(),
+                    data_dir.as_deref(),
+                    auth_token.as_deref(),
+                ) {
+                    Ok(()) => match send_sas_ctrl_alt_del() {
+                        Ok(()) => HelperResp::Ok,
+                        Err(e) => HelperResp::Error {
+                            message: format!("{e:#}"),
+                        },
+                    },
+                    Err(e) => HelperResp::Error {
+                        message: format!("{e:#}"),
+                    },
+                }
+            }
+            Ok(HelperReq::VddApplyXmlAndReload {
+                xml_content,
+                display_count,
+                auth_token,
+            }) => {
+                match verify_ipc_auth(
+                    client_pid,
+                    service_dir.as_deref(),
+                    data_dir.as_deref(),
+                    auth_token.as_deref(),
+                ) {
+                    Ok(()) => match apply_vdd_xml_and_reload(&xml_content, display_count) {
+                        Ok(()) => HelperResp::Ok,
+                        Err(e) => HelperResp::Error {
+                            message: format!("{e:#}"),
+                        },
+                    },
+                    Err(e) => HelperResp::Error {
+                        message: format!("{e:#}"),
+                    },
+                }
+            }
+            Ok(HelperReq::Shutdown { auth_token }) => {
+                match verify_ipc_auth(
+                    client_pid,
+                    service_dir.as_deref(),
+                    data_dir.as_deref(),
+                    auth_token.as_deref(),
+                ) {
+                    Ok(()) => {
+                        stop.store(true, Ordering::Release);
+                        HelperResp::Ok
+                    }
+                    Err(e) => HelperResp::Error {
+                        message: format!("{e:#}"),
+                    },
+                }
+            }
+            Err(e) => HelperResp::Error {
+                message: format!("助手请求解析失败：{e:#}"),
+            },
+        };
+        if let Ok(bytes) = encode_json_line(&resp) {
+            if write_pipe_bytes(pipe.0, &bytes).is_err() {
                 break;
             }
         }
-        unsafe {
-            let _ = DisconnectNamedPipe(pipe);
+        if stop.load(Ordering::Acquire) {
+            break;
         }
     }
     if let Some(d) = thread_desktop.take() {
@@ -551,49 +725,169 @@ pub fn run_helper_worker() -> Result<()> {
             let _ = CloseDesktop(d);
         }
     }
+    unsafe {
+        let _ = DisconnectNamedPipe(pipe.0);
+    }
+    if stop.load(Ordering::Acquire) {
+        let _ = open_pipe_with_retry(ELEVATED_HELPER_PIPE);
+    }
+}
+
+pub fn run_helper_worker(data_dir: Option<PathBuf>) -> Result<()> {
+    let sec = PipeSecurity::create()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let elevated = is_process_elevated();
+    let effective_data_dir = data_dir.or_else(p2pcli_core::control::data_dir);
+    let service_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    while !stop.load(Ordering::Acquire) {
+        let pipe = match create_pipe_server(ELEVATED_HELPER_PIPE, &sec.sa) {
+            Ok(h) => OwnedHandle(h),
+            Err(e) => {
+                tracing::warn!("创建提权助手管道失败：{e:#}");
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+        if accept_pipe_client(pipe.0).is_err() {
+            continue;
+        }
+        if stop.load(Ordering::Acquire) {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe.0);
+            }
+            break;
+        }
+        if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_PIPE_CLIENTS {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe.0);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        let active_ref = active_clients.clone();
+        let stop_ref = stop.clone();
+        let data_dir_ref = effective_data_dir.clone();
+        let service_dir_ref = service_dir.clone();
+        std::thread::Builder::new()
+            .name("p2pcli-helper-client".into())
+            .spawn(move || {
+                active_ref.fetch_add(1, Ordering::AcqRel);
+                let _guard = ActiveClientGuard(active_ref);
+                handle_helper_client(pipe, stop_ref, elevated, data_dir_ref, service_dir_ref);
+            })
+            .ok();
+    }
     Ok(())
 }
 
-pub fn serve_control_pipe<F>(stop: Arc<AtomicBool>, handler: F)
+fn handle_ctl_client<F>(
+    pipe: OwnedHandle,
+    stop: Arc<AtomicBool>,
+    handler: Arc<F>,
+    data_dir: PathBuf,
+    service_dir: Option<PathBuf>,
+) where
+    F: Fn(ServiceCtlReq, u32) -> ServiceCtlResp + Send + Sync + 'static,
+{
+    let client_pid = get_pipe_client_pid(pipe.0).unwrap_or(0);
+    while !stop.load(Ordering::Acquire) {
+        let line = match read_pipe_line(pipe.0) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(_) => break,
+        };
+        let resp = match decode_json_line::<ServiceCtlReq>(&line) {
+            Ok(req) => {
+                let requires_auth = matches!(
+                    req,
+                    ServiceCtlReq::GuiStarted { .. } | ServiceCtlReq::GuiExiting { .. }
+                );
+                if requires_auth {
+                    match verify_ipc_auth(
+                        client_pid,
+                        service_dir.as_deref(),
+                        Some(&data_dir),
+                        req.auth_token(),
+                    ) {
+                        Ok(()) => handler(req, client_pid),
+                        Err(e) => ServiceCtlResp::Error {
+                            message: format!("{e:#}"),
+                        },
+                    }
+                } else {
+                    handler(req, client_pid)
+                }
+            }
+            Err(e) => ServiceCtlResp::Error {
+                message: format!("请求解析失败：{e:#}"),
+            },
+        };
+        if let Ok(bytes) = encode_json_line(&resp) {
+            if write_pipe_bytes(pipe.0, &bytes).is_err() {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = DisconnectNamedPipe(pipe.0);
+    }
+}
+
+pub fn serve_control_pipe<F>(stop: Arc<AtomicBool>, data_dir: PathBuf, handler: F)
 where
-    F: Fn(ServiceCtlReq) -> ServiceCtlResp + Send + Sync + 'static,
+    F: Fn(ServiceCtlReq, u32) -> ServiceCtlResp + Send + Sync + 'static,
 {
     let Ok(sec) = PipeSecurity::create() else {
         tracing::error!("无法初始化服务控制管道安全策略");
         return;
     };
-    while !stop.load(Ordering::Relaxed) {
+    let handler = Arc::new(handler);
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let service_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    while !stop.load(Ordering::Acquire) {
         let pipe = match create_pipe_server(SERVICE_CTL_PIPE, &sec.sa) {
-            Ok(h) => h,
+            Ok(h) => OwnedHandle(h),
             Err(e) => {
                 tracing::warn!("创建服务控制管道失败：{e:#}");
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
         };
-        let _pipe = OwnedHandle(pipe);
-        if accept_pipe_client(pipe).is_err() {
+        if accept_pipe_client(pipe.0).is_err() {
             continue;
         }
-        while !stop.load(Ordering::Relaxed) {
-            let line = match read_pipe_line(pipe) {
-                Ok(Some(v)) => v,
-                Ok(None) | Err(_) => break,
-            };
-            let resp = match decode_json_line::<ServiceCtlReq>(&line) {
-                Ok(req) => handler(req),
-                Err(e) => ServiceCtlResp::Error {
-                    message: format!("请求解析失败：{e:#}"),
-                },
-            };
-            if let Ok(bytes) = encode_json_line(&resp) {
-                if write_pipe_bytes(pipe, &bytes).is_err() {
-                    break;
-                }
+        if stop.load(Ordering::Acquire) {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe.0);
             }
+            break;
         }
-        unsafe {
-            let _ = DisconnectNamedPipe(pipe);
+        if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_PIPE_CLIENTS {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe.0);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
         }
+
+        let active_ref = active_clients.clone();
+        let stop_ref = stop.clone();
+        let handler_ref = handler.clone();
+        let data_dir_ref = data_dir.clone();
+        let service_dir_ref = service_dir.clone();
+        std::thread::Builder::new()
+            .name("p2pcli-ctl-client".into())
+            .spawn(move || {
+                active_ref.fetch_add(1, Ordering::AcqRel);
+                let _guard = ActiveClientGuard(active_ref);
+                handle_ctl_client(pipe, stop_ref, handler_ref, data_dir_ref, service_dir_ref);
+            })
+            .ok();
     }
 }

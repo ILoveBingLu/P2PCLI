@@ -153,6 +153,19 @@ const sameMode = (a?: ScreenDisplayMode, b?: ScreenDisplayMode) =>
 const VIRTUAL_HIDPI: ScreenDisplayMode = { width: 1920, height: 1080, hidpi: true };
 const VIRTUAL_PLAIN: ScreenDisplayMode = { width: 1920, height: 1080 };
 
+function describePrivilegeAlert(status: HostPrivilegeStatus, explicitReason?: string): string {
+  const clean = explicitReason?.trim();
+  if (clean) return clean;
+  if (status.secure_desktop) {
+    return t("被控端当前正处于 UAC / 安全桌面，未启用系统服务时鼠标与键盘可能无法穿透。");
+  }
+  const proc = status.blocked_process?.trim();
+  if (proc) {
+    return t("被控端前台窗口「{{process}}」正以管理员或高权限身份运行（UIPI 隔离），未启用系统服务时鼠标与键盘可能无法穿透。", { process: proc });
+  }
+  return t("被控端当前前台窗口正以管理员或高权限身份运行（UIPI 隔离），未启用系统服务时鼠标与键盘可能无法穿透。");
+}
+
 function shortcutLabel(item: SystemShortcutAction): string {
   switch (item.id) {
     case "win-ctrl-alt-del": return t("发送 Ctrl+Alt+Del");
@@ -1424,7 +1437,14 @@ function ScreenSessionPane({
           setDisplayBusy(false);
           if (ev.msg.note) toast.notice(ev.msg.note);
         } else if (ev.msg.t === "privilege_blocked") {
-          setPrivilegeAlert({ reason: ev.msg.reason, status: ev.msg.status });
+          if (!ev.msg.status.uipi_blocked && !ev.msg.status.secure_desktop) {
+            setPrivilegeAlert(null);
+          } else {
+            setPrivilegeAlert({
+              reason: describePrivilegeAlert(ev.msg.status, ev.msg.reason),
+              status: ev.msg.status,
+            });
+          }
         }
         return;
       case "notice":
@@ -1530,10 +1550,9 @@ function ScreenSessionPane({
         if (cancelled) { void api.screenClose(opened.screen_id); return; }
         screenId.current = opened.screen_id;
         setStarted(opened.started);
-        if (opened.started.host_privilege?.uipi_blocked) {
+        if (opened.started.host_privilege?.uipi_blocked || opened.started.host_privilege?.secure_desktop) {
           setPrivilegeAlert({
-            reason: opened.started.host_privilege.blocked_process
-              ?? t("被控端当前前台窗口正以管理员或高权限身份运行（UIPI 隔离），未启用系统服务时鼠标与键盘可能无法穿透。"),
+            reason: describePrivilegeAlert(opened.started.host_privilege),
             status: opened.started.host_privilege,
           });
         } else {
@@ -3007,7 +3026,7 @@ function ScreenSessionPane({
           >
             <TriangleAlert className="size-4 shrink-0 text-amber-400" aria-hidden="true" />
             <span className="min-w-0 flex-1 leading-snug">{privilegeAlert.reason}</span>
-            {privilegeAlert.status.can_install_service && !privilegeAlert.status.service_running && (
+            {canControl && started?.service_control && privilegeAlert.status.can_install_service && !privilegeAlert.status.service_running && (
               <Button
                 size="xs"
                 variant="outline"

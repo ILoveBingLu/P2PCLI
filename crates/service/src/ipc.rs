@@ -19,11 +19,26 @@ pub enum ServiceCtlReq {
         pid: u32,
         #[serde(default)]
         data_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
     GuiExiting {
         pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
     QueryAutostart,
+}
+
+impl ServiceCtlReq {
+    pub fn auth_token(&self) -> Option<&str> {
+        match self {
+            Self::GuiStarted { auth_token, .. } | Self::GuiExiting { auth_token, .. } => {
+                auth_token.as_deref()
+            }
+            Self::Ping | Self::Status | Self::QueryAutostart => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,14 +79,36 @@ pub enum HelperReq {
     InjectInput {
         display: String,
         event: p2pcli_core::screen::InputEvent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
-    SendSas,
+    SendSas {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
+    },
     VddApplyXmlAndReload {
         xml_content: String,
         #[serde(default)]
         display_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
-    Shutdown,
+    Shutdown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
+    },
+}
+
+impl HelperReq {
+    pub fn auth_token(&self) -> Option<&str> {
+        match self {
+            Self::InjectInput { auth_token, .. }
+            | Self::SendSas { auth_token }
+            | Self::VddApplyXmlAndReload { auth_token, .. }
+            | Self::Shutdown { auth_token } => auth_token.as_deref(),
+            Self::Ping | Self::DesktopInfo => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,10 +153,22 @@ mod tests {
         let req = ServiceCtlReq::GuiStarted {
             pid: 4242,
             data_dir: Some(r"C:\Users\Alice\AppData\Roaming\cn.p2pcli.app".into()),
+            auth_token: Some("tok-ctl-secret".into()),
         };
         let encoded = encode_json_line(&req).unwrap();
         assert!(encoded.ends_with(b"\n"));
         assert_eq!(decode_json_line::<ServiceCtlReq>(&encoded).unwrap(), req);
+
+        // 舊版未帶 auth_token 的 JSON 仍可反序列化（auth_token = None）
+        let legacy_gui_started = br#"{"cmd":"gui_started","pid":123,"data_dir":"C:\\data"}"#;
+        assert_eq!(
+            decode_json_line::<ServiceCtlReq>(legacy_gui_started).unwrap(),
+            ServiceCtlReq::GuiStarted {
+                pid: 123,
+                data_dir: Some(r"C:\data".into()),
+                auth_token: None,
+            }
+        );
 
         let resp = ServiceCtlResp::Status(ServiceStatusSnapshot {
             running: true,
@@ -140,7 +189,9 @@ mod tests {
         let reqs = [
             HelperReq::Ping,
             HelperReq::DesktopInfo,
-            HelperReq::SendSas,
+            HelperReq::SendSas {
+                auth_token: Some("tok-helper".into()),
+            },
             HelperReq::InjectInput {
                 display: r"\\.\DISPLAY1".into(),
                 event: InputEvent::Button {
@@ -149,17 +200,31 @@ mod tests {
                     x: 0.5,
                     y: 0.25,
                 },
+                auth_token: Some("tok-helper".into()),
             },
             HelperReq::VddApplyXmlAndReload {
                 xml_content: "<vdd_settings/>".into(),
                 display_count: Some(1),
+                auth_token: None,
             },
-            HelperReq::Shutdown,
+            HelperReq::Shutdown {
+                auth_token: Some("tok-helper".into()),
+            },
         ];
         for req in reqs {
             let wire = encode_json_line(&req).unwrap();
             assert_eq!(decode_json_line::<HelperReq>(&wire).unwrap(), req);
         }
+
+        // 舊版不帶 auth_token 的 unit-style 序列化格式仍相容
+        assert_eq!(
+            decode_json_line::<HelperReq>(br#"{"cmd":"send_sas"}"#).unwrap(),
+            HelperReq::SendSas { auth_token: None }
+        );
+        assert_eq!(
+            decode_json_line::<HelperReq>(br#"{"cmd":"shutdown"}"#).unwrap(),
+            HelperReq::Shutdown { auth_token: None }
+        );
 
         let resp = HelperResp::DesktopInfo {
             session_id: 2,

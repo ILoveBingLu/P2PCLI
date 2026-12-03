@@ -45,17 +45,25 @@ fn persist_settings_only(state: &AppState, next: crate::Settings) -> Result<(), 
 /// 桌面端启动时：若配置里已开启好友共享中继，则后台自动拉起。
 #[cfg(desktop)]
 pub(crate) fn auto_start(app: &AppHandle) {
-    let cfg = {
+    let initial_enabled = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().unwrap();
-        s.friend_relay.clone()
+        s.friend_relay.as_ref().is_some_and(|c| c.enabled)
     };
-    let Some(cfg) = cfg.filter(|c| c.enabled) else {
+    if !initial_enabled {
         return;
-    };
+    }
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app_handle.state::<AppState>();
+        let _gate = state.config_gate.lock().await;
+        let cfg = {
+            let s = state.settings.lock().unwrap();
+            s.friend_relay.clone().filter(|c| c.enabled)
+        };
+        let Some(cfg) = cfg else {
+            return;
+        };
         let mgr = state.node().friend_relay().clone();
         match mgr.start(cfg).await {
             Ok(st) => {
@@ -140,15 +148,18 @@ pub(crate) async fn friend_relay_update_config(
 ) -> Result<FriendRelayStatus, String> {
     let _gate = state.config_gate.lock().await;
     let clean_cfg = config.normalized();
-    let mut next_settings = state.settings.lock().unwrap().clone();
+    let cur_settings = state.settings.lock().unwrap().clone();
+    let mut next_settings = cur_settings.clone();
     next_settings.friend_relay = Some(clean_cfg.clone());
     persist_settings_only(&state, next_settings)?;
 
     let node = state.node();
     let mgr = node.friend_relay().clone();
-    mgr.apply_config(clean_cfg)
-        .await
-        .map_err(|e| format!("更新好友共享中继设置失败：{e:#}"))?;
+    if let Err(e) = mgr.apply_config(clean_cfg).await {
+        let _ = persist_settings_only(&state, cur_settings);
+        let _ = app.emit("friend-relay-changed", ());
+        return Err(format!("更新好友共享中继设置失败：{e:#}"));
+    }
     let _ = app.emit("friend-relay-changed", ());
     Ok(mgr.status(Some(&node)))
 }
@@ -321,11 +332,13 @@ pub(crate) async fn friend_relay_lend_to_peer(
     ttl_secs: Option<u64>,
 ) -> Result<LendRelayResult, String> {
     let remote = state.remote(conn_id)?;
-    let node = state.node();
-    let mgr = node.friend_relay().clone();
+    let mut node = state.node();
+    let mut mgr = node.friend_relay().clone();
 
     if !mgr.is_running() {
         let gate = state.config_gate.lock().await;
+        node = state.node();
+        mgr = node.friend_relay().clone();
         if !mgr.is_running() {
             let prev_settings = state.settings.lock().unwrap().clone();
             let mut cfg = prev_settings
