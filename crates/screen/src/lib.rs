@@ -194,6 +194,14 @@ pub fn win_mic_select(device: Option<String>) -> MicEndpointView {
     }
 }
 
+/// 設定 Windows 系統服務資料目錄（用於讀取命名管道認證權杖 `service-ipc.token`）。
+pub fn set_win_service_data_dir(dir: std::path::PathBuf) {
+    #[cfg(windows)]
+    win::service_bridge::set_service_data_dir(dir);
+    #[cfg(not(windows))]
+    let _ = dir;
+}
+
 /// 探测 Windows 权限、系统服务与 UIPI 状态。
 pub fn win_service_probe() -> p2pcli_core::vdd::HostPrivilegeStatus {
     #[cfg(windows)]

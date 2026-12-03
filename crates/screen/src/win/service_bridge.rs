@@ -2,13 +2,14 @@
 //! connecting the desktop process (`crates/screen` / Tauri) with `p2pcli-service.exe`.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
 use p2pcli_core::screen::InputEvent;
 use p2pcli_core::vdd::HostPrivilegeStatus;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE};
 use windows::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
@@ -16,6 +17,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
     FlushFileBuffers, OPEN_EXISTING, ReadFile, WriteFile,
 };
+use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
     SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
@@ -44,11 +46,18 @@ enum HelperReq<'a> {
     InjectInput {
         display: &'a str,
         event: &'a InputEvent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
-    SendSas,
+    SendSas {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
+    },
     VddApplyXmlAndReload {
         xml_content: &'a str,
         display_count: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
 }
 
@@ -115,6 +124,23 @@ impl Drop for OwnedHandle {
 unsafe impl Send for OwnedHandle {}
 
 static PERSISTENT_HELPER: Mutex<Option<OwnedHandle>> = Mutex::new(None);
+static SERVICE_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn set_service_data_dir(dir: PathBuf) {
+    *SERVICE_DATA_DIR.lock().unwrap() = Some(dir);
+}
+
+fn current_service_data_dir() -> Option<PathBuf> {
+    SERVICE_DATA_DIR
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(p2pcli_core::control::data_dir)
+}
+
+fn current_ipc_auth_token() -> Option<String> {
+    current_service_data_dir().and_then(|dir| p2pcli_core::vdd::read_service_ipc_token(&dir))
+}
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -205,19 +231,28 @@ pub fn query_scm_installed_running() -> (bool, bool) {
 
 fn open_pipe(path: &str) -> Result<OwnedHandle> {
     let w = to_wide(path);
-    let h = unsafe {
-        CreateFileW(
-            PCWSTR(w.as_ptr()),
-            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
+    for attempt in 0..3 {
+        match unsafe {
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        } {
+            Ok(h) => return Ok(OwnedHandle(h)),
+            Err(e)
+                if e.code() == HRESULT::from_win32(ERROR_PIPE_BUSY.0) && attempt < 2 =>
+            {
+                let _ = unsafe { WaitNamedPipeW(PCWSTR(w.as_ptr()), 1500) };
+            }
+            Err(e) => return Err(e).with_context(|| format!("连接管道失败：{path}")),
+        }
     }
-    .with_context(|| format!("连接管道失败：{path}"))?;
-    Ok(OwnedHandle(h))
+    bail!("连接管道超时：{path}")
 }
 
 fn pipe_exchange<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
@@ -324,7 +359,13 @@ pub fn ping_service_ctl() -> bool {
 }
 
 pub fn try_helper_inject(display: &str, event: &InputEvent) -> Result<bool> {
-    let Some(resp) = helper_exchange_cached(&HelperReq::InjectInput { display, event })? else {
+    let auth_token = current_ipc_auth_token();
+    let Some(resp) = helper_exchange_cached(&HelperReq::InjectInput {
+        display,
+        event,
+        auth_token,
+    })?
+    else {
         return Ok(false);
     };
     match resp {
@@ -335,7 +376,8 @@ pub fn try_helper_inject(display: &str, event: &InputEvent) -> Result<bool> {
 }
 
 pub fn try_helper_send_sas() -> Result<()> {
-    let Some(resp) = helper_exchange_cached(&HelperReq::SendSas)? else {
+    let auth_token = current_ipc_auth_token();
+    let Some(resp) = helper_exchange_cached(&HelperReq::SendSas { auth_token })? else {
         bail!("未连接到提权系统服务助手，无法发送 Ctrl+Alt+Del (SAS)");
     };
     match resp {
@@ -346,9 +388,11 @@ pub fn try_helper_send_sas() -> Result<()> {
 }
 
 pub fn try_helper_vdd_reload(xml_content: &str, display_count: Option<u32>) -> Result<bool> {
+    let auth_token = current_ipc_auth_token();
     let Some(resp) = helper_exchange_cached(&HelperReq::VddApplyXmlAndReload {
         xml_content,
         display_count,
+        auth_token,
     })?
     else {
         return Ok(false);
@@ -461,7 +505,7 @@ pub fn launch_service_install_prompt() -> Result<()> {
     if !svc.is_file() {
         bail!("当前目录未找到 p2pcli-service.exe");
     }
-    let data_dir_arg = p2pcli_core::control::data_dir()
+    let data_dir_arg = current_service_data_dir()
         .map(|p| format!(" --data-dir \"{}\"", p.display()))
         .unwrap_or_default();
     let op = to_wide("runas");
