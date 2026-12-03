@@ -23,6 +23,12 @@ import {
   remoteToStage,
 } from "../app/src/lib/screenViewport.ts";
 import { ScreenImeController } from "../app/src/lib/screenIme.ts";
+import {
+  canRouteKeyToRemote,
+  isPasteChord,
+  reconcileModifiersOnKeyDown,
+  releaseKeysOnKeyUp,
+} from "../app/src/lib/screenKeySync.ts";
 
 function withMockStorage(fn) {
   const store = new Map();
@@ -193,7 +199,148 @@ test("ScreenImeController normalizes Chromium/WebKit commit sequences and cancel
   const punct = ime.onInput({ data: "，", value: "，", isComposing: false, inputType: "insertText" });
   assert.equal(punct.commit, "，");
 
-  // 5. 关闭开关或带修饰键时不拦截给 IME
+  // 5. 关闭开关或带修饰键时不拦截给 IME（包括正在组字期间按 ⌘+V / Ctrl+C）
   assert.equal(ime.shouldLetImeHandleKeyDown({ key: "Process", code: "KeyC", keyCode: 229, ctrlKey: true, metaKey: false, altKey: false }, true), false);
   assert.equal(ime.shouldLetImeHandleKeyDown({ key: "Process", code: "KeyN", keyCode: 229, ctrlKey: false, metaKey: false, altKey: false }, false), false);
+  ime.onCompositionStart();
+  ime.onCompositionUpdate("\u200b");
+  assert.equal(ime.shouldLetImeHandleKeyDown({ key: "Meta", code: "MetaLeft", keyCode: 91, isComposing: true, ctrlKey: false, metaKey: true, altKey: false }, true), false);
+  assert.equal(ime.shouldLetImeHandleKeyDown({ key: "v", code: "KeyV", keyCode: 86, isComposing: true, ctrlKey: false, metaKey: true, altKey: false }, true), false);
+  assert.equal(ime.onCompositionEnd("\u200b", "\u200b").commit, null);
+
+  // 6. 未组字时，物理修饰键即使带 keyCode=229 也不应被 IME 吞掉
+  assert.equal(ime.shouldLetImeHandleKeyDown({ key: "Shift", code: "ShiftLeft", keyCode: 229, ctrlKey: false, metaKey: false, altKey: false }, true), false);
+
+  // 7. 隐藏 input 收到粘贴/拖入时不走 InputEvent::Text 提交，避免截断多行代码
+  assert.deepEqual(ime.onInput({ data: "line1 line2", value: "line1 line2", isComposing: false, inputType: "insertFromPaste" }), {
+    composing: false,
+    text: "",
+    commit: null,
+    clearInput: true,
+  });
+});
+
+test("screenKeySync reconciles held/stale modifiers, releases symmetric Cmd+V, and routes shortcuts past toolbar focus", () => {
+  // 1. ⌘+Tab 切回窗口后仍按着右 ⌘ 直接按 V：补发 +MetaLeft，松开 MetaRight 时先松 -KeyV 再松 -MetaLeft
+  const pressed = new Set();
+  const modsDown = reconcileModifiersOnKeyDown(
+    pressed,
+    { shiftKey: false, ctrlKey: false, altKey: false, metaKey: true },
+    "KeyV",
+  );
+  assert.deepEqual(modsDown, [{ code: "MetaLeft", down: true }]);
+  pressed.add("KeyV");
+  const released = releaseKeysOnKeyUp(
+    pressed,
+    { shiftKey: false, ctrlKey: false, altKey: false, metaKey: false },
+    "MetaRight",
+  );
+  assert.deepEqual(released, [
+    { code: "KeyV", down: false },
+    { code: "MetaLeft", down: false },
+  ]);
+  assert.equal(pressed.size, 0);
+
+  // 2. 失焦丢掉 keyup 后残留的 MetaLeft，下次普通按键自动松开
+  pressed.add("MetaLeft");
+  const cleared = reconcileModifiersOnKeyDown(
+    pressed,
+    { shiftKey: false, ctrlKey: false, altKey: false, metaKey: false },
+    "KeyA",
+  );
+  assert.deepEqual(cleared, [{ code: "MetaLeft", down: false }]);
+  assert.equal(pressed.size, 0);
+
+  // 3. 旧端对调 Meta <-> Control 映射下，补发与释放保持对称
+  const swap = (c) => ({ MetaLeft: "ControlLeft", MetaRight: "ControlRight", ControlLeft: "MetaLeft", ControlRight: "MetaRight" }[c] ?? c);
+  const swapPressed = new Set();
+  assert.deepEqual(
+    reconcileModifiersOnKeyDown(swapPressed, { shiftKey: false, ctrlKey: false, altKey: false, metaKey: true }, "KeyV", swap),
+    [{ code: "ControlLeft", down: true }],
+  );
+  swapPressed.add("KeyV");
+  assert.deepEqual(
+    releaseKeysOnKeyUp(swapPressed, { shiftKey: false, ctrlKey: false, altKey: false, metaKey: false }, "MetaRight", swap),
+    [
+      { code: "KeyV", down: false },
+      { code: "ControlLeft", down: false },
+    ],
+  );
+
+  // 4. Windows AltGr（右 Alt 按住且 ctrlKey+altKey 同时为真）不误补 ControlLeft
+  const altGrPressed = new Set(["AltRight"]);
+  assert.deepEqual(
+    reconcileModifiersOnKeyDown(altGrPressed, { shiftKey: false, ctrlKey: true, altKey: true, metaKey: false, altGraph: true }, "KeyQ"),
+    [],
+  );
+
+  // 5. 仅真正粘贴组合键触发剪贴板即时轮询，普通字母 v 不触发
+  assert.equal(isPasteChord({ code: "KeyV", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false }), true);
+  assert.equal(isPasteChord({ code: "KeyV", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true }), true);
+  assert.equal(isPasteChord({ code: "KeyV", metaKey: true, ctrlKey: false, altKey: true, shiftKey: true }), true);
+  assert.equal(isPasteChord({ code: "Insert", metaKey: false, ctrlKey: false, altKey: false, shiftKey: true }), true);
+  assert.equal(isPasteChord({ code: "KeyV", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }), false);
+  assert.equal(isPasteChord({ code: "KeyV", metaKey: false, ctrlKey: false, altKey: false, shiftKey: true }), false);
+
+  // 6. 工具栏按钮或 body 获焦时，无弹窗则把快捷键/输入拉回远控，防止 ⌘+V 无反应或 ⌘+W 误关本地窗口
+  assert.equal(
+    canRouteKeyToRemote({
+      control: true,
+      modalOpen: false,
+      toolbarPopoverOpen: false,
+      isInputFocused: false,
+      activeTag: "BUTTON",
+      activeEditable: false,
+      hasShortcutMod: true,
+    }),
+    true,
+  );
+  assert.equal(
+    canRouteKeyToRemote({
+      control: true,
+      modalOpen: false,
+      toolbarPopoverOpen: false,
+      isInputFocused: false,
+      activeTag: "BUTTON",
+      activeEditable: false,
+      hasShortcutMod: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canRouteKeyToRemote({
+      control: true,
+      modalOpen: false,
+      toolbarPopoverOpen: false,
+      isInputFocused: false,
+      activeTag: "BODY",
+      activeEditable: false,
+      hasShortcutMod: false,
+    }),
+    true,
+  );
+  assert.equal(
+    canRouteKeyToRemote({
+      control: true,
+      modalOpen: false,
+      toolbarPopoverOpen: true,
+      isInputFocused: false,
+      activeTag: "BUTTON",
+      activeEditable: false,
+      hasShortcutMod: true,
+    }),
+    false,
+  );
+  assert.equal(
+    canRouteKeyToRemote({
+      control: true,
+      modalOpen: false,
+      toolbarPopoverOpen: false,
+      isInputFocused: false,
+      activeTag: "TEXTAREA",
+      activeEditable: true,
+      hasShortcutMod: true,
+    }),
+    false,
+  );
 });

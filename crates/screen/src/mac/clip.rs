@@ -78,6 +78,33 @@ fn cheap(ty: &str) -> bool {
     ty.starts_with("public.") && (ty.contains("text") || ty == HTML || ty == RTF || ty == "public.url" || ty == "public.url-name")
 }
 
+/// 仅在本机进程/剪贴板管理器内有效的归属或暂态标记类型：
+/// 跨机同步无意义，且会触发远端剪贴板工具或浏览器的同步拉取，在高延迟链路上阻塞远端主线程和后续粘贴。
+fn is_local_marker(ty: &str) -> bool {
+    ty == TRANSIENT
+        || ty.starts_with("org.nspasteboard.")
+        || ty.starts_with("com.nspasteboard.")
+        || ty.starts_with("dyn.com.rustdesk.")
+        || ty.starts_with("com.wiheads.paste")
+        || ty.starts_with("com.agilebits.")
+        || ty.starts_with("org.chromium.internal.")
+        || ty == "de.petermaurer.TransientPasteboardType"
+        || ty == "com.typeit4me.clipping"
+        || ty == "Pasteboard generator type"
+}
+
+/// Mac → Mac 写入时，若大体积 HTML/RTF 耗尽了内联预算导致 `mac:public.*` 被裁成懒加载，
+/// 回退复用同清单里已内联的通用格式数据，避免纯文本粘贴也走慢速 WAN 回拉。
+fn portable_fallback_key(ty: &str) -> Option<&'static str> {
+    match ty {
+        TEXT => Some("text"),
+        HTML => Some("html"),
+        RTF => Some("rtf"),
+        PNG => Some("png"),
+        _ => None,
+    }
+}
+
 impl ClipPlatform for MacClip {
     fn change_count(&self) -> u64 {
         general().changeCount() as u64
@@ -106,8 +133,8 @@ impl ClipPlatform for MacClip {
                 if has(PNG) || has(TIFF) {
                     formats.push(("png".into(), None));
                 }
-                // 原样的类型：对方也是 Mac 时原样放回去。程序自己的格式只记名字
-                for name in types.iter().filter(|n| *n != TRANSIENT) {
+                // 原样的类型：对方也是 Mac 时原样放回去。跳过本机剪贴板归属/暂态标记，程序自己的格式只记名字
+                for name in types.iter().filter(|n| !is_local_marker(n)) {
                     let data = cheap(name).then(|| first.dataForType(&NSString::from_str(name)).map(|d| bytes(&d))).flatten();
                     formats.push((format!("mac:{name}"), data));
                 }
@@ -169,7 +196,7 @@ fn write_main(_mtm: MainThreadMarker, source: Arc<dyn ClipSource>) -> Result<()>
                     _ => continue,
                 }
             };
-            if ty == TRANSIENT || types.iter().any(|(t, _)| *t == ty) {
+            if is_local_marker(&ty) || types.iter().any(|(t, _)| *t == ty) {
                 continue;
             }
             types.push((ty, f.key.clone()));
@@ -181,7 +208,11 @@ fn write_main(_mtm: MainThreadMarker, source: Arc<dyn ClipSource>) -> Result<()>
             let item = NSPasteboardItem::new();
             let mut lazy: HashMap<String, String> = HashMap::new();
             for (ty, key) in &types {
-                match offer.format(key).and_then(|f| f.data.as_ref()) {
+                let inlined = offer
+                    .format(key)
+                    .and_then(|f| f.data.as_ref())
+                    .or_else(|| portable_fallback_key(ty).and_then(|pk| offer.format(pk)).and_then(|f| f.data.as_ref()));
+                match inlined {
                     Some(data) => {
                         item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(ty));
                     }
@@ -210,7 +241,7 @@ fn write_main(_mtm: MainThreadMarker, source: Arc<dyn ClipSource>) -> Result<()>
                 items.push(item);
             }
         }
-        if offer.has_lazy()
+        if !providers.is_empty()
             && let Some(first) = items.first()
         {
             first.setData_forType(&NSData::new(), &NSString::from_str(TRANSIENT));
@@ -329,5 +360,34 @@ impl Provider {
     fn new(ivars: Ivars) -> Retained<Self> {
         let this = Self::alloc().set_ivars(ivars);
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_local_clipboard_markers_only() {
+        assert!(is_local_marker("org.nspasteboard.TransientType"));
+        assert!(is_local_marker("org.nspasteboard.source"));
+        assert!(is_local_marker("dyn.com.rustdesk.owner"));
+        assert!(is_local_marker("com.wiheads.paste"));
+        assert!(is_local_marker("org.chromium.internal.source-rfh-token"));
+        assert!(is_local_marker("com.agilebits.onepassword"));
+        assert!(!is_local_marker("public.utf8-plain-text"));
+        assert!(!is_local_marker("public.html"));
+        assert!(!is_local_marker("public.png"));
+        assert!(!is_local_marker("org.chromium.source-url"));
+        assert!(!is_local_marker("vscode-editor-data"));
+    }
+
+    #[test]
+    fn maps_portable_fallback_keys() {
+        assert_eq!(portable_fallback_key(TEXT), Some("text"));
+        assert_eq!(portable_fallback_key(HTML), Some("html"));
+        assert_eq!(portable_fallback_key(RTF), Some("rtf"));
+        assert_eq!(portable_fallback_key(PNG), Some("png"));
+        assert_eq!(portable_fallback_key("org.chromium.source-url"), None);
     }
 }

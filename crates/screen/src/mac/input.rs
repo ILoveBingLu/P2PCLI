@@ -39,14 +39,28 @@ fn index(b: MouseButton) -> usize {
     }
 }
 
-fn modifier(vk: u16) -> Option<CGEventFlags> {
-    Some(match vk {
-        0x38 | 0x3C => CGEventFlags::MaskShift,
-        0x3B | 0x3E => CGEventFlags::MaskControl,
-        0x3A | 0x3D => CGEventFlags::MaskAlternate,
-        0x37 | 0x36 => CGEventFlags::MaskCommand,
-        _ => return None,
-    })
+/// 修饰键虚拟键码对应的（通用掩码 | 左右设备位），与 IOLLEvent.h 及 mac/key_grab.rs 一致
+fn modifier_bits(vk: u16) -> u64 {
+    match vk {
+        0x38 => CGEventFlags::MaskShift.0 | 0x0002,     // NX_DEVICELSHIFTKEYMASK
+        0x3C => CGEventFlags::MaskShift.0 | 0x0004,     // NX_DEVICERSHIFTKEYMASK
+        0x3B => CGEventFlags::MaskControl.0 | 0x0001,   // NX_DEVICELCTLKEYMASK
+        0x3E => CGEventFlags::MaskControl.0 | 0x2000,   // NX_DEVICERCTLKEYMASK
+        0x3A => CGEventFlags::MaskAlternate.0 | 0x0020, // NX_DEVICELALTKEYMASK
+        0x3D => CGEventFlags::MaskAlternate.0 | 0x0040, // NX_DEVICERALTKEYMASK
+        0x37 => CGEventFlags::MaskCommand.0 | 0x0008,   // NX_DEVICELCMDKEYMASK
+        0x36 => CGEventFlags::MaskCommand.0 | 0x0010,   // NX_DEVICERCMDKEYMASK
+        _ => 0,
+    }
+}
+
+/// 根据当前仍按住的虚拟键集合重算修饰键标志，避免左右修饰键同时按住时松开一侧误清另一侧
+fn modifier_flags(keys: &HashSet<u16>) -> CGEventFlags {
+    let mut raw = 0u64;
+    for &vk in keys {
+        raw |= modifier_bits(vk);
+    }
+    CGEventFlags(raw)
 }
 
 #[link(name = "IOKit", kind = "framework")]
@@ -156,23 +170,19 @@ impl Injector {
     }
 
     fn key(&mut self, vk: u16, down: bool) {
-        if let Some(m) = modifier(vk) {
-            if down {
-                self.flags.0 |= m.0;
-            } else {
-                self.flags.0 &= !m.0;
-            }
-        }
         if down {
             self.keys.insert(vk);
         } else {
             self.keys.remove(&vk);
         }
+        let caps = self.flags.0 & CGEventFlags::MaskAlphaShift.0;
+        self.flags = CGEventFlags(modifier_flags(&self.keys).0 | caps);
         let ev = CGEvent::new_keyboard_event(self.source.as_deref(), vk, down);
         if let Some(ev) = ev {
-            // 保留系统当前的 CapsLock 状态，避免注入常规按键时被覆盖为小写
+            // 保留系统当前的 CapsLock 状态与非合并/左右设备位，避免应用或事件钩子误判修饰键状态
             let alpha = if vk == 0x39 { 0 } else { alpha_shift_flag() };
-            CGEvent::set_flags(Some(&ev), CGEventFlags(self.flags.0 | alpha | extra_flags(vk).0));
+            let flags = self.flags.0 | alpha | extra_flags(vk).0 | CGEventFlags::MaskNonCoalesced.0;
+            CGEvent::set_flags(Some(&ev), CGEventFlags(flags));
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
         }
     }
@@ -369,8 +379,31 @@ impl Injector {
 
 #[cfg(test)]
 mod tests {
-    //! 会真的挪本机的鼠标、要辅助功能权限，默认不跑：cargo test -p p2pcli-screen --lib -- --ignored relative_move
+    //! relative_move_moves_pointer 会真的挪本机的鼠标、要辅助功能权限，默认不跑：
+    //! cargo test -p p2pcli-screen --lib -- --ignored relative_move
     use super::*;
+
+    #[test]
+    fn modifier_flags_preserve_device_bits_and_dual_sided_holds() {
+        let mut keys = HashSet::new();
+        keys.insert(0x37); // MetaLeft
+        keys.insert(0x36); // MetaRight
+        let both = modifier_flags(&keys).0;
+        assert_ne!(both & CGEventFlags::MaskCommand.0, 0);
+        assert_ne!(both & 0x0008, 0);
+        assert_ne!(both & 0x0010, 0);
+
+        // 松开右 ⌘ 时左 ⌘ 及其通用掩码不能被误清
+        keys.remove(&0x36);
+        let left_only = modifier_flags(&keys).0;
+        assert_ne!(left_only & CGEventFlags::MaskCommand.0, 0);
+        assert_ne!(left_only & 0x0008, 0);
+        assert_eq!(left_only & 0x0010, 0);
+
+        // 左 ⌘ 也松开后归零
+        keys.remove(&0x37);
+        assert_eq!(modifier_flags(&keys).0, 0);
+    }
 
     /// 相对移动真的挪了指针（往右挪再挪回来，贴着屏幕边时有一次挪不动）
     #[test]
