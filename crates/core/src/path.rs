@@ -1,6 +1,7 @@
 //! 线路：按延迟和丢包打分的选路规则，以及当前连接走的是哪条路。
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,12 @@ const MAX_LOSS: f64 = 0.8;
 const SWITCH_MIN: Duration = Duration::from_millis(10);
 /// 最多记这么多条路的计数，超了丢最久没见的
 const MAX_TRACKED: usize = 256;
+/// 覆盖组网/TUN 隧道直连（如 WireGuard、Tailscale）的轻度分数惩罚：
+/// 当同一对设备既能走物理公网 UDP 直连又能走 VPN 隧道直连且延迟相近时，优先选物理公网，
+/// 避免二次封装、降 MTU 以及 VPN 保活重启打断远程画面；若物理直连不通或 VPN 快 30 ms 以上仍照常走 VPN
+const OVERLAY_PENALTY: Duration = Duration::from_millis(30);
+/// 刷新本机 TUN/覆盖组网网卡快照的最短间隔，避免在高频选路回调里反复枚举系统网卡
+const OVERLAY_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// 节点池选路偏好：按目标设备指定优先中继，并区分自建/分享中继与官方公共中继。
 #[derive(Debug, Default, Clone)]
@@ -51,12 +58,93 @@ impl RelayPreferences {
     }
 }
 
+/// 本机隧道/覆盖组网网卡的本地 IP 与网段快照，用于判断某条 IP 直连是否套在 VPN 隧道里
+#[derive(Debug, Default, Clone)]
+struct OverlaySnapshot {
+    local_ips: HashSet<IpAddr>,
+    v4_nets: Vec<(u32, u32)>,
+    v6_nets: Vec<(u128, u128)>,
+}
+
+impl OverlaySnapshot {
+    fn capture() -> Self {
+        let mut snap = Self::default();
+        for iface in netdev::get_interfaces() {
+            if !iface.is_up() || iface.is_loopback() {
+                continue;
+            }
+            let is_tunnel = iface.is_tun()
+                || iface.if_type == netdev::interface::types::InterfaceType::Tunnel
+                || crate::net_env::classify_overlay_interface(&iface).is_some();
+            if !is_tunnel {
+                continue;
+            }
+            for net in &iface.ipv4 {
+                let ip = net.addr();
+                if ip.is_unspecified() || ip.is_loopback() {
+                    continue;
+                }
+                snap.local_ips.insert(IpAddr::V4(ip));
+                let prefix = net.prefix_len().min(32);
+                if prefix == 0 {
+                    continue;
+                }
+                let mask = u32::MAX << (32 - prefix);
+                snap.v4_nets.push((u32::from(ip) & mask, mask));
+            }
+            for net in &iface.ipv6 {
+                let ip = net.addr();
+                if ip.is_unspecified() || ip.is_loopback() || ip.is_unicast_link_local() {
+                    continue;
+                }
+                snap.local_ips.insert(IpAddr::V6(ip));
+                let prefix = net.prefix_len().min(128);
+                if prefix == 0 {
+                    continue;
+                }
+                let mask = u128::MAX << (128 - prefix);
+                snap.v6_nets.push((u128::from(ip) & mask, mask));
+            }
+        }
+        snap
+    }
+
+    fn matches_ip(&self, local: Option<IpAddr>, remote: IpAddr) -> bool {
+        if let Some(ip) = local
+            && self.local_ips.contains(&ip)
+        {
+            return true;
+        }
+        match remote {
+            IpAddr::V4(v4) => {
+                // 典型点对点 WireGuard 隧道（如 10.8.0.2/32 对 10.8.0.1）常配成 /32，
+                // 除子网包含外，对同一 /24 内的隧道本地地址也视为同隧道对端
+                let raw = u32::from(v4);
+                self.v4_nets.iter().any(|&(net, mask)| {
+                    if mask == u32::MAX {
+                        (raw & 0xFFFF_FF00) == (net & 0xFFFF_FF00)
+                    } else {
+                        (raw & mask) == net
+                    }
+                }) || crate::net_env::is_tailscale_v4(v4)
+            }
+            IpAddr::V6(v6) => {
+                let raw = u128::from(v6);
+                self.v6_nets.iter().any(|&(net, mask)| (raw & mask) == net)
+                    || crate::net_env::is_tailscale_v6(v6)
+            }
+        }
+    }
+}
+
 /// 选路：直连永远最高优先；无直连时优先走按设备指定的优先中继，其次走自建/分享中继，最后走官方公共中继保底；
-/// 同级内算分数 = 延迟 / (1 - 最近丢包率)，当前路高出 10 毫秒以上才换，升级层级则立刻切换。
+/// 同级内算分数 = 延迟 / (1 - 最近丢包率)（若路径落在本机 VPN/TUN 隧道上再加 30 毫秒惩罚，避免物理公网可直通时白绕隧道），
+/// 当前路高出 10 毫秒以上才换，升级层级则立刻切换。
 #[derive(Debug, Default)]
 pub struct Ipv6First {
     last: Mutex<Vec<Seen>>,
     prefs: Option<Arc<RwLock<RelayPreferences>>>,
+    overlay_cache: Mutex<Option<(Instant, OverlaySnapshot)>>,
 }
 
 impl Ipv6First {
@@ -64,7 +152,20 @@ impl Ipv6First {
         Self {
             last: Mutex::new(Vec::new()),
             prefs: Some(prefs),
+            overlay_cache: Mutex::new(None),
         }
+    }
+
+    fn overlay_snapshot(&self, now: Instant) -> OverlaySnapshot {
+        let mut cache = self.overlay_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, snap)) = cache.as_ref()
+            && now.saturating_duration_since(*at) < OVERLAY_CACHE_TTL
+        {
+            return snap.clone();
+        }
+        let snap = OverlaySnapshot::capture();
+        *cache = Some((now, snap.clone()));
+        snap
     }
 }
 
@@ -73,6 +174,7 @@ impl Ipv6First {
 pub const Ipv6First: Ipv6First = Ipv6First {
     last: Mutex::new(Vec::new()),
     prefs: None,
+    overlay_cache: Mutex::new(None),
 };
 
 /// 一条路上次选路时的累计计数
@@ -158,6 +260,7 @@ impl PathSelector for Ipv6First {
             .map(|p| p.read().unwrap_or_else(PoisonError::into_inner).clone())
             .unwrap_or_default();
         let now = Instant::now();
+        let overlay = self.overlay_snapshot(now);
         let cands: Vec<Candidate> = {
             let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
             let cands = paths
@@ -176,13 +279,17 @@ impl PathSelector for Ipv6First {
                             None
                         }
                     };
-                    let tier = match path {
-                        FourTuple::Relay { url, endpoint_id } => prefs.relay_tier(url.as_str(), endpoint_id),
-                        _ => 0,
+                    let (tier, penalty) = match path {
+                        FourTuple::Relay { url, endpoint_id } => (prefs.relay_tier(url.as_str(), endpoint_id), Duration::ZERO),
+                        FourTuple::Ip { local, remote } => {
+                            let p = if overlay.matches_ip(*local, remote.ip()) { OVERLAY_PENALTY } else { Duration::ZERO };
+                            (0, p)
+                        }
+                        _ => (0, Duration::ZERO),
                     };
                     Candidate {
                         tier,
-                        score: score(*rtt, loss_rate(prev, *counts)),
+                        score: score(*rtt, loss_rate(prev, *counts)) + penalty,
                     }
                 })
                 .collect();
@@ -477,5 +584,30 @@ mod tests {
         assert_eq!(prefs.relay_tier("https://my-relay.example.com", &peer), 1);
         assert_eq!(prefs.relay_tier("https://my-relay.example.com", &other), 2);
         assert_eq!(prefs.relay_tier("https://aps1-1.relay.n0.iroh.link.", &other), 3);
+    }
+
+    #[test]
+    fn overlay_penalty_prefers_physical_direct_on_tie_but_keeps_vpn_above_relay() {
+        let mut snap = OverlaySnapshot::default();
+        let wg_local: IpAddr = "10.8.0.2".parse().unwrap();
+        snap.local_ips.insert(wg_local);
+        snap.v4_nets.push((u32::from("10.8.0.2".parse::<std::net::Ipv4Addr>().unwrap()), u32::MAX));
+
+        // 同 /24 内的 WireGuard 对端（10.8.0.1）与 Tailscale CGNAT 段被识别为覆盖组网隧道
+        assert!(snap.matches_ip(None, "10.8.0.1".parse().unwrap()));
+        assert!(snap.matches_ip(Some(wg_local), "10.8.0.1".parse().unwrap()));
+        assert!(snap.matches_ip(None, "100.64.0.12".parse().unwrap()));
+        // 物理公网地址与普通局域网地址不受影响
+        assert!(!snap.matches_ip(None, "198.51.100.42".parse().unwrap()));
+        assert!(!snap.matches_ip(None, "192.168.1.10".parse().unwrap()));
+
+        // 同为 185 ms 延迟时，加 30 ms 惩罚后优先选物理公网直连；但 VPN 仍属于 tier 0，压过所有中继
+        let vpn = Candidate { tier: 0, score: score(ms(185), 0.0) + OVERLAY_PENALTY };
+        let wan = Candidate { tier: 0, score: score(ms(190), 0.0) };
+        assert_eq!(choose(&[vpn, wan], Some(0)), Some(1));
+        assert_eq!(choose(&[relay(30, 0.0), vpn], Some(0)), Some(1));
+        // 若 VPN 实际路线快超过 30 ms + 10 ms（如 140 ms vs 190 ms），依然允许选 VPN
+        let fast_vpn = Candidate { tier: 0, score: score(ms(140), 0.0) + OVERLAY_PENALTY };
+        assert_eq!(choose(&[wan, fast_vpn], Some(0)), Some(1));
     }
 }

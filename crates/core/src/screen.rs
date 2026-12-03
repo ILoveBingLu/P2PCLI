@@ -52,10 +52,14 @@ const MAX_SCREEN_FRAME: usize = 16 << 20;
 pub const VIDEO_PRIORITY: i32 = -10;
 
 /// 最早没确认的帧排队超过这么久就不再要新帧（在最小延迟之上）。
-/// 笔记本 Wi-Fi 省电时确认会周期性晚到 100 多毫秒，上限要比这个抖动宽
+/// 笔记本 Wi-Fi 省电时确认会周期性晚到 100 多毫秒，上限要比这个抖动宽；
+/// 高往返跨境链路上还会按 1.5 倍最小延迟放宽到上限 `MAX_QUEUE_CAP`，容忍单次 QUIC 快速重传
 const MAX_QUEUE: Duration = Duration::from_millis(200);
+const MAX_QUEUE_CAP: Duration = Duration::from_millis(600);
 /// 一段时间里连最快的确认都排队超过这么久，才算真的堵了
 const CONGESTED_QUEUE: Duration = Duration::from_millis(60);
+/// 单流丢包重传容忍上限：仅当 QUIC 自身未见排队膨胀且带宽裕量充足时生效
+const RETRANSMIT_QUEUE_CAP: Duration = Duration::from_millis(300);
 /// 一段时间里至少有这么多次确认，才按最快的那次判断
 const MIN_SAMPLES: usize = 3;
 /// 多久读一次指针：60 帧每秒
@@ -833,6 +837,8 @@ struct RateControl {
     min_delay: Duration,
     /// QUIC 量到的最小往返：一帧的确认不可能比这还快
     floor: Duration,
+    /// QUIC 当前平滑往返：与 floor 对比可区分「路由器真排队」和「单流丢包重传」
+    srtt: Duration,
     /// 链路大概能跑多快（拥塞窗口 / 往返），比特每秒；还不知道时为 0
     link_bps: u64,
     min_delay_at: Instant,
@@ -854,6 +860,7 @@ impl RateControl {
             relay_cap: None,
             min_delay: rtt,
             floor: Duration::ZERO,
+            srtt: Duration::ZERO,
             link_bps: 0,
             min_delay_at: now,
             last_decrease: now - DECREASE_GAP,
@@ -901,11 +908,32 @@ impl RateControl {
         self.bitrate = if quality == Quality::Sharp { quality.start_bitrate().min(cap) } else { self.bitrate.min(cap) };
     }
 
-    /// QUIC 那边的链路情况：最小往返、拥塞窗口能撑起的速度
-    fn set_link(&mut self, min_rtt: Duration, link_bps: u64) {
+    /// QUIC 那边的链路情况：最小往返、当前平滑往返、拥塞窗口能撑起的速度
+    fn set_link(&mut self, min_rtt: Duration, srtt: Duration, link_bps: u64) {
         self.floor = min_rtt;
+        self.srtt = srtt;
         self.link_bps = link_bps;
         self.min_delay = self.min_delay.max(min_rtt);
+    }
+
+    /// 随 RTT 缩放的排队窗口上限：近距离维持 200 ms，高往返跨境链路至少容忍约 1.5 倍 min_delay（封顶 600 ms），
+    /// 避免丢一个包走 1 RTT 快速重传就把抓屏流水线卡停
+    fn max_queue(&self) -> Duration {
+        self.min_delay.mul_f64(1.5).clamp(MAX_QUEUE, MAX_QUEUE_CAP)
+    }
+
+    /// 本周期的拥堵排队阈值：若 QUIC 自身 srtt 没有明显膨胀且链路带宽裕量充足（>= 2 倍当前码率），
+    /// 视频流上大约 1 个 RTT 的确认晚到通常是单流丢包重传而非带宽耗尽，放宽阈值避免把码率误杀到下限
+    fn congested_threshold(&self) -> Duration {
+        if !self.floor.is_zero()
+            && !self.srtt.is_zero()
+            && self.srtt.saturating_sub(self.floor) <= CONGESTED_QUEUE
+            && self.link_bps >= (self.bitrate as u64).saturating_mul(2)
+        {
+            (self.floor + CONGESTED_QUEUE).clamp(CONGESTED_QUEUE, RETRANSMIT_QUEUE_CAP)
+        } else {
+            CONGESTED_QUEUE
+        }
     }
 
     /// 一帧被确认了：从发出到确认用了 delay，帧有 bytes 大
@@ -927,16 +955,18 @@ impl RateControl {
 
     /// 最早没确认的帧发出去这么久了：已经超过最小延迟加上排队上限就别再要新帧
     fn may_send(&self, oldest_age: Option<Duration>) -> bool {
-        oldest_age.is_none_or(|age| age < self.min_delay + MAX_QUEUE)
+        oldest_age.is_none_or(|age| age < self.min_delay + self.max_queue())
     }
 
     /// 定时调；返回新码率（有变化时）
     fn tick(&mut self, oldest_age: Option<Duration>) -> Option<u32> {
-        let stalled = oldest_age.is_some_and(|age| age > self.min_delay + MAX_QUEUE * 2);
+        let max_q = self.max_queue();
+        let stalled = oldest_age.is_some_and(|age| age > self.min_delay + max_q * 2);
         let queue = self.best_queue.take().unwrap_or_default();
         let samples = std::mem::take(&mut self.samples);
+        let threshold = self.congested_threshold();
         // 确认太少（屏幕几乎不动）时，要排得更久才算堵
-        let congested = if samples >= MIN_SAMPLES { queue > CONGESTED_QUEUE } else { queue > CONGESTED_QUEUE * 3 };
+        let congested = if samples >= MIN_SAMPLES { queue > threshold } else { queue > threshold * 3 };
         tracing::trace!(?queue, samples, stalled, ?oldest_age, min_delay = ?self.min_delay, bitrate = self.bitrate, "码率控制");
         let now = Instant::now();
         if congested || stalled {
@@ -963,8 +993,8 @@ impl RateControl {
     }
 }
 
-/// 选中那条路的最小往返，和拥塞窗口按平滑往返折算的速度
-fn link_info(conn: &iroh::endpoint::Connection) -> Option<(Duration, u64)> {
+/// 选中那条路的最小往返、当前平滑往返，和拥塞窗口按平滑往返折算的速度
+fn link_info(conn: &iroh::endpoint::Connection) -> Option<(Duration, Duration, u64)> {
     let paths = conn.paths();
     let p = paths.iter().find(|p| p.is_selected())?;
     let srtt = p.rtt();
@@ -974,7 +1004,7 @@ fn link_info(conn: &iroh::endpoint::Connection) -> Option<(Duration, u64)> {
     if srtt.is_zero() {
         return None;
     }
-    Some((min_rtt, (window as f64 * 8.0 / srtt.as_secs_f64()) as u64))
+    Some((min_rtt, srtt, (window as f64 * 8.0 / srtt.as_secs_f64()) as u64))
 }
 
 struct Inflight {
@@ -1820,8 +1850,8 @@ where
                         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Privacy { on: privacy_guard.is_some(), note } })).await;
                     }
                 }
-                if let Some((min_rtt, link_bps)) = link_info(&conn) {
-                    rate.set_link(min_rtt, link_bps);
+                if let Some((min_rtt, srtt, link_bps)) = link_info(&conn) {
+                    rate.set_link(min_rtt, srtt, link_bps);
                 }
                 let oldest = inflight.front().map(|f| f.sent.elapsed());
                 if let Some(age) = oldest {
@@ -2326,7 +2356,7 @@ mod tests {
     fn low_bitrate_does_not_spiral_down() {
         let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(80));
         rate.bitrate = MIN_BITRATE;
-        rate.set_link(Duration::from_millis(78), 50_000_000);
+        rate.set_link(Duration::from_millis(78), Duration::from_millis(82), 50_000_000);
         for round in 0..30 {
             for i in 0..14 {
                 // 偶尔有 30 KB 的大帧，链路 50 Mbps 只要 5 毫秒；小帧有 Wi-Fi 那种几十毫秒的抖动
@@ -2345,12 +2375,37 @@ mod tests {
     #[test]
     fn link_floor_still_detects_real_queue() {
         let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(80));
-        rate.set_link(Duration::from_millis(78), 50_000_000);
+        rate.set_link(Duration::from_millis(78), Duration::from_millis(200), 50_000_000);
         let start = rate.bitrate;
         for _ in 0..6 {
             rate.on_ack(Duration::from_millis(400), 2_000);
         }
         assert!(rate.tick(None).unwrap() < start);
+    }
+
+    /// 跨境 200 ms 链路：QUIC 自身延迟平稳、带宽裕量充足时，单次 QUIC 快速重传（+1 RTT ≈ 200 ms）
+    /// 不应立刻卡停抓屏，也不应把码率误杀到下限；一旦 srtt 真膨胀或排队越过容忍上限仍立刻降码率
+    #[test]
+    fn high_rtt_single_retransmit_does_not_crush_bitrate() {
+        let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(190));
+        rate.set_link(Duration::from_millis(190), Duration::from_millis(205), 30_000_000);
+        let start = rate.bitrate;
+        // 190ms + 1.5*190ms = 475ms：单次重传导致的 420ms 在途年龄不卡停抓屏
+        assert!(rate.may_send(Some(Duration::from_millis(420))));
+        assert!(!rate.may_send(Some(Duration::from_millis(500))));
+        // 本周期 4 帧都在单次重传后面，确认耗时 390 ms（queue = 200 ms <= 190+60），不应触发降码率
+        for _ in 0..4 {
+            rate.on_ack(Duration::from_millis(390), 8_000);
+        }
+        assert!(rate.tick(Some(Duration::from_millis(400))).is_none(), "单次重传不应误杀码率");
+        assert_eq!(rate.bitrate, start);
+
+        // 一旦 QUIC 自身 srtt 膨胀（真排队拥塞），即使同样 390 ms 确认也必须立刻降码率
+        rate.set_link(Duration::from_millis(190), Duration::from_millis(310), 30_000_000);
+        for _ in 0..4 {
+            rate.on_ack(Duration::from_millis(390), 8_000);
+        }
+        assert!(rate.tick(None).unwrap() < start, "真实排队拥塞必须降码率");
     }
 
     #[test]

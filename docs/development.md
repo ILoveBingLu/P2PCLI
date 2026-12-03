@@ -25,7 +25,7 @@ IPv6 直连（`crates/core/src/v6.rs`）：公网 IPv6 没有 NAT，网卡地址
 
 多网卡发现通过 `vendor/iroh-mdns-address-lookup` 补丁显式指定 IPv4 组播接口，覆盖所有已启用、支持组播的非回环、非 TUN 网卡，不依赖可能指向 VMware 的默认组播接口。常驻发现和刷新扫描使用同样的接口选择；每次扫描更新常驻实例的接口列表，桌面端每 30 秒自动扫描，也可手动刷新。IPv6 保持依赖原有行为。补丁来源和范围见该目录的 `PATCHES.md`，无需修改系统路由或停用虚拟网卡。
 
-拥塞控制（`crates/core/src/quic.rs`）：默认用 Cubic。以前往返 20 毫秒以上自动换成 BBR3：模拟的均匀随机丢包链路上它快得多（往返 106 毫秒、丢包 1.3% 时约 40 Mbps，Cubic 只有约 1 Mbps），但真实的跨境链路（往返约 80 毫秒）上，noq 的 BBR3 碰到零星丢包后带宽估计一路掉到 0.5 Mbps 左右、恢复不了，同一条线 Cubic 一直 30~80 Mbps，所以改回 Cubic。环境变量 `P2PCLI_CC=bbr3`（一直用 BBR3）或 `auto`（按延迟选）能换回来对比。单条流的窗口不要调大：接收缓冲最多容纳 1024 个不连续的数据块，窗口放大后丢包交错时会被对方直接断开连接；要提速靠并发分段（`crates/core/src/files/lanes.rs`），多条流各算各的这个限制。用模拟链路实测真实的传文件代码（`cargo test -p p2pcli-core --test lossy_link -- --ignored --nocapture --test-threads=1 file_transfer_over`）：往返 106 毫秒、丢包 1.3% 时一条流 38 Mbps，并发约 73 Mbps；往返 106 毫秒、300 Mbps、丢包 0.1% 时 58 对 208 Mbps；局域网和近距离持平。
+拥塞控制（`crates/core/src/quic.rs`）：默认用 `Resilient`（先跑 Cubic，保证局域网和干净广域网零回归；一旦在往返 40 毫秒以上的跨境链路上观察到非拥塞高丢包导致 Cubic 窗口塌陷，自动切换到带延迟护栏的 Brutal 抗丢包模式）。以前往返 20 毫秒以上自动换成 BBR3，但真实跨境链路上 noq 的 BBR3 碰到零星丢包后带宽估计会一路掉到 0.5 Mbps 恢复不了，且 BBRv3 自身 2% 的丢包阈值在晚高峰 15%~30% 跨境丢包下也会持续回退。带延迟护栏的 Brutal 按最近 5 秒实测丢包率补偿发包速率、通过 `ControllerMetrics::pacing_rate` 驱动 Pacer，并在 RTT 膨胀或浅队列交付不足时主动退让，同时把窗口封顶在 768 KB 以内。环境变量 `P2PCLI_CC=cubic`、`bbr3`、`auto`、`brutal` 或 `brutal:<Mbps>`（如 `brutal:30`）可手动指定对比。单条流的接收缓冲最多容纳 1024 个不连续的数据块，不要放大流量窗口；传大文件提速靠并发分段（`crates/core/src/files/lanes.rs`），多条流各算各的这个限制。用模拟链路实测（`cargo test -p p2pcli-core --test lossy_link --release -- --ignored --nocapture --test-threads=1`）。
 
 选路（`crates/core/src/path.rs`）：IPv6 只要不比 IPv4 慢 50 毫秒以上就用 IPv6，其次 IPv4，中继只在都不通时用。iroh 自带的规则只给 IPv6 让 3 毫秒、又要求快 5 毫秒才换路，做不到 IPv6 优先，所以用了它的选路接口（这个接口标着不稳定，iroh 版本已锁死）。
 
