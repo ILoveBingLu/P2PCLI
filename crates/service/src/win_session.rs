@@ -784,6 +784,58 @@ pub fn run_helper_worker(data_dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn handle_ctl_client<F>(
+    pipe: OwnedHandle,
+    stop: Arc<AtomicBool>,
+    handler: Arc<F>,
+    data_dir: PathBuf,
+    service_dir: Option<PathBuf>,
+) where
+    F: Fn(ServiceCtlReq, u32) -> ServiceCtlResp + Send + Sync + 'static,
+{
+    let client_pid = get_pipe_client_pid(pipe.0).unwrap_or(0);
+    while !stop.load(Ordering::Acquire) {
+        let line = match read_pipe_line(pipe.0) {
+            Ok(Some(v)) => v,
+            Ok(None) | Err(_) => break,
+        };
+        let resp = match decode_json_line::<ServiceCtlReq>(&line) {
+            Ok(req) => {
+                let requires_auth = matches!(
+                    req,
+                    ServiceCtlReq::GuiStarted { .. } | ServiceCtlReq::GuiExiting { .. }
+                );
+                if requires_auth {
+                    match verify_ipc_auth(
+                        client_pid,
+                        service_dir.as_deref(),
+                        Some(&data_dir),
+                        req.auth_token(),
+                    ) {
+                        Ok(()) => handler(req, client_pid),
+                        Err(e) => ServiceCtlResp::Error {
+                            message: format!("{e:#}"),
+                        },
+                    }
+                } else {
+                    handler(req, client_pid)
+                }
+            }
+            Err(e) => ServiceCtlResp::Error {
+                message: format!("请求解析失败：{e:#}"),
+            },
+        };
+        if let Ok(bytes) = encode_json_line(&resp) {
+            if write_pipe_bytes(pipe.0, &bytes).is_err() {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = DisconnectNamedPipe(pipe.0);
+    }
+}
+
 pub fn serve_control_pipe<F>(stop: Arc<AtomicBool>, data_dir: PathBuf, handler: F)
 where
     F: Fn(ServiceCtlReq, u32) -> ServiceCtlResp + Send + Sync + 'static,
@@ -834,47 +886,7 @@ where
             .spawn(move || {
                 active_ref.fetch_add(1, Ordering::AcqRel);
                 let _guard = ActiveClientGuard(active_ref);
-                let client_pid = get_pipe_client_pid(pipe.0).unwrap_or(0);
-                while !stop_ref.load(Ordering::Acquire) {
-                    let line = match read_pipe_line(pipe.0) {
-                        Ok(Some(v)) => v,
-                        Ok(None) | Err(_) => break,
-                    };
-                    let resp = match decode_json_line::<ServiceCtlReq>(&line) {
-                        Ok(req) => {
-                            let requires_auth = matches!(
-                                req,
-                                ServiceCtlReq::GuiStarted { .. } | ServiceCtlReq::GuiExiting { .. }
-                            );
-                            if requires_auth {
-                                match verify_ipc_auth(
-                                    client_pid,
-                                    service_dir_ref.as_deref(),
-                                    Some(&data_dir_ref),
-                                    req.auth_token(),
-                                ) {
-                                    Ok(()) => handler_ref(req, client_pid),
-                                    Err(e) => ServiceCtlResp::Error {
-                                        message: format!("{e:#}"),
-                                    },
-                                }
-                            } else {
-                                handler_ref(req, client_pid)
-                            }
-                        }
-                        Err(e) => ServiceCtlResp::Error {
-                            message: format!("请求解析失败：{e:#}"),
-                        },
-                    };
-                    if let Ok(bytes) = encode_json_line(&resp) {
-                        if write_pipe_bytes(pipe.0, &bytes).is_err() {
-                            break;
-                        }
-                    }
-                }
-                unsafe {
-                    let _ = DisconnectNamedPipe(pipe.0);
-                }
+                handle_ctl_client(pipe, stop_ref, handler_ref, data_dir_ref, service_dir_ref);
             })
             .ok();
     }
