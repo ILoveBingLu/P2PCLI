@@ -928,3 +928,122 @@ async fn ttl_clamped_to_10_minutes_and_short_ttl_expires() {
     let parsed: RescueViewerText = serde_json::from_str(&err).unwrap();
     assert!(matches!(parsed, RescueViewerText::Error { .. }));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_client_hello_does_not_create_duplicate_approval() {
+    let dir = TempDir::new("dup-hs");
+    let relay = WireTapRelay::start(dir.path(), None).await;
+    let (host, sk, _) = build_test_host(dir.path());
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+    let manager = RescueHostManager::new(Arc::new(ChannelCallbacks { req_tx }));
+
+    let status = manager
+        .start_session(RescueStartParams {
+            server_url: relay.http_base(),
+            host,
+            secret_key: sk,
+            host_name: "rescue-mac".into(),
+            host_platform: "macos".into(),
+            proxy: None,
+            view_only: false,
+            ttl_secs: 600,
+        })
+        .await
+        .unwrap();
+    let code = status.passcode.clone().unwrap();
+    let room_id = status.room_id.clone().unwrap();
+
+    let (ws, _) = tokio_tungstenite::connect_async(&relay.ws_viewer_url(&room_id))
+        .await
+        .unwrap();
+    let (mut sink, mut stream) = ws.split();
+
+    let (_hs1, hello1) = ViewerHandshake::begin(&code, Some("DupTest1".into())).unwrap();
+    sink.send(Message::Text(serde_json::to_string(&hello1).unwrap().into()))
+        .await
+        .unwrap();
+
+    let first_reply = loop {
+        match tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            Message::Text(t) => break serde_json::from_str::<RescueViewerText>(&t).unwrap(),
+            _ => continue,
+        }
+    };
+    assert!(matches!(first_reply, RescueViewerText::ServerHello { .. }));
+    let _req1 = tokio::time::timeout(Duration::from_secs(3), req_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 同一條 WebSocket 連線再送第二次 ClientHello：必須被攔截並回 duplicate_handshake，不得新增第二筆待批核請求
+    let (_hs2, hello2) = ViewerHandshake::begin(&code, Some("DupTest2".into())).unwrap();
+    sink.send(Message::Text(serde_json::to_string(&hello2).unwrap().into()))
+        .await
+        .unwrap();
+
+    let dup_reply = loop {
+        match tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            Message::Text(t) => break serde_json::from_str::<RescueViewerText>(&t).unwrap(),
+            _ => continue,
+        }
+    };
+    match dup_reply {
+        RescueViewerText::Error { code, .. } => assert_eq!(code, "duplicate_handshake"),
+        other => panic!("預期 duplicate_handshake 錯誤，實際收到 {other:?}"),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), req_rx.recv())
+            .await
+            .is_err(),
+        "重複握手不可再產生第二張審批單"
+    );
+    manager.revoke();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spoofed_forwarded_headers_cannot_bypass_viewer_rate_limit() {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::StatusCode;
+
+    let dir = TempDir::new("ratelimit");
+    let relay = WireTapRelay::start(dir.path(), None).await;
+    let url = relay.ws_viewer_url("0123456789abcdef0123456789abcdef");
+
+    for i in 0..20u8 {
+        let mut req = url.as_str().into_client_request().unwrap();
+        req.headers_mut()
+            .insert("x-forwarded-for", format!("203.0.113.{}", i + 1).parse().unwrap());
+        req.headers_mut()
+            .insert("cf-connecting-ip", format!("198.51.100.{}", i + 1).parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("前 20 次連線應放行（再由房號不存在關掉）");
+        drop(ws);
+    }
+
+    let mut blocked_req = url.as_str().into_client_request().unwrap();
+    blocked_req
+        .headers_mut()
+        .insert("x-forwarded-for", "203.0.113.250".parse().unwrap());
+    blocked_req
+        .headers_mut()
+        .insert("cf-connecting-ip", "198.51.100.250".parse().unwrap());
+    let err = tokio_tungstenite::connect_async(blocked_req)
+        .await
+        .expect_err("第 21 次連線必須因實際 peer IP 觸發 429 限流，不可被偽造標頭繞過");
+    match err {
+        WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
+        other => panic!("預期 HTTP 429，實際收到 {other:?}"),
+    }
+}

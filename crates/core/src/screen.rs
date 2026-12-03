@@ -3543,4 +3543,28 @@ mod tests {
             _ => panic!("expected stats"),
         }
     }
+
+    #[tokio::test]
+    async fn read_viewer_msg_skips_unknown_json_and_unknown_frame_kind() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            // 1. 未來版本觀看方發出的未知 JSON ViewerMsg
+            write_raw(&mut tx, KIND_MSG, &[br#"{"t":"future_viewer_msg_v99","flag":true}"#])
+                .await
+                .unwrap();
+            // 2. 未來版本擴展的未知幀類型
+            write_raw(&mut tx, 99, &[b"\x01\x02\x03future-binary"])
+                .await
+                .unwrap();
+            // 3. 緊隨其後的合法訊息仍能對齊並被完整解析
+            write_json(&mut tx, &ViewerMsg::KeyFrame).await.unwrap();
+            tx.shutdown().await.unwrap();
+        });
+
+        let msg = read_viewer_msg(&mut rx).await.unwrap();
+        assert!(matches!(msg, Some(ViewerMsg::KeyFrame)));
+        assert!(read_viewer_msg(&mut rx).await.unwrap().is_none());
+        writer.await.unwrap();
+    }
 }
