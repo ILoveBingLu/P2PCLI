@@ -399,6 +399,8 @@ export interface ScreenRequest {
   name: string;
   platform: string;
   trusted: boolean;
+  /** 输对配对密码连进来的，界面直接放行，不会弹这个窗 */
+  by_password: boolean;
   control: boolean;
   /** 设置里只允许看 */
   view_only: boolean;

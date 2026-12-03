@@ -216,7 +216,7 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
                   ) : (
                     <ArrowUpRight data-icon="inline-start" />
                   )}
-                  {busy ? t("等待对方同意…") : t("连接设备")}
+                  {busy ? t("正在连接…") : t("连接设备")}
                 </Button>
               </FieldGroup>
             </form>

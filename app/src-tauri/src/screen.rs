@@ -101,6 +101,10 @@ impl UiDelegate {
         if req.trusted {
             return Box::pin(async move { ScreenDecision { allow: true, control: !view_only, privacy: privacy != PrivacyAllow::Off } });
         }
+        // 输对配对密码连进来的：密码就是主人的许可，不再弹窗；隐私屏还是按“所有设备”那一档
+        if req.by_password {
+            return Box::pin(async move { ScreenDecision { allow: true, control: !view_only, privacy: privacy == PrivacyAllow::All } });
+        }
         let (tx, rx) = oneshot::channel();
         self.pending_screens.lock().unwrap().insert(req.id, tx);
         crate::show_main(&self.app);

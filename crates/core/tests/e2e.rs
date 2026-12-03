@@ -110,28 +110,22 @@ async fn pair_approve_and_run_terminal() {
     host.host.set_password("abc234");
     let addr = local_addr(&host);
 
-    // 不带密码、密码错、主人拒绝，三种都要被拒
+    // 不带密码、密码错，都要被拒，也不弹窗
     assert_eq!(rejected(guest.connect_addr(addr.clone(), None).await), RejectCode::NeedPassword);
     assert_eq!(
         rejected(guest.connect_addr(addr.clone(), Some("xxxxxx".into())).await),
         RejectCode::BadPassword
     );
     assert_eq!(delegate.request_count(), 0, "密码不对不该弹窗");
-    delegate.set(Decision::Deny);
-    assert_eq!(
-        rejected(guest.connect_addr(addr.clone(), Some("ABC234".into())).await),
-        RejectCode::Denied
-    );
-    assert_eq!(delegate.request_count(), 1);
 
-    // 主人同意，开终端跑命令
-    delegate.set(Decision::Allow { trust: false });
+    // 密码对了直接进，不弹窗（主人就算设成拒绝也问不到他）；大小写不论。开终端跑命令
+    delegate.set(Decision::Deny);
     let remote = guest
-        .connect_addr(addr.clone(), Some("abc234".into()))
+        .connect_addr(addr.clone(), Some("ABC234".into()))
         .await
-        .expect("应该连上");
+        .expect("密码对了应该直接连上");
     assert_eq!(remote.info.name, "被连机");
-    assert_eq!(delegate.requests.lock().unwrap()[1].name, "连接机");
+    assert_eq!(delegate.request_count(), 0, "密码对了不该弹窗");
     let (mut input, mut output) = remote.open_ephemeral_terminal(100, 30).await.unwrap();
     assert!(!output.shell.is_empty());
     input.resize(120, 40).await.unwrap();
@@ -168,10 +162,8 @@ async fn pair_approve_and_run_terminal() {
         .expect("断开没传到连接方");
     assert!(reason.contains("断开"), "原因：{reason}");
 
-    // 勾了受信之后，下次不带密码也不弹窗
-    delegate.set(Decision::Allow { trust: true });
-    let r = guest.connect_addr(addr.clone(), Some("abc234".into())).await.unwrap();
-    r.close();
+    // 受信之后，下次不带密码也不弹窗
+    host.host.trust.add(&guest.id(), "连接机", "test").unwrap();
     let before = delegate.request_count();
     let r = guest
         .connect_addr(addr.clone(), None)
@@ -1304,9 +1296,10 @@ async fn connected_peer_comes_back_with_approval_only() {
     assert_eq!(rejected(a.connect_addr(b_addr.clone(), None).await), RejectCode::NeedPassword);
     assert_eq!(b_delegate.request_count(), 0);
 
-    // 乙连甲（输了密码，甲点同意）：乙记下“连过甲”
-    a_delegate.set(Decision::Allow { trust: false });
+    // 乙连甲（输对密码直接进，甲不弹窗）：乙记下“连过甲”
+    a_delegate.set(Decision::Deny);
     b.connect_addr(a_addr.clone(), Some("abc234".into())).await.expect("乙应该连上甲").close();
+    assert_eq!(a_delegate.request_count(), 0, "密码对了不该弹窗");
     assert!(b.host.connected.contains(&a.id()));
 
     // 甲反过来连乙，不带密码：乙弹窗，弹窗里写明是连过的设备；点同意就连上
@@ -1320,6 +1313,10 @@ async fn connected_peer_comes_back_with_approval_only() {
     // 带着过期的错密码也一样走弹窗，不当成“密码错”
     a.connect_addr(b_addr.clone(), Some("xxxxxx".into())).await.expect("错密码不该挡住连过的设备").close();
     assert_eq!(b_delegate.request_count(), 2);
+
+    // 连过的设备带对了密码：直接进，不弹窗
+    a.connect_addr(b_addr.clone(), Some("zzz789".into())).await.expect("密码对了应该直接连上").close();
+    assert_eq!(b_delegate.request_count(), 2, "密码对了不该弹窗");
 
     // 陌生设备照旧要密码，不弹窗
     assert_eq!(rejected(stranger.connect_addr(b_addr.clone(), None).await), RejectCode::NeedPassword);

@@ -4,10 +4,10 @@
 
 # P2PCLI
 
-A peer-to-peer remote terminal. Enter another computer's device code and pairing password, and after the other side approves, you use its terminal inside the app window. Command-line AIs such as Claude and Codex run with the accounts and environment on that computer.
+A peer-to-peer remote terminal. Enter another computer's device code and pairing password, and you use its terminal inside the app window. Command-line AIs such as Claude and Codex run with the accounts and environment on that computer.
 
 - **Direct connection first**: IPv6 direct, then IPv4 hole punching, then a relay as the fallback. End-to-end encrypted; a relay cannot read the traffic.
-- **Pairs like remote-desktop software**: a 9-digit device code plus a 6-digit pairing password, and the other side still clicks Allow. No code is needed on the same local network.
+- **Pairs like remote-desktop software**: a 9-digit device code plus a 6-digit pairing password; the right password connects directly. No code is needed on the same local network.
 - **Terminal tabs**: sessions keep running in the background after a disconnect or after the app quits, and you pick them up when you reconnect.
 - **Knows the AI in a session**: which AI it is, whether it is working or waiting for you, and a reminder when it needs you. An input box under the terminal sends a whole sentence at once.
 - **Code editor**: edit files on the other computer in place, with completion, go to definition, errors, and a Git panel.
@@ -41,7 +41,7 @@ The installers are not paid-signed, so allow the app once the first time you ope
 
 1. Install and open P2PCLI on both computers.
 2. On the computer being connected to, open This computer from the right side of the title bar and send the device code and pairing password to the other side. (The lock next to the password pins it.)
-3. On the connecting side, click the plus button in the title bar, enter the code and password, and click Connect. The other side clicks Allow.
+3. On the connecting side, click the plus button in the title bar, enter the code and password, and click Connect. The right password connects directly.
 4. You now have a terminal on the other computer. Click + for another tab.
 
 Devices you have connected to stay on the left, and one click connects again. See the [user guide](docs/usage.en.md) for everything else.

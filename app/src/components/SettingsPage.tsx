@@ -557,7 +557,7 @@ export function SettingsPage({
                         {t("在局域网中显示本机")}
                       </Checkbox.Content>
                       <Description className="pl-7 text-xs text-muted-foreground">
-                        {t("同一网络里的其他 P2PCLI 能看到本机名称，点一下就能发起连接，仍然要配对密码和你的同意。在公共 Wi-Fi 上可以关掉。")}
+                        {t("同一网络里的其他 P2PCLI 能看到本机名称，点一下就能发起连接，仍然要输对配对密码。在公共 Wi-Fi 上可以关掉。")}
                       </Description>
                     </Checkbox>}
                   </FieldGroup>
@@ -639,7 +639,7 @@ export function SettingsPage({
                   <Field>
                     <FieldLabel>{t("命令行工具 p2pcli")}</FieldLabel>
                     <FieldDescription>
-                      {t("终端里的 AI 也能用它在设备之间传文件、拉文件、跑命令，要 P2PCLI 开着。\n                      跑命令、拉文件和推到指定目录用的是和开终端一样的认证：先在界面里连过一次，对方没勾受信时每次连接要它点同意。")}
+                      {t("终端里的 AI 也能用它在设备之间传文件、拉文件、跑命令，要 P2PCLI 开着。\n                      跑命令、拉文件和推到指定目录用的是和开终端一样的认证：先在界面里输配对密码连过一次，会记住密码，之后直接能用；对方换了密码要重新连一次。")}
                     </FieldDescription>
                     <pre className="overflow-x-auto rounded-md bg-muted-surface px-3 py-2 text-xs leading-relaxed [font-variant-ligatures:none]">{[
                       t("p2pcli devices                      列出设备、在线和延迟"),
@@ -786,7 +786,7 @@ export function SettingsPage({
                 )}
                 <h3 className="mt-8 mb-1 text-sm font-medium">{t("配对过的设备（{{count}}）", { count: ov.paired.length })}</h3>
                 <p className="detail-note mb-4">
-                  {t("你同意过一次的设备。它们能在后台看到本机在不在线、延迟多少，以及它自己开在本机上的会话（只有编号、状态，和里面的 AI 在干活还是在等它，看不到目录、程序和屏幕内容）。打开终端照常要配对密码和你的同意，受信设备除外。移除后就看不到了，下次你再同意它连接时会重新加进来。")}
+                  {t("连上过本机的设备。它们能在后台看到本机在不在线、延迟多少，以及它自己开在本机上的会话（只有编号、状态，和里面的 AI 在干活还是在等它，看不到目录、程序和屏幕内容）。打开终端照常要配对密码，受信设备除外。移除后就看不到了，下次它再连上本机时会重新加进来。")}
                 </p>
                 {ov.paired.length === 0 ? (
                   <p className="text-xs text-muted-foreground">{t("暂无配对过的设备。")}</p>

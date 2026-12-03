@@ -101,7 +101,7 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
             </div>
           </div>
           <p className="max-w-[46ch] text-sm leading-relaxed text-muted-foreground">
-            {t("输入对方的设备码，对方点同意，就能在软件里用它的终端。Claude Code、Codex 这类命令行 AI 直接用对方电脑上的账号和环境运行。\n            项目开源，觉得好用欢迎点个 Star，遇到问题也可以直接提。")}
+            {t("输入对方的设备码和配对密码，就能在软件里用它的终端。Claude Code、Codex 这类命令行 AI 直接用对方电脑上的账号和环境运行。\n            项目开源，觉得好用欢迎点个 Star，遇到问题也可以直接提。")}
           </p>
           <div className="flex flex-wrap gap-2">
             <Button onClick={() => open()} aria-label={t("在浏览器中打开 GitHub 项目")}>

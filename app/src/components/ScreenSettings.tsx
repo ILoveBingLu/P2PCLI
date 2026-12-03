@@ -63,7 +63,7 @@ export function ScreenSettings() {
           {t("允许别的设备查看本机画面")}
         </Checkbox.Content>
         <Description className="pl-7 text-xs text-muted-foreground">
-          {t("受信设备直接打开，别的设备要你在弹窗里点允许。有人在看时标题栏右边会一直亮着，随时可以停止。")}
+          {t("受信设备和输对配对密码连进来的设备直接打开，别的设备要你在弹窗里点允许。有人在看时标题栏右边会一直亮着，随时可以停止。")}
         </Description>
       </Checkbox>
 

@@ -1,4 +1,4 @@
-//! 被连方：校验配对密码，弹窗等主人点同意，然后按需开终端。
+//! 被连方：校验配对密码（对了直接进；没带密码的连过设备弹窗等主人点同意），然后按需开终端。
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -127,6 +127,8 @@ pub struct ScreenRequest {
     pub platform: String,
     /// 受信设备：界面可以按设置直接放行
     pub trusted: bool,
+    /// 这次是输对配对密码连进来的：和受信设备一样不用再问，但隐私屏按非受信设备的设置
+    pub by_password: bool,
     /// 对方想操作，不只是看
     pub control: bool,
 }
@@ -174,6 +176,9 @@ struct SessionEntry {
     /// 借网：这条连接借来的代理（对方电脑上的端口和环境变量），之后新开的终端、远程执行都带上
     #[cfg_attr(not(feature = "host"), allow(dead_code))]
     proxy: Option<(u16, Vec<(String, String)>)>,
+    /// 这条连接是输对配对密码进来的：看画面也不再问主人
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
+    by_password: bool,
 }
 
 #[derive(Default)]
@@ -626,17 +631,31 @@ impl Host {
         let collaboration = capabilities.iter().any(|c| c == COLLABORATION_V1);
 
         let trusted = self.trust.contains(&remote);
-        // 本机连过的设备反过来连本机：不要求配对密码（密码是给陌生人用的），但一定要主人点同意
+        // 本机连过的设备反过来连本机：不要求配对密码（密码是给陌生人用的），没带密码时一定要主人点同意
         let known = !trusted && self.connected.contains(&remote);
+        // 配对密码对了直接进、不弹窗，和大部分远程软件一样；本机界面照样提示有设备连上
+        let mut by_password = false;
         if !trusted {
-            if known {
-                if self.cooling_down(&remote) {
-                    info!(remote = %remote.fmt_short(), "刚被拒绝过，冷却中，不再弹窗");
-                    return reject(conn, &mut send, RejectCode::Denied).await;
+            let has_password = password.as_deref().is_some_and(|p| !p.trim().is_empty());
+            let checked = if known && !has_password {
+                Some(RejectCode::NeedPassword)
+            } else {
+                self.check_password(&remote, password.as_deref())
+            };
+            match checked {
+                None => by_password = true,
+                Some(code) if !known => {
+                    info!(remote = %remote.fmt_short(), ?code, "拒绝连接");
+                    return reject(conn, &mut send, code).await;
                 }
-            } else if let Some(code) = self.check_password(&remote, password.as_deref()) {
-                info!(remote = %remote.fmt_short(), ?code, "拒绝连接");
-                return reject(conn, &mut send, code).await;
+                // 连过的设备密码不对（比如本机换了密码）：退回去问主人
+                Some(_) => {}
+            }
+        }
+        if !trusted && !by_password {
+            if known && self.cooling_down(&remote) {
+                info!(remote = %remote.fmt_short(), "刚被拒绝过，冷却中，不再弹窗");
+                return reject(conn, &mut send, RejectCode::Denied).await;
             }
             let id = self.next();
             let req = IncomingRequest {
@@ -716,9 +735,10 @@ impl Host {
                     since: crate::store::now_secs(),
                 },
                 proxy: None,
+                by_password,
             },
         );
-        info!(session, remote = %remote.fmt_short(), %name, trusted, "已连接");
+        info!(session, remote = %remote.fmt_short(), %name, trusted, by_password, "已连接");
         self.delegate.event(HostEvent::Connected {
             session,
             remote: remote.to_string(),
@@ -1064,9 +1084,9 @@ impl Host {
                 bail!("对方电脑不支持截屏");
             };
             let remote: EndpointId = owner.parse()?;
-            let (name, platform) = self.sessions.lock().unwrap().get(&session).map(|e| (e.summary.name.clone(), e.summary.platform.clone())).unwrap_or_default();
+            let (name, platform, by_password) = self.sessions.lock().unwrap().get(&session).map(|e| (e.summary.name.clone(), e.summary.platform.clone(), e.by_password)).unwrap_or_default();
             let id = self.next();
-            let req = ScreenRequest { id, remote: owner.to_string(), name: name.clone(), platform, trusted: self.trust.contains(&remote), control: false };
+            let req = ScreenRequest { id, remote: owner.to_string(), name: name.clone(), platform, trusted: self.trust.contains(&remote), by_password, control: false };
             let decision = tokio::select! {
                 d = self.delegate.approve_screen(req) => d,
                 _ = tokio::time::sleep(APPROVE_TIMEOUT) => {
@@ -1115,12 +1135,12 @@ impl Host {
                 bail!("对方电脑不支持远程画面");
             };
             let remote: EndpointId = owner.parse()?;
-            let (name, platform) = self
+            let (name, platform, by_password) = self
                 .sessions
                 .lock()
                 .unwrap()
                 .get(&session)
-                .map(|e| (e.summary.name.clone(), e.summary.platform.clone()))
+                .map(|e| (e.summary.name.clone(), e.summary.platform.clone(), e.by_password))
                 .unwrap_or_default();
             let id = self.next();
             let req = ScreenRequest {
@@ -1129,6 +1149,7 @@ impl Host {
                 name: name.clone(),
                 platform,
                 trusted: self.trust.contains(&remote),
+                by_password,
                 control: open.control,
             };
             let decision = tokio::select! {
