@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Accordion } from "@heroui/react";
-import { ArrowUpRight, Cable, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Square, Trash2 } from "lucide-react";
+import { ArrowUpRight, Cable, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Square, Star, Trash2 } from "lucide-react";
 import { api, pathLabel, type DeviceStatus, type ForwardView, type NearbyDevice, type Overview, type PathInfo, type ReverseView, type TerminalSession, type TerminalSessionSnapshot } from "../api";
 import { lendProxy } from "../lib/lending";
 import { PortForwardsDialog } from "./PortForwards";
@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/toast";
 import { PlatformIcon } from "./PlatformIcon";
+import { GithubMark, REPO_URL } from "./GithubMark";
 import { DeviceSessions, type SidebarTab } from "./DeviceSessions";
 import { RemarkDialog } from "./RemarkDialog";
 import { useRemarks } from "./Remarks";
@@ -494,6 +495,16 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
           </Accordion.Panel>
         </Accordion.Item>
         </Accordion>
+      </div>
+      {/* 固定在侧边栏底部，不跟着列表滚：去 GitHub 点个 Star */}
+      <div className="sidebar-footer">
+        <Button variant="outline" size="sm" className="sidebar-star-button"
+          title={t("打开 GitHub 仓库，觉得好用欢迎点个 Star")}
+          onClick={() => { api.openUrl(REPO_URL).catch((e) => toast.error(String(e))); }}>
+          <GithubMark className="size-3.5" />
+          <span className="min-w-0 flex-1 truncate text-left">{t("在 GitHub 上点个 Star")}</span>
+          <Star className="sidebar-star-icon" aria-hidden="true" />
+        </Button>
       </div>
     </aside>
   );

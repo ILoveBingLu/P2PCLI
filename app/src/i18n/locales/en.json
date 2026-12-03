@@ -2005,5 +2005,7 @@
   "设备码和配对密码已复制，整段发给对方就行": "Device code and pairing password copied. Send the whole message to the other side.",
   "【P2PCLI】完整复制本消息，点击标题栏 P2PCLI「新建连接」即可对我发起远程协助\n设备ID：{{code}}\n设备验证码：{{password}}\n点击链接可前往下载：{{url}}": "[P2PCLI] Copy this whole message, then click \"New connection\" in the P2PCLI title bar to connect to me for remote help\nDevice ID: {{code}}\nVerification code: {{password}}\nDownload: {{url}}",
   "把设备码和配对密码整理成一段话复制下来，对方复制后点「新建连接」会自动填好": "Copy the device code and pairing password as one message. After the other side copies it, New connection fills them in automatically.",
-  "复制双码": "Copy codes"
+  "复制双码": "Copy codes",
+  "打开 GitHub 仓库，觉得好用欢迎点个 Star": "Open the GitHub repository. If you like P2PCLI, give it a Star",
+  "在 GitHub 上点个 Star": "Star us on GitHub"
 }
