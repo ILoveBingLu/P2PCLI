@@ -18,6 +18,7 @@ import {
   Command,
   Crosshair,
   Expand,
+  Gauge,
   Keyboard,
   LayoutGrid,
   LoaderCircle,
@@ -39,6 +40,7 @@ import {
   Upload,
   Volume2,
   VolumeX,
+  Wrench,
   X,
 } from "lucide-react";
 import { PcmPlayer } from "./audioPlayer";
@@ -165,10 +167,12 @@ function shortcutNote(item: SystemShortcutAction): string | undefined {
 }
 
 /** 工具栏的屏幕菜单：切屏幕、分屏独立窗口、换分辨率、建删虚拟屏 */
-function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove, onOpenNewWindow, onExpandAll }: {
+function DisplayMenu({ started, display, busy, manage, onSwitch, onMode, onAdd, onRemove, onOpenNewWindow, onExpandAll }: {
   started: ScreenStarted;
   display: string | null;
   busy: boolean;
+  /** 能操作对方时才能换分辨率、建删虚拟屏；只看时只能切屏 */
+  manage: boolean;
   onSwitch: (d: ScreenDisplay) => void;
   onMode: (d: ScreenDisplay, mode: ScreenDisplayMode) => void;
   onAdd: (mode: ScreenDisplayMode) => void;
@@ -178,9 +182,10 @@ function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove
 }) {
   const displays = started.displays;
   const cur = displays.find((d) => d.id === display);
-  const modes = (started.display_modes && cur?.modes) || [];
+  const modes = (manage && started.display_modes && cur?.modes) || [];
+  const virtuals = manage && !!started.virtual_displays;
   // 外接显示器系统不给 HiDPI 档：提示用虚拟屏
-  const noHidpi = !!cur && !cur.virtual && modes.length > 0 && !modes.some((m) => m.hidpi) && started.virtual_displays;
+  const noHidpi = !!cur && !cur.virtual && modes.length > 0 && !modes.some((m) => m.hidpi) && virtuals;
   const act = (key: string) => {
     const sep = key.indexOf(":");
     const [kind, arg] = sep >= 0 ? [key.slice(0, sep), key.slice(sep + 1)] : [key, ""];
@@ -245,7 +250,7 @@ function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove
               ))}
             </Dropdown.Section>
           ) : null}
-          {started.virtual_displays ? (
+          {virtuals ? (
             <Dropdown.Section>
               <Header>{t("虚拟屏")}</Header>
               <Dropdown.Item key="add:hidpi" id="add:hidpi" textValue={t("新建虚拟屏（HiDPI）")}>
@@ -268,11 +273,170 @@ function DisplayMenu({ started, display, busy, onSwitch, onMode, onAdd, onRemove
             </Dropdown.Section>
           ) : null}
         </Dropdown.Menu>
-        <p className="screen-display-note">
-          {noHidpi
-            ? t("这块显示器系统没给 HiDPI 档。要更细的画面，可以新建一块 HiDPI 虚拟屏。")
-            : t("虚拟屏在对方电脑上看不见，只在远程画面里用；画面都关了 30 秒后自动收掉。")}
-        </p>
+        {virtuals ? (
+          <p className="screen-display-note">
+            {noHidpi
+              ? t("这块显示器系统没给 HiDPI 档。要更细的画面，可以新建一块 HiDPI 虚拟屏。")
+              : t("虚拟屏在对方电脑上看不见，只在远程画面里用；画面都关了 30 秒后自动收掉。")}
+          </p>
+        ) : null}
+      </Dropdown.Popover>
+    </Dropdown>
+  );
+}
+
+/**
+ * 标题栏下拉菜单选完一项以后，焦点要回到远程画面，不然接下来按的键发不过去。
+ * 菜单关上时组件库会把焦点还给触发按钮，所以等它还回来（或者等一会儿）再挪走。
+ */
+function useRefocusAfterMenu(onClosed: () => void) {
+  const pending = useRef(false);
+  const timer = useRef<number | null>(null);
+  const fire = useCallback(() => {
+    if (!pending.current) return;
+    pending.current = false;
+    if (timer.current != null) window.clearTimeout(timer.current);
+    timer.current = null;
+    requestAnimationFrame(onClosed);
+  }, [onClosed]);
+  useEffect(() => () => { if (timer.current != null) window.clearTimeout(timer.current); }, []);
+  return {
+    /** 选了一项：关菜单后把焦点送回画面 */
+    arm: () => { pending.current = true; },
+    onOpenChange: (open: boolean) => {
+      if (open || !pending.current) return;
+      if (timer.current != null) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(fire, 300);
+    },
+    onTriggerFocus: fire,
+  };
+}
+
+/** 画面菜单：画质三档 + 适应窗口 / 1:1 原始像素 */
+function ViewMenu({ quality, viewport, onQuality, onViewport, onClosed }: {
+  quality: ScreenQuality;
+  viewport: ViewportState;
+  onQuality: (q: ScreenQuality) => void;
+  onViewport: (native: boolean) => void;
+  onClosed: () => void;
+}) {
+  const refocus = useRefocusAfterMenu(onClosed);
+  const qualities: [ScreenQuality, string, string][] = [
+    ["sharp", t("清晰"), t("码率高，字和细线最清楚")],
+    ["balanced", t("均衡"), t("清晰和流畅之间取中")],
+    ["smooth", t("流畅"), t("降分辨率、固定 30 帧，网差时用")],
+  ];
+  const qLabel = qualities.find(([q]) => q === quality)?.[1] ?? "";
+  const zoomed = viewport.mode === "native" || viewport.zoom > 1.02;
+  const zoomLabel = viewport.mode === "native" ? "1:1" : viewport.zoom > 1.02 ? `${Math.round(viewport.zoom * 100)}%` : null;
+  return (
+    <Dropdown onOpenChange={refocus.onOpenChange}>
+      <Dropdown.Trigger className="screen-display-trigger" aria-label={t("画面")} onFocus={refocus.onTriggerFocus}>
+        <Gauge aria-hidden="true" />
+        <span>{zoomLabel ? `${qLabel} · ${zoomLabel}` : qLabel}</span>
+        <ChevronDown aria-hidden="true" />
+      </Dropdown.Trigger>
+      <Dropdown.Popover placement="bottom end" className="screen-display-menu">
+        <Dropdown.Menu aria-label={t("画面")} onAction={(key) => {
+          const k = String(key);
+          refocus.arm();
+          if (k === "fit") onViewport(false);
+          else if (k === "native") onViewport(true);
+          else onQuality(k as ScreenQuality);
+        }}>
+          <Dropdown.Section>
+            <Header>{t("画质")}</Header>
+            {qualities.map(([q, label, desc]) => (
+              <Dropdown.Item key={q} id={q} textValue={label}>
+                <div className="flex min-w-0 flex-col">
+                  <Label>{label}</Label>
+                  <Description>{desc}</Description>
+                </div>
+                {q === quality && <Check className="ml-auto size-4" aria-hidden="true" />}
+              </Dropdown.Item>
+            ))}
+          </Dropdown.Section>
+          <Dropdown.Section>
+            <Header>{t("缩放")}</Header>
+            <Dropdown.Item key="fit" id="fit" textValue={t("适应窗口")}>
+              <div className="flex min-w-0 flex-col">
+                <Label>{t("适应窗口")}</Label>
+                <Description>{viewport.mode !== "native" && viewport.zoom > 1.02 ? t("当前放大到 {{p}}%，点一下恢复", { p: Math.round(viewport.zoom * 100) }) : t("整个画面缩放到窗口里")}</Description>
+              </div>
+              {!zoomed && <Check className="ml-auto size-4" aria-hidden="true" />}
+            </Dropdown.Item>
+            <Dropdown.Item key="native" id="native" textValue={t("1:1 原始像素")}>
+              <div className="flex min-w-0 flex-col">
+                <Label>{t("1:1 原始像素")}</Label>
+                <Description>{t("高清屏逐像素显示，按住空格拖动或贴近边缘平移")}</Description>
+              </div>
+              {viewport.mode === "native" && <Check className="ml-auto size-4" aria-hidden="true" />}
+            </Dropdown.Item>
+          </Dropdown.Section>
+        </Dropdown.Menu>
+      </Dropdown.Popover>
+    </Dropdown>
+  );
+}
+
+type ToolItem = {
+  id: string;
+  section: "keys" | "input" | "share" | "more";
+  icon: React.ReactNode;
+  label: string;
+  description?: string;
+  /** 开关项：打勾表示开着 */
+  checked?: boolean;
+  kbd?: string;
+  disabled?: boolean;
+  /** 选了以后会自己打开输入框之类，不要把焦点送回画面 */
+  keepFocus?: boolean;
+  run: () => void;
+};
+
+/** 工具菜单：键盘、输入、剪贴板、隐私屏这些不常点的开关都收在这里 */
+function ToolsMenu({ items, active, onClosed }: { items: ToolItem[]; active: boolean; onClosed: () => void }) {
+  const refocus = useRefocusAfterMenu(onClosed);
+  const sections: [ToolItem["section"], string][] = [
+    ["keys", t("键盘")],
+    ["input", t("鼠标与输入")],
+    ["share", t("共享与隐私")],
+    ["more", t("设置")],
+  ];
+  const anyOn = active || items.some((i) => i.checked && (i.id === "grab" || i.id === "privacy" || i.id === "lock"));
+  return (
+    <Dropdown onOpenChange={refocus.onOpenChange}>
+      <Dropdown.Trigger className="screen-display-trigger" data-active={anyOn ? "" : undefined} aria-label={t("工具")} onFocus={refocus.onTriggerFocus}>
+        <Wrench aria-hidden="true" />
+        <span>{t("工具")}</span>
+        <ChevronDown aria-hidden="true" />
+      </Dropdown.Trigger>
+      <Dropdown.Popover placement="bottom end" className="screen-display-menu">
+        <Dropdown.Menu aria-label={t("工具")}
+          disabledKeys={items.filter((i) => i.disabled).map((i) => i.id)}
+          onAction={(key) => {
+            const item = items.find((i) => i.id === String(key));
+            if (!item) return;
+            if (!item.keepFocus) refocus.arm();
+            item.run();
+          }}>
+          {sections.filter(([sec]) => items.some((i) => i.section === sec)).map(([sec, title]) => (
+            <Dropdown.Section key={sec} id={sec}>
+              <Header>{title}</Header>
+              {items.filter((i) => i.section === sec).map((i) => (
+                <Dropdown.Item key={i.id} id={i.id} textValue={i.label}>
+                  <span className="screen-menu-icon" aria-hidden="true">{i.icon}</span>
+                  <div className="flex min-w-0 flex-col">
+                    <Label>{i.label}</Label>
+                    {i.description ? <Description>{i.description}</Description> : null}
+                  </div>
+                  {i.kbd ? <kbd className="screen-menu-kbd ml-auto">{i.kbd}</kbd> : null}
+                  {i.checked ? <Check className="ml-auto size-4 shrink-0" aria-hidden="true" /> : null}
+                </Dropdown.Item>
+              ))}
+            </Dropdown.Section>
+          ))}
+        </Dropdown.Menu>
       </Dropdown.Popover>
     </Dropdown>
   );
@@ -701,6 +865,14 @@ export default function ScreenWindow() {
     });
     requestAnimationFrame(focusRemoteInput);
   }, [focusRemoteInput]);
+  /** 画面菜单里直接选：适应窗口 / 1:1 原始像素 */
+  const setViewportMode = useCallback((native: boolean) => {
+    setViewport((v) => {
+      if (!native) return v.mode === "fit" && v.zoom <= 1.02 ? v : INITIAL_VIEWPORT;
+      if (v.mode === "native") return v;
+      return clampPan({ mode: "native", zoom: 1, panX: 0, panY: 0 }, stageSizeRef.current, frameSizeRef.current, window.devicePixelRatio || 1);
+    });
+  }, []);
 
   const openDisplayWindow = useCallback((d: ScreenDisplay) => {
     const dev = deviceRef.current;
@@ -1918,6 +2090,96 @@ export default function ScreenWindow() {
     return entries;
   }, [platformShortcuts, viewport.mode, viewport.zoom, toggleViewportMode, canControl, control, grabStatus.supported, grabEnabled, fullscreen, toggleFullscreen, syncLocalLocks, canExtraInput, started, privacy, send, expandAllDisplays, updatePrefs]);
 
+  const togglePrivacy = () => {
+    const on = !privacy;
+    privacyWant.current = on;
+    setPrivacyBusy(true);
+    send({ t: "privacy", on });
+  };
+
+  // 标题栏“工具”菜单：键盘、鼠标与输入、共享、设置。开关项打勾，开着的重要状态另在标题栏挂胶囊
+  const toolItems: ToolItem[] = [];
+  if (live && canControl && control) {
+    if (grabStatus.supported && grabStatus.degraded_reason !== "accessibility_required") {
+      toolItems.push({
+        id: "grab", section: "keys", icon: grabStatus.active ? <Lock /> : <Unlock />,
+        label: t("锁定系统快捷键"),
+        description: t("Alt+Tab / Win / ⌘+Tab 直接发往对方，双击右 Ctrl 释放"),
+        checked: grabStatus.active,
+        run: () => { autoGrabRef.current = false; setGrabEnabled((v) => !v); },
+      });
+    }
+    if (platformsDiffer) {
+      toolItems.push({
+        id: "swap", section: "keys", icon: <Keyboard />,
+        label: started?.translate_keys ? t("按本机习惯用快捷键") : t("对调 ⌘ 和 Ctrl"),
+        description: started?.translate_keys
+          ? (isMac ? t("⌘C 复制、⌘← 到行首，对方换成 Windows 的按法") : t("Ctrl+C 复制、Home 到行首，对方换成 Mac 的按法"))
+          : undefined,
+        checked: swapMeta,
+        run: () => updatePrefs({ keyProfile: swapMeta ? "raw" : "auto" }),
+      });
+    }
+    if (remoteLocks?.caps != null) {
+      toolItems.push({
+        id: "caps", section: "keys", icon: <span className="screen-menu-caps">A</span>,
+        label: t("远端大写锁定"),
+        checked: remoteLocks.caps,
+        run: () => { void syncLocalLocks(!remoteLocks.caps); },
+      });
+    }
+  }
+  if (canExtraInput) {
+    toolItems.push({
+      id: "text", section: "input", icon: <Type />,
+      label: t("送文字…"),
+      description: t("用本机的输入法打，对方没装中文输入法也能输入"),
+      run: () => setTextOpen(true),
+      keepFocus: true,
+    });
+    toolItems.push({
+      id: "lock", section: "input", icon: <Crosshair />,
+      label: t("锁定鼠标"),
+      description: t("发移动量而不是位置，第一人称游戏转视角用。按 Esc 解锁"),
+      checked: locked,
+      run: toggleLock,
+    });
+  }
+  if (live && canControl && started?.clipboard) {
+    toolItems.push({
+      id: "clipboard", section: "share", icon: <ClipboardCopy />,
+      label: t("剪贴板互通"),
+      description: t("文字、图片、文件都能在两台电脑之间复制粘贴"),
+      checked: shareClipboard,
+      run: toggleShareClipboard,
+    });
+  }
+  if (live && canControl && started?.privacy) {
+    toolItems.push({
+      id: "privacy", section: "share", icon: privacy ? <ShieldCheck /> : <Shield />,
+      label: t("隐私屏"),
+      description: t("盖住对方的屏幕、拦住那边的键盘鼠标"),
+      checked: privacy,
+      disabled: privacyBusy,
+      run: togglePrivacy,
+    });
+  }
+  if (live && canControl && control) {
+    toolItems.push({
+      id: "settings", section: "more", icon: <SlidersHorizontal />,
+      label: t("快捷键与输入设置…"),
+      run: () => setMenuOpen(true),
+      keepFocus: true,
+    });
+    toolItems.push({
+      id: "palette", section: "more", icon: <Command />,
+      label: t("指令面板"),
+      kbd: isMac ? "⌘⇧K" : "Ctrl+⇧K",
+      run: () => { setPaletteOpen(true); setPaletteQuery(""); setPaletteIndex(0); },
+      keepFocus: true,
+    });
+  }
+
   const filteredPalette = useMemo(() => filterPaletteCommands(paletteItems, paletteQuery), [paletteItems, paletteQuery]);
   const safePaletteIndex = filteredPalette.length === 0 ? 0 : Math.min(paletteIndex, filteredPalette.length - 1);
 
@@ -1960,28 +2222,45 @@ export default function ScreenWindow() {
           <Monitor />
           <span className="truncate">{device?.displayName ? `${device.name} · ${device.displayName}` : (device?.name ?? "")}</span>
         </div>
-        {live && canControl && control && (grabStatus.supported || grabStatus.degraded_reason === "accessibility_required") && (
-          grabStatus.degraded_reason === "accessibility_required" ? (
-            <button type="button" className="screen-grab-pill is-warn"
-              title={t("未授予辅助功能权限，系统热键由本机处理。点击打开系统设置授权后重试")}
-              onClick={() => void api.screenOpenPermissionSettings(false).catch(() => {})}>
-              <TriangleAlert />
-              <span>{t("辅助功能未授权")}</span>
-            </button>
-          ) : (
-            <button type="button" className={`screen-grab-pill${grabStatus.active ? " is-active" : ""}`}
-              title={grabStatus.active
-                ? t("系统键已锁定（Alt+Tab / Win / ⌘+Tab 将发往远端）。双击右 Ctrl 或长按 Ctrl+Alt+Shift+E 可随时释放")
-                : t("锁定系统快捷键（让 Alt+Tab / Win / ⌘+Tab / Ctrl+方向 直接发往远端）")}
-              onClick={() => {
-                autoGrabRef.current = false;
-                setGrabEnabled((v) => !v);
-                requestAnimationFrame(focusRemoteInput);
-              }}>
-              {grabStatus.active ? <Lock /> : <Unlock />}
-              <span>{grabStatus.active ? t("系统键已锁定") : t("锁定系统键")}</span>
-            </button>
-          )
+        {live && canControl && control && grabStatus.degraded_reason === "accessibility_required" && (
+          <button type="button" className="screen-grab-pill is-warn"
+            title={t("未授予辅助功能权限，系统热键由本机处理。点击打开系统设置授权后重试")}
+            onClick={() => void api.screenOpenPermissionSettings(false).catch(() => {})}>
+            <TriangleAlert />
+            <span>{t("辅助功能未授权")}</span>
+          </button>
+        )}
+        {/* 开着才显示的状态胶囊：点一下关掉。开关本身都在“工具”菜单里 */}
+        {live && canControl && control && grabStatus.supported && grabStatus.degraded_reason !== "accessibility_required" && grabStatus.active && (
+          <button type="button" className="screen-grab-pill is-active"
+            title={t("系统键已锁定（Alt+Tab / Win / ⌘+Tab 将发往远端）。双击右 Ctrl 或长按 Ctrl+Alt+Shift+E 可随时释放")}
+            onClick={() => {
+              autoGrabRef.current = false;
+              setGrabEnabled(false);
+              requestAnimationFrame(focusRemoteInput);
+            }}>
+            <Lock />
+            <span>{t("系统键已锁定")}</span>
+          </button>
+        )}
+        {live && canControl && control && remoteLocks?.caps === true && (
+          <button type="button" className="screen-caps-pill is-on"
+            title={t("远端 CapsLock：{{caps}}{{num}}{{scroll}}（点击切换远端大写锁定）", {
+              caps: "ON",
+              num: remoteLocks.num == null ? "" : ` · Num ${remoteLocks.num ? "ON" : "OFF"}`,
+              scroll: remoteLocks.scroll == null ? "" : ` · Scroll ${remoteLocks.scroll ? "ON" : "OFF"}`,
+            })}
+            onClick={() => { void syncLocalLocks(false); requestAnimationFrame(focusRemoteInput); }}>
+            CAPS
+          </button>
+        )}
+        {live && canControl && privacy && (
+          <button type="button" className="screen-grab-pill is-active" disabled={privacyBusy}
+            title={t("隐私屏开着：对方电脑的屏幕被盖住，那边的键盘鼠标也被拦住，只有你能操作。断开时自动撤掉。点一下撤掉")}
+            onClick={() => { togglePrivacy(); requestAnimationFrame(focusRemoteInput); }}>
+            <ShieldCheck />
+            <span>{t("隐私屏")}</span>
+          </button>
         )}
         {live && recv && !paused && (
           <span className="screen-stats" title={t("每秒收到的帧数 · 画面实际传输速率")}>
@@ -2011,8 +2290,8 @@ export default function ScreenWindow() {
               </Section>
             ) : undefined} />
         )}
-        {live && started && canControl && (started.display_modes || started.virtual_displays) && (
-          <DisplayMenu started={started} display={display} busy={displayBusy}
+        {live && started && ((canControl && (started.display_modes || started.virtual_displays)) || started.displays.length > 1) && (
+          <DisplayMenu started={started} display={display} busy={displayBusy} manage={canControl}
             onSwitch={changeDisplay}
             onMode={(d, mode) => displayAction({ t: "set_mode", display: d.id, mode })}
             onAdd={(mode) => displayAction({ t: "add_virtual", mode })}
@@ -2020,40 +2299,11 @@ export default function ScreenWindow() {
             onOpenNewWindow={openDisplayWindow}
             onExpandAll={expandAllDisplays} />
         )}
-        {live && started && !(canControl && (started.display_modes || started.virtual_displays)) && started.displays.length > 1 && (
-          <>
-            <div className="screen-segment" role="group" aria-label={t("屏幕")}>
-              {started.displays.map((d) => (
-                <button key={d.id} type="button" data-active={d.id === display ? "" : undefined} onClick={() => changeDisplay(d)}
-                  title={`${d.name} · ${d.width}×${d.height}`}>{d.name}</button>
-              ))}
-            </div>
-            <Button variant="ghost" size="icon-sm" className="screen-tool"
-              title={t("在独立窗口展开全部屏幕")} aria-label={t("在独立窗口展开全部屏幕")}
-              onPress={expandAllDisplays}>
-              <AppWindow />
-            </Button>
-          </>
-        )}
         {live && (
-          <div className="screen-segment" role="group" aria-label={t("画质")}>
-            {([["sharp", t("清晰")], ["balanced", t("均衡")], ["smooth", t("流畅")]] as const).map(([q, label]) => (
-              <button key={q} type="button" data-active={quality === q ? "" : undefined} onClick={() => changeQuality(q)}>{label}</button>
-            ))}
-          </div>
-        )}
-        {live && (
-          <Button variant="ghost" size="icon-sm" className="screen-tool screen-zoom-btn"
-            data-active={viewport.mode === "native" || viewport.zoom > 1.02 ? "" : undefined}
-            title={viewport.mode === "native" || viewport.zoom > 1.02
-              ? t("点击恢复适应窗口（当前可按住空格拖动或贴近边缘平移）")
-              : t("切换到 1:1 原始像素（支持触控板双指捏合放大）")}
-            aria-label={t("缩放视图")}
-            onPress={toggleViewportMode}>
-            <span className="screen-zoom-label">
-              {viewport.mode === "native" ? "1:1" : viewport.zoom > 1.02 ? `${Math.round(viewport.zoom * 100)}%` : t("适应")}
-            </span>
-          </Button>
+          <ViewMenu quality={quality} viewport={viewport}
+            onQuality={changeQuality}
+            onViewport={setViewportMode}
+            onClosed={focusRemoteInput} />
         )}
         {live && (
           <Button variant="ghost" size="icon-sm" className="screen-tool"
@@ -2070,20 +2320,17 @@ export default function ScreenWindow() {
             {control && canControl ? <MousePointerClick /> : <MousePointer2 />}
           </Button>
         )}
-        {live && canControl && control && (
+        {live && hasAudio && (
+          <Button variant="ghost" size="icon-sm" className="screen-tool"
+            title={audioOn ? t("正在放对方电脑的声音，点一下静音") : t("对方电脑的声音已静音，点一下打开")}
+            aria-label={audioOn ? t("静音") : t("打开声音")}
+            onPress={toggleAudio}>
+            {audioOn ? <Volume2 /> : <VolumeX />}
+          </Button>
+        )}
+        {live && toolItems.length > 0 && (
           <div ref={popoverRef} className="screen-popover-wrap">
-            <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={menuOpen ? "" : undefined}
-              title={t("快捷键与输入设置")}
-              aria-label={t("快捷键与输入设置")}
-              onPress={() => {
-                setMenuOpen((v) => {
-                  const next = !v;
-                  if (!next) requestAnimationFrame(focusRemoteInput);
-                  return next;
-                });
-              }}>
-              <SlidersHorizontal />
-            </Button>
+            <ToolsMenu items={toolItems} onClosed={focusRemoteInput} active={menuOpen || textOpen || locked} />
             {menuOpen && (
               <div className="screen-menu-popover" role="dialog" aria-label={t("快捷键与输入设置")}>
                 <div className="screen-menu-head">
@@ -2163,82 +2410,6 @@ export default function ScreenWindow() {
               </div>
             )}
           </div>
-        )}
-        {live && canControl && control && remoteLocks?.caps != null && (
-          <button type="button" className={`screen-caps-pill${remoteLocks.caps ? " is-on" : ""}`}
-            title={t("远端 CapsLock：{{caps}}{{num}}{{scroll}}（点击切换远端大写锁定）", {
-              caps: remoteLocks.caps ? "ON" : "OFF",
-              num: remoteLocks.num == null ? "" : ` · Num ${remoteLocks.num ? "ON" : "OFF"}`,
-              scroll: remoteLocks.scroll == null ? "" : ` · Scroll ${remoteLocks.scroll ? "ON" : "OFF"}`,
-            })}
-            onClick={() => { void syncLocalLocks(!remoteLocks.caps); requestAnimationFrame(focusRemoteInput); }}>
-            CAPS
-          </button>
-        )}
-        {live && canControl && platformsDiffer && (
-          <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={swapMeta ? "" : undefined}
-            title={!started?.translate_keys
-              ? (swapMeta ? t("⌘ 和 Ctrl 已对调（按本机习惯用快捷键），点一下改回原样") : t("⌘ 和 Ctrl 按原样发送，点一下对调"))
-              : isMac
-                ? (swapMeta ? t("快捷键按 Mac 的习惯：⌘C 复制、⌘← 到行首、⌥← 按词跳、⌘Q 退出，对方换成 Windows 的按法；单按 ⌘ 是 Win 键，⌃ 点击是右键。点一下改成原样发送") : t("按键原样发送（⌘ 就是对方的 Win 键），点一下改成按 Mac 的习惯"))
-                : (swapMeta ? t("快捷键按 Windows 的习惯：Ctrl+C 复制、Home 到行首、Ctrl+← 按词跳，对方换成 Mac 的按法；对方前台是终端时 Ctrl 还是 Ctrl（Ctrl+C 中断），Ctrl+Shift+C/V 复制粘贴。点一下改成原样发送") : t("按键原样发送（Ctrl 就是 Mac 的 ⌃），点一下改成按 Windows 的习惯"))}
-            aria-label={started?.translate_keys ? t("按本机习惯用快捷键") : t("对调 ⌘ 和 Ctrl")}
-            onPress={() => {
-              const on = !swapMeta;
-              updatePrefs({ keyProfile: on ? "auto" : "raw" });
-              requestAnimationFrame(focusRemoteInput);
-            }}>
-            <Keyboard />
-          </Button>
-        )}
-        {live && canControl && started?.clipboard && (
-          <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={shareClipboard ? "" : undefined}
-            title={shareClipboard ? t("剪贴板互通：文字、图片、文件都能在两台电脑之间复制粘贴，粘贴时才传。点一下关掉") : t("剪贴板不互通，点一下打开")}
-            aria-label={t("剪贴板互通")}
-            onPress={toggleShareClipboard}>
-            <ClipboardCopy />
-          </Button>
-        )}
-        {live && canControl && started?.privacy && (
-          <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={privacy ? "" : undefined}
-            disabled={privacyBusy}
-            title={privacy
-              ? t("隐私屏开着：对方电脑的屏幕被盖住，那边的键盘鼠标也被拦住，只有你能操作。断开时自动撤掉。点一下撤掉")
-              : t("隐私屏：盖住对方电脑的屏幕、拦住那边的键盘鼠标，旁边的人看不到你在做什么，你这边照常看和操作")}
-            aria-label={t("隐私屏")}
-            onPress={() => {
-              const on = !privacy;
-              privacyWant.current = on;
-              setPrivacyBusy(true);
-              send({ t: "privacy", on });
-              requestAnimationFrame(focusRemoteInput);
-            }}>
-            {privacy ? <ShieldCheck /> : <Shield />}
-          </Button>
-        )}
-        {live && hasAudio && (
-          <Button variant="ghost" size="icon-sm" className="screen-tool"
-            title={audioOn ? t("正在放对方电脑的声音，点一下静音") : t("对方电脑的声音已静音，点一下打开")}
-            aria-label={audioOn ? t("静音") : t("打开声音")}
-            onPress={toggleAudio}>
-            {audioOn ? <Volume2 /> : <VolumeX />}
-          </Button>
-        )}
-        {canExtraInput && (
-          <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={textOpen ? "" : undefined}
-            title={t("送一段文字过去：用本机的输入法打，对方没装中文输入法也能输入")}
-            aria-label={t("送文字")}
-            onPress={() => setTextOpen((v) => !v)}>
-            <Type />
-          </Button>
-        )}
-        {canExtraInput && (
-          <Button variant="ghost" size="icon-sm" className="screen-tool" data-active={locked ? "" : undefined}
-            title={locked ? t("鼠标锁定在画面里（玩游戏用），按 Esc 解锁") : t("把鼠标锁定在画面里：发移动量而不是位置，第一人称游戏转视角要用这个")}
-            aria-label={t("锁定鼠标")}
-            onPress={toggleLock}>
-            <Crosshair />
-          </Button>
         )}
         <Button variant="ghost" size="icon-sm" className="screen-tool" title={`${fullscreen ? t("退出全屏") : t("全屏")}（${isMac ? "⌃⌘F" : "F11"}）`} aria-label={t("全屏")} onPress={() => void toggleFullscreen()}>
           {fullscreen ? <Shrink /> : <Expand />}

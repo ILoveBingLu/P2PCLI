@@ -3231,25 +3231,6 @@ html[data-mobile] [role="dialog"] {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.screen-segment {
-  display: flex;
-  flex-shrink: 0;
-  padding: 2px;
-  border-radius: 8px;
-  background: var(--default);
-}
-.screen-segment > button {
-  height: 24px;
-  padding: 0 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.screen-segment > button[data-active] {
-  background: var(--surface);
-  color: var(--foreground);
-}
 .screen-tool[data-active] { color: var(--accent); }
 /* 屏幕菜单：当前屏幕的名字，点开切屏、换分辨率、建删虚拟屏 */
 .screen-display-trigger {
@@ -3267,6 +3248,29 @@ html[data-mobile] [role="dialog"] {
 }
 .screen-display-trigger:hover,
 .screen-display-trigger[aria-expanded="true"] { color: var(--foreground); }
+/* 工具菜单里有开着的锁定、隐私屏时，按钮染成强调色提个醒 */
+.screen-display-trigger[data-active] { color: var(--accent); }
+/* 标题栏菜单项前面的小图标、快捷键 */
+.screen-menu-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  color: var(--muted);
+}
+.screen-menu-icon > svg { width: 14px; height: 14px; }
+.screen-menu-caps {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+.screen-menu-kbd {
+  flex-shrink: 0;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--muted);
+}
 .screen-display-trigger > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .screen-display-trigger > svg { width: 14px; height: 14px; flex-shrink: 0; }
 .screen-display-menu {
@@ -3449,16 +3453,6 @@ html[data-mobile] [role="dialog"] {
   border-color: color-mix(in srgb, #f59e0b 55%, transparent);
   background: color-mix(in srgb, #f59e0b 14%, transparent);
   color: #f59e0b;
-}
-.screen-zoom-btn {
-  width: auto !important;
-  min-width: 40px;
-  padding: 0 8px !important;
-}
-.screen-zoom-label {
-  font-size: 11px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
 }
 /* 快捷键与输入设置弹出层 */
 .screen-popover-wrap {
