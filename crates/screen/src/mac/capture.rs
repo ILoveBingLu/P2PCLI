@@ -16,8 +16,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGGetActiveDisplayList, CGMainDisplayID,
-    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
+    CGDirectDisplayID, CGDisplayCopyColorSpace, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGGetActiveDisplayList,
+    CGMainDisplayID, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
@@ -237,6 +237,13 @@ pub(crate) fn set_excluded(add: &[u32], remove: &[u32]) {
 /// 长边超过这么多（5K、6K 屏的原生分辨率）要先试开一下编码器：H.265 硬件编码器才编得了，开不了就缩到这么大
 const LARGE_LONG_EDGE: u32 = 3840;
 
+/// 这块屏幕自己的色彩空间是不是广色域（Display P3 等）：
+/// 只有屏幕本身是广色域时按 P3 抓才有意义；普通 sRGB 外接屏 / 虚拟屏按 P3 抓不会多出任何颜色，
+/// 反而压缩 8 位 sRGB 色阶并容易触发观看端解码器的 P3 兼容性色偏
+pub(crate) fn display_is_wide_gamut(id: CGDirectDisplayID) -> bool {
+    CGDisplayCopyColorSpace(id).is_wide_gamut_rgb()
+}
+
 /// 按长边上限等比缩小，宽高取偶数（H.264 要求）
 fn fit(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
     let long = w.max(h).max(1);
@@ -264,7 +271,8 @@ impl MacCapture {
         let filter = content_filter(id)?;
         let (pw, ph) = pixel_size(id);
         let (mut width, mut height) = fit(pw, ph, opts.max_long_edge);
-        let p3 = opts.wide_gamut;
+        // 只有观看方与本机屏幕双方都是广色域时才按 Display P3 抓，兑现 CaptureOptions::wide_gamut 的约定
+        let p3 = opts.wide_gamut && display_is_wide_gamut(id);
         let mut encoder = None;
         // 5K、6K 的原生分辨率：只有 H.265 硬件编码器编得了（H.264 最多 4096 宽，观看方也多半解不了）。
         // 先开好留给编码线程用，开不了就缩到 3840
@@ -286,9 +294,9 @@ impl MacCapture {
             config.setHeight(height as usize);
             config.setPixelFormat(if opts.full_range { PIXEL_FORMAT_NV12_FULL } else { PIXEL_FORMAT_NV12 });
             config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
-            // Mac 屏幕多是广色域（Display P3）。观看方也是广色域屏幕就按 P3 抓，鲜艳的颜色不被压掉；
-            // 不然让系统抓屏时就转成 sRGB，免得 P3 的数值被当成 sRGB 显示，颜色发灰发淡
-            config.setColorSpaceName(if opts.wide_gamut { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB });
+            // Mac 内建屏多是广色域（Display P3），但外接普通显示器多是 sRGB：只有双方都支持广色域才按 P3 抓，
+            // 否则让系统抓屏时直接输出 sRGB，避免白做色域转换或触发观看端解码器丢 P3 标记造成二次偏色
+            config.setColorSpaceName(if p3 { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB });
             // 最短间隔比一帧短一成：正好卡在 1/60 秒时，屏幕刷新稍微早一点的那帧会被系统扔掉（120 Hz 的屏幕
             // 上隔一帧取一帧，抖一下就变成隔两帧），帧率到不了 60。短一成以后最多比 fps 多一成
             config.setMinimumFrameInterval(CMTime::new(9, 10 * opts.fps.max(1) as i32));
@@ -323,7 +331,7 @@ impl MacCapture {
         if let Err(e) = started {
             bail!("抓屏开不起来：{e}");
         }
-        info!(display = id, width, height, fps = opts.fps, "开始抓屏");
+        info!(display = id, width, height, fps = opts.fps, p3, full_range = opts.full_range, "开始抓屏");
         let key = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
         STREAMS.lock().unwrap().push((key, id, SendRetained(stream.clone())));
         Ok(MacCapture { key, stream, _sink: sink, _queue: queue, frames })
@@ -367,6 +375,8 @@ impl ScreenCapture for MacCapture {
 
 #[cfg(test)]
 mod tests {
+    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB};
+
     use super::fit;
 
     #[test]
@@ -376,5 +386,13 @@ mod tests {
         assert_eq!(fit(3025, 1965, 1920), (1920, 1246));
         // 清晰档不缩小：5K 屏原样
         assert_eq!(fit(5120, 2880, 8192), (5120, 2880));
+    }
+
+    #[test]
+    fn wide_gamut_detection_distinguishes_p3_and_srgb() {
+        let p3 = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 })).expect("Display P3 colorspace");
+        let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("sRGB colorspace");
+        assert!(p3.is_wide_gamut_rgb());
+        assert!(!srgb.is_wide_gamut_rgb());
     }
 }

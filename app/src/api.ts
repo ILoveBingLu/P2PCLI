@@ -991,13 +991,105 @@ export interface Diagnosis {
   route_summary?: string[];
 }
 
-/** 解码器认不认 P3 原色（smpte432）：不认的话配置解码器会直接报错，就别请对方按 P3 传 */
-function supportsP3Video(): boolean {
-  try {
-    return typeof VideoColorSpace !== "undefined" && (new VideoColorSpace({ primaries: "smpte432" as VideoColorPrimaries }).primaries as string | null) === "smpte432";
-  } catch {
-    return false;
-  }
+/**
+ * 探测 32×32 单帧 Display P3（smpte432 / iec61966-2-1 / bt709 / fullRange）纯红 H.264 关键帧：
+ * macOS WKWebView 的 VideoColorSpace 构造函数虽然认 "smpte432"，但 VideoDecoder 实际解出来的
+ * VideoFrame 会把 primaries 丢成 "bt709"，画到 display-p3 画布上会被二次 sRGB→P3 压灰偏色。
+ * 用这一帧（40 B avcC + 25 B IDR）真解并画一次，确认解码器与画布端到端保留 smpte432 才请对方按 P3 传。
+ */
+const P3_PROBE_CODEC = "avc1.42c00a";
+const P3_PROBE_AVCC_B64 = "AULACv/hABhnQsAK3JbAW4YGgKAAAAMAIAAABkHiRPABAAVozgGcsg==";
+const P3_PROBE_IDR_B64 = "AAAAFWWIhGhGKAAPVccAASuY4AA42SddeA==";
+
+let p3VideoProbe: Promise<boolean> | null = null;
+let p3VideoBroken = false;
+
+/** 运行中发现 P3 码流解出来的帧丢了 smpte432 标记时记下来，本次运行不再要 P3 */
+export function markP3VideoBroken(): void {
+  p3VideoBroken = true;
+}
+
+function decodeBase64Bytes(s: string): Uint8Array {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** 端到端检测本机 WebView 的 VideoDecoder + display-p3 Canvas 是否真正保住 P3 原色（结果缓存一次） */
+export function supportsP3Video(): Promise<boolean> {
+  if (p3VideoBroken) return Promise.resolve(false);
+  p3VideoProbe ??= (async () => {
+    try {
+      if (typeof VideoColorSpace === "undefined" || typeof VideoDecoder === "undefined" || typeof document === "undefined") {
+        return false;
+      }
+      if ((new VideoColorSpace({ primaries: "smpte432" as VideoColorPrimaries }).primaries as string | null) !== "smpte432") {
+        return false;
+      }
+      return await new Promise<boolean>((resolve) => {
+        let settled = false;
+        let dec: VideoDecoder | null = null;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          try { dec?.close(); } catch { /* 已关闭 */ }
+          resolve(ok);
+        };
+        const timer = window.setTimeout(() => finish(false), 1500);
+        try {
+          dec = new VideoDecoder({
+            output: (frame) => {
+              try {
+                const primaries = frame.colorSpace?.primaries as string | null | undefined;
+                if (primaries !== "smpte432") {
+                  finish(false);
+                  return;
+                }
+                const canvas = document.createElement("canvas");
+                canvas.width = 32;
+                canvas.height = 32;
+                const ctx = canvas.getContext("2d", { colorSpace: "display-p3" });
+                if (!ctx) {
+                  finish(false);
+                  return;
+                }
+                ctx.drawImage(frame, 0, 0);
+                // 源帧是 Display P3 纯红 (252,0,0)；若被二次 sRGB→P3 压缩会掉到 ~(223,48,33)
+                const px = ctx.getImageData(16, 16, 1, 1, { colorSpace: "display-p3" }).data;
+                finish(px[0] >= 240 && px[1] <= 20 && px[2] <= 20);
+              } catch {
+                finish(false);
+              } finally {
+                frame.close();
+              }
+            },
+            error: () => finish(false),
+          });
+          dec.configure({
+            codec: P3_PROBE_CODEC,
+            codedWidth: 32,
+            codedHeight: 32,
+            description: decodeBase64Bytes(P3_PROBE_AVCC_B64),
+            colorSpace: {
+              primaries: "smpte432" as VideoColorPrimaries,
+              transfer: "iec61966-2-1",
+              matrix: "bt709",
+              fullRange: true,
+            },
+          });
+          dec.decode(new EncodedVideoChunk({ type: "key", timestamp: 0, data: decodeBase64Bytes(P3_PROBE_IDR_B64) }));
+          void dec.flush().then(() => finish(false)).catch(() => finish(false));
+        } catch {
+          finish(false);
+        }
+      });
+    } catch {
+      return false;
+    }
+  })();
+  return p3VideoProbe.then((ok) => ok && !p3VideoBroken);
 }
 
 /**
@@ -1271,9 +1363,9 @@ export const api = {
         onEvent(JSON.parse(decoder.decode(buf.subarray(1))) as ScreenStreamEvent);
       }
     };
-    // 认得解码配置里的范围、色域标记；屏幕是广色域就请对方按 P3 传
-    const wideGamut = typeof matchMedia === "function" && matchMedia("(color-gamut: p3)").matches && supportsP3Video();
-    return displayRefreshHz().then((refreshHz) =>
+    // 认得解码配置里的范围、色域标记；只有屏幕是广色域且端到端实测解码器不丢 P3 原色时才请对方按 P3 传
+    const wantP3 = typeof matchMedia === "function" && matchMedia("(color-gamut: p3)").matches;
+    return Promise.all([displayRefreshHz(), wantP3 ? supportsP3Video() : Promise.resolve(false)]).then(([refreshHz, wideGamut]) =>
       invoke<{ screen_id: number; started: ScreenStarted }>("screen_open", {
         connId,
         quality,
