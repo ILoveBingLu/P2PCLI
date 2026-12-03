@@ -1999,5 +1999,11 @@
   "发移动量而不是位置，第一人称游戏转视角用。按 Esc 解锁": "Sends relative movement for first-person games. Press Esc to unlock",
   "文字、图片、文件都能在两台电脑之间复制粘贴": "Copy and paste text, images and files between the two computers",
   "盖住对方的屏幕、拦住那边的键盘鼠标": "Blank the remote screen and block its keyboard and mouse",
-  "快捷键与输入设置…": "Shortcuts & input settings…"
+  "快捷键与输入设置…": "Shortcuts & input settings…",
+  "已从剪贴板读取对方发来的连接信息，确认后点连接": "Filled in from the connection info on your clipboard. Check it and click Connect.",
+  "输对对方的配对密码即可直接连接": "The correct pairing password connects directly",
+  "设备码和配对密码已复制，整段发给对方就行": "Device code and pairing password copied. Send the whole message to the other side.",
+  "【P2PCLI】完整复制本消息，点击标题栏 P2PCLI「新建连接」即可对我发起远程协助\n设备ID：{{code}}\n设备验证码：{{password}}\n点击链接可前往下载：{{url}}": "[P2PCLI] Copy this whole message, then click \"New connection\" in the P2PCLI title bar to connect to me for remote help\nDevice ID: {{code}}\nVerification code: {{password}}\nDownload: {{url}}",
+  "把设备码和配对密码整理成一段话复制下来，对方复制后点「新建连接」会自动填好": "Copy the device code and pairing password as one message. After the other side copies it, New connection fills them in automatically.",
+  "复制双码": "Copy codes"
 }

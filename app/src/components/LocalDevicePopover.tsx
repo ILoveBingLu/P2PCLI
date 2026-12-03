@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { api, formatCode, type Overview } from "../api";
 import { writeClipboardText } from "../lib/clipboard";
+import { INVITE_DOWNLOAD_URL } from "../lib/inviteText";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip";
@@ -85,10 +86,10 @@ export function LocalDevicePopover({
   const [locking, setLocking] = useState(false);
   const fixed = !!ov?.password_fixed;
   const [showPassword, setShowPassword] = useState(false);
-  const [copied, setCopied] = useState<"code" | "password" | "ticket" | null>(null);
+  const [copied, setCopied] = useState<"code" | "password" | "ticket" | "invite" | null>(null);
   const [ticketBusy, setTicketBusy] = useState(false);
 
-  const copy = async (text: string, id: "code" | "password" | "ticket") => {
+  const copy = async (text: string, id: "code" | "password" | "ticket" | "invite") => {
     try {
       await writeClipboardText(text);
       setCopied(id);
@@ -97,7 +98,9 @@ export function LocalDevicePopover({
           ? t("设备码已复制")
           : id === "password"
             ? t("配对密码已复制")
-            : t("连接票据已复制（可脱离牵线服务器直连）"),
+            : id === "invite"
+              ? t("设备码和配对密码已复制，整段发给对方就行")
+              : t("连接票据已复制（可脱离牵线服务器直连）"),
       );
       window.setTimeout(
         () => setCopied((value) => (value === id ? null : value)),
@@ -119,6 +122,19 @@ export function LocalDevicePopover({
     } finally {
       setTicketBusy(false);
     }
+  };
+
+  /** 复制双码：设备码 + 配对密码整理成一段话，对方复制后点「新建连接」会自动填好 */
+  const copyInvite = () => {
+    if (!ov?.code) return;
+    void copy(
+      t("【P2PCLI】完整复制本消息，点击标题栏 P2PCLI「新建连接」即可对我发起远程协助\n设备ID：{{code}}\n设备验证码：{{password}}\n点击链接可前往下载：{{url}}", {
+        code: ov.code,
+        password: ov.password.toUpperCase(),
+        url: INVITE_DOWNLOAD_URL,
+      }),
+      "invite",
+    );
   };
 
   const refreshPassword = async () => {
@@ -276,6 +292,17 @@ export function LocalDevicePopover({
                 <Link className="size-3" />
               )}
               {t("复制连接票据")}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 px-2 text-xs"
+              disabled={!ov?.code}
+              title={t("把设备码和配对密码整理成一段话复制下来，对方复制后点「新建连接」会自动填好")}
+              onClick={copyInvite}
+            >
+              {copied === "invite" ? <Check className="size-3" /> : <Copy className="size-3" />}
+              {t("复制双码")}
             </Button>
           </div>
         </Popover.Dialog>

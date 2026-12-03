@@ -1155,6 +1155,7 @@ export default function App() {
             />
             <ConnectionPopover
               connection={connection}
+              ownCode={ov?.code ?? null}
               open={showConnect}
               onOpenChange={(open) => {
                 setShowConnect(open);

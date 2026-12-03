@@ -1,5 +1,5 @@
 import { Checkbox, Description, InputOTP, Popover, REGEXP_ONLY_DIGITS } from "@heroui/react";
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Check, LoaderCircle, LockKeyhole, Plus } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -8,6 +8,8 @@ import { Input } from "@/components/ui/input";
 import { PlatformIcon } from "./PlatformIcon";
 import type { useConnection } from "./useConnection";
 import { isConnectTicket, normalizeConnectTicket, parseConnectTicketPreview } from "@/lib/connectTicket";
+import { readClipboardText } from "@/lib/clipboard";
+import { parseInviteText } from "@/lib/inviteText";
 import { t } from "@/i18n";
 
 // Let the popover paint before OTP focus/selection initialization runs.
@@ -27,8 +29,10 @@ function focusDeviceCodeAfterPaint(input: HTMLInputElement | null) {
   return () => cancelAnimationFrame(frame);
 }
 
-export function ConnectionPopover({ open, onOpenChange, connection }: {
+export function ConnectionPopover({ open, onOpenChange, connection, ownCode = null }: {
   open: boolean;
+  /** 本机设备码：剪贴板里是自己刚复制的双码时不填 */
+  ownCode?: string | null;
   onOpenChange: (open: boolean) => void;
   connection: ReturnType<typeof useConnection>;
 }) {
@@ -38,6 +42,39 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
   const ticketPreview = usingTicket ? parseConnectTicketPreview(target) : null;
   const isDeviceCodeComplete = /^\d{9}$/.test(target);
   const canSubmit = lanTarget !== null || (usingTicket ? ticketPreview !== null : isDeviceCodeComplete);
+
+  // 打开面板时看一眼剪贴板：是对方「复制双码」发来的那段话就填好设备码和密码，是连接票据就切到票据。
+  // 已经填着别的设备（比如重连要密码时弹出来的）不动它
+  const [clipFilled, setClipFilled] = useState<string | null>(null);
+  const latest = useRef({ target, lanTarget, busy, ownCode });
+  latest.current = { target, lanTarget, busy, ownCode };
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    readClipboardText()
+      .then((text) => {
+        const cur = latest.current;
+        if (!alive || !text || cur.busy || cur.lanTarget) return;
+        const invite = parseInviteText(text);
+        if (invite) {
+          if (invite.code === cur.ownCode || (cur.target && cur.target !== invite.code)) return;
+          setTicketMode(false);
+          setTarget(invite.code);
+          setPassword(invite.password);
+          setError(null);
+          setClipFilled(invite.code);
+        } else if (isConnectTicket(text) && !cur.target) {
+          const ticket = normalizeConnectTicket(text);
+          setTicketMode(true);
+          setTarget(ticket);
+          setError(null);
+          setClipFilled(ticket);
+        }
+      })
+      .catch(() => { /* 读不了剪贴板就照常手填 */ });
+    return () => { alive = false; };
+  }, [open, setTarget, setPassword, setError]);
+  const showClipHint = clipFilled !== null && clipFilled === target && !lanTarget;
 
   return (
     <Popover isOpen={open} onOpenChange={onOpenChange}>
@@ -198,6 +235,11 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
                     {t("同时允许这台设备以后直接控制我，不再要密码和确认，它上面的 AI 就能直接操作我这台电脑。不勾的话，它再来连我时我这边会弹窗问我。仅建议用于自己的设备。")}
                   </Description>
                 </Checkbox>
+                {showClipHint && !error && (
+                  <Description className="text-xs text-muted-foreground">
+                    {t("已从剪贴板读取对方发来的连接信息，确认后点连接")}
+                  </Description>
+                )}
                 {error && (
                   <Alert variant="destructive">
                     <AlertDescription>{error}</AlertDescription>
@@ -222,7 +264,7 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
             </form>
             <div className="connect-note">
               <LockKeyhole />
-              {t("连接前需要对方授权")}
+              {t("输对对方的配对密码即可直接连接")}
             </div>
           </section>
 
