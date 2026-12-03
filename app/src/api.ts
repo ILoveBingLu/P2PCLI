@@ -712,7 +712,7 @@ export type ScreenHostMsg =
   /** 屏幕列表变了（换了分辨率、建了或删了虚拟屏）；note 是没办成的原因 */
   | { t: "displays"; displays: ScreenDisplay[]; note?: string }
   /** 被控端遇 UIPI / UAC / 安全桌面拦截 */
-  | { t: "privilege_blocked"; reason: string; status: HostPrivilegeStatus };
+  | { t: "privilege_blocked"; status: HostPrivilegeStatus; reason?: string };
 
 /** 对方指针的样子：RGBA（base64），热点按图片像素，scale 是图片像素和屏幕点的比例 */
 export interface ScreenCursorShape {
@@ -1562,14 +1562,19 @@ export const api = {
     normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_disconnect_lock", { enabled, delaySecs })),
   screenSetTabbedMode: async (enabled: boolean) =>
     normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_set_tabbed_mode", { enabled })),
-  setScreenPrivacy: (privacy: PrivacySettings) => invoke<ScreenSettings>("set_screen_privacy", { privacy }),
+  setScreenPrivacy: async (privacy: PrivacySettings) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_privacy", { privacy })),
   /** 弹选择框选背景图片；没选是 null */
-  screenPrivacyPickImage: () => invoke<ScreenSettings | null>("screen_privacy_pick_image"),
+  screenPrivacyPickImage: async () => {
+    const res = await invoke<ScreenSettings | null>("screen_privacy_pick_image");
+    return res ? normalizeScreenSettingsView(res) : null;
+  },
   /** 背景小样：内置主题按顺序，再加自己选的图片 */
   screenPrivacyThumbnails: () => invoke<{ presets: string[]; image: string | null }>("screen_privacy_thumbnails"),
   /** 按现在的设置在本机盖 5 秒看看 */
   screenPrivacyPreview: () => invoke<void>("screen_privacy_preview"),
-  screenRequestPermission: (capture: boolean) => invoke<ScreenSettings>("screen_request_permission", { capture }),
+  screenRequestPermission: async (capture: boolean) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_request_permission", { capture })),
   /** 直接打开系统设置里录屏或辅助功能那一页（macOS） */
   screenOpenPermissionSettings: (capture: boolean) => invoke<void>("screen_open_permission_settings", { capture }),
   screenGuideDone: () => invoke<void>("screen_guide_done"),

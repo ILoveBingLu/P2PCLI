@@ -71,19 +71,31 @@ pub async fn write_clip_sync_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &ClipSyn
 }
 
 pub async fn read_clip_sync_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<ClipSyncMsg>> {
-    let mut head = [0u8; 5];
-    match r.read_exact(&mut head).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
+    loop {
+        let mut head = [0u8; 5];
+        match r.read_exact(&mut head).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+        if len > MAX_CLIP_SYNC_FRAME {
+            bail!("剪贴板控制帧格式不对");
+        }
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).await.context("剪贴板控制帧没读完连接就断了")?;
+        if head[0] != crate::proto::KIND_MSG {
+            debug!("收到不认识的剪贴板控制帧类型 {}，跳过", head[0]);
+            continue;
+        }
+        match serde_json::from_slice(&body) {
+            Ok(msg) => return Ok(Some(msg)),
+            Err(e) => {
+                debug!("收到不认识的剪贴板控制消息，跳过：{e:#}");
+                continue;
+            }
+        }
     }
-    let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
-    if head[0] != crate::proto::KIND_MSG || len > MAX_CLIP_SYNC_FRAME {
-        bail!("剪贴板控制帧格式不对");
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await.context("剪贴板控制帧没读完连接就断了")?;
-    Ok(Some(serde_json::from_slice(&body)?))
 }
 
 /// 一份剪贴板清单

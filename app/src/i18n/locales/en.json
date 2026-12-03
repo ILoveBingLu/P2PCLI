@@ -2279,5 +2279,7 @@
   "救援中继服务器地址": "Rescue Relay Server URL",
   "仅允许观看画面（禁用键鼠与终端）": "View screen only (disable input & terminal)",
   "生成 10 分钟救援口令": "Generate 10-min Rescue Passcode",
-  "浏览器连入时本机仍会弹窗展示 6 位安全校验码，需你亲自点允许才会建立画面或终端。": "When a browser connects, this computer still prompts with a 6-digit security verification code for manual confirmation."
+  "浏览器连入时本机仍会弹窗展示 6 位安全校验码，需你亲自点允许才会建立画面或终端。": "When a browser connects, this computer still prompts with a 6-digit security verification code for manual confirmation.",
+  "被控端当前正处于 UAC / 安全桌面，未启用系统服务时鼠标与键盘可能无法穿透。": "The host is currently showing a UAC / Secure Desktop prompt. Input may be blocked until the optional system service is installed.",
+  "被控端前台窗口「{{process}}」正以管理员或高权限身份运行（UIPI 隔离），未启用系统服务时鼠标与键盘可能无法穿透。": "The host's active window \"{{process}}\" is running with elevated privileges (UIPI isolation). Input may be blocked until the optional system service is installed."
 }

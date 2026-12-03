@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -1049,11 +1049,23 @@ async fn read_raw<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<(u8, Vec<u8>
     Ok(Some((head[0], body)))
 }
 
-async fn read_json<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> Result<Option<T>> {
-    match read_raw(r).await? {
-        Some((KIND_MSG, body)) => Ok(Some(serde_json::from_slice(&body)?)),
-        Some((k, _)) => bail!("这里应该是控制消息，收到类型 {k}"),
-        None => Ok(None),
+async fn read_viewer_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<ViewerMsg>> {
+    loop {
+        match read_raw(r).await? {
+            Some((KIND_MSG, body)) => match serde_json::from_slice(&body) {
+                Ok(msg) => return Ok(Some(msg)),
+                // 一帧是完整读完才解析的，解析不了流也还是对齐的：多半是新版观看方发了本机不认识的消息，跳过这条接着看
+                Err(e) => {
+                    debug!("观看方发来不认识的消息，跳过：{e:#}");
+                    continue;
+                }
+            },
+            Some((k, _)) => {
+                debug!("观看方发来不认识的控制帧类型 {k}，跳过");
+                continue;
+            }
+            None => return Ok(None),
+        }
     }
 }
 
@@ -2008,7 +2020,7 @@ where
         });
         tokio::spawn(async move {
             loop {
-                match read_json::<_, ViewerMsg>(&mut recv).await {
+                match read_viewer_msg(&mut recv).await {
                     // 放进剪贴板以后才读下一条：紧跟着的粘贴键读到的就是新的
                     Ok(Some(ViewerMsg::ClipOffer { offer })) => {
                         let Some(clip) = &clip else { continue };
@@ -2932,23 +2944,32 @@ impl<R: AsyncRead + Unpin> ScreenOutput<R> {
     }
 
     pub async fn next(&mut self) -> Result<Option<ScreenEvent>> {
-        let Some((kind, body)) = read_raw(&mut self.recv).await? else { return Ok(None) };
-        match kind {
-            KIND_MSG => Ok(Some(match serde_json::from_slice::<Wire>(&body)? {
-                Wire::Host { msg } => ScreenEvent::Host(msg),
-                Wire::Config { config } => ScreenEvent::Config(config),
-            })),
-            KIND_VIDEO => {
-                if body.len() < 17 {
-                    bail!("画面帧太短");
+        loop {
+            let Some((kind, body)) = read_raw(&mut self.recv).await? else { return Ok(None) };
+            match kind {
+                KIND_MSG => match serde_json::from_slice::<Wire>(&body) {
+                    Ok(Wire::Host { msg }) => return Ok(Some(ScreenEvent::Host(msg))),
+                    Ok(Wire::Config { config }) => return Ok(Some(ScreenEvent::Config(config))),
+                    Err(e) => {
+                        debug!("被连方发来不认识的控制消息，跳过：{e:#}");
+                        continue;
+                    }
+                },
+                KIND_VIDEO => {
+                    if body.len() < 17 {
+                        bail!("画面帧太短");
+                    }
+                    let seq = u64::from_be_bytes(body[0..8].try_into().unwrap());
+                    let ts_us = u64::from_be_bytes(body[8..16].try_into().unwrap());
+                    let key = body[16] & 1 == 1;
+                    let data = Bytes::from(body).slice(17..);
+                    return Ok(Some(ScreenEvent::Frame { seq, ts_us, key, data }));
                 }
-                let seq = u64::from_be_bytes(body[0..8].try_into().unwrap());
-                let ts_us = u64::from_be_bytes(body[8..16].try_into().unwrap());
-                let key = body[16] & 1 == 1;
-                let data = Bytes::from(body).slice(17..);
-                Ok(Some(ScreenEvent::Frame { seq, ts_us, key, data }))
+                k => {
+                    debug!("收到不认识的画面帧类型 {k}，跳过");
+                    continue;
+                }
             }
-            k => bail!("未知画面帧类型 {k}"),
         }
     }
 }
