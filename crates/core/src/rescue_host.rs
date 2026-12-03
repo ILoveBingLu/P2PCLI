@@ -727,6 +727,25 @@ async fn run_host_room_loop(
                             });
                         }
                         RelayToHost::ViewerText { viewer_id, payload } => {
+                            match runtimes.get(&viewer_id) {
+                                None => {
+                                    continue;
+                                }
+                                Some(rt)
+                                    if rt.dec.is_some()
+                                        || rt.pending_req_id.is_some()
+                                        || rt.approved =>
+                                {
+                                    send_viewer_error(
+                                        &ws_out,
+                                        viewer_id,
+                                        "duplicate_handshake",
+                                        "该连接已完成握手，忽略重复握手请求",
+                                    );
+                                    continue;
+                                }
+                                Some(_) => {}
+                            }
                             let hello: RescueViewerText = match serde_json::from_str(&payload) {
                                 Ok(h) => h,
                                 Err(_) => {

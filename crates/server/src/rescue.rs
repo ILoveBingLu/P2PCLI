@@ -34,6 +34,7 @@ use tracing::info;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_VIEWER_TEXT_BYTES: usize = 16 * 1024;
 const VIEWER_ATTEMPTS_PER_MINUTE: usize = 20;
+const MAX_VIEWER_RATE_IPS: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct RescueServerConfig {
@@ -42,6 +43,9 @@ pub struct RescueServerConfig {
     pub max_ttl_secs: u64,
     pub max_viewers_per_room: usize,
     pub host_auth_token: Option<String>,
+    /// 僅在明確部署於可信反向代理之後時才採信 `CF-Connecting-IP` / `X-Forwarded-For`；
+    /// 預設 `false`，直接使用 TCP peer IP，避免直連客戶端偽造標頭繞過限流。
+    pub trust_proxy_headers: bool,
 }
 
 impl Default for RescueServerConfig {
@@ -52,6 +56,7 @@ impl Default for RescueServerConfig {
             max_ttl_secs: RESCUE_MAX_TTL_SECS,
             max_viewers_per_room: 4,
             host_auth_token: None,
+            trust_proxy_headers: false,
         }
     }
 }
@@ -100,6 +105,17 @@ impl RescueHub {
     fn allow_viewer_attempt(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         let mut rate = self.viewer_rate.lock().unwrap();
+        if rate.len() > MAX_VIEWER_RATE_IPS {
+            rate.retain(|_, q| {
+                while q
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
+                {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
         let q = rate.entry(ip).or_default();
         while q
             .front()
@@ -283,8 +299,13 @@ where
         }
     };
 
-    let effective_ip = head.forwarded_ip.or_else(|| peer_addr.map(|a| a.ip()));
-    let effective_addr = match head.forwarded_ip {
+    let trusted_forwarded = if hub.config.trust_proxy_headers {
+        head.forwarded_ip
+    } else {
+        None
+    };
+    let effective_ip = trusted_forwarded.or_else(|| peer_addr.map(|a| a.ip()));
+    let effective_addr = match trusted_forwarded {
         Some(ip) => Some(SocketAddr::new(ip, 0)),
         None => peer_addr,
     };

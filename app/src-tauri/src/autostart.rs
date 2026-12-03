@@ -111,6 +111,13 @@ pub(crate) fn build_linux_desktop_entry(exe_path: &str, silent: bool) -> String 
     )
 }
 
+/// macOS 若从 DMG 挂载卷（`/Volumes/...`）或 AppTranslocation 临时路径直接启动，不写入永久 LaunchAgent。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_ephemeral_macos_path(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/Volumes/") || s.contains("AppTranslocation")
+}
+
 #[cfg(target_os = "macos")]
 fn launch_agent_path() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
@@ -268,9 +275,18 @@ pub(crate) fn is_registered() -> bool {
     }
 }
 
-/// 正式安装版启动时在后台确保 OS 自启状态与设置同步；开发调试版与便携版绝不写入系统。
+/// 正式安装版启动时在后台确保 OS 自启状态与设置同步；开发调试版、便携版或 macOS 临时挂载路径绝不写入系统。
 pub(crate) fn auto_sync_on_startup(enabled: bool, silent: bool, portable: bool) {
     if cfg!(debug_assertions) || portable {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if enabled
+        && std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| is_ephemeral_macos_path(&exe))
+    {
+        tracing::info!("当前运行于 DMG 挂载卷或 AppTranslocation 临时路径，跳过开机自启写入");
         return;
     }
     std::thread::spawn(move || {
@@ -333,5 +349,18 @@ mod tests {
         assert!(!should_register_user_autostart(false, false));
         assert!(!should_register_user_autostart(true, true));
         assert!(!should_register_user_autostart(false, true));
+    }
+
+    #[test]
+    fn macos_ephemeral_paths_detected_and_guarded() {
+        assert!(is_ephemeral_macos_path(std::path::Path::new(
+            "/Volumes/P2PCLI/P2PCLI.app/Contents/MacOS/P2PCLI"
+        )));
+        assert!(is_ephemeral_macos_path(std::path::Path::new(
+            "/private/var/folders/xx/AppTranslocation/UUID/d/P2PCLI.app/Contents/MacOS/P2PCLI"
+        )));
+        assert!(!is_ephemeral_macos_path(std::path::Path::new(
+            "/Applications/P2PCLI.app/Contents/MacOS/P2PCLI"
+        )));
     }
 }

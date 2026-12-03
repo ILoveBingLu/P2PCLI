@@ -869,6 +869,9 @@ pub(crate) async fn persist_and_apply_settings(
     let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
     if let Err(e) = p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes) {
         if transport_changed {
+            if !Arc::ptr_eq(&old.hop, &next.hop) {
+                next.hop.shutdown();
+            }
             next.endpoint.close().await;
         }
         return Err(format!("保存设置失败，当前配置未更改：{e:#}"));
@@ -878,6 +881,10 @@ pub(crate) async fn persist_and_apply_settings(
     *state.node.write().unwrap() = next;
     *state.settings.lock().unwrap() = s;
     if transport_changed {
+        let current_hop = state.node().hop.clone();
+        if !Arc::ptr_eq(&old.hop, &current_hop) {
+            old.hop.shutdown();
+        }
         old.endpoint.close().await;
     }
     Ok(())
@@ -921,9 +928,13 @@ fn watch_physical_nic(app: AppHandle) {
             info!("物理网卡地址变了，重新绑定直连网络");
             match old.prepare_update(old.config().clone(), state.delegate.clone()).await {
                 Ok(next) => {
+                    let hop_changed = !Arc::ptr_eq(&old.hop, &next.hop);
                     old.stop_rendezvous().await;
                     next.activate();
                     *state.node.write().unwrap() = next;
+                    if hop_changed {
+                        old.hop.shutdown();
+                    }
                     old.endpoint.close().await;
                 }
                 Err(e) => warn!("重新绑定物理网卡失败，稍后再试：{e:#}"),
