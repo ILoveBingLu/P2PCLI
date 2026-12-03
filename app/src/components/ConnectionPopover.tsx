@@ -1,6 +1,6 @@
 import { Checkbox, Description, InputOTP, Popover, REGEXP_ONLY_DIGITS } from "@heroui/react";
 import { Fragment, useState } from "react";
-import { ArrowUpRight, Check, Link, LoaderCircle, LockKeyhole } from "lucide-react";
+import { ArrowUpRight, Check, LoaderCircle, LockKeyhole, Plus } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -42,7 +42,7 @@ export function ConnectionPopover({ open, onOpenChange, connection }: {
   return (
     <Popover isOpen={open} onOpenChange={onOpenChange}>
       <Button variant="ghost" size="icon-sm" aria-label={t("新建连接")} title={t("新建连接")}>
-        <Link />
+        <Plus />
       </Button>
       <Popover.Content
         placement="bottom"
