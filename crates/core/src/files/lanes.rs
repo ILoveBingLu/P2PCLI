@@ -388,7 +388,7 @@ impl DiagClock {
         let now = [times.read.load(Ordering::Relaxed), times.hash.load(Ordering::Relaxed), times.write.load(Ordering::Relaxed)];
         let spent: Vec<u64> = now.iter().zip(self.times).map(|(n, o)| n.saturating_sub(o)).collect();
         let rate = app_sent.saturating_sub(self.app_sent) as f64 / elapsed.as_secs_f64();
-        let rtt = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt().as_millis());
+        let rtt = crate::path::active(conn.paths().iter()).map(|p| p.rtt().as_millis());
         let controller = conn.congestion_state(PathId::ZERO);
         let window = controller.as_ref().map(|c| c.window() / 1024);
         let algorithm = controller.and_then(crate::quic::algorithm);

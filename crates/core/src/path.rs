@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use iroh::{Endpoint, EndpointId, TransportAddr, Watcher};
-use iroh::endpoint::{Connection, LocalTransportAddr};
+use iroh::endpoint::{Connection, LocalTransportAddr, Path};
 use iroh::endpoint::transports::{
     FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
 };
@@ -362,9 +362,28 @@ pub struct PathInfo {
     pub remote: Option<String>,
 }
 
+/// 数据实际在走的那条路。iroh 标的「选中」有时是空的：选中的那条被放弃了，或者给这台设备选的路在这条连接上没开，
+/// 连接照样在收发（跨境丢包大、线路来回换，连着几个小时就会碰上）。以前空了就当「连接中」，画面一直暂停成黑屏。
+/// 空的时候从还开着的路里挑：直连优先、延时低的优先，只剩中继就算中继；一条都没有才是真的还在连
+pub fn active<'a>(paths: impl Iterator<Item = Path<'a>>) -> Option<Path<'a>> {
+    let paths: Vec<Path<'a>> = paths.collect();
+    let keys: Vec<(bool, bool, Duration)> =
+        paths.iter().map(|p| (p.is_selected(), matches!(p.remote_addr(), TransportAddr::Ip(_)), p.rtt())).collect();
+    pick(&keys).map(|i| paths[i].clone())
+}
+
+/// active 的挑法：(选中, 直连, 往返) 里先要选中的，没有就直连里往返最短的，再没有就第一条中继
+fn pick(paths: &[(bool, bool, Duration)]) -> Option<usize> {
+    if let Some(i) = paths.iter().position(|p| p.0) {
+        return Some(i);
+    }
+    let direct = paths.iter().enumerate().filter(|(_, p)| p.1).min_by_key(|(_, p)| p.2).map(|(i, _)| i);
+    direct.or_else(|| (!paths.is_empty()).then_some(0))
+}
+
 pub fn current(conn: &Connection) -> PathInfo {
     let paths = conn.paths();
-    let Some(p) = paths.iter().find(|p| p.is_selected()) else {
+    let Some(p) = active(paths.iter()) else {
         return PathInfo {
             kind: PathKind::Unknown,
             rtt_ms: None,
@@ -423,7 +442,8 @@ impl ConnStats {
 }
 
 pub fn stats(conn: &Connection, endpoint: &Endpoint) -> ConnStats {
-    let local = conn.paths().iter().find(|p| p.is_selected()).and_then(|p| match p.local_addr() {
+    let paths = conn.paths();
+    let local = active(paths.iter()).and_then(|p| match p.local_addr() {
         LocalTransportAddr::Ip(ip) => ip.map(|ip| ip.to_string()),
         _ => None,
     });
@@ -482,6 +502,17 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn active_path_falls_back_when_none_selected() {
+        // 有选中的就用选中的，哪怕它是中继
+        assert_eq!(pick(&[(false, true, ms(10)), (true, false, ms(300))]), Some(1));
+        // 没选中：直连里延时最低的，中继靠后
+        assert_eq!(pick(&[(false, false, ms(5)), (false, true, ms(80)), (false, true, ms(30))]), Some(2));
+        // 只剩中继也算一条路，不是「连接中」
+        assert_eq!(pick(&[(false, false, ms(300))]), Some(0));
+        assert_eq!(pick(&[]), None);
     }
 
     /// 分数四舍五入到毫秒，避开浮点误差

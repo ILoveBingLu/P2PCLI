@@ -996,7 +996,7 @@ impl RateControl {
 /// 选中那条路的最小往返、当前平滑往返，和拥塞窗口按平滑往返折算的速度
 fn link_info(conn: &iroh::endpoint::Connection) -> Option<(Duration, Duration, u64)> {
     let paths = conn.paths();
-    let p = paths.iter().find(|p| p.is_selected())?;
+    let p = path::active(paths.iter())?;
     let srtt = p.rtt();
     let controller = conn.congestion_state(p.id())?;
     let window = controller.window();
@@ -1056,7 +1056,7 @@ impl HostDiag {
             blocked: 0,
             capture: None,
         };
-        if let Some(p) = conn.paths().iter().find(|p| p.is_selected()) {
+        if let Some(p) = path::active(conn.paths().iter()) {
             let s = p.stats();
             (d.sent, d.lost, d.lost_bytes, d.congestion) = (s.sent_packets, s.lost_packets, s.lost_bytes, s.congestion_events);
         }
@@ -1088,7 +1088,7 @@ impl HostDiag {
         self.capture = capture;
         let secs = self.since.elapsed().as_secs_f64().max(0.001);
         let info = path::current(conn);
-        let selected = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.stats());
+        let selected = path::active(conn.paths().iter()).map(|p| p.stats());
         let (sent, lost, lost_bytes, congestion, cwnd, mtu, bw) = selected
             .as_ref()
             .map(|s| (s.sent_packets, s.lost_packets, s.lost_bytes, s.congestion_events, s.cwnd, s.current_mtu, s.bandwidth_estimate))
