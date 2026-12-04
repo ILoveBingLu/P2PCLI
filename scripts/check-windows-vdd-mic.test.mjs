@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -47,7 +47,7 @@ function findDuplicateJsonKeys(sourceText) {
 
 test("screenPrefs defaults keep VDD auto-match off and never persist mic state", async () => {
   const { DEFAULT_SCREEN_PREFS, migrateScreenPrefs } = await import(
-    path.join(root, "app/src/lib/screenPrefs.ts")
+    pathToFileURL(path.join(root, "app/src/lib/screenPrefs.ts")).href
   );
   assert.equal(DEFAULT_SCREEN_PREFS.vddAutoMatch, false);
   assert.equal(DEFAULT_SCREEN_PREFS.vddPausePhysical, false);
@@ -61,7 +61,7 @@ test("screenPrefs defaults keep VDD auto-match off and never persist mic state",
 
 test("micCapturer resamples to 48kHz stereo interleaved PCM", async () => {
   const { MIC_CHANNELS, MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE, resampleMonoToStereo48k } =
-    await import(path.join(root, "app/src/components/micCapturer.ts"));
+    await import(pathToFileURL(path.join(root, "app/src/components/micCapturer.ts")).href);
   assert.equal(MIC_SAMPLE_RATE, 48_000);
   assert.equal(MIC_CHANNELS, 2);
   assert.equal(MIC_FRAME_SAMPLES, 960);
