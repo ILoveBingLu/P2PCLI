@@ -281,7 +281,8 @@ async fn apply_name_without_replacing_endpoint_or_host() {
     let new_remote = guest.connect_addr(local_addr(&next), Some("abc234".into())).await.unwrap();
     assert_eq!(new_remote.info.name, "after");
     let mut invalid = cfg;
-    invalid.proxy = Some("socks5://127.0.0.1:7890".into());
+    // socks5 现在也支持了，拿一个不支持的协议当错误配置
+    invalid.proxy = Some("ftp://127.0.0.1:7890".into());
     assert!(next.prepare_update(invalid, delegate).await.is_err());
     assert!(tokio::time::timeout(Duration::from_millis(100), remote.closed()).await.is_err());
     new_remote.close();

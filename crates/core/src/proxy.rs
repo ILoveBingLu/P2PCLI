@@ -1058,7 +1058,8 @@ mod tests {
             s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await
                 .unwrap();
-            let mut buf = [0u8; 64];
+            // 一次读完整个请求再回声：留着没读的数据就关连接会发 RST，Windows 收到 RST 会把对面已收未读的回声丢掉
+            let mut buf = [0u8; 1024];
             if let Ok(n) = s.read(&mut buf).await
                 && n > 0
             {
