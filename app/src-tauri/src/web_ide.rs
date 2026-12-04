@@ -134,13 +134,19 @@ mod desktop_impl {
 
     fn configured_proxy_addr(state: &AppState) -> Option<String> {
         state
-            .settings
-            .lock()
-            .unwrap()
-            .proxy
-            .as_deref()
-            .and_then(|p| p2pcli_core::proxy::parse_proxy(p).ok())
+            .node()
+            .http_proxy_url()
+            .filter(|u| u.password().is_none() && u.username().is_empty())
             .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)))
+            .or_else(|| {
+                state
+                    .node()
+                    .config()
+                    .proxy
+                    .as_deref()
+                    .and_then(|p| p2pcli_core::proxy::parse_proxy(p).ok())
+                    .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)))
+            })
     }
 
     fn normalize_external_proxy(raw: Option<&str>, state: &AppState) -> Result<String, String> {

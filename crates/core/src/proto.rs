@@ -33,6 +33,10 @@ pub const SSH_V1: &str = "ssh_v1";
 pub const WEB_IDE_V1: &str = "web_ide_v1";
 /// 远控拖放落点感知：查询当前焦点资源管理器/桌面落点、将落地文件填入远程系统剪贴板
 pub const SMART_DROP_V1: &str = "smart_drop_v1";
+/// 好友中继一键借出与采纳名片
+pub const RELAY_OFFER_V1: &str = "relay_offer_v1";
+/// 不开远程画面，仅经由低开销控制流独立双向同步剪贴板
+pub const CLIPBOARD_SYNC_V1: &str = "clipboard_sync_v1";
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
 pub const MAX_FRAME: usize = 1 << 20;
@@ -231,6 +235,12 @@ pub enum Msg {
     /// 远程画面的声音：观看方开，带上 ScreenStarted.audio_token，被连方往这条流里写 Opus 包（见 screen_audio）。
     /// 只在 audio_token 不是 0 时用
     ScreenAudio { token: u64 },
+    /// 双向远程麦克风穿透：观看方手动开启麦克风后开流，带上 ScreenStarted.mic_token，持续写入 48kHz Opus 包
+    ScreenMicAudio { token: u64 },
+    /// 不开远程画面，在独立控制流上双向实时同步剪贴板（零画面流量）。需要 clipboard_sync_v1
+    ClipSyncOpen,
+    /// 被连方就绪后返回其 HostClip 注册令牌，双方随后可在同一条流收发 ClipSyncMsg
+    ClipSyncStarted { token: u64 },
     /// 在对方电脑上跑一条命令，不开终端：输出走原始字节帧，第一个字节是 1（标准输出）或 2（标准错误）
     Exec {
         command: String,
@@ -309,6 +319,15 @@ pub enum Msg {
     },
     WebIdeStop,
     WebIdeStopped,
+    /// P2P 好友圈推送中继授权名片，对方点击“立即采用”后直接入池并解锁画面
+    OfferRelay {
+        offer: crate::relay::RelayOfferCard,
+    },
+    RelayOfferResult {
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     Error {
         message: String,
     },
@@ -525,6 +544,25 @@ mod tests {
                 dest: "/tmp".into(),
                 overwrite: false,
             },
+            Msg::OfferRelay {
+                offer: crate::relay::RelayOfferCard {
+                    url: "https://friend.example.com:18443".into(),
+                    name: "好友中继".into(),
+                    token: "frt1.abc.def".into(),
+                    tls_fingerprint: Some("01".repeat(32)),
+                    allow_screen: true,
+                    max_screen_mbps: Some(12),
+                    quic_port: Some(17842),
+                    expires_at_unix: Some(1_900_000_000),
+                    lender_name: Some("Alice Mac".into()),
+                },
+            },
+            Msg::RelayOfferResult {
+                accepted: true,
+                message: Some("已采纳".into()),
+            },
+            Msg::ClipSyncOpen,
+            Msg::ClipSyncStarted { token: 0x1234_5678 },
         ];
         for msg in msgs {
             let json = serde_json::to_string(&msg).unwrap();

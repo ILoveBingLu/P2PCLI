@@ -4,10 +4,17 @@ import {
   DEFAULT_SCREEN_PREFS,
   clampWheelSpeed,
   loadScreenPrefs,
+  migrateScreenPrefs,
   normalizeScreenPrefs,
   saveScreenPrefs,
   transformWheelDelta,
 } from "../app/src/lib/screenPrefs.ts";
+import {
+  MAX_AUTO_RECONNECT_ATTEMPTS,
+  computeReconnectDelayMs,
+  isTransientDisconnect,
+  shouldFreezeLastFrame,
+} from "../app/src/lib/screenReconnect.ts";
 import {
   buildChordEvents,
   filterPaletteCommands,
@@ -343,4 +350,72 @@ test("screenKeySync reconciles held/stale modifiers, releases symmetric Cmd+V, a
     }),
     false,
   );
+});
+
+test("screenPrefs v2 migrates legacy v1 prefs and persists per-device quality, display, viewport and toggles", () => {
+  const migrated = migrateScreenPrefs({
+    naturalScrollInvert: true,
+    wheelSpeed: 2,
+    keyProfile: "terminal",
+    altShortcuts: true,
+    inlineIme: false,
+  });
+  assert.equal(migrated.version, 2);
+  assert.equal(migrated.naturalScrollInvert, true);
+  assert.equal(migrated.wheelSpeed, 2);
+  assert.equal(migrated.keyProfile, "terminal");
+  assert.equal(migrated.altShortcuts, true);
+  assert.equal(migrated.inlineIme, false);
+  assert.equal(migrated.quality, "balanced");
+  assert.equal(migrated.lastDisplay, null);
+  assert.equal(migrated.viewportMode, "fit");
+  assert.equal(migrated.stillCrispRefresh, true);
+  assert.equal(migrated.adaptiveResolution, true);
+  assert.equal(migrated.seamlessReconnect, true);
+
+  withMockStorage(() => {
+    saveScreenPrefs("dev-1", {
+      quality: "sharp",
+      lastDisplay: "display-2",
+      viewportMode: "native",
+      stillCrispRefresh: false,
+      adaptiveResolution: true,
+      seamlessReconnect: false,
+    });
+    const a = loadScreenPrefs("dev-1");
+    assert.equal(a.quality, "sharp");
+    assert.equal(a.lastDisplay, "display-2");
+    assert.equal(a.viewportMode, "native");
+    assert.equal(a.stillCrispRefresh, false);
+    assert.equal(a.adaptiveResolution, true);
+    assert.equal(a.seamlessReconnect, false);
+
+    // 无效值兜底回安全默认
+    const sanitized = normalizeScreenPrefs({ quality: "4k", viewportMode: "stretch", lastDisplay: "   " });
+    assert.equal(sanitized.quality, "balanced");
+    assert.equal(sanitized.viewportMode, "fit");
+    assert.equal(sanitized.lastDisplay, null);
+  });
+});
+
+test("screenReconnect classifies transient disconnects, applies monotonic backoff, and checks frame freeze gate", () => {
+  assert.equal(isTransientDisconnect(null), false);
+  assert.equal(isTransientDisconnect(""), false);
+  assert.equal(isTransientDisconnect("denied: 对方没有允许查看画面"), false);
+  assert.equal(isTransientDisconnect("permission: 需要授权"), false);
+  assert.equal(isTransientDisconnect("relay: 当前连接走中继"), false);
+  assert.equal(isTransientDisconnect("本机的人点了断开"), false);
+  assert.equal(isTransientDisconnect("连接断开了：timed out"), true);
+  assert.equal(isTransientDisconnect("和这台设备的连接断开了，重新连上后会自动接着看"), true);
+
+  assert.equal(computeReconnectDelayMs(0), 1000);
+  assert.equal(computeReconnectDelayMs(1), 2000);
+  assert.equal(computeReconnectDelayMs(5), 10000);
+  assert.equal(computeReconnectDelayMs(99), 10000);
+  assert.equal(MAX_AUTO_RECONNECT_ATTEMPTS, 12);
+
+  assert.equal(shouldFreezeLastFrame(true, true, true), true);
+  assert.equal(shouldFreezeLastFrame(false, true, true), false);
+  assert.equal(shouldFreezeLastFrame(true, false, true), false);
+  assert.equal(shouldFreezeLastFrame(true, true, false), false);
 });

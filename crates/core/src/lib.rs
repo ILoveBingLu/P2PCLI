@@ -14,7 +14,10 @@ pub mod dirs;
 pub mod drop_target;
 pub mod exec;
 pub mod files;
+#[cfg(feature = "host")]
+pub mod friend_relay;
 pub mod git_ops;
+pub mod hop;
 pub mod host;
 pub mod http_proxy;
 pub mod identity;
@@ -41,6 +44,9 @@ pub mod tmux_control;
 pub mod rdv_ws;
 pub mod relay;
 pub mod rendezvous;
+pub mod rescue;
+#[cfg(feature = "host")]
+pub mod rescue_host;
 pub mod reverse;
 pub mod router_oui;
 /// 被连方给连过来的设备一个 SSH 服务（用户态 sshd）
@@ -55,6 +61,7 @@ pub mod sessions;
 mod session_diagnostics;
 pub mod ticket;
 pub mod v6;
+pub mod vdd;
 pub mod web_ide;
 
 /// 终端连接用的协议号
@@ -67,6 +74,8 @@ pub const ALPN_PRESENCE: &[u8] = b"p2pcli/presence/1";
 pub const ALPN_FILE: &[u8] = b"p2pcli/file/1";
 /// IPv6 直连时被连方往外发包用的协议号，对面不接，只为打开本机防火墙
 pub const ALPN_PUNCH: &[u8] = b"p2pcli/punch/1";
+/// 好友双直连免开埠应用层加密跳板协议号
+pub const ALPN_HOP: &[u8] = b"p2pcli/hop/1";
 /// 终端协议版本，两边不一致直接拒
 pub const PROTO_VERSION: u32 = 2;
 

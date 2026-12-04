@@ -356,6 +356,10 @@ impl ScreenCapture for MacCapture {
         self.frames.request_keyframe();
     }
 
+    fn request_crisp_frame(&self, boost_bitrate: u32) {
+        self.frames.request_crisp_frame(boost_bitrate);
+    }
+
     fn set_bitrate(&self, bps: u32) {
         self.frames.set_bitrate(bps);
     }

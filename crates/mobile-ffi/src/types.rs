@@ -49,7 +49,7 @@ impl From<CorePathKind> for PathKind {
         match k {
             CorePathKind::Ipv6 => Self::Ipv6,
             CorePathKind::Ipv4 => Self::Ipv4,
-            CorePathKind::Relay => Self::Relay,
+            CorePathKind::Relay | CorePathKind::Hop => Self::Relay,
             CorePathKind::Local => Self::Local,
             CorePathKind::Unknown => Self::Unknown,
         }

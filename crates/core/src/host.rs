@@ -21,7 +21,7 @@ use crate::files::Files;
 use crate::identity::DeviceInfo;
 use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
-use crate::proto::{AGENT_MESSAGE_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::sessions::SessionManager;
@@ -32,9 +32,19 @@ use crate::store::{TrustStore, write_private};
 /// 本机能回应对面的哪些能力。手机端（关掉 host）不开终端、不让对面碰本机的文件和程序，只剩 AI 协作消息
 fn serves(capability: &str) -> bool {
     #[cfg(feature = "host")]
-    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | SMART_DROP_V1 | SSH_V1 | WEB_IDE_V1);
+    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | RELAY_OFFER_V1 | SMART_DROP_V1 | SSH_V1 | WEB_IDE_V1);
     #[cfg(not(feature = "host"))]
     return capability == COLLABORATION_V1;
+}
+
+#[cfg(feature = "host")]
+fn is_clip_sync_capability(capability: &str) -> bool {
+    capability == CLIPBOARD_SYNC_V1
+}
+
+#[cfg(not(feature = "host"))]
+fn is_clip_sync_capability(_capability: &str) -> bool {
+    false
 }
 
 /// 远程编辑传文件内容时每帧的大小，低于单帧上限
@@ -142,6 +152,27 @@ pub struct ScreenDecision {
     pub privacy: bool,
 }
 
+/// 有设备通过 P2P 控制口推送好友中继名片，问主人要不要采用
+#[derive(Debug, Clone, Serialize)]
+pub struct RelayOfferRequest {
+    pub id: u64,
+    pub remote: String,
+    pub name: String,
+    pub platform: String,
+    pub offer: crate::relay::RelayOfferCard,
+}
+
+/// 有对称 NAT 好友请求通过本机做应用层免开埠加密跳板
+#[derive(Debug, Clone, Serialize)]
+pub struct HopRequest {
+    pub id: u64,
+    pub requester: String,
+    pub requester_name: String,
+    pub requester_platform: String,
+    pub target: String,
+    pub target_name: String,
+}
+
 /// 界面层实现：弹窗问主人、显示谁连着本机
 pub trait HostDelegate: Send + Sync + 'static {
     fn approve(&self, req: IncomingRequest) -> BoxFuture<Decision>;
@@ -153,6 +184,14 @@ pub trait HostDelegate: Send + Sync + 'static {
     /// 有设备要看本机画面，问主人（或按设置直接决定）；没有界面的默认不给看
     fn approve_screen(&self, _req: ScreenRequest) -> BoxFuture<ScreenDecision> {
         Box::pin(async { ScreenDecision::default() })
+    }
+    /// 好友推来一张共享中继名片，问主人是否一键采纳入池
+    fn approve_relay_offer(&self, _req: RelayOfferRequest) -> BoxFuture<bool> {
+        Box::pin(async { false })
+    }
+    /// 好友请求本机作为双方加密跳板，问主人点击一次确认授权
+    fn approve_hop(&self, _req: HopRequest) -> BoxFuture<bool> {
+        Box::pin(async { false })
     }
     /// 隐私屏盖上时本机屏幕上显示什么（主人在设置里选的）。viewer 是在看的那台设备的名字
     fn privacy_style(&self, viewer: &str) -> crate::screen::PrivacyStyle {
@@ -258,12 +297,12 @@ pub struct Host {
     /// 固定了的配对密码存在这里，重启也不变；没固定就不存，每次启动换新的
     password_file: PathBuf,
     password_fixed: AtomicBool,
-    pub trust: TrustStore,
+    pub trust: Arc<TrustStore>,
     /// 同意过一次的设备：能在后台探测延迟、看自己的会话列表，开终端照常要密码和同意
-    pub paired: TrustStore,
+    pub paired: Arc<TrustStore>,
     /// 本机成功连过的设备（不管走设备码、局域网还是别的路）。它们反过来要连本机时不要求配对密码，
     /// 只要主人点同意：本机既然主动连过它，就认得这台设备
-    pub connected: TrustStore,
+    pub connected: Arc<TrustStore>,
     reverse_cooldown: Mutex<HashMap<EndpointId, Instant>>,
     limiter: Mutex<Limiter>,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
@@ -279,12 +318,20 @@ pub struct Host {
     relay_policy: Arc<RwLock<crate::relay::ScreenRelayPolicy>>,
     /// 正在看本机画面的：编号 → (摘要, 叫它停下)
     screens: Mutex<HashMap<u64, (ScreenViewerSummary, Arc<tokio::sync::Notify>)>>,
+    /// 所有远控退出且超时未重连后自动锁屏配置与状态机
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
+    disconnect_lock: Arc<Mutex<crate::screen::DisconnectLockState>>,
+    #[cfg(feature = "host")]
+    disconnect_lock_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     /// 给连过来的设备的 SSH 服务（用户态 sshd）
     #[cfg(feature = "host")]
     sshd: crate::ssh_host::UserSshd,
     /// 受控端网页版 IDE 托管（code serve-web 与热切换代理垫片）
     #[cfg(feature = "host")]
     pub web_ide: crate::web_ide::WebIdeManager,
+    /// 好友本机共享中继引擎（严格白名单 + 防 PCDN 限速与配额熔断）
+    #[cfg(feature = "host")]
+    pub friend_relay: Arc<crate::friend_relay::FriendRelayManager>,
 }
 
 impl Host {
@@ -299,6 +346,22 @@ impl Host {
             .ok()
             .map(|p| p.trim().to_lowercase())
             .filter(|p| !p.is_empty());
+        let trust = Arc::new(TrustStore::open(data_dir));
+        let paired = Arc::new(TrustStore::open_file(data_dir, "paired.json"));
+        let connected = Arc::new(TrustStore::open_file(data_dir, "connected.json"));
+        #[cfg(feature = "host")]
+        let friend_relay = {
+            let local_ep: EndpointId = local_key
+                .parse()
+                .unwrap_or_else(|_| iroh::SecretKey::from_bytes(&[0u8; 32]).public());
+            crate::friend_relay::FriendRelayManager::new(
+                data_dir,
+                local_ep,
+                trust.clone(),
+                paired.clone(),
+                crate::friend_relay::FriendRelayConfig::default(),
+            )
+        };
         Self {
             me: RwLock::new(me),
             terminals: SessionManager::new(local_key, session_program),
@@ -306,9 +369,9 @@ impl Host {
             password_fixed: AtomicBool::new(fixed.is_some()),
             password: RwLock::new(fixed.unwrap_or_else(generate_password)),
             password_file,
-            trust: TrustStore::open(data_dir),
-            paired: TrustStore::open_file(data_dir, "paired.json"),
-            connected: TrustStore::open_file(data_dir, "connected.json"),
+            trust,
+            paired,
+            connected,
             reverse_cooldown: Mutex::new(HashMap::new()),
             limiter: Mutex::new(Limiter::default()),
             sessions: Mutex::new(HashMap::new()),
@@ -319,16 +382,37 @@ impl Host {
             screen_backend: RwLock::new(None),
             relay_policy: Arc::new(RwLock::new(crate::relay::ScreenRelayPolicy::default())),
             screens: Mutex::new(HashMap::new()),
+            disconnect_lock: Arc::new(Mutex::new(crate::screen::DisconnectLockState::default())),
+            #[cfg(feature = "host")]
+            disconnect_lock_task: Arc::new(Mutex::new(None)),
             #[cfg(feature = "host")]
             sshd: crate::ssh_host::UserSshd::new(data_dir),
             #[cfg(feature = "host")]
             web_ide: crate::web_ide::WebIdeManager::new(data_dir),
+            #[cfg(feature = "host")]
+            friend_relay,
         }
     }
 
     /// 挂上远程画面的平台实现
     pub fn set_screen_backend(&self, backend: Arc<dyn ScreenBackend>) {
         *self.screen_backend.write().unwrap() = Some(backend);
+    }
+
+    pub fn disconnect_lock(&self) -> crate::screen::DisconnectLockConfig {
+        self.disconnect_lock.lock().unwrap().config()
+    }
+
+    pub fn set_disconnect_lock(&self, config: crate::screen::DisconnectLockConfig) {
+        let cancelled = self.disconnect_lock.lock().unwrap().set_config(config);
+        #[cfg(feature = "host")]
+        if cancelled
+            && let Some(task) = self.disconnect_lock_task.lock().unwrap().take()
+        {
+            task.abort();
+        }
+        #[cfg(not(feature = "host"))]
+        let _ = cancelled;
     }
 
     /// 更新当前节点池对应的远程画面放行策略
@@ -379,7 +463,7 @@ impl Host {
         }
     }
 
-    fn screen_backend(&self) -> Option<Arc<dyn ScreenBackend>> {
+    pub fn screen_backend(&self) -> Option<Arc<dyn ScreenBackend>> {
         self.screen_backend.read().unwrap().clone()
     }
 
@@ -524,6 +608,27 @@ impl Host {
                 false
             }
         }
+    }
+
+    /// 弹窗问主人是否同意做一次 Peer-Assisted 加密跳板
+    pub async fn ask_hop(&self, mut req: HopRequest, conn: &Connection) -> bool {
+        req.id = self.next();
+        let id = req.id;
+        tokio::select! {
+            ok = self.delegate.approve_hop(req) => ok,
+            _ = tokio::time::sleep(APPROVE_TIMEOUT) => {
+                self.delegate.event(HostEvent::RequestCancelled { id });
+                false
+            }
+            _ = conn.closed() => {
+                self.delegate.event(HostEvent::RequestCancelled { id });
+                false
+            }
+        }
+    }
+
+    pub fn is_hop_peer_trusted(&self, ep: &EndpointId) -> bool {
+        self.trust.contains(ep) || self.paired.contains(ep) || self.connected.contains(ep)
     }
 
     pub fn notify(&self, ev: HostEvent) {
@@ -714,7 +819,13 @@ impl Host {
                 multiplexer: self.terminals.describe().await,
                 capabilities: capabilities
                     .iter()
-                    .filter(|capability| serves(capability) || (matches!(capability.as_str(), SCREEN_V1 | SCREENSHOT_V1) && self.screen_backend().is_some()))
+                    .filter(|capability| {
+                        serves(capability)
+                            || (matches!(capability.as_str(), SCREEN_V1 | SCREENSHOT_V1) && self.screen_backend().is_some())
+                            || (cfg!(feature = "host")
+                                && is_clip_sync_capability(capability)
+                                && self.screen_backend().and_then(|b| b.clipboard()).is_some())
+                    })
                     .cloned()
                     .collect(),
             },
@@ -783,6 +894,11 @@ impl Host {
             return;
         }
         #[cfg(feature = "host")]
+        if matches!(request, Msg::ClipSyncOpen) {
+            self.clip_sync(session, &owner, conn, send, recv).await;
+            return;
+        }
+        #[cfg(feature = "host")]
         if let Msg::Screenshot { display, max_width } = request {
             self.screenshot(session, &owner, conn, display, max_width, send).await;
             return;
@@ -794,6 +910,10 @@ impl Host {
         if let Msg::ScreenAudio { token } = request {
             drop(recv);
             crate::screen_audio::handle_stream(conn.remote_id(), token, send).await;
+            return;
+        }
+        if let Msg::ScreenMicAudio { token } = request {
+            crate::screen_audio::handle_mic_stream(conn.remote_id(), token, send, recv).await;
             return;
         }
         let result: Result<()> = async {
@@ -977,6 +1097,53 @@ impl Host {
                     write_msg(&mut send, &Msg::WebIdeStopped).await?;
                 }
                 #[cfg(feature = "host")]
+                Msg::OfferRelay { offer } => {
+                    if let Err(e) = offer.to_entry() {
+                        write_msg(
+                            &mut send,
+                            &Msg::RelayOfferResult {
+                                accepted: false,
+                                message: Some(format!("{e:#}")),
+                            },
+                        )
+                        .await?;
+                    } else {
+                        let (peer_name, peer_platform) = self
+                            .sessions
+                            .lock()
+                            .unwrap()
+                            .get(&session)
+                            .map(|e| (e.summary.name.clone(), e.summary.platform.clone()))
+                            .or_else(|| self.known_device(&owner).map(|d| (d.name, d.platform)))
+                            .unwrap_or_else(|| ("好友设备".into(), "unknown".into()));
+                        let req_id = self.next();
+                        let req = RelayOfferRequest {
+                            id: req_id,
+                            remote: owner.clone(),
+                            name: peer_name,
+                            platform: peer_platform,
+                            offer,
+                        };
+                        let accepted = tokio::select! {
+                            ok = self.delegate.approve_relay_offer(req) => ok,
+                            _ = tokio::time::sleep(APPROVE_TIMEOUT) => {
+                                self.delegate.event(HostEvent::RequestCancelled { id: req_id });
+                                false
+                            }
+                            _ = conn.closed() => {
+                                self.delegate.event(HostEvent::RequestCancelled { id: req_id });
+                                false
+                            }
+                        };
+                        let message = Some(if accepted {
+                            "对方已立即采用你的好友中继".to_string()
+                        } else {
+                            "对方暂未采用或已超时".to_string()
+                        });
+                        write_msg(&mut send, &Msg::RelayOfferResult { accepted, message }).await?;
+                    }
+                }
+                #[cfg(feature = "host")]
                 Msg::ReverseConnect { token, id } => {
                     let tcp = crate::reverse::take(owner.parse()?, token, id)?;
                     write_msg(&mut send, &Msg::PortOpened).await?;
@@ -1074,6 +1241,23 @@ impl Host {
             let _ = write_msg(&mut send, &Msg::Error { message: format!("{e:#}") }).await;
         }
         let _ = send.finish();
+    }
+
+    /// 不开远程画面，仅在控制通道独立双向同步剪贴板（零视频流量）
+    #[cfg(feature = "host")]
+    async fn clip_sync(self: Arc<Self>, session: u64, owner: &str, conn: Connection, mut send: SendStream, recv: RecvStream) {
+        let Some(platform) = self.screen_backend().and_then(|b| b.clipboard()) else {
+            warn!(session, %owner, "对方请求独立剪贴板同步，但本机不支持剪贴板");
+            let _ = write_msg(&mut send, &Msg::Error { message: "对方系统不支持剪贴板同步".into() }).await;
+            let _ = send.finish();
+            return;
+        };
+        info!(session, %owner, "开始独立同步剪贴板（零画面流量）");
+        if let Err(e) = crate::screen_clip::serve_standalone(conn, platform, send, recv).await {
+            debug!(session, %owner, "独立剪贴板同步结束：{e:#}");
+        } else {
+            info!(session, %owner, "独立剪贴板同步已停止");
+        }
     }
 
     /// 有设备要截一张本机屏幕：和查看画面一样问过主人（受信设备按设置直接放行）、查过录屏权限再截
@@ -1197,14 +1381,44 @@ impl Host {
         let stop = Arc::new(tokio::sync::Notify::new());
         let summary = ScreenViewerSummary { id, session, remote: owner.to_string(), name, control, since: crate::store::now_secs() };
         self.screens.lock().unwrap().insert(id, (summary.clone(), stop.clone()));
+        if self.disconnect_lock.lock().unwrap().on_viewer_started()
+            && let Some(task) = self.disconnect_lock_task.lock().unwrap().take()
+        {
+            task.abort();
+            info!(session, "观看方恢复连接，取消远控断开自动锁屏倒计时");
+        }
         info!(session, control, "对方开始查看本机画面");
         self.delegate.event(HostEvent::ScreenStarted { viewer: summary });
-        if let Err(e) = crate::screen::serve(conn, backend, open, control, control_note, privacy, send, recv, stop, self.relay_policy.clone()).await {
+        if let Err(e) = crate::screen::serve(conn, backend.clone(), open, control, control_note, privacy, send, recv, stop, self.relay_policy.clone()).await {
             warn!(session, "远程画面结束：{e:#}");
         }
         self.screens.lock().unwrap().remove(&id);
         info!(session, "对方不再查看本机画面");
         self.delegate.event(HostEvent::ScreenStopped { id });
+        if let Some((gen_id, delay)) = self.disconnect_lock.lock().unwrap().on_viewer_stopped(backend.lock_screen_supported()) {
+            let host = self.clone();
+            let handle = tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let fire = {
+                    let screens_empty = host.screens.lock().unwrap().is_empty();
+                    let mut lock = host.disconnect_lock.lock().unwrap();
+                    screens_empty && lock.should_fire(gen_id)
+                };
+                if fire {
+                    let _ = host.disconnect_lock_task.lock().unwrap().take();
+                    match tokio::task::spawn_blocking(move || backend.lock_screen()).await {
+                        Ok(Ok(())) => info!("远控断开超时且无重连，已自动锁定本机屏幕"),
+                        Ok(Err(e)) => warn!("远控断开自动锁屏失败：{e:#}"),
+                        Err(e) => warn!("远控断开自动锁屏任务异常：{e}"),
+                    }
+                }
+            });
+            if let Some(prev) = self.disconnect_lock_task.lock().unwrap().replace(handle.abort_handle()) {
+                prev.abort();
+            }
+        }
     }
 
     #[cfg(feature = "host")]

@@ -27,7 +27,7 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate,
     kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kVTCompressionPropertyKey_ProfileLevel,
-    kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+    kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
     kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
     kVTProfileLevel_H264_ConstrainedHigh_AutoLevel, kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
     kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
@@ -62,6 +62,7 @@ pub struct Encoder {
     width: usize,
     height: usize,
     bitrate: u32,
+    crisp: bool,
     /// 实际用的格式（要 H.265 开不了时是 H.264）
     pub(super) codec: VideoCodec,
     /// 显卡硬件编码；假是系统的软件编码器
@@ -190,11 +191,23 @@ impl Encoder {
             }
             used
         };
-        let mut enc = Encoder { session, ctx, width, height, bitrate: 0, codec, hardware };
+        let mut enc = Encoder { session, ctx, width, height, bitrate: 0, crisp: false, codec, hardware };
         enc.set_bitrate(bitrate);
         unsafe { enc.session.prepare_to_encode_frames() };
         info!(width, height, fps, bitrate, low_latency, codec = ?codec, "硬件编码器已就绪");
         Ok(enc)
+    }
+
+    fn set_crisp(&mut self, on: bool) {
+        if on == self.crisp {
+            return;
+        }
+        self.crisp = on;
+        unsafe {
+            set(&self.session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, CFBoolean::new(!on));
+            let quality = CFNumber::new_f64(if on { 0.95 } else { 0.70 });
+            set(&self.session, kVTCompressionPropertyKey_Quality, &quality);
+        }
     }
 
     fn set_bitrate(&mut self, bitrate: u32) {
@@ -227,6 +240,11 @@ impl Encoder {
     /// 送不进去也算（这时编码器坏了，已经扔掉，下次重建）。只在一个线程上调
     #[allow(clippy::too_many_arguments)]
     pub fn submit(slot: &mut Option<Encoder>, image: &CVImageBuffer, pts: CMTime, fps: u32, bitrate: u32, key: bool, codec: VideoCodec, p3: bool, reply: Reply) -> Result<()> {
+        Self::submit_crisp(slot, image, pts, fps, bitrate, key, false, codec, p3, reply)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_crisp(slot: &mut Option<Encoder>, image: &CVImageBuffer, pts: CMTime, fps: u32, bitrate: u32, key: bool, crisp: bool, codec: VideoCodec, p3: bool, reply: Reply) -> Result<()> {
         let (w, h) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
         let mut key = key;
         if slot.as_ref().is_none_or(|e| e.width != w || e.height != h) {
@@ -235,6 +253,7 @@ impl Encoder {
             key = true;
         }
         let enc = slot.as_mut().unwrap();
+        enc.set_crisp(crisp);
         enc.set_bitrate(bitrate);
         let ctx = unsafe { &*enc.ctx };
         let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);

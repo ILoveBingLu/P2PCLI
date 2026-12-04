@@ -62,3 +62,20 @@ docker compose -f crates/server/docker-compose.yml logs -f
 - `--ws-port` 开的是明文 WebSocket，对外用 `wss://` 时在前面加反向代理（例如 Caddy：`rdv.example.com { reverse_proxy 127.0.0.1:7789 }`），或者放在 CDN 后面。
 - 仅想把牵线服务器部署在 Cloudflare Workers：见 `cloudflare/` 目录与 [cloudflare/README.md](../cloudflare/README.md)。
 - 桌面端与 CLI 也支持继续用环境变量 `P2PCLI_RELAY`（可用逗号分隔多个 URL 或 `p2pcli://relay?...` 口令），未配置时默认保底使用内置公共节点池。
+
+---
+
+## 临时浏览器救援托管（`/rescue/`）
+
+当需要给未安装客户端的临时电脑或手机浏览器进行扫码 / 口令应急救火时，`p2pcli-server` 可同步作为**零明文盲转接与静态前端托管端**：
+
+- 构建极简独立浏览器救援前端产物：
+  ```sh
+  pnpm build:rescue   # 输出到 app/dist-rescue/（零 Tauri、零 Monaco、零本地持久化）
+  ```
+- 服务器启用静态托管：
+  - 将 `app/dist-rescue/` 复制为服务器数据目录旁边的 `rescue-web/`，或通过 `--rescue-web-dir /path/to/dist-rescue` 指定目录；
+  - 若需单独开启浏览器 HTTPS + WebSocket 救援端口，可传 `--rescue-https-port <端口>`（或直接放在 Nginx/Caddy TLS 反代后面）；
+  - 可用 `--rescue-max-rooms <N>`（默认 32）与 `--rescue-max-ttl <秒>`（默认/上限 600 秒）限制并发与有效期；
+  - 健康检查：`GET /v1/rescue/health`；静态入口：`GET /rescue/`。
+- **独立静态站部署**：也可把 `app/dist-rescue/` 直接部署到 Cloudflare Pages、GitHub Pages 或任意 HTTPS 静态托管服务；访问者打开 `#code=XXXX-XXXX-XXXX` 后展开高级设置填写你的 `p2pcli-server` `https://` / `wss://` 地址即可建立端到端 WebCrypto 加密救援连接，服务器全程只看见密文。

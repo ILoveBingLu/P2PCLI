@@ -8,11 +8,14 @@ license.workspace = true
 default = ["host"]
 # 被连的一方：开终端、跑命令、tmux 会话、语言服务、改远程文件、端口列表、移到回收站。
 # 手机端只当连接的一方，关掉它（--no-default-features）就不编这些，也不带它们的依赖
-host = ["dep:portable-pty", "dep:ignore", "dep:regex", "dep:trash", "dep:libc", "dep:reqwest", "dep:zip", "dep:flate2", "dep:tar"]
+host = ["dep:portable-pty", "dep:ignore", "dep:regex", "dep:trash", "dep:libc", "dep:reqwest", "dep:zip", "dep:flate2", "dep:tar", "dep:rcgen", "iroh-relay/server"]
 
 [dependencies]
 iroh.workspace = true
+iroh-base = "=1.4.1"
 iroh-relay = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
+n0-watcher = "1"
+noq-udp = "=1.4.0"
 tokio.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -22,6 +25,7 @@ rand.workspace = true
 sha2 = "0.10"
 hex = "0.4"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+ring = "0.17"
 # 远程画面的声音：纯 Rust 的 Opus 编解码，不用编 C 代码，手机上也能直接编
 opus-pure = "0.2.5"
 bytes.workspace = true
@@ -60,6 +64,7 @@ reqwest = { version = "0.13", default-features = false, features = ["stream", "r
 zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 flate2 = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
+rcgen = { version = "0.14", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # 远程执行的命令超时或被取消时，按进程组结束它和它的子进程
@@ -67,9 +72,5 @@ libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 rcgen = "0.14"
-# 链路模拟实验（tests/lossy_link.rs）用：自己写一个内存里的传输，带延迟、丢包、带宽上限；版本和 iroh 用的一致
-iroh-base = "=1.4.1"
-n0-watcher = "1"
-noq-udp = "=1.4.0"
 # 示例程序（examples/nat_probe.rs）打日志用
 tracing-subscriber.workspace = true

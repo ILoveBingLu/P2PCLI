@@ -27,7 +27,10 @@ import {
   api,
   shellQuote,
   type FileRequest,
+  type HopRequest,
   type RelayEntry,
+  type RelayOfferRequest,
+  type RescueApprovalRequest,
   type ScreenRequest,
   type ScreenSettings,
   type ForwardView,
@@ -68,6 +71,9 @@ import {
   ApproveDialog,
   DiagDialog,
   FileApproveDialog,
+  HopApproveDialog,
+  RelayOfferDialog,
+  RescueApproveDialog,
   ScreenApproveDialog,
 } from "./components/AppDialogs";
 import { RemoteSessions, type SessionTarget } from "./components/RemoteSessions";
@@ -100,6 +106,7 @@ import {
 } from "@/components/ui/dialog";
 import { isMobile } from "./lib/platform";
 import { parseRelayLink, relayEntryFromShare, upsertRelayEntry } from "./lib/pairLink";
+import { parseConnectPasscode, type ParsedConnectPasscode } from "./lib/passcode";
 import {
   Card,
   CardContent,
@@ -155,6 +162,9 @@ export default function App() {
   const [requests, setRequests] = useState<IncomingRequest[]>([]);
   const [fileRequests, setFileRequests] = useState<FileRequest[]>([]);
   const [screenRequests, setScreenRequests] = useState<ScreenRequest[]>([]);
+  const [relayOffers, setRelayOffers] = useState<RelayOfferRequest[]>([]);
+  const [hopRequests, setHopRequests] = useState<HopRequest[]>([]);
+  const [rescueRequests, setRescueRequests] = useState<RescueApprovalRequest[]>([]);
   // Mac 第一次打开：远程控制要的录屏、辅助功能权限还没给时，引导一次（等启动屏播完再查，不抢动画主线程）
   const [permGuide, setPermGuide] = useState<ScreenSettings | null>(null);
   useEffect(() => {
@@ -238,6 +248,8 @@ export default function App() {
           setRequests((r) => r.filter((x) => x.id !== ev.id));
           setFileRequests((r) => r.filter((x) => x.id !== ev.id));
           setScreenRequests((r) => r.filter((x) => x.id !== ev.id));
+          setRelayOffers((r) => r.filter((x) => x.id !== ev.id));
+          setHopRequests((r) => r.filter((x) => x.id !== ev.id));
         }
         if (ev.type === "files_received") toast.success(t("收到 {{from_name}} 发来的 {{files}} 个文件", { from_name: ev.from_name, files: ev.files }));
         refresh();
@@ -248,6 +260,19 @@ export default function App() {
       listen<FileRequest>("file-request", (e) => {
         setFileRequests((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
       }),
+      listen<RelayOfferRequest>("relay-offer-request", (e) => {
+        setRelayOffers((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
+      }),
+      listen<HopRequest>("hop-request", (e) => {
+        setHopRequests((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
+      }),
+      listen<RescueApprovalRequest>("rescue-request", (e) => {
+        setRescueRequests((r) => r.some((x) => x.id === e.payload.id) ? r : [...r, e.payload]);
+      }),
+      listen<number>("rescue-request-cancelled", (e) => {
+        setRescueRequests((r) => r.filter((x) => x.id !== e.payload));
+      }),
+      listen("settings-changed", refresh),
       listen<Transfer[]>("transfers", (e) => setTransfers(e.payload)),
       listen("server-status", refresh),
       listen<{ conn_id: number; reason: string }>("remote-closed", (e) => {
@@ -272,10 +297,38 @@ export default function App() {
 
   const [pasteRelayImport, setPasteRelayImport] = useState<RelayEntry | null>(null);
   const [importingPasteRelay, setImportingPasteRelay] = useState(false);
+  const [pastePasscode, setPastePasscode] = useState<ParsedConnectPasscode | null>(null);
+  const [clipSyncEndpoints, setClipSyncEndpoints] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (isMobile) return;
+    void api.clipSyncList().then(setClipSyncEndpoints).catch(() => {});
+    const unsub = listen<string[]>("clip-sync-changed", (e) => setClipSyncEndpoints(e.payload));
+    return () => {
+      void unsub.then((fn) => fn());
+    };
+  }, []);
+
+  const toggleClipSync = useCallback(async (endpointId: string, connId?: number, deviceName?: string) => {
+    try {
+      if (clipSyncEndpoints.includes(endpointId)) {
+        const next = await api.clipSyncStop(endpointId);
+        setClipSyncEndpoints(next);
+        toast.success(deviceName ? t("已停止与「{{name}}」同步剪贴板", { name: deviceName }) : t("已停止同步剪贴板"));
+      } else {
+        const next = await api.clipSyncStart(endpointId, connId);
+        setClipSyncEndpoints(next);
+        toast.success(deviceName ? t("已开启与「{{name}}」同步剪贴板（零画面流量）", { name: deviceName }) : t("已开启独立剪贴板同步（零画面流量）"));
+      }
+    } catch (e) {
+      toast.error(String(e));
+    }
+  }, [clipSyncEndpoints]);
 
   useEffect(() => {
     if (isMobile) return;
     const isEditable = (el: EventTarget | null) => {
+      if (el instanceof Element && el.closest(".xterm")) return true;
       if (!(el instanceof HTMLElement)) return false;
       if (el.isContentEditable) return true;
       const tag = el.tagName;
@@ -304,6 +357,12 @@ export default function App() {
       if (parsed) {
         e.preventDefault();
         setPasteRelayImport(relayEntryFromShare(parsed));
+        return;
+      }
+      const passcode = parseConnectPasscode(text);
+      if (passcode) {
+        e.preventDefault();
+        setPastePasscode(passcode);
       }
     };
     window.addEventListener("paste", onPaste);
@@ -326,6 +385,8 @@ export default function App() {
         s.lan_visible,
         s.agent_commands,
         nextPool,
+        s.dual_rendezvous,
+        s.proxy_mode,
       );
       toast.success(t("已导入中继节点「{{name}}」并生效", { name: pasteRelayImport.name }));
       setPasteRelayImport(null);
@@ -1195,6 +1256,8 @@ export default function App() {
         sessionTarget={sessionTarget}
         forwards={forwards}
         reverses={reverses}
+        clipSyncEndpoints={clipSyncEndpoints}
+        onToggleClipSync={(endpointId, connId, deviceName) => void toggleClipSync(endpointId, connId, deviceName)}
         onForwardsChanged={refreshForwards}
         onOpenSession={(target, id) => addTab(target.connId, target.info, target.code, id)}
         onShowSessions={(target) => {
@@ -1210,6 +1273,7 @@ export default function App() {
         }}
         onConnect={(code) => void connection.doConnect(code, connection.password)}
         onConnectLan={(device) => void connection.connectLan(device)}
+        onHopConnected={(res) => onConnected(res.conn_id, res.info, res.code, res.path)}
         onRefresh={refresh}
       />}
       <main className={cn("workspace", showSettings && "workspace-full-width")}>
@@ -1539,7 +1603,17 @@ export default function App() {
           }}
         />
       )}
-      {permGuide && requests.length === 0 && screenRequests.length === 0 && fileRequests.length === 0 && (
+      {requests.length === 0 && screenRequests.length === 0 && rescueRequests.length > 0 && (
+        <RescueApproveDialog
+          key={rescueRequests[0].id}
+          req={rescueRequests[0]}
+          onRespond={async (req, allow, control) => {
+            await api.rescueRespond(req.id, allow, control);
+            setRescueRequests((r) => r.filter((x) => x.id !== req.id));
+          }}
+        />
+      )}
+      {permGuide && requests.length === 0 && screenRequests.length === 0 && rescueRequests.length === 0 && fileRequests.length === 0 && relayOffers.length === 0 && hopRequests.length === 0 && (
         <ScreenPermissionGuide initial={permGuide} onClose={() => setPermGuide(null)} />
       )}
       {requests.length === 0 && screenRequests.length === 0 && fileRequests.length > 0 && (
@@ -1550,6 +1624,41 @@ export default function App() {
           onRespond={async (req, accept) => {
             await api.respondFiles(req.id, accept);
             setFileRequests((r) => r.filter((x) => x.id !== req.id));
+          }}
+        />
+      )}
+      {requests.length === 0 && screenRequests.length === 0 && fileRequests.length === 0 && relayOffers.length > 0 && (
+        <RelayOfferDialog
+          key={relayOffers[0].id}
+          req={relayOffers[0]}
+          onRespond={async (req, accept) => {
+            try {
+              await api.respondRelayOffer(req.id, accept);
+              setRelayOffers((r) => r.filter((x) => x.id !== req.id));
+              if (accept) {
+                toast.success(t("已采用「{{name}}」的中继「{{relay}}」，画面与连接已立即启用", { name: req.name, relay: req.offer.name }));
+                refresh();
+              }
+            } catch (e) {
+              setRelayOffers((r) => r.filter((x) => x.id !== req.id));
+              toast.error(String(e));
+            }
+          }}
+        />
+      )}
+      {requests.length === 0 && screenRequests.length === 0 && fileRequests.length === 0 && relayOffers.length === 0 && hopRequests.length > 0 && (
+        <HopApproveDialog
+          key={hopRequests[0].id}
+          req={hopRequests[0]}
+          onRespond={async (req, allow) => {
+            await api.respondHopRequest(req.id, allow);
+            setHopRequests((r) => r.filter((x) => x.id !== req.id));
+            if (allow) {
+              toast.success(t("已允许「{{requester}}」通过本机加密跳板连向「{{target}}」", {
+                requester: req.requester_name,
+                target: req.target_name,
+              }));
+            }
           }}
         />
       )}
@@ -1592,6 +1701,60 @@ export default function App() {
             <Button type="button" disabled={importingPasteRelay} onClick={() => void confirmPasteRelayImport()}>
               {importingPasteRelay && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
               {t("导入并立即生效")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={!!pastePasscode} onOpenChange={(open) => !open && setPastePasscode(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("发现连接口令，是否立即连接？")}</DialogTitle>
+            <DialogDescription>
+              {t("已从剪贴板识别出对端设备码和配对密码，确认后可直接发起加密连接。")}
+            </DialogDescription>
+          </DialogHeader>
+          {pastePasscode && (
+            <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/30 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-sm font-medium">{pastePasscode.label}</span>
+                <Badge variant="outline">
+                  <KeyRound className="mr-1 size-3" />
+                  {t("含配对密码")}
+                </Badge>
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setPastePasscode(null)}>
+              {t("取消")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                if (!pastePasscode) return;
+                connection.setLanTarget(null);
+                connection.setTarget(pastePasscode.target);
+                connection.setPassword(pastePasscode.password);
+                setShowConnect(true);
+                setPastePasscode(null);
+              }}
+            >
+              {t("仅填入连接框")}
+            </Button>
+            <Button
+              type="button"
+              onClick={() => {
+                if (!pastePasscode) return;
+                const { target: tgt, password: pw } = pastePasscode;
+                setPastePasscode(null);
+                connection.setLanTarget(null);
+                connection.setTarget(tgt);
+                connection.setPassword(pw);
+                void connection.doConnect(tgt, pw);
+              }}
+            >
+              {t("立即连接")}
             </Button>
           </DialogFooter>
         </DialogContent>

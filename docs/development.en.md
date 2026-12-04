@@ -48,6 +48,8 @@ pnpm run build --bundles nsis       # Windows release package
 pnpm run build --bundles appimage,deb,rpm  # Linux release packages for the host architecture
 ```
 
+For compatibility rules, cross-version testing, and branch-merge verification, see [Compatibility, cross-version, and branch-merge testing best practices (ZH)](testing-best-practices.md).
+
 ## Releases
 
 To release the app, set the version in `app/src-tauri/tauri.conf.json` and push a `vX.Y.Z` tag of the same version (the tag's notes become the update notes). GitHub Actions builds seven targets at once: Mac (Apple silicon and Intel), Windows (x64, ARM64, and 32-bit), and Linux (x64 and ARM64). Each Linux target produces an AppImage, a DEB, and an RPM. Installers, update packages, signatures, `latest.json`, and `SHA256SUMS` are attached to the release (`.github/workflows/app-release.yml`). Linux updates match architecture and package format. DEB and RPM updates need administrator approval. After a packaging change, push a `ci/` branch, or run the release workflow by hand in Actions, to build without publishing. The artifacts stay in Artifacts. Only a version tag publishes. An ordinary push to `main` does not package.

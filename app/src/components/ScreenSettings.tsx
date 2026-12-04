@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MacScreenPermissions, isMac } from "./ScreenPermissions";
 import { WinClipSettings } from "./WinClipSettings";
+import { WinRemoteAdvancedSettings } from "./WinRemoteAdvancedSettings";
+import { isMobile } from "@/lib/platform";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { toast } from "@/components/ui/toast";
@@ -36,16 +38,41 @@ export function ScreenSettings() {
     }
   };
 
+  const saveTabbedMode = async (singleWindowTabs: boolean) => {
+    setBusy(true);
+    try {
+      setS(await api.screenSetTabbedMode(singleWindowTabs));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!s) return <div className="loading-state" role="status"><LoaderCircle className="animate-spin" /></div>;
+  const tabbedModeControl = !isMobile && (
+    <Checkbox isSelected={s.single_window_tabs ?? true} onChange={(on) => void saveTabbedMode(on)} isDisabled={busy}>
+      <Checkbox.Content className="gap-3 text-sm">
+        <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+        {t("多台远控画面合并到单窗口分页")}
+      </Checkbox.Content>
+      <Description className="pl-7 text-xs text-muted-foreground">
+        {t("开启后同时远控多台电脑会自动合并为同一窗口顶部标签页，可用 Ctrl+Tab 切换，拖出标签即可拆分为独立窗口。")}
+      </Description>
+    </Checkbox>
+  );
   if (!s.supported) {
     return (
-      <Empty>
-        <EmptyHeader>
-          <EmptyMedia variant="icon"><Monitor /></EmptyMedia>
-          <EmptyTitle>{t("这台电脑暂不支持被查看画面")}</EmptyTitle>
-          <EmptyDescription>{t("目前支持 macOS 和 Windows。这台电脑照样能查看别的电脑的画面。")}</EmptyDescription>
-        </EmptyHeader>
-      </Empty>
+      <div className="flex flex-col gap-5">
+        {tabbedModeControl}
+        <Empty>
+          <EmptyHeader>
+            <EmptyMedia variant="icon"><Monitor /></EmptyMedia>
+            <EmptyTitle>{t("这台电脑暂不支持被查看画面")}</EmptyTitle>
+            <EmptyDescription>{t("目前支持 macOS 和 Windows。这台电脑照样能查看别的电脑的画面。")}</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      </div>
     );
   }
 
@@ -77,7 +104,13 @@ export function ScreenSettings() {
         </Description>
       </Checkbox>
 
+      {tabbedModeControl}
+
       <WinClipSettings s={s} onChange={setS} />
+
+      <WinRemoteAdvancedSettings />
+
+      <DisconnectLockSection s={s} onChange={setS} />
 
       {s.privacy_supported && <PrivacySection s={s} onChange={setS} />}
 
@@ -85,6 +118,76 @@ export function ScreenSettings() {
         <div className="flex flex-col gap-2">
           <p className="detail-note">{t("macOS 要先在系统设置里允许，别的设备才能看和操作本机：")}</p>
           <MacScreenPermissions s={s} onChange={setS} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+const DISCONNECT_LOCK_DELAYS = [0, 15, 30, 60, 180, 300];
+
+/** 远控结束或断线超时后自动锁定本机屏幕（默认关闭，仅桌面被控端支持） */
+function DisconnectLockSection({ s, onChange }: { s: ScreenSettingsView; onChange: (next: ScreenSettingsView) => void }) {
+  const [busy, setBusy] = useState(false);
+  if (!s.disconnect_lock_supported) return null;
+
+  const lockEnabled = s.disconnect_lock_enabled ?? false;
+  const delaySecs = s.disconnect_lock_delay_secs ?? 30;
+
+  const save = async (nextEnabled: boolean, nextDelay: number) => {
+    setBusy(true);
+    try {
+      onChange(await api.setScreenDisconnectLock(nextEnabled, nextDelay));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border border-border/60 p-3">
+      <Checkbox
+        isSelected={lockEnabled}
+        onChange={(checked) => void save(checked, delaySecs)}
+        isDisabled={busy || !s.enabled}
+      >
+        <Checkbox.Content className="gap-3 text-sm">
+          <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+          {t("远控断开后自动锁定本机屏幕")}
+        </Checkbox.Content>
+        <Description className="pl-7 text-xs text-muted-foreground">
+          {t("当最后一位远控查看方退出或意外断线并在设定延迟内未重连时，自动锁定本机桌面（Windows 锁屏 / macOS 锁定屏幕），离开电脑更安心。")}
+        </Description>
+      </Checkbox>
+
+      {lockEnabled && (
+        <div className="flex items-center gap-3 pl-7">
+          <span className="text-xs text-muted-foreground">{t("断开后锁屏延迟")}</span>
+          <Select
+            aria-label={t("断开后锁屏延迟")}
+            selectedKey={String(delaySecs)}
+            isDisabled={busy || !s.enabled}
+            onSelectionChange={(key) => {
+              if (key != null) void save(lockEnabled, Number(key));
+            }}
+          >
+            <Select.Trigger className="w-40"><Select.Value /><Select.Indicator /></Select.Trigger>
+            <Select.Popover>
+              <ListBox>
+                {DISCONNECT_LOCK_DELAYS.map((secs) => {
+                  const text = secs === 0
+                    ? t("立即锁屏 (0 秒)")
+                    : `${t("{{secs}} 秒", { secs })}${secs === 30 ? ` (${t("默认")})` : ""}`;
+                  return (
+                    <ListBox.Item key={String(secs)} id={String(secs)} textValue={text}>
+                      {text}
+                    </ListBox.Item>
+                  );
+                })}
+              </ListBox>
+            </Select.Popover>
+          </Select>
         </div>
       )}
     </div>

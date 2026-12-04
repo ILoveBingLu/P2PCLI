@@ -50,6 +50,7 @@ pub struct Encoder {
     pub height: u32,
     fps: u32,
     bitrate: u32,
+    crisp: bool,
     /// 软件编码器要内存里的画面：从显存拷回来用的暂存纹理
     staging: Option<ID3D11Texture2D>,
     /// 编码器有时候不把 SPS/PPS 放进关键帧里，就从输出类型里取
@@ -321,6 +322,7 @@ impl Encoder {
             height,
             fps,
             bitrate,
+            crisp: false,
             staging: None,
             seq_header,
             outputs: VecDeque::new(),
@@ -334,6 +336,17 @@ impl Encoder {
         self.bitrate = bitrate;
         if let Some(c) = &self.codec {
             set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        }
+    }
+
+    pub fn set_crisp(&mut self, on: bool) {
+        if on == self.crisp {
+            return;
+        }
+        self.crisp = on;
+        if let Some(c) = &self.codec {
+            set_u32(c, &CODECAPI_AVEncCommonQuality, if on { 92 } else { 70 });
+            set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, if on { 90 } else { 33 });
         }
     }
 

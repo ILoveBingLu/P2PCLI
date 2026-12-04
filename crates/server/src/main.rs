@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use p2pcli_core::identity::load_or_create_key;
+use p2pcli_core::rescue::RESCUE_MAX_TTL_SECS;
 use p2pcli_server::relay::{EmbeddedRelayConfig, RelayTlsMode, render_terminal_qr};
+use p2pcli_server::rescue::{RescueHub, RescueServerConfig, build_rescue_tls_acceptor};
 use tracing::info;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -101,6 +103,37 @@ struct Args {
     /// 分享口令中标记为仅走终端、不放行远程画面（screen=0）
     #[arg(long, default_value_t = false)]
     relay_no_screen: bool,
+    /// 免安装临时浏览器救援前端静态产物目录（默认自动探测可执行文件同级或数据目录中的 rescue-web）
+    #[arg(long)]
+    rescue_web_dir: Option<PathBuf>,
+    /// 原生 HTTPS + WSS 临时救援监听端口（免反向代理直出，可选）
+    #[arg(long)]
+    rescue_https_port: Option<u16>,
+    /// 允许同时存在的临时救援房间上限
+    #[arg(long, default_value_t = 32)]
+    rescue_max_rooms: usize,
+    /// 临时救援口令最长有效期（秒，默认与上限均为 600）
+    #[arg(long, default_value_t = RESCUE_MAX_TTL_SECS)]
+    rescue_max_ttl: u64,
+}
+
+fn discover_rescue_web_dir(args: &Args) -> Option<PathBuf> {
+    if let Some(dir) = &args.rescue_web_dir {
+        return Some(dir.clone());
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("rescue-web");
+        if sibling.join("index.html").is_file() {
+            return Some(sibling);
+        }
+    }
+    let in_data = args.data_dir.join("rescue-web");
+    if in_data.join("index.html").is_file() {
+        return Some(in_data);
+    }
+    None
 }
 
 fn build_relay_config(args: &Args) -> Result<EmbeddedRelayConfig> {
@@ -294,12 +327,48 @@ async fn main() -> Result<()> {
     info!("牵线服务器已启动，客户端配置填：{id}@{ip}:{}", args.port);
     println!("{id}@{ip}:{}", args.port);
 
+    let trust_proxy_headers = matches!(
+        std::env::var("P2PCLI_TRUST_PROXY_HEADERS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
+    let rescue_hub = RescueHub::new(RescueServerConfig {
+        web_dir: discover_rescue_web_dir(&args),
+        max_rooms: args.rescue_max_rooms.max(1),
+        max_ttl_secs: args.rescue_max_ttl.clamp(1, RESCUE_MAX_TTL_SECS),
+        max_viewers_per_room: 4,
+        host_auth_token: None,
+        trust_proxy_headers,
+    });
+
     if let Some(port) = args.ws_port {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
             .await
             .with_context(|| format!("WebSocket 端口 {port} 绑不上"))?;
-        info!("WebSocket 入口：ws://<地址>:{port}/v1/ws（对外用 wss:// 时在前面加反向代理）");
-        tokio::spawn(p2pcli_server::serve_ws(listener, state.clone()));
+        info!(
+            web_bundle_ready = rescue_hub.web_bundle_ready(),
+            "WebSocket 与临时救援入口：ws://<地址>:{port}/v1/ws | /rescue/（对外用 wss/https 时在前面加反向代理）"
+        );
+        tokio::spawn(p2pcli_server::serve_ws_with_rescue(listener, state.clone(), rescue_hub.clone()));
+    }
+    if let Some(port) = args.rescue_https_port {
+        let mut san_hosts = args.relay_domain.clone();
+        if let Some(pub_ip) = &args.public_ip {
+            san_hosts.push(pub_ip.clone());
+        }
+        let (acceptor, fp) = build_rescue_tls_acceptor(
+            &args.data_dir,
+            args.relay_cert.as_deref(),
+            args.relay_key.as_deref(),
+            &san_hosts,
+        )?;
+        let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .with_context(|| format!("HTTPS 救援端口 {port} 绑不上"))?;
+        info!(fingerprint = %fp, web_bundle_ready = rescue_hub.web_bundle_ready(), "原生 HTTPS/WSS 临时救援入口已启动：https://{ip}:{port}/rescue/");
+        tokio::spawn(p2pcli_server::serve_tls_with_rescue(listener, acceptor, state.clone(), rescue_hub.clone()));
     }
     if let Some(stun_port) = args.stun_port {
         for sock in p2pcli_server::stun::bind_stun_dual(stun_port).await? {

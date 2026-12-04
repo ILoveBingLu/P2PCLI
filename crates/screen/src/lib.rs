@@ -22,6 +22,8 @@ pub use clip_policy::{
 };
 pub mod key_grab;
 pub mod keymap;
+pub mod mic_policy;
+pub use mic_policy::{MicDeviceCandidate, MicEndpointView, VirtualMicDriverKind};
 #[cfg(target_os = "macos")]
 mod mac;
 /// 验证用：直接拿到硬件编码器
@@ -125,4 +127,94 @@ pub fn request_permission(capture: bool) {
     mac::request_permission(capture);
     #[cfg(not(target_os = "macos"))]
     let _ = capture;
+}
+
+/// Windows 虚拟显示器驱动状态（非 Windows 返回不支持）。
+pub fn win_vdd_status() -> p2pcli_core::vdd::VddStatusView {
+    #[cfg(windows)]
+    return win::vdd::status();
+    #[cfg(not(windows))]
+    p2pcli_core::vdd::VddStatusView {
+        supported: false,
+        state: p2pcli_core::vdd::VddDriverState::NotInstalled,
+        driver_name: None,
+        pipe_connected: false,
+        config_path: None,
+        virtual_display_ids: Vec::new(),
+        release_url: p2pcli_core::vdd::VDD_RELEASE_URL.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        note: None,
+    }
+}
+
+/// 引导下载并安装 Windows 开源 Virtual-Display-Driver（管理员提权 UAC）。
+pub fn win_vdd_install() -> anyhow::Result<p2pcli_core::vdd::VddStatusView> {
+    #[cfg(windows)]
+    return win::vdd::launch_guided_install();
+    #[cfg(not(windows))]
+    anyhow::bail!("仅 Windows 支持安装虚拟显示器驱动")
+}
+
+/// 启用或停用已安装的 Windows 虚拟显示器驱动。
+pub fn win_vdd_set_enabled(enabled: bool) -> anyhow::Result<p2pcli_core::vdd::VddStatusView> {
+    #[cfg(windows)]
+    return win::vdd::set_enabled(enabled);
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        anyhow::bail!("仅 Windows 支持切换虚拟显示器驱动")
+    }
+}
+
+/// 列举本机虚拟麦克风写入端点与当前状态（Windows WASAPI Render）。
+pub fn win_mic_status() -> MicEndpointView {
+    #[cfg(windows)]
+    return win::mic::mic_status();
+    #[cfg(not(windows))]
+    MicEndpointView {
+        supported: false,
+        ..Default::default()
+    }
+}
+
+/// 选择并应用远程麦克风写入的目标虚拟声卡端点。
+pub fn win_mic_select(device: Option<String>) -> MicEndpointView {
+    #[cfg(windows)]
+    {
+        win::mic::set_selected_mic_device(device);
+        return win::mic::mic_status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device;
+        MicEndpointView {
+            supported: false,
+            ..Default::default()
+        }
+    }
+}
+
+/// 設定 Windows 系統服務資料目錄（用於讀取命名管道認證權杖 `service-ipc.token`）。
+pub fn set_win_service_data_dir(dir: std::path::PathBuf) {
+    #[cfg(windows)]
+    win::service_bridge::set_service_data_dir(dir);
+    #[cfg(not(windows))]
+    let _ = dir;
+}
+
+/// 探测 Windows 权限、系统服务与 UIPI 状态。
+pub fn win_service_probe() -> p2pcli_core::vdd::HostPrivilegeStatus {
+    #[cfg(windows)]
+    return win::service_bridge::probe_privilege();
+    #[cfg(not(windows))]
+    p2pcli_core::vdd::HostPrivilegeStatus::default()
+}
+
+/// 供 `p2pcli-service` 提权助手在当前活动输入桌面上直接注入键鼠（不经过自身命名管道）。
+#[cfg(windows)]
+pub fn win_inject_direct(
+    display: &str,
+    ev: &p2pcli_core::screen::InputEvent,
+) -> anyhow::Result<()> {
+    win::input::inject_direct(display, ev)
 }

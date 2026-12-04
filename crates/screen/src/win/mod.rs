@@ -23,12 +23,16 @@ pub(crate) mod clip;
 mod cursor;
 mod encode;
 mod explorer;
+mod hdr;
 pub(crate) mod input;
 pub(crate) mod key_grab;
+pub(crate) mod mic;
 mod modes;
 mod privacy;
+pub(crate) mod service_bridge;
 pub(crate) mod shot;
 mod synthetic;
+pub(crate) mod vdd;
 mod yuv444;
 
 pub fn backend() -> Option<Arc<dyn ScreenBackend>> {
@@ -179,26 +183,52 @@ pub(crate) fn find_monitor(id: &str) -> Result<Monitor> {
 
 impl ScreenBackend for WinBackend {
     fn displays(&self) -> Result<Vec<DisplayInfo>> {
+        let vdd_ids = vdd::status().virtual_display_ids;
         let mut n = 0;
-        Ok(monitors()
+        let mut list: Vec<DisplayInfo> = monitors()
             .into_iter()
             .map(|m| {
                 n += 1;
                 let (width, height) = pixel_size(&m);
+                let is_virtual = vdd_ids.iter().any(|vid| vid.eq_ignore_ascii_case(&m.id));
                 DisplayInfo {
-                    name: if m.primary { "主显示器".to_string() } else { format!("显示器 {n}") },
+                    name: if is_virtual {
+                        format!("虚拟显示器 {n}")
+                    } else if m.primary {
+                        "主显示器".to_string()
+                    } else {
+                        format!("显示器 {n}")
+                    },
                     width,
                     height,
                     primary: m.primary,
                     refresh_hz: refresh_hz(&m),
                     id: m.id,
+                    is_virtual,
                     ..Default::default()
                 }
             })
-            .collect())
+            .collect();
+        if list.is_empty() && vdd::dynamic_virtual_display_supported() {
+            // Headless Windows host with VDD installed: surface virtual fallback descriptor so viewer can bring up VDD.
+            list.push(DisplayInfo {
+                id: r"\\.\DISPLAY1".to_string(),
+                name: "虚拟显示器（无物理屏待命）".to_string(),
+                width: 1920,
+                height: 1080,
+                primary: true,
+                refresh_hz: 60,
+                is_virtual: true,
+                ..Default::default()
+            });
+        }
+        Ok(list)
     }
 
     fn check_capture(&self) -> Result<()> {
+        if service_bridge::probe_privilege().secure_desktop {
+            return Ok(());
+        }
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             bail!("对方的 Windows 版本太旧，不支持远程画面（需要 Windows 10 1903 或更新的版本）");
         }
@@ -301,5 +331,65 @@ impl ScreenBackend for WinBackend {
 
     fn set_clipboard_files(&self, paths: &[std::path::PathBuf]) -> Result<()> {
         clip::write_local_files(paths)
+    }
+
+    fn lock_screen_supported(&self) -> bool {
+        true
+    }
+
+    fn lock_screen(&self) -> Result<()> {
+        unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
+            .map_err(|e| anyhow!("无法锁定 Windows 屏幕：{e}"))
+    }
+
+    fn virtual_displays_supported(&self) -> bool {
+        vdd::virtual_displays_supported()
+    }
+
+    fn add_virtual_display(&self, mode: &p2pcli_core::screen::DisplayMode) -> Result<String> {
+        vdd::add_virtual_display(mode)
+    }
+
+    fn remove_virtual_display(&self, display: &str) -> Result<()> {
+        vdd::remove_virtual_display(display)
+    }
+
+    fn dynamic_virtual_display_supported(&self) -> bool {
+        vdd::dynamic_virtual_display_supported()
+    }
+
+    fn open_matched_virtual_display(
+        &self,
+        req: &p2pcli_core::vdd::VddMatchRequest,
+    ) -> Result<(String, Box<dyn std::any::Any + Send + Sync>)> {
+        vdd::open_matched_virtual_display(req)
+    }
+
+    fn resize_matched_virtual_display(
+        &self,
+        display: &str,
+        req: &p2pcli_core::vdd::VddMatchRequest,
+    ) -> Result<()> {
+        vdd::resize_matched_virtual_display(display, req)
+    }
+
+    fn mic_playback_supported(&self) -> bool {
+        mic::mic_playback_supported()
+    }
+
+    fn mic_device_name(&self) -> Option<String> {
+        mic::active_mic_device_name()
+    }
+
+    fn start_mic_playback(&self) -> Result<p2pcli_core::screen_audio::MicPlaybackHandle> {
+        mic::WinMicOutput::start_playback()
+    }
+
+    fn privilege_status(&self) -> Option<p2pcli_core::vdd::HostPrivilegeStatus> {
+        Some(service_bridge::probe_privilege())
+    }
+
+    fn prompt_service_install(&self) -> Result<()> {
+        service_bridge::launch_service_install_prompt()
     }
 }

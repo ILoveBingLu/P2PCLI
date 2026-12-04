@@ -25,7 +25,8 @@
     },
     "externalBin": [
       "binaries/psmux",
-      "binaries/p2pcli"
+      "binaries/p2pcli",
+      "binaries/p2pcli-service"
     ],
     "resources": {
       "resources/session-tools/windows/": "session-tools/"

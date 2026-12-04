@@ -270,40 +270,42 @@ export function LocalDevicePopover({
               </div>
             </div>
           </div>
-          <div className="flex items-center justify-between gap-2 pt-1">
-            <div className="device-caption min-w-0 flex-1">
+          <div className="flex flex-col gap-2 pt-1">
+            <div className="device-caption min-w-0">
               <Laptop />
               <span className="truncate">{ov?.name ?? t("正在读取本机信息")}</span>
               {ov && <PlatformIcon platform={ov.platform} />}
             </div>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 shrink-0 px-2 text-xs"
-              disabled={!ov || ticketBusy}
-              title={t("复制包含直连地址的票据，牵线服务器不可用时也能让对方直连本机")}
-              onClick={() => void copyTicket()}
-            >
-              {ticketBusy ? (
-                <LoaderCircle className="size-3 animate-spin" />
-              ) : copied === "ticket" ? (
-                <Check className="size-3" />
-              ) : (
-                <Link className="size-3" />
-              )}
-              {t("复制连接票据")}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 shrink-0 px-2 text-xs"
-              disabled={!ov?.code}
-              title={t("把设备码和配对密码整理成一段话复制下来，对方复制后点「新建连接」会自动填好")}
-              onClick={copyInvite}
-            >
-              {copied === "invite" ? <Check className="size-3" /> : <Copy className="size-3" />}
-              {t("复制双码")}
-            </Button>
+            <div className="flex items-center justify-end gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2 text-xs"
+                disabled={!ov || ticketBusy}
+                title={t("复制包含直连地址的票据，牵线服务器不可用时也能让对方直连本机")}
+                onClick={() => void copyTicket()}
+              >
+                {ticketBusy ? (
+                  <LoaderCircle className="size-3 animate-spin" />
+                ) : copied === "ticket" ? (
+                  <Check className="size-3" />
+                ) : (
+                  <Link className="size-3" />
+                )}
+                {t("复制连接票据")}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2 text-xs"
+                disabled={!ov?.code}
+                title={t("把设备码和配对密码整理成一段话复制下来，对方复制后点「新建连接」会自动填好")}
+                onClick={copyInvite}
+              >
+                {copied === "invite" ? <Check className="size-3" /> : <Copy className="size-3" />}
+                {t("复制双码")}
+              </Button>
+            </div>
           </div>
         </Popover.Dialog>
       </Popover.Content>

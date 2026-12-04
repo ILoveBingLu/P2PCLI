@@ -280,12 +280,13 @@ impl PathSelector for Ipv6First {
                         }
                     };
                     let (tier, penalty) = match path {
-                        FourTuple::Relay { url, endpoint_id } => (prefs.relay_tier(url.as_str(), endpoint_id), Duration::ZERO),
                         FourTuple::Ip { local, remote } => {
                             let p = if overlay.matches_ip(*local, remote.ip()) { OVERLAY_PENALTY } else { Duration::ZERO };
                             (0, p)
                         }
-                        _ => (0, Duration::ZERO),
+                        FourTuple::Custom { remote, .. } if remote.id() == crate::hop::HOP_TRANSPORT_ID => (1, Duration::ZERO),
+                        FourTuple::Relay { url, endpoint_id } => (prefs.relay_tier(url.as_str(), endpoint_id).saturating_add(1), Duration::ZERO),
+                        _ => (5, Duration::ZERO),
                     };
                     Candidate {
                         tier,
@@ -316,6 +317,7 @@ pub enum PathKind {
     Ipv6,
     Ipv4,
     Relay,
+    Hop,
     /// 本机自己，不走网络
     Local,
     Unknown,
@@ -327,6 +329,7 @@ impl PathKind {
             PathKind::Ipv6 => "IPv6 直连",
             PathKind::Ipv4 => "IPv4 直连",
             PathKind::Relay => "中继",
+            PathKind::Hop => "好友跳转",
             PathKind::Local => "本机",
             PathKind::Unknown => "连接中",
         }
@@ -364,21 +367,29 @@ pub struct PathInfo {
 
 /// 数据实际在走的那条路。iroh 标的「选中」有时是空的：选中的那条被放弃了，或者给这台设备选的路在这条连接上没开，
 /// 连接照样在收发（跨境丢包大、线路来回换，连着几个小时就会碰上）。以前空了就当「连接中」，画面一直暂停成黑屏。
-/// 空的时候从还开着的路里挑：直连优先、延时低的优先，只剩中继就算中继；一条都没有才是真的还在连
+/// 空的时候从还开着的路里挑：直连优先，其次经第三台设备转的路，最后中继，同一类里延时低的优先；一条都没有才是真的还在连
 pub fn active<'a>(paths: impl Iterator<Item = Path<'a>>) -> Option<Path<'a>> {
     let paths: Vec<Path<'a>> = paths.collect();
-    let keys: Vec<(bool, bool, Duration)> =
-        paths.iter().map(|p| (p.is_selected(), matches!(p.remote_addr(), TransportAddr::Ip(_)), p.rtt())).collect();
+    let keys: Vec<(bool, u8, Duration)> = paths
+        .iter()
+        .map(|p| {
+            let rank = match p.remote_addr() {
+                TransportAddr::Ip(_) => 0,
+                TransportAddr::Custom(addr) if addr.id() == crate::hop::HOP_TRANSPORT_ID => 1,
+                _ => 2,
+            };
+            (p.is_selected(), rank, p.rtt())
+        })
+        .collect();
     pick(&keys).map(|i| paths[i].clone())
 }
 
-/// active 的挑法：(选中, 直连, 往返) 里先要选中的，没有就直连里往返最短的，再没有就第一条中继
-fn pick(paths: &[(bool, bool, Duration)]) -> Option<usize> {
+/// active 的挑法：(选中, 类别, 往返) 里先要选中的，没有就按类别（0 直连、1 转发、2 中继）再按往返挑最小的
+fn pick(paths: &[(bool, u8, Duration)]) -> Option<usize> {
     if let Some(i) = paths.iter().position(|p| p.0) {
         return Some(i);
     }
-    let direct = paths.iter().enumerate().filter(|(_, p)| p.1).min_by_key(|(_, p)| p.2).map(|(i, _)| i);
-    direct.or_else(|| (!paths.is_empty()).then_some(0))
+    paths.iter().enumerate().min_by_key(|(_, p)| (p.1, p.2)).map(|(i, _)| i)
 }
 
 pub fn current(conn: &Connection) -> PathInfo {
@@ -403,6 +414,13 @@ pub fn current(conn: &Connection) -> PathInfo {
             )
         }
         TransportAddr::Relay(url) => (PathKind::Relay, Some(url.to_string())),
+        TransportAddr::Custom(addr) if addr.id() == crate::hop::HOP_TRANSPORT_ID => {
+            let remote = crate::hop::parse_hop_addr(addr)
+                .map(|(helper, _)| format!("hop:{helper}"))
+                .or_else(|| Some("hop".to_string()));
+            (PathKind::Hop, remote)
+        }
+        TransportAddr::Custom(_) => (PathKind::Unknown, None),
         _ => (PathKind::Unknown, None),
     };
     PathInfo {
@@ -507,11 +525,13 @@ mod tests {
     #[test]
     fn active_path_falls_back_when_none_selected() {
         // 有选中的就用选中的，哪怕它是中继
-        assert_eq!(pick(&[(false, true, ms(10)), (true, false, ms(300))]), Some(1));
+        assert_eq!(pick(&[(false, 0, ms(10)), (true, 2, ms(300))]), Some(1));
         // 没选中：直连里延时最低的，中继靠后
-        assert_eq!(pick(&[(false, false, ms(5)), (false, true, ms(80)), (false, true, ms(30))]), Some(2));
+        assert_eq!(pick(&[(false, 2, ms(5)), (false, 0, ms(80)), (false, 0, ms(30))]), Some(2));
+        // 没有直连时，经第三台设备转的路排在中继前面
+        assert_eq!(pick(&[(false, 2, ms(20)), (false, 1, ms(90))]), Some(1));
         // 只剩中继也算一条路，不是「连接中」
-        assert_eq!(pick(&[(false, false, ms(300))]), Some(0));
+        assert_eq!(pick(&[(false, 2, ms(300))]), Some(0));
         assert_eq!(pick(&[]), None);
     }
 
@@ -615,6 +635,12 @@ mod tests {
         assert_eq!(prefs.relay_tier("https://my-relay.example.com", &peer), 1);
         assert_eq!(prefs.relay_tier("https://my-relay.example.com", &other), 2);
         assert_eq!(prefs.relay_tier("https://aps1-1.relay.n0.iroh.link.", &other), 3);
+
+        // Hop（tier 1）击败所有中继（tier 2..4），但一旦直连（tier 0）打通仍立刻让路
+        let hop = Candidate { tier: 1, score: score(ms(25), 0.0) };
+        let pref_relay = Candidate { tier: 2, score: score(ms(10), 0.0) };
+        assert_eq!(choose(&[pref_relay, hop], Some(0)), Some(1));
+        assert_eq!(choose(&[hop, direct(40, 0.0)], Some(0)), Some(1));
     }
 
     #[test]

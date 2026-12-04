@@ -74,6 +74,15 @@ const previewOfficialRelays = [
 ];
 const previewSettings: SettingsView = {
   server: null, device_name: null, relay: null, proxy: null,
+  proxy_mode: "off",
+  detected_system_proxy: "http://127.0.0.1:7890",
+  detected_system_proxy_source: "macos_scutil",
+  effective_proxy: null,
+  autostart_supported: true,
+  autostart_enabled: true,
+  autostart_silent: true,
+  autostart_registered: false,
+  autostart_managed_by_service: false,
   relay_pool: { include_official: true, entries: [], device_preferred: {} },
   official_relays: previewOfficialRelays,
   effective_relay: null, effective_server: "wss://p2pcli.aiqji.cn",
@@ -90,7 +99,7 @@ const previewSettings: SettingsView = {
 };
 /** 预览里的远程画面设置 */
 // s=perm-guide：Mac 第一次打开时的权限引导
-const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100 };
+const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100, disconnect_lock_supported: true, disconnect_lock_enabled: false, disconnect_lock_delay_secs: 30, single_window_tabs: true };
 const previewPermissions: SystemPermission[] = [{
   id: "local_network",
   name: "局域网访问",
@@ -1254,6 +1263,66 @@ mockIPC(
         previewScreen.clip_hdrop_enabled = (args as { enabled: boolean }).enabled;
         previewScreen.clip_hdrop_max_mb = (args as { maxMb: number }).maxMb;
         return { ...previewScreen };
+      case "set_screen_disconnect_lock":
+        previewScreen.disconnect_lock_enabled = (args as { enabled: boolean }).enabled;
+        previewScreen.disconnect_lock_delay_secs = (args as { delaySecs: number }).delaySecs;
+        return { ...previewScreen };
+      case "screen_set_tabbed_mode":
+        previewScreen.single_window_tabs = (args as { enabled: boolean }).enabled;
+        return { ...previewScreen };
+      case "win_service_status":
+      case "win_service_install":
+      case "win_service_uninstall":
+      case "win_service_start":
+      case "win_service_stop":
+        return {
+          supported: false,
+          installed: false,
+          running: false,
+          auto_start: false,
+          helper_connected: false,
+          standby_active: false,
+          elevated: false,
+          bundled_available: false,
+          can_install: false,
+          data_dir: null,
+          note: null,
+        };
+      case "win_vdd_status":
+      case "win_vdd_install":
+      case "win_vdd_set_enabled":
+        return {
+          supported: false,
+          state: "not_installed",
+          driver_name: null,
+          pipe_connected: false,
+          config_path: null,
+          virtual_display_ids: [],
+          release_url: "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest",
+          arch: "x86_64",
+          note: null,
+        };
+      case "win_mic_status":
+      case "win_mic_select":
+        return {
+          supported: false,
+          driver_ready: false,
+          selected_device: null,
+          active_device: null,
+          devices: [],
+          install_hint: null,
+        };
+      case "screen_set_mic":
+      case "screen_push_mic_pcm":
+        return null;
+      case "screen_reconnect":
+        return {
+          conn_id: 1,
+          code: null,
+          info: { endpoint_id: String((args as { endpointId: string }).endpointId ?? ""), name: "客厅的 Windows", platform: "windows", ip: "192.168.1.20" },
+          path: { kind: "ipv6", rtt_ms: 12, remote: "[240e::1]:7788" },
+          mutual: false,
+        };
       case "connect_ticket":
         return "p2pcli://connect?id=459a2c0a8c093ad76c1b00d7ecfd6dce576f219cdc3c2907cdfc49b3b9ac9ca9&hints=[240e::1]:7788&v=1";
       case "pick_local_dir":
@@ -1275,7 +1344,74 @@ mockIPC(
         return true;
       // 画面窗口（preview.html?window=screen）：只看工具栏和全屏的样子，不真的出画面
       case "screen_window_info":
-        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows", display: null, display_name: null };
+        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows", display: null, display_name: null, window_label: "screen-hub", is_hub: true, single_window_tabs: previewScreen.single_window_tabs };
+      case "screen_get_window_tabs":
+        return (window as any).__previewScreenState ?? ((window as any).__previewScreenState = {
+          window_label: "screen-hub",
+          is_hub: true,
+          tabs: [{ endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", name: "客厅的 Windows", platform: "windows" }],
+          active_endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4",
+          pip: false,
+          pip_opacity: 0.92,
+          native_opacity_supported: true,
+        });
+      case "screen_set_active_tab": {
+        const st = (window as any).__previewScreenState;
+        if (st) st.active_endpoint_id = args.endpointId;
+        return st;
+      }
+      case "screen_reorder_tabs": {
+        const st = (window as any).__previewScreenState;
+        if (st) {
+          const order: string[] = args.orderedEndpointIds ?? [];
+          st.tabs = order.map((id: string) => st.tabs.find((t: any) => t.endpoint_id === id)).filter(Boolean);
+        }
+        return st;
+      }
+      case "screen_close_tab": {
+        const st = (window as any).__previewScreenState;
+        if (!st) return null;
+        st.tabs = st.tabs.filter((t: any) => t.endpoint_id !== args.endpointId);
+        if (st.tabs.length === 0) return null;
+        if (st.active_endpoint_id === args.endpointId) st.active_endpoint_id = st.tabs[0].endpoint_id;
+        return st;
+      }
+      case "screen_detach_tab":
+      case "screen_merge_to_hub":
+        return null;
+      case "screen_set_pip": {
+        const st = (window as any).__previewScreenState;
+        if (st) {
+          st.pip = Boolean(args.enabled);
+          if (typeof args.opacity === "number") st.pip_opacity = args.opacity;
+        }
+        return st;
+      }
+      case "screen_set_pip_opacity": {
+        const st = (window as any).__previewScreenState;
+        if (st) st.pip_opacity = args.opacity;
+        return st;
+      }
+      case "clip_sync_list":
+        return [...((window as any).__previewClipSyncs ??= [])];
+      case "clip_sync_start": {
+        const list: string[] = ((window as any).__previewClipSyncs ??= []);
+        if (!list.includes(args.endpointId)) list.push(args.endpointId);
+        return [...list];
+      }
+      case "clip_sync_stop": {
+        const list: string[] = ((window as any).__previewClipSyncs ??= []);
+        const next = list.filter((id) => id !== args.endpointId);
+        (window as any).__previewClipSyncs = next;
+        return [...next];
+      }
+      case "detect_system_proxy":
+        return { url: previewSettings.detected_system_proxy ?? null, source: previewSettings.detected_system_proxy_source ?? "none" };
+      case "set_autostart":
+        previewSettings.autostart_enabled = Boolean(args.enabled);
+        previewSettings.autostart_silent = Boolean(args.silent);
+        previewSettings.autostart_registered = Boolean(args.enabled);
+        return { ...previewSettings };
       case "screen_set_fullscreen":
         return (args as { on: boolean }).on;
       case "screen_set_key_grab":
@@ -1293,6 +1429,12 @@ mockIPC(
         previewSettings.relay = args.relay?.trim() || null;
         if (args.relayPool) previewSettings.relay_pool = args.relayPool;
         previewSettings.proxy = args.proxy?.trim() || null;
+        if (args.proxyMode) previewSettings.proxy_mode = args.proxyMode;
+        previewSettings.effective_proxy = previewSettings.proxy_mode === "off"
+          ? null
+          : previewSettings.proxy_mode === "system"
+            ? previewSettings.detected_system_proxy ?? null
+            : previewSettings.proxy;
         previewSettings.lan_visible = args.lanVisible ?? true;
         previewSettings.dual_rendezvous = args.dualRendezvous ?? previewSettings.dual_rendezvous;
         previewSettings.agent_commands = args.agentCommands ?? {};
@@ -1542,6 +1684,112 @@ mockIPC(
             800,
           ),
         );
+      case "friend_relay_status":
+      case "friend_relay_reset_quota":
+        return {
+          running: false,
+          paused_reason: null,
+          quota_tripped_reason: null,
+          listen_https_addr: null,
+          listen_quic_addr: null,
+          primary_url: null,
+          reachable_urls: [],
+          tls_fingerprint: null,
+          effective_per_client_mbps: 20,
+          pinhole: {
+            ipv6_pcp_tcp: null,
+            ipv6_pcp_udp: null,
+            ipv4_mapped_tcp: null,
+            ipv4_mapped_udp: null,
+            upnp_available: false,
+            nat_pmp_available: false,
+            pcp_v4_available: false,
+            pcp_v6_supported: false,
+            detail: "预览模式：未开启好友中继",
+          },
+          config: {
+            enabled: false,
+            display_name: null,
+            https_port: 9443,
+            quic_port: 9444,
+            public_host: null,
+            per_client_mbps: 20,
+            total_mbps: 40,
+            daily_quota_mb: 5 * 1024,
+            monthly_quota_mb: 100 * 1024,
+            max_concurrent_friends: 4,
+            allow_screen: true,
+            max_screen_mbps: 18,
+            require_ac_power: false,
+            idle_only: false,
+            idle_start_hour: 23,
+            idle_end_hour: 8,
+            auto_portmap: true,
+          },
+          usage: {
+            day_key: "2026-12-02",
+            month_key: "2026-12",
+            day_bytes: 0,
+            daily_limit_bytes: 5 * 1024 ** 3,
+            month_bytes: 0,
+            monthly_limit_bytes: 100 * 1024 ** 3,
+            total_bytes: 0,
+          },
+          active_peers: [],
+          tokens: [],
+          blocked_peers: [],
+          hop_sessions: [],
+        };
+      case "friend_relay_set_enabled":
+      case "friend_relay_update_config":
+        return {
+          running: !!(args as { enabled?: boolean })?.enabled,
+          reachable_urls: [],
+          effective_per_client_mbps: 20,
+          pinhole: { upnp_available: false, nat_pmp_available: false, pcp_v4_available: false, pcp_v6_supported: false, detail: "" },
+          config: {
+            enabled: !!(args as { enabled?: boolean })?.enabled,
+            https_port: 9443,
+            per_client_mbps: 20,
+            total_mbps: 40,
+            daily_quota_mb: 5120,
+            monthly_quota_mb: 102400,
+            max_concurrent_friends: 4,
+            allow_screen: true,
+            max_screen_mbps: 18,
+            require_ac_power: false,
+            idle_only: false,
+            idle_start_hour: 23,
+            idle_end_hour: 8,
+            auto_portmap: true,
+          },
+          usage: { day_key: "2026-12-02", month_key: "2026-12", day_bytes: 0, daily_limit_bytes: 5 * 1024 ** 3, month_bytes: 0, monthly_limit_bytes: 100 * 1024 ** 3, total_bytes: 0 },
+          active_peers: [],
+          tokens: [],
+          blocked_peers: [],
+          hop_sessions: [],
+        };
+      case "friend_relay_create_token":
+        return {
+          record: { id: "tok_preview", label: "预览", created_at: 0, expires_at: 86400, token: "frt1.preview" },
+          share_link: null,
+          offer: null,
+        };
+      case "friend_relay_revoke_token":
+      case "friend_relay_kick_peer":
+      case "friend_relay_unblock_peer":
+      case "friend_hop_stop_session":
+        return true;
+      case "friend_relay_lend_to_peer":
+        return {
+          accepted: true,
+          message: null,
+          offer: { url: "https://127.0.0.1:9443", name: "预览好友中继", token: "frt1.preview", allow_screen: true },
+        };
+      case "respond_relay_offer":
+      case "respond_hop_request":
+      case "friend_hop_register_standby":
+        return null;
       default:
         return null;
     }

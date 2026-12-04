@@ -579,7 +579,7 @@ async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p
                     }
                 }
             }
-            Some(ScreenEvent::Host(HostMsg::Stats { bitrate, fps, target_fps, encoder, encode_us })) => {
+            Some(ScreenEvent::Host(HostMsg::Stats { bitrate, fps, target_fps, encoder, encode_us, .. })) => {
                 host_stats = Some((fps, bitrate, target_fps));
                 if encoder != last_encoder {
                     eprintln!("对方编码器：{encoder:?}，这一秒每帧编 {:.1} ms", encode_us as f64 / 1000.0);
