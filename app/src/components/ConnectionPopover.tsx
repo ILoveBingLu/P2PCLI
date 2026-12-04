@@ -10,7 +10,7 @@ import { PlatformIcon } from "./PlatformIcon";
 import type { useConnection } from "./useConnection";
 import { isConnectTicket, normalizeConnectTicket, parseConnectTicketPreview } from "@/lib/connectTicket";
 import { readClipboardText } from "@/lib/clipboard";
-import { parseConnectPasscode } from "@/lib/passcode";
+import { parseConnectText } from "@/lib/connectText";
 import { t } from "@/i18n";
 
 // Let the popover paint before OTP focus/selection initialization runs.
@@ -57,7 +57,7 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
       .then((text) => {
         const cur = latest.current;
         if (!alive || !text || cur.busy || cur.lanTarget) return;
-        const invite = parseConnectPasscode(text);
+        const invite = parseConnectText(text);
         if (invite) {
           if (invite.target === cur.ownCode || (cur.target && cur.target !== invite.target)) return;
           setTicketMode(false);
@@ -86,7 +86,7 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
         toast.notice(t("剪贴板里还没有内容"));
         return;
       }
-      const passcode = parseConnectPasscode(raw);
+      const passcode = parseConnectText(raw);
       if (passcode) {
         setLanTarget(null);
         setTicketMode(false);
@@ -240,7 +240,7 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
                           setTarget(normalizeConnectTicket(text));
                           return;
                         }
-                        const parsed = parseConnectPasscode(text);
+                        const parsed = parseConnectText(text);
                         if (parsed) {
                           e.preventDefault();
                           setTicketMode(false);
@@ -283,7 +283,7 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
                     onChange={(e) => setPassword(e.target.value)}
                     onPaste={(e) => {
                       const text = e.clipboardData?.getData("text") ?? "";
-                      const parsed = parseConnectPasscode(text);
+                      const parsed = parseConnectText(text);
                       if (parsed) {
                         e.preventDefault();
                         setTicketMode(false);

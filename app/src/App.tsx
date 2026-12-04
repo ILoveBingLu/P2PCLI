@@ -106,7 +106,8 @@ import {
 } from "@/components/ui/dialog";
 import { isMobile } from "./lib/platform";
 import { parseRelayLink, relayEntryFromShare, upsertRelayEntry } from "./lib/pairLink";
-import { parseConnectPasscode, type ParsedConnectPasscode } from "./lib/passcode";
+import { type ParsedConnectPasscode } from "./lib/passcode";
+import { parseConnectText } from "./lib/connectText";
 import {
   Card,
   CardContent,
@@ -359,7 +360,7 @@ export default function App() {
         setPasteRelayImport(relayEntryFromShare(parsed));
         return;
       }
-      const passcode = parseConnectPasscode(text);
+      const passcode = parseConnectText(text);
       if (passcode) {
         e.preventDefault();
         setPastePasscode(passcode);

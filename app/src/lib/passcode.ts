@@ -1,8 +1,6 @@
 /**
  * 一键连接口令的生成与智能解析（设备码 + 配对密码），供“一贴即连”、自动拆填与全局剪贴板识别复用。
  */
-import { parseInviteText } from "./inviteText";
-
 export interface ParsedConnectPasscode {
   target: string;
   password: string;
@@ -11,13 +9,6 @@ export interface ParsedConnectPasscode {
 }
 
 const MAX_PASSCODE_INPUT_LEN = 512;
-
-/** 「复制双码」那段话（设备ID / 设备验证码，带下载地址，可能比口令长）也认 */
-function fromInviteText(text: string): ParsedConnectPasscode | null {
-  const invite = parseInviteText(text);
-  if (!invite) return null;
-  return { target: invite.code, password: invite.password, kind: "labeled_text", label: formatCodeDigits(invite.code) };
-}
 
 export function formatCodeDigits(code: string): string {
   const digits = code.replace(/\D/g, "");
@@ -62,8 +53,7 @@ function parsePairLinkCandidate(text: string): ParsedConnectPasscode | null {
 
 export function parseConnectPasscode(raw: string): ParsedConnectPasscode | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed.length > MAX_PASSCODE_INPUT_LEN) return fromInviteText(trimmed);
+  if (!trimmed || trimmed.length > MAX_PASSCODE_INPUT_LEN) return null;
   const lower = trimmed.toLowerCase();
   if (lower.includes("p2pcli://relay") || lower.includes("p2pcli://connect")) {
     return null;
@@ -105,5 +95,5 @@ export function parseConnectPasscode(raw: string): ParsedConnectPasscode | null 
     }
   }
 
-  return fromInviteText(trimmed);
+  return null;
 }
