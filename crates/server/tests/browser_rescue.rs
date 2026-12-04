@@ -587,6 +587,13 @@ async fn full_e2e_screen_and_terminal_tunnel_with_zero_plaintext_relay() {
             if ft == FRAME_TERM_DATA {
                 let (tid, data) = decode_term_payload(&pt).unwrap();
                 if tid == 1 {
+                    // Windows 的 ConPTY 开头先问光标位置（ESC[6n），等到回答才往下走；浏览器端的 xterm.js 会自动答，这里照答一次
+                    if contains_subslice(data, b"\x1b[6n") {
+                        let reply = cipher
+                            .encrypt(FRAME_TERM_DATA, &encode_term_payload(1, b"\x1b[1;1R"))
+                            .unwrap();
+                        sink.send(Message::Binary(reply.into())).await.unwrap();
+                    }
                     term_buf.extend_from_slice(data);
                     if contains_subslice(&term_buf, b"RESCUE-TERM-SECRET-999") {
                         break;
