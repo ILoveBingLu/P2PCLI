@@ -4,3 +4,11 @@
 
 /assets/*
   Cache-Control: public, max-age=604800
+
+# 救火页面：和牵线服务器上的那份一样，只许连 WebSocket、不许被嵌进别的网页
+/rescue/*
+  X-Frame-Options: DENY
+  Content-Security-Policy: default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+
+/rescue/assets/*
+  Cache-Control: public, max-age=604800

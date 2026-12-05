@@ -249,13 +249,41 @@ export class WebSocketRescueTransport implements RescueTransport {
   }
 }
 
+/** 官网（www.p2pcli.cn/rescue/）上的救火页面：页面在官网，数据经官方牵线服务器转发 */
+const OFFICIAL_PAGE_HOSTS = ["www.p2pcli.cn", "p2pcli.cn"];
+export const OFFICIAL_RESCUE_SERVER = "https://p2pcli.aiqji.cn";
+
+/** 救援链接 # 后面带的转发服务器（server=…），只认 http(s)、ws(s) 地址，只取协议和主机 */
+export function extractServerFromFragment(hash: string): string | null {
+  const clean = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!clean.includes("=")) return null;
+  const val = new URLSearchParams(clean).get("server");
+  if (!val) return null;
+  try {
+    const u = new URL(val);
+    if (!["https:", "http:", "wss:", "ws:"].includes(u.protocol) || !u.host) return null;
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 默认的转发服务器：链接里带了 server= 就用它；页面开在官网上就用官方牵线服务器；
+ * 否则页面就是服务器自己带的（自建服务器），用页面所在的网站
+ */
 export function resolveDefaultRescueServerUrl(
-  loc?: { protocol: string; origin: string },
+  loc?: { protocol: string; origin: string; hash?: string; hostname?: string },
 ): string {
   const target =
     loc ?? (typeof window !== "undefined" ? window.location : undefined);
   if (!target) return "";
+  const fromLink = target.hash ? extractServerFromFragment(target.hash) : null;
+  if (fromLink) return fromLink;
   if (target.protocol === "http:" || target.protocol === "https:") {
+    if (target.hostname && OFFICIAL_PAGE_HOSTS.includes(target.hostname)) {
+      return OFFICIAL_RESCUE_SERVER;
+    }
     return target.origin;
   }
   return "";

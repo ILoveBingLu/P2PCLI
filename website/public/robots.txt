@@ -1,4 +1,5 @@
 User-agent: *
 Allow: /
+Disallow: /rescue/
 
 Sitemap: https://www.p2pcli.cn/sitemap.xml

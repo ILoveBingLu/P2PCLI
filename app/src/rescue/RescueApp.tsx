@@ -67,10 +67,12 @@ export function RescueApp() {
   const [codeInput, setCodeInput] = useState<string>(() =>
     initialFragmentCode ? formatRescueCode(initialFragmentCode) : "",
   );
-  const [serverUrl, setServerUrl] = useState<string>(() => resolveDefaultRescueServerUrl());
+  // 只在打开时算一次：链接里的 # 片段（口令、服务器）马上会从地址栏擦掉
+  const [initialServer] = useState<string>(() => resolveDefaultRescueServerUrl());
+  const [serverUrl, setServerUrl] = useState<string>(initialServer);
   const [viewerLabel, setViewerLabel] = useState<string>(() => defaultViewerLabel());
   const [showAdvanced, setShowAdvanced] = useState<boolean>(
-    () => !resolveDefaultRescueServerUrl(),
+    () => !initialServer,
   );
   const [formError, setFormError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<RescueSessionSnapshot>(EMPTY_SNAPSHOT);
@@ -149,9 +151,9 @@ export function RescueApp() {
     });
     clientRef.current = client;
 
-    if (initialFragmentCode && resolveDefaultRescueServerUrl()) {
+    if (initialFragmentCode && initialServer) {
       void client.connect({
-        serverUrl: resolveDefaultRescueServerUrl(),
+        serverUrl: initialServer,
         code: initialFragmentCode,
         viewerLabel: defaultViewerLabel(),
       });
@@ -172,7 +174,7 @@ export function RescueApp() {
         clientRef.current = null;
       }
     };
-  }, [initialFragmentCode]);
+  }, [initialFragmentCode, initialServer]);
 
   const disconnectAndWipe = () => {
     clientRef.current?.disconnectAndDestroy();
