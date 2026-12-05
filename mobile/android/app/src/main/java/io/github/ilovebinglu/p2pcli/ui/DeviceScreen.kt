@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -78,7 +79,7 @@ fun DeviceScreen(core: Core, endpointId: String) {
             onBack = { core.back() },
             actions = { if (conn != null) HeroIconButton(Lucide.FileUp, t("发送文件"), { pickFiles.launch("*/*") }) },
         )
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp)) {
             transfersSection(transfers)
             item {
                 Box(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 2.dp), contentAlignment = Alignment.Center) {
@@ -95,17 +96,25 @@ fun DeviceScreen(core: Core, endpointId: String) {
                 }
                 return@LazyColumn
             }
-            if (core.supportsScreen(endpointId)) {
-                item {
-                    Spacer(Modifier.height(18.dp))
-                    Group {
+            // 远程控制、新建终端放在一起，都是连上以后最常用的两件事
+            item {
+                Spacer(Modifier.height(18.dp))
+                Group {
+                    if (core.supportsScreen(endpointId)) {
                         HeroRow(
                             onClick = { core.openScreen(endpointId) },
                             leading = { Tile { Icon(Lucide.Monitor, null, Modifier.size(20.dp), tint = Hero.Foreground) } },
                             title = { RowTitle(t("远程控制")) },
                             subtitle = { SubText(t("看对方的屏幕，用手指操作鼠标和键盘"), size = 12.5.sp, maxLines = 2) },
                         )
+                        GroupDivider()
                     }
+                    HeroRow(
+                        onClick = { core.openTerminal(endpointId, null) },
+                        leading = { Tile { Icon(Lucide.SquareTerminal, null, Modifier.size(20.dp), tint = Hero.Foreground) } },
+                        title = { RowTitle(t("新建终端")) },
+                        subtitle = { SubText(t("在对方电脑上开一个新的终端会话"), size = 12.5.sp, maxLines = 2) },
+                    )
                 }
             }
             item {
@@ -160,9 +169,6 @@ fun DeviceScreen(core: Core, endpointId: String) {
                     }
                 }
             }
-        }
-        if (conn != null) {
-            BottomBar { HeroButton(t("新建终端"), { core.openTerminal(endpointId, null) }, Modifier.fillMaxWidth(), icon = Lucide.Plus) }
         }
     }
 
