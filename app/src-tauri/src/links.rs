@@ -148,12 +148,88 @@ fn launch(url: &str) -> Result<(), String> {
     app.opener().open_url(url, None::<&str>).map_err(|e| format!("打不开浏览器：{e}"))
 }
 
-#[cfg(desktop)]
+/// 将字符串编码为带结尾 `\0` 的 UTF-16 宽字符缓冲区，供 Win32 W 系列 API 使用。
+#[cfg_attr(not(all(desktop, windows)), allow(dead_code))]
+pub(crate) fn to_wide_null(s: &str) -> Result<Vec<u16>, String> {
+    if s.contains('\0') {
+        return Err("链接里包含非法空字符，不打开".into());
+    }
+    Ok(s.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+#[cfg_attr(not(all(desktop, windows)), allow(dead_code))]
+fn shell_execute_result(code: isize) -> Result<(), String> {
+    if code > 32 {
+        return Ok(());
+    }
+    if code == 31 {
+        return Err("系统没有关联默认浏览器或协议处理程序，打不开链接（错误码 31）".into());
+    }
+    Err(format!("打不开浏览器（ShellExecuteW 错误码 {code}）"))
+}
+
+#[cfg(all(desktop, windows))]
+struct ComStaGuard(bool);
+
+#[cfg(all(desktop, windows))]
+impl ComStaGuard {
+    fn init() -> Self {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+        };
+        let hr = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        };
+        Self(hr.is_ok())
+    }
+}
+
+#[cfg(all(desktop, windows))]
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// 在 Windows 上必须通过 `ShellExecuteW("open", url)` 直接交由系统协议处理程序，
+/// 不能把带 `?`/`&`/`=` 查询参数的 URL 传给 `explorer.exe` 命令行（Win10 下会误判并跳转「文档」文件夹）。
+/// 在独立短线程上初始化 STA COM 再调用，避免污染 Tauri 主线程或 Tokio worker 线程池的 COM 单元模型。
+#[cfg(all(desktop, windows))]
+fn launch(url: &str) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_core::PCWSTR;
+
+    let wide_op = to_wide_null("open")?;
+    let wide_url = to_wide_null(url)?;
+    let handle = std::thread::Builder::new()
+        .name("p2pcli-open-url".into())
+        .spawn(move || {
+            let _com = ComStaGuard::init();
+            let res = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(wide_op.as_ptr()),
+                    PCWSTR(wide_url.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            shell_execute_result(res.0 as isize)
+        })
+        .map_err(|e| format!("启动打开链接线程失败：{e}"))?;
+    handle
+        .join()
+        .map_err(|_| "打开浏览器线程异常退出".to_string())?
+}
+
+#[cfg(all(desktop, not(windows)))]
 fn launch(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(windows)]
-    let r = std::process::Command::new("explorer").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let r = std::process::Command::new("xdg-open").arg(url).spawn();
     r.map(|_| ()).map_err(|e| format!("打不开浏览器：{e}"))
@@ -164,12 +240,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_wide_encoding_and_nul_rejection() {
+        assert_eq!(
+            to_wide_null("open").unwrap(),
+            vec![b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0]
+        );
+        let url = "http://localhost:39200/?tkn=abc%201&folder=/C%3A/Users/测试";
+        let wide = to_wide_null(url).unwrap();
+        assert_eq!(wide.last(), Some(&0));
+        let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(decoded, url);
+        assert!(to_wide_null("http://localhost:39200/\0bad").is_err());
+    }
+
+    #[test]
+    fn shell_execute_return_codes() {
+        assert!(shell_execute_result(33).is_ok());
+        assert!(shell_execute_result(42).is_ok());
+        for err_code in [0, 2, 5, 31, 32] {
+            let msg = shell_execute_result(err_code).unwrap_err();
+            assert!(msg.contains(&err_code.to_string()), "{err_code}: {msg}");
+        }
+    }
+
+    #[test]
     fn localhost_urls_only_take_clean_paths() {
         assert_eq!(localhost_url(5173, "", false).unwrap(), "http://localhost:5173/");
         assert_eq!(localhost_url(5173, "/src/main.ts?t=1#x", false).unwrap(), "http://localhost:5173/src/main.ts?t=1#x");
         assert_eq!(
             localhost_url(39200, "/?tkn=abc123&folder=/C%3A/Users/a/my%20proj", false).unwrap(),
             "http://localhost:39200/?tkn=abc123&folder=/C%3A/Users/a/my%20proj"
+        );
+        assert_eq!(
+            localhost_url(39200, "/?tkn=abc123&folder=/Users/dev/a,b/my%20proj", false).unwrap(),
+            "http://localhost:39200/?tkn=abc123&folder=/Users/dev/a,b/my%20proj"
         );
         assert_eq!(localhost_url(8443, "/", true).unwrap(), "https://localhost:8443/");
         for bad in ["src", "//evil.com/x", "/a b", "/a\"b", "/a\nb", "/<script>"] {
