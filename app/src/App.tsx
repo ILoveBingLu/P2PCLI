@@ -1203,7 +1203,6 @@ export default function App() {
         onRefresh={refresh}
         localDeviceOpen={showLocalDevice}
         onLocalDeviceOpenChange={setShowLocalDevice}
-        terminalCount={tabs.length}
         onDiag={() => setShowDiag(true)}
         onSettings={() => { setShowCollaboration(false); setShowSettings(true); }}
         settingsEnabled={!!ov}

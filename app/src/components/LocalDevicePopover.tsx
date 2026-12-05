@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Popover } from "@heroui/react";
+import { Popover, Tabs } from "@heroui/react";
 import {
   Check,
   Copy,
@@ -12,6 +12,7 @@ import {
   LockOpen,
   Monitor,
   RefreshCw,
+  Wifi,
 } from "lucide-react";
 import { api, formatCode, type Overview } from "../api";
 import { writeClipboardText } from "../lib/clipboard";
@@ -19,6 +20,7 @@ import { INVITE_DOWNLOAD_URL } from "../lib/inviteText";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip";
+import { PhonePairPanel } from "./PhonePairPanel";
 import { PlatformIcon } from "./PlatformIcon";
 import { t } from "@/i18n";
 
@@ -76,12 +78,16 @@ export function LocalDevicePopover({
   onRefresh,
   open,
   onOpenChange,
+  onDiag,
 }: {
   ov: Overview | null;
   onRefresh: () => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** 打开网络诊断 */
+  onDiag: () => void;
 }) {
+  const [tab, setTab] = useState<"code" | "phone">("code");
   const [refreshing, setRefreshing] = useState(false);
   const [locking, setLocking] = useState(false);
   const fixed = !!ov?.password_fixed;
@@ -171,11 +177,13 @@ export function LocalDevicePopover({
         if (!nextOpen) {
           setShowPassword(false);
           setCopied(null);
+          // 二维码里有密码，下次打开先回到设备码那页
+          setTab("code");
         }
       }}
     >
       <Button variant="ghost" size="icon-sm"
-        aria-label={t("本机信息")} title={t("查看本机设备码和配对密码")}>
+        aria-label={t("本机信息")} title={t("本机设备码、配对密码和手机扫码")}>
         <Monitor data-icon="inline-start" />
       </Button>
       <Popover.Content
@@ -189,124 +197,149 @@ export function LocalDevicePopover({
             <Popover.Heading>{t("本机信息")}</Popover.Heading>
             <ServerStatus ov={ov} />
           </div>
-          <div className="flex flex-col gap-3">
-            <div>
-              <div className="credential-label">{t("设备码")}</div>
-              <div className="credential-row">
-                {ov?.code ? (
-                  <span className="device-code">{formatCode(ov.code)}</span>
-                ) : (
-                  <span className="credential-placeholder">
-                    {ov?.server.state === "none"
-                      ? t("等待配置服务器")
-                      : t("正在获取设备码…")}
-                  </span>
-                )}
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  disabled={!ov?.code}
-                  aria-label={t("复制设备码")}
-                  title={t("复制设备码")}
-                  onClick={() => ov?.code && copy(ov.code, "code")}
-                >
-                  {copied === "code" ? <Check /> : <Copy />}
-                </Button>
-              </div>
-            </div>
-            <div>
-              <div className="credential-label">{t("配对密码")}</div>
-              <div className="credential-row">
-                <span className="device-password">
-                  {ov ? (showPassword ? ov.password : "••••••") : "—"}
-                </span>
-                <div className="flex shrink-0 items-center">
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={!ov}
-                    aria-label={showPassword ? t("隐藏配对密码") : t("显示配对密码")}
-                    title={showPassword ? t("隐藏配对密码") : t("显示配对密码")}
-                    onClick={() => setShowPassword(!showPassword)}
-                  >
-                    {showPassword ? <EyeOff /> : <Eye />}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={!ov}
-                    aria-label={t("复制配对密码")}
-                    title={t("复制配对密码")}
-                    onClick={() => ov && copy(ov.password, "password")}
-                  >
-                    {copied === "password" ? <Check /> : <Copy />}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={!ov || locking}
-                    aria-label={fixed ? t("取消固定配对密码") : t("固定配对密码")}
-                    aria-pressed={fixed}
-                    title={fixed ? t("已固定，重启也不变；点击取消固定") : t("固定密码，重启也不变，对方以后用同一个密码就能连")}
-                    onClick={toggleFixed}
-                  >
-                    {fixed ? <Lock className="text-accent" /> : <LockOpen />}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={!ov || refreshing || fixed}
-                    aria-label={t("刷新配对密码")}
-                    title={fixed ? t("密码已固定，先取消固定才能换") : t("刷新密码，旧密码立即失效")}
-                    onClick={refreshPassword}
-                  >
-                    {refreshing ? (
-                      <LoaderCircle className="animate-spin" />
+          <Tabs selectedKey={tab} onSelectionChange={(key) => setTab(key === "phone" ? "phone" : "code")}>
+            <Tabs.ListContainer>
+              <Tabs.List aria-label={t("本机信息")}>
+                <Tabs.Tab id="code">{t("设备码与密码")}<Tabs.Indicator /></Tabs.Tab>
+                <Tabs.Tab id="phone">{t("手机扫码")}<Tabs.Indicator /></Tabs.Tab>
+              </Tabs.List>
+            </Tabs.ListContainer>
+            <Tabs.Panel id="code">
+              <div className="flex flex-col gap-3">
+                <div>
+                  <div className="credential-label">{t("设备码")}</div>
+                  <div className="credential-row">
+                    {ov?.code ? (
+                      <span className="device-code">{formatCode(ov.code)}</span>
                     ) : (
-                      <RefreshCw />
+                      <span className="credential-placeholder">
+                        {ov?.server.state === "none"
+                          ? t("等待配置服务器")
+                          : t("正在获取设备码…")}
+                      </span>
                     )}
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      disabled={!ov?.code}
+                      aria-label={t("复制设备码")}
+                      title={t("复制设备码")}
+                      onClick={() => ov?.code && copy(ov.code, "code")}
+                    >
+                      {copied === "code" ? <Check /> : <Copy />}
+                    </Button>
+                  </div>
+                </div>
+                <div>
+                  <div className="credential-label">{t("配对密码")}</div>
+                  <div className="credential-row">
+                    <span className="device-password">
+                      {ov ? (showPassword ? ov.password : "••••••") : "—"}
+                    </span>
+                    <div className="flex shrink-0 items-center">
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={!ov}
+                        aria-label={showPassword ? t("隐藏配对密码") : t("显示配对密码")}
+                        title={showPassword ? t("隐藏配对密码") : t("显示配对密码")}
+                        onClick={() => setShowPassword(!showPassword)}
+                      >
+                        {showPassword ? <EyeOff /> : <Eye />}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={!ov}
+                        aria-label={t("复制配对密码")}
+                        title={t("复制配对密码")}
+                        onClick={() => ov && copy(ov.password, "password")}
+                      >
+                        {copied === "password" ? <Check /> : <Copy />}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={!ov || locking}
+                        aria-label={fixed ? t("取消固定配对密码") : t("固定配对密码")}
+                        aria-pressed={fixed}
+                        title={fixed ? t("已固定，重启也不变；点击取消固定") : t("固定密码，重启也不变，对方以后用同一个密码就能连")}
+                        onClick={toggleFixed}
+                      >
+                        {fixed ? <Lock className="text-accent" /> : <LockOpen />}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={!ov || refreshing || fixed}
+                        aria-label={t("刷新配对密码")}
+                        title={fixed ? t("密码已固定，先取消固定才能换") : t("刷新密码，旧密码立即失效")}
+                        onClick={refreshPassword}
+                      >
+                        {refreshing ? (
+                          <LoaderCircle className="animate-spin" />
+                        ) : (
+                          <RefreshCw />
+                        )}
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-col gap-2 pt-1">
+                <div className="device-caption min-w-0">
+                  <Laptop />
+                  <span className="truncate">{ov?.name ?? t("正在读取本机信息")}</span>
+                  {ov && <PlatformIcon platform={ov.platform} />}
+                </div>
+                <div className="flex items-center justify-end gap-1.5">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 shrink-0 px-2 text-xs"
+                    disabled={!ov || ticketBusy}
+                    title={t("复制包含直连地址的票据，牵线服务器不可用时也能让对方直连本机")}
+                    onClick={() => void copyTicket()}
+                  >
+                    {ticketBusy ? (
+                      <LoaderCircle className="size-3 animate-spin" />
+                    ) : copied === "ticket" ? (
+                      <Check className="size-3" />
+                    ) : (
+                      <Link className="size-3" />
+                    )}
+                    {t("复制连接票据")}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 shrink-0 px-2 text-xs"
+                    disabled={!ov?.code}
+                    title={t("把设备码和配对密码整理成一段话复制下来，对方复制后点「新建连接」会自动填好")}
+                    onClick={copyInvite}
+                  >
+                    {copied === "invite" ? <Check className="size-3" /> : <Copy className="size-3" />}
+                    {t("复制双码")}
                   </Button>
                 </div>
               </div>
-            </div>
-          </div>
-          <div className="flex flex-col gap-2 pt-1">
-            <div className="device-caption min-w-0">
-              <Laptop />
-              <span className="truncate">{ov?.name ?? t("正在读取本机信息")}</span>
-              {ov && <PlatformIcon platform={ov.platform} />}
-            </div>
-            <div className="flex items-center justify-end gap-1.5">
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7 shrink-0 px-2 text-xs"
-                disabled={!ov || ticketBusy}
-                title={t("复制包含直连地址的票据，牵线服务器不可用时也能让对方直连本机")}
-                onClick={() => void copyTicket()}
-              >
-                {ticketBusy ? (
-                  <LoaderCircle className="size-3 animate-spin" />
-                ) : copied === "ticket" ? (
-                  <Check className="size-3" />
-                ) : (
-                  <Link className="size-3" />
-                )}
-                {t("复制连接票据")}
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7 shrink-0 px-2 text-xs"
-                disabled={!ov?.code}
-                title={t("把设备码和配对密码整理成一段话复制下来，对方复制后点「新建连接」会自动填好")}
-                onClick={copyInvite}
-              >
-                {copied === "invite" ? <Check className="size-3" /> : <Copy className="size-3" />}
-                {t("复制双码")}
-              </Button>
-            </div>
-          </div>
+            </Tabs.Panel>
+            <Tabs.Panel id="phone">
+              <PhonePairPanel ov={ov} />
+            </Tabs.Panel>
+          </Tabs>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="self-start"
+            onClick={() => {
+              onOpenChange(false);
+              onDiag();
+            }}
+          >
+            <Wifi data-icon="inline-start" />
+            {t("网络诊断")}
+          </Button>
         </Popover.Dialog>
       </Popover.Content>
     </Popover>

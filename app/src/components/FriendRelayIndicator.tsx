@@ -36,7 +36,8 @@ export function FriendRelayIndicator({ onOpenSettings }: { onOpenSettings: () =>
     };
   }, [refresh]);
 
-  if (isMobile || !status) return null;
+  // 没开好友共享中继时不占标题栏，开关在 设置 → 中继
+  if (isMobile || !status?.running) return null;
 
   const running = status.running;
   const borrowerCount = status.active_peers.length;

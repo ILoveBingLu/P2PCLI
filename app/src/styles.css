@@ -2106,6 +2106,28 @@ img.agent-icon {
 .titlebar-in-use[data-pressed] {
   background: color-mix(in oklab, var(--warning) 20%, transparent);
 }
+/* 谁在用本机：平时只亮点和台数，悬停、键盘移上去、面板打开时展开成名字 */
+.titlebar-in-use-compact .in-use-label {
+  max-width: 0;
+  opacity: 0;
+  margin-left: -7px;
+  transition: max-width 220ms ease, opacity 160ms ease, margin-left 220ms ease;
+}
+.titlebar-in-use-compact:hover .in-use-label,
+.titlebar-in-use-compact[data-focus-visible] .in-use-label,
+.titlebar-in-use-compact[aria-expanded="true"] .in-use-label {
+  max-width: 200px;
+  opacity: 1;
+  margin-left: 0;
+}
+.titlebar-in-use-compact:hover .in-use-count,
+.titlebar-in-use-compact[data-focus-visible] .in-use-count,
+.titlebar-in-use-compact[aria-expanded="true"] .in-use-count {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .titlebar-in-use-compact .in-use-label { transition: none; }
+}
 .titlebar-in-use-dot {
   flex: none;
   width: 6px;
