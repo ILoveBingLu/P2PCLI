@@ -1,7 +1,5 @@
 **English** | [简体中文](README.zh-CN.md)
 
-<img src="WeChat.png" alt="WeChat" style="zoom:15%;" />
-
 # P2PCLI
 
 A peer-to-peer remote terminal. Enter another computer's device code and pairing password, and you use its terminal inside the app window. Command-line AIs such as Claude and Codex run with the accounts and environment on that computer.
