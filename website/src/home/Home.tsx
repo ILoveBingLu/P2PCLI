@@ -294,11 +294,11 @@ function CliSection() {
         <div className="cli-box">
           <Tabs selectedKey={key} onSelectionChange={(k) => setKey(String(k) as keyof typeof CLI)}>
             <div className="cli-bar">
-              <Tabs.ListContainer>
+              <Tabs.ListContainer className="w-fit">
                 <Tabs.List aria-label="CLI">
-                  <Tabs.Tab id="exec">exec<Tabs.Indicator /></Tabs.Tab>
-                  <Tabs.Tab id="edit">cat · edit<Tabs.Indicator /></Tabs.Tab>
-                  <Tabs.Tab id="files">send · pull<Tabs.Indicator /></Tabs.Tab>
+                  <Tabs.Tab id="exec" className="whitespace-nowrap font-mono text-xs">exec<Tabs.Indicator /></Tabs.Tab>
+                  <Tabs.Tab id="edit" className="whitespace-nowrap font-mono text-xs">cat · edit<Tabs.Indicator /></Tabs.Tab>
+                  <Tabs.Tab id="files" className="whitespace-nowrap font-mono text-xs">send · pull<Tabs.Indicator /></Tabs.Tab>
                 </Tabs.List>
               </Tabs.ListContainer>
               <Button variant="ghost" size="sm" onPress={copy}>
@@ -307,7 +307,7 @@ function CliSection() {
               </Button>
             </div>
             {(Object.keys(CLI) as (keyof typeof CLI)[]).map((k) => (
-              <Tabs.Panel id={k} key={k}>
+              <Tabs.Panel id={k} key={k} className="p-0">
                 <pre className="cli-code" dangerouslySetInnerHTML={{ __html: lang === "zh-CN" ? CLI[k].zh : CLI[k].en }} />
               </Tabs.Panel>
             ))}
@@ -331,7 +331,7 @@ const OS_ROWS: { os: Os; name: [string, string]; small: [string, string]; note?:
 
 function BuildRows({ build, platform, only }: { build: Build; platform: Platform | null; only: boolean }) {
   return (
-    <div className="dl">
+    <div className="dl mt-8">
       {OS_ROWS.map((row) => {
         const specs = ASSET_SPECS.filter((s) => s.os === row.os && build.files.has(s.suffix));
         if (only && specs.length === 0) return null;
@@ -379,16 +379,16 @@ function DownloadSection({ stable, platform }: { stable: Build; platform: Platfo
           <h2><T zh="两台都装上，就通了。" en="Install on both. That's it." /></h2>
         </div>
 
-        <Tabs selectedKey={channel} onSelectionChange={(k) => setChannel(String(k))} className="dl-tabs">
-          <Tabs.ListContainer>
+        <Tabs selectedKey={channel} onSelectionChange={(k) => setChannel(String(k))} className="mt-10">
+          <Tabs.ListContainer className="w-fit">
             <Tabs.List aria-label="Channel">
-              <Tabs.Tab id="stable"><T zh="正式版" en="Stable" /><Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab id="canary"><T zh="测试版" en="Canary" /><Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab id="stable" className="whitespace-nowrap px-5"><T zh="正式版" en="Stable" /><Tabs.Indicator /></Tabs.Tab>
+              <Tabs.Tab id="canary" className="whitespace-nowrap px-5"><T zh="测试版" en="Canary" /><Tabs.Indicator /></Tabs.Tab>
             </Tabs.List>
           </Tabs.ListContainer>
 
-          <Tabs.Panel id="stable">
-            <p className="sec-sub dl-sub">
+          <Tabs.Panel id="stable" className="px-0 pt-6">
+            <p className="sec-sub">
               <T
                 zh={<>当前版本 <b className="ver">v{stable.version}</b>，装好以后软件自己检查更新。</>}
                 en={<>Latest <b className="ver">v{stable.version}</b>. The app keeps itself up to date.</>}
@@ -397,8 +397,8 @@ function DownloadSection({ stable, platform }: { stable: Build; platform: Platfo
             <BuildRows build={stable} platform={platform} only={false} />
           </Tabs.Panel>
 
-          <Tabs.Panel id="canary">
-            <p className="sec-sub dl-sub">
+          <Tabs.Panel id="canary" className="px-0 pt-6">
+            <p className="sec-sub">
               <T
                 zh="测试版先拿到新功能，可能不稳定。它和正式版分开安装（名字是 P2PCLI Canary），数据也分开，互不影响；装好后自己更新到新的测试版。"
                 en="Canary gets new features first and may be unstable. It installs separately from Stable (as P2PCLI Canary) with its own data, and updates itself to newer Canary builds."
@@ -406,38 +406,38 @@ function DownloadSection({ stable, platform }: { stable: Build; platform: Platfo
             </p>
             {canary ? (
               <>
-                <p className="dl-canary-meta">
+                <p className="dl-canary-meta mt-4 text-sm text-[var(--text-2)] [&_a]:underline [&_a]:underline-offset-4">
                   <a href={canary.url} target="_blank" rel="noopener"><b className="ver">v{canary.version}</b></a>
                   {canary.publishedAt && <span> · {date(canary.publishedAt)}</span>}
                 </p>
                 <BuildRows build={canary} platform={platform} only />
               </>
             ) : canaryError ? (
-              <p className="dl-canary-meta">
+              <p className="dl-canary-meta mt-4 text-sm text-[var(--text-2)] [&_a]:underline [&_a]:underline-offset-4">
                 <T zh="没拿到测试版信息，" en="Couldn't load Canary builds. " />
                 <a href={`${RELEASES_URL}?q=canary&expanded=true`} target="_blank" rel="noopener"><T zh="去 GitHub 看" en="See them on GitHub" /></a>
               </p>
             ) : canary === null ? (
-              <p className="dl-canary-meta"><T zh="现在没有测试版。" en="No Canary build right now." /></p>
+              <p className="dl-canary-meta mt-4 text-sm text-[var(--text-2)] [&_a]:underline [&_a]:underline-offset-4"><T zh="现在没有测试版。" en="No Canary build right now." /></p>
             ) : (
-              <p className="dl-canary-meta"><T zh="正在读取…" en="Loading…" /></p>
+              <p className="dl-canary-meta mt-4 text-sm text-[var(--text-2)] [&_a]:underline [&_a]:underline-offset-4"><T zh="正在读取…" en="Loading…" /></p>
             )}
-            <p className="dl-canary-meta">
+            <p className="dl-canary-meta mt-4 text-sm text-[var(--text-2)] [&_a]:underline [&_a]:underline-offset-4">
               <a href={`${RELEASES_URL}?q=canary&expanded=true`} target="_blank" rel="noopener"><T zh="全部测试版" en="All Canary builds" /> →</a>
             </p>
           </Tabs.Panel>
         </Tabs>
 
-        <Disclosure className="first-open">
+        <Disclosure className="first-open mt-7">
           <Disclosure.Heading>
-            <Disclosure.Trigger>
+            <Disclosure.Trigger className="inline-flex w-auto items-center gap-2 p-0 text-sm text-[var(--text-2)] hover:text-[var(--text)]">
               <T zh="第一次打开被 macOS 或 Windows 拦住了？" en="Blocked on first launch?" />
-              <Disclosure.Indicator />
+              <Disclosure.Indicator className="size-3.5" />
             </Disclosure.Trigger>
           </Disclosure.Heading>
           <Disclosure.Content>
             <Disclosure.Body>
-              <ul>
+              <ul className="list-disc">
                 <li><b>macOS</b> — <T zh="弹窗说 Apple 无法验证时点「完成」，再到 系统设置 → 隐私与安全性 → 安全性 点「仍要打开」，输开机密码后再点一次「仍要打开」。" en="Click Done, then System Settings → Privacy & Security → Open Anyway, and confirm." /></li>
                 <li><b>Windows</b> — <T zh="提示「Windows 已保护你的电脑」时，点 更多信息 → 仍要运行。" en="Click More info → Run anyway when SmartScreen appears." /></li>
                 <li>
