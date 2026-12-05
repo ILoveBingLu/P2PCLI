@@ -48,6 +48,7 @@ mod imp {
     #[derive(Serialize)]
     #[serde(tag = "cmd", rename_all = "snake_case")]
     enum ServiceCtlReq {
+        Ping,
         Status,
         GuiStarted {
             pid: u32,
@@ -84,6 +85,11 @@ mod imp {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     enum ServiceCtlResp {
+        /// 旧版服务的回复里没有 rev，按 0 算
+        Pong {
+            #[serde(default)]
+            rev: u32,
+        },
         Status(ServiceStatusSnapshot),
         #[allow(dead_code)]
         Ok,
@@ -273,14 +279,102 @@ mod imp {
         rx.recv_timeout(timeout).ok().flatten()
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum Health {
+        /// 没装或者没在跑：不用管
+        NotRunning,
+        Ok,
+        /// 在跑，但是旧版：没有卡死自己重启、升级自己换新版的能力（rev 是它报的版本）
+        Outdated(u32),
+        /// 在跑，3 秒不回话：卡住了
+        Unresponsive,
+    }
+
+    fn service_health() -> Health {
+        if !p2pcli_screen::win_service_probe().service_running {
+            return Health::NotRunning;
+        }
+        match pipe_call_within(ServiceCtlReq::Ping, Duration::from_secs(3)) {
+            Some(ServiceCtlResp::Pong { rev }) if rev >= p2pcli_core::channel::WIN_SERVICE_REV => Health::Ok,
+            Some(ServiceCtlResp::Pong { rev }) => Health::Outdated(rev),
+            // 回了别的（比如报错）也算还活着
+            Some(_) => Health::Ok,
+            None => Health::Unresponsive,
+        }
+    }
+
+    /// 后台服务是旧版或者卡住了：问用户要不要一键修复（弹一次管理员确认），这次运行只问一次。
+    /// 旧版服务卡住时收不到桌面版的报到，待命节点让不了位，同一台电脑两个身份一样的节点抢着在线，
+    /// 别的设备时连时断；它也不会自己换成新装的版本，只有重启电脑或者重启服务才行，普通用户不会弄
+    fn offer_repair(app: &tauri::AppHandle, health: &Health) {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+        let why = if *health == Health::Unresponsive {
+            "这台电脑上的 P2PCLI 后台服务卡住了"
+        } else {
+            "这台电脑上的 P2PCLI 后台服务还是旧版本，升级后没有换上新版"
+        };
+        let msg = format!(
+            "{why}，可能导致别的设备连这台电脑时连时断、关掉 P2PCLI 时卡住。\n\n点“修复”会弹出一次管理员确认，几秒钟就好。"
+        );
+        let yes = app
+            .dialog()
+            .message(msg)
+            .title("修复 P2PCLI 后台服务")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom("修复".into(), "以后再说".into()))
+            .blocking_show();
+        if !yes {
+            tracing::info!(?health, "用户暂不修复后台服务");
+            return;
+        }
+        let dir = SERVICE_DATA_DIR.lock().unwrap().clone().or_else(p2pcli_core::control::data_dir);
+        let args = match &dir {
+            Some(d) => format!("repair --data-dir \"{}\"", d.display()),
+            None => "repair".to_string(),
+        };
+        if let Err(e) = run_service_cli_elevated(&args) {
+            tracing::warn!("修复后台服务没启动：{e}");
+            return;
+        }
+        // 停旧服务最多 15 秒、再启动新的：等它回话
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(2));
+            if service_health() == Health::Ok {
+                tracing::info!("后台服务修好了");
+                report_gui_started();
+                return;
+            }
+        }
+        tracing::warn!(health = ?service_health(), "修复后台服务后还是不正常");
+        app.dialog()
+            .message("后台服务还是没有恢复。重启一次电脑也能解决。")
+            .title("修复 P2PCLI 后台服务")
+            .kind(MessageDialogKind::Warning)
+            .blocking_show();
+    }
+
     /// 每 30 秒再报一次到：服务比桌面版后装上、重启过、或者上次报到没处理到，都能自己纠正过来，
-    /// 不会两份同身份的节点同时在线。服务没装就什么都不做（连不上管道马上返回）
-    pub fn keep_reporting_gui() {
+    /// 不会两份同身份的节点同时在线。服务没装就什么都不做（连不上管道马上返回）。
+    /// 顺带看服务是不是旧版或者卡住了：旧版第一次看到就问，不回话要连着两次才问（免得赶上它正在重启）
+    pub fn keep_reporting_gui(app: tauri::AppHandle) {
         let _ = std::thread::Builder::new()
             .name("p2pcli-svc-report".into())
-            .spawn(|| {
+            .spawn(move || {
                 let mut last_ok: Option<bool> = None;
+                let mut offered = false;
+                let mut unresponsive = 0u32;
+                std::thread::sleep(Duration::from_secs(8));
                 loop {
+                    if !offered {
+                        let health = service_health();
+                        unresponsive = if health == Health::Unresponsive { unresponsive + 1 } else { 0 };
+                        if matches!(health, Health::Outdated(_)) || unresponsive >= 2 {
+                            offered = true;
+                            tracing::warn!(?health, "后台服务需要修复，问用户");
+                            offer_repair(&app, &health);
+                        }
+                    }
                     std::thread::sleep(Duration::from_secs(30));
                     let ok = report_gui_started();
                     if ok {
@@ -415,7 +509,7 @@ mod imp {
 
     pub fn notify_gui_started(_data_dir: &Path) {}
 
-    pub fn keep_reporting_gui() {}
+    pub fn keep_reporting_gui<R: tauri::Runtime>(_app: tauri::AppHandle<R>) {}
 
     pub fn notify_gui_exiting() {}
 

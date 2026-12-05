@@ -51,6 +51,12 @@ enum Command {
     Start,
     /// Stop `P2PCLIService`.
     Stop,
+    /// Restart `P2PCLIService` on this exe even if the running one is stuck: stop it (kill it if it
+    /// does not stop), end leftover helpers, point the service at this exe and start it.
+    Repair {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
     /// Print current service installation and runtime status.
     Status {
         #[arg(long)]
@@ -61,7 +67,7 @@ enum Command {
 #[cfg(windows)]
 mod runtime {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -142,6 +148,18 @@ mod runtime {
             })
             .ok();
 
+        // 上一个服务进程是被看门狗结束、或者升级时换掉的：它留下的提权助手还占着管道，先请它退出
+        call_helper_shutdown(&active_data_dir);
+
+        // 看门狗：主循环每一拍都报一次平安，超过 WATCHDOG_STALE 没报就说明卡死了（比如以前状态查询的死锁）。
+        // 卡死的服务收不到桌面版的报到，待命节点让不了位，同一台电脑会有两个身份一样的节点抢着在线。
+        // 这时直接结束进程：没报“已停止”就退出，Windows 服务管理器当它崩溃，按恢复设置几秒后重新拉起来
+        let beat = Arc::new(AtomicU64::new(now_secs()));
+        spawn_watchdog(beat.clone(), stop_flag.clone());
+        // 安装目录里的服务程序被换成新版（覆盖升级时旧文件被改名，新文件放到原来的位置）时自己重启换上新版
+        let mut exe_stamp = ExeStamp::read(&exe);
+        let mut exe_changed_seen: Option<ExeStamp> = None;
+
         let mut machine = SessionHandoffMachine::default();
         let mut standby: Option<StandbyHost> = None;
         let worker: Arc<Mutex<Option<WorkerProcess>>> = Arc::new(Mutex::new(None));
@@ -172,6 +190,7 @@ mod runtime {
         let mut tick = tokio::time::interval(Duration::from_millis(400));
         let mut tick_count: u32 = 0;
         loop {
+            beat.store(now_secs(), Ordering::Relaxed);
             let msg = tokio::select! {
                 _ = stop_rx.changed() => {
                     stop_flag.store(true, Ordering::Relaxed);
@@ -245,6 +264,7 @@ mod runtime {
                             version: env!("CARGO_PKG_VERSION").to_string(),
                             standby_active: standby.is_some(),
                             helper_alive: worker.lock().unwrap().is_some(),
+                            rev: p2pcli_core::channel::WIN_SERVICE_REV,
                         },
                         ServiceCtlReq::QueryAutostart => ServiceCtlResp::Autostart {
                             managed_by_service: true,
@@ -303,6 +323,33 @@ mod runtime {
                 InternalMsg::Tick => {
                     // 每 5 拍（约 2 秒）看一眼桌面版的控制口：报到消息丢了、服务后启动，都靠它让位或接班
                     tick_count = tick_count.wrapping_add(1);
+                    // 每 25 拍（约 10 秒）看一眼服务程序换没换。连着两次看到同一个新文件才算换好（免得赶上正在写）
+                    if tick_count % 25 == 0 {
+                        let now = ExeStamp::read(&exe);
+                        if exe_stamp.is_none() {
+                            exe_stamp = now;
+                        } else if now.is_some() && now != exe_stamp {
+                            if exe_changed_seen.is_some() && exe_changed_seen == now {
+                                info!("服务程序换成了新版，重启换上");
+                                stop_flag.store(true, Ordering::Relaxed);
+                                let acts = machine.handle(HandoffEvent::ServiceStopping);
+                                apply_actions(
+                                    &exe,
+                                    &active_data_dir,
+                                    acts,
+                                    &worker,
+                                    &mut standby,
+                                    &mut pending_standby_at,
+                                    &mut pending_worker_at,
+                                    &mut last_error,
+                                )
+                                .await;
+                                // 不报“已停止”直接退出：服务管理器按恢复设置几秒后用新程序重新启动
+                                std::process::exit(RESTART_EXIT_CODE);
+                            }
+                            exe_changed_seen = now;
+                        }
+                    }
                     if tick_count % 5 == 0 {
                         let present = gui_pipe_present(&active_data_dir);
                         if present != gui_pipe_seen {
@@ -404,6 +451,50 @@ mod runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// 自己退出、让服务管理器重新拉起来时用的退出码
+    const RESTART_EXIT_CODE: i32 = 3;
+    /// 主循环多久没报平安算卡死。开待命节点最多等 60 秒、关最多 15 秒，留足余量
+    const WATCHDOG_STALE: u64 = 180;
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn spawn_watchdog(beat: Arc<AtomicU64>, stop_flag: Arc<AtomicBool>) {
+        let _ = std::thread::Builder::new()
+            .name("p2pcli-svc-watchdog".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(15));
+                    if stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let stale = now_secs().saturating_sub(beat.load(Ordering::Relaxed));
+                    if stale > WATCHDOG_STALE {
+                        tracing::error!(stale, "服务主循环卡住了，结束进程让 Windows 重新启动服务");
+                        std::process::exit(RESTART_EXIT_CODE);
+                    }
+                }
+            });
+    }
+
+    /// 服务程序文件的大小和修改时间：变了就是换了新版
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct ExeStamp {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    }
+
+    impl ExeStamp {
+        fn read(exe: &std::path::Path) -> Option<Self> {
+            let m = std::fs::metadata(exe).ok()?;
+            Some(Self { len: m.len(), modified: m.modified().ok() })
+        }
+    }
+
     async fn apply_actions(
         exe: &PathBuf,
         data_dir: &PathBuf,
@@ -536,6 +627,15 @@ fn main() -> Result<()> {
             Command::Uninstall => win_scm::uninstall_service(),
             Command::Start => win_scm::start_service(),
             Command::Stop => win_scm::stop_service(),
+            Command::Repair { data_dir } => {
+                let effective_dir = data_dir
+                    .or(cli.data_dir)
+                    .or_else(p2pcli_core::control::data_dir);
+                if let Some(dir) = effective_dir.as_deref() {
+                    let _ = p2pcli_core::vdd::ensure_service_ipc_token(dir);
+                }
+                win_scm::repair_service(&exe, effective_dir.as_deref())
+            }
             Command::Status { json } => {
                 let st = win_scm::query_status();
                 if json {
