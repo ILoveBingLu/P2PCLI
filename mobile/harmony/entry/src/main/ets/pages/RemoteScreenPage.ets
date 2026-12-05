@@ -1105,7 +1105,7 @@ export struct RemoteScreenPage {
             })
           }.width('100%').justifyContent(FlexAlign.End).padding({ right: 16, bottom: 16 })
         } else {
-          this.toolbar()
+          this.bottomBar()
         }
       }
       .width('100%')
@@ -1232,7 +1232,7 @@ export struct RemoteScreenPage {
 
   /** 平时的工具栏：展开所有窗口、显示桌面、键盘、操作。不能操作（或开了仅观看）时前三个置灰，“操作”一直能点 */
   @Builder
-  toolbar() {
+  bottomBar() {
     Row({ space: 12 }) {
       this.roundButton(t('展开所有窗口'), $r('app.media.lucide_layout_grid'), true, () => this.sendCombo('allWindows', false))
       this.roundButton(t('显示桌面'), $r('app.media.lucide_monitor'), true, () => this.sendCombo('desktop', false))
