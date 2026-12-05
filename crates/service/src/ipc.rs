@@ -60,6 +60,9 @@ pub enum ServiceCtlResp {
         version: String,
         standby_active: bool,
         helper_alive: bool,
+        /// 见 p2pcli_core::channel::WIN_SERVICE_REV；旧版服务没有这一项
+        #[serde(default)]
+        rev: u32,
     },
     Status(ServiceStatusSnapshot),
     Ok,

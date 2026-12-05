@@ -164,6 +164,9 @@ pub const LINUX_DESKTOP_FILENAME: &str = linux_desktop_filename(current());
 pub const WIN_SERVICE_NAME: &str = win_service_name(current());
 pub const WIN_SERVICE_DISPLAY_NAME: &str = win_service_display_name(current());
 pub const WIN_SERVICE_CTL_PIPE: &str = win_service_ctl_pipe(current());
+/// Windows 系统服务的自愈版本：服务在 ping 的回复里带上它，桌面版看到比自己的小（或者服务不回话）
+/// 就提示一键修复。2 = 主循环卡住会自己重启、安装目录里的服务程序换了新版会自己重启换上
+pub const WIN_SERVICE_REV: u32 = 2;
 pub const WIN_ELEVATED_HELPER_PIPE: &str = win_elevated_helper_pipe(current());
 pub const RELEASE_PAGE: &str = release_page_url(current());
 pub const UPDATER_ENDPOINT: &str = updater_endpoint_url(current());

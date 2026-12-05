@@ -260,6 +260,53 @@ pub fn uninstall_service() -> Result<()> {
     Ok(())
 }
 
+/// 修复卡住或旧版的服务（要管理员权限，桌面版弹一次 UAC 调过来）：
+/// 先请它停，10 秒停不下来就强行结束它的进程；再结束别的 p2pcli-service 进程（旧服务留下的提权助手），
+/// 最后让服务指向现在这个程序、重新启动
+pub fn repair_service(exe: &Path, data_dir: Option<&Path>) -> Result<()> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+        .context("打开 Windows 服务管理器失败（需要管理员权限）")?;
+    let _scm = ScHandle(scm);
+    let name_w = to_wide(SERVICE_NAME);
+    if let Ok(svc) = unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_STOP | SERVICE_QUERY_STATUS) } {
+        let _svc = ScHandle(svc);
+        let pid = query_process_status(svc).map(|s| s.dwProcessId).unwrap_or(0);
+        let mut st = SERVICE_STATUS::default();
+        unsafe {
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+        }
+        let stopped = |svc| matches!(query_process_status(svc), Ok(s) if s.dwCurrentState == SERVICE_STOPPED);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !stopped(svc) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if !stopped(svc) && pid != 0 {
+            tracing::warn!(pid, "服务 10 秒没停下来，强行结束");
+            taskkill(&["/F", "/PID", &pid.to_string()]);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && !stopped(svc) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    // 旧服务留下的提权助手（在用户桌面上跑的 p2pcli-service），不包括自己
+    let me = std::process::id().to_string();
+    taskkill(&["/F", "/IM", "p2pcli-service.exe", "/FI", &format!("PID ne {me}")]);
+    install_service(exe, data_dir, true)
+}
+
+fn taskkill(args: &[&str]) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sys = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let _ = std::process::Command::new(sys.join("System32").join("taskkill.exe"))
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 pub fn start_service() -> Result<()> {
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         .context("打开 Windows 服务管理器失败")?;
