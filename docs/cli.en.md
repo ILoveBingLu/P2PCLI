@@ -2,7 +2,7 @@
 
 # The p2pcli command-line tool
 
-The installer includes a `p2pcli` command-line tool (on Mac it is placed in `~/.local/bin`; on Windows it is added to PATH; on Linux a copy is kept in the app data `bin` directory so an AppImage's temporary mount path does not break it). Settings → File transfer shows the status and can add it to PATH. It works while P2PCLI is open:
+The installer includes a `p2pcli` command-line tool (on Mac it is placed in `~/.local/bin`; on Windows it is added to PATH; on Linux a copy is kept in the app data `bin` directory so an AppImage's temporary mount path does not break it). Settings → AI & CLI shows the status and can add it to PATH. It works while P2PCLI is open:
 
 ```sh
 p2pcli devices                       # list devices, online status, and latency
@@ -37,11 +37,11 @@ at startup the app drops a usage note (`SKILL.md` in the Agent Skills format) in
 - Antigravity CLI (`agy`): `~/.gemini/antigravity-cli/skills/p2pcli/`
 - Qwen Code: `~/.qwen/skills/p2pcli/`. CodeBuddy: `~/.codebuddy/skills/p2pcli/`
 
-It only writes into AI config directories that already exist. It does not create a directory for an AI that is not installed. It only writes a folder named `p2pcli`, and it does not edit `CLAUDE.md` or `AGENTS.md`. The file is marked `managed-by: p2pcli`. Upgrades overwrite only files with that mark, and leave a same-named skill that someone else installed alone. Settings → Multi-device AI shows which AIs were detected and whether the skill is installed. You can install, update, or remove one or all of them, and turn off Install and update automatically at startup (turning it off only stops the automatic work; installed skills are not deleted; a development build can still install manually, it just does not install automatically). AI windows that are already open need to be reopened before they see it. The source of the note is `app/src-tauri/src/p2pcli-skill.md`. Update it when commands or usage change.
+It only writes into AI config directories that already exist. It does not create a directory for an AI that is not installed. It only writes a folder named `p2pcli`, and it does not edit `CLAUDE.md` or `AGENTS.md`. The file is marked `managed-by: p2pcli`. Upgrades overwrite only files with that mark, and leave a same-named skill that someone else installed alone. Settings → AI & CLI shows which AIs were detected and whether the skill is installed. You can install, update, or remove one or all of them, and turn off Install and update automatically at startup (turning it off only stops the automatic work; installed skills are not deleted; a development build can still install manually, it just does not install automatically). AI windows that are already open need to be reopened before they see it. The source of the note is `app/src-tauri/src/p2pcli-skill.md`. Update it when commands or usage change.
 
 ## For AIs that use MCP (p2pcli mcp)
 
-AIs like Cursor, Claude Desktop and Cline use MCP for tools and don't read the instructions above. Add the config below to their MCP settings and they can work on your other devices directly (P2PCLI must be running). Settings → Multi-device AI has a copy button with the full path of the command-line tool filled in (graphical AIs don't get your terminal's PATH), and another one that copies the add command for Claude Code.
+AIs like Cursor, Claude Desktop and Cline use MCP for tools and don't read the instructions above. Add the config below to their MCP settings and they can work on your other devices directly (P2PCLI must be running). Settings → AI & CLI has a copy button with the full path of the command-line tool filled in (graphical AIs don't get your terminal's PATH), and another one that copies the add command for Claude Code.
 
 ```json
 { "mcpServers": { "p2pcli": { "command": "full path to p2pcli", "args": ["mcp"] } } }

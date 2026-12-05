@@ -2,13 +2,13 @@
 
 # Self-hosting the rendezvous server and relay
 
-The app uses `wss://p2pcli.aiqji.cn` by default, so self-hosting is optional. To use your own, change it under Settings → Connection.
+The app uses `wss://p2pcli.aiqji.cn` by default, so self-hosting is optional. To use your own, change it under Settings → Network.
 
 ## All-in-one Rendezvous + Embedded Relay (Recommended)
 
 `p2pcli-server` now embeds [`iroh-relay`](https://github.com/n0-computer/iroh) in the same binary. Pass `--with-relay` on a Linux VPS to run both rendezvous and your private encrypted relay in **one process and one command**, automatically producing:
 - A persistent high-entropy **Bearer Token** stored with `0600` permissions (rejecting unauthorized traffic; configurable max connections via `--relay-max-conns` and per-client rate limit via `--relay-rate-limit-mbps`);
-- A one-click share link `p2pcli://relay?...` plus a compact terminal QR code (import by pasting anywhere on desktop or via QR import/export in Settings → Relay Pool);
+- A one-click share link `p2pcli://relay?...` plus a compact terminal QR code (import by pasting anywhere on desktop or via QR import/export in Settings → Relay);
 - **Automatic remote screen unlock** whenever traffic flows over your self-hosted or friend-shared relay (with `allow_screen` enabled, adapting bitrate and preferring H.265; official public relays remain terminal-only fallback).
 
 ### One-command install (Linux + systemd, x86_64 / aarch64)
@@ -22,7 +22,7 @@ The installer ships a **dual no-domain TLS strategy**:
 2. **Option B — Pure-IP self-signed + SHA-256 certificate pinning**: If no domain is supplied and port 443 is busy or restricted, it falls back (`--relay-mode self-signed`) to TCP `8443` + UDP `7842` with a persisted IP-SAN certificate and puts the leaf DER SHA-256 fingerprint into `p2pcli://relay?...&fp=...`. Clients verify this exact host fingerprint strictly via a custom `ServerCertVerifier` while keeping normal WebPKI verification for every other host.
 3. **Custom domain**: Pass `--relay-mode domain --relay-domain relay.example.com`.
 
-You can also trigger this flow directly from Settings → Relay Pool → **Deploy Self-Hosted Relay** via the built-in SSH wizard on desktop.
+You can also trigger this flow directly from Settings → Relay → **Deploy Self-Hosted Relay** via the built-in SSH wizard on desktop.
 
 ### Direct CLI examples
 
