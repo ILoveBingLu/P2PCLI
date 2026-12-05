@@ -14,7 +14,7 @@ mod screen;
 use std::sync::{Arc, OnceLock};
 
 use napi_derive_ohos::napi;
-use napi_ohos::bindgen_prelude::{Result, Uint8Array};
+use napi_ohos::bindgen_prelude::{Int16Array, Result, Uint8Array};
 use napi_ohos::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_ohos::{Error, Status};
 use p2pcli_mobile as ffi;
@@ -25,6 +25,8 @@ use serde_json::json;
 type StrCallback = ThreadsafeFunction<String, (), String, Status, false>;
 /// 终端输出：收原始字节
 type BytesCallback = ThreadsafeFunction<Uint8Array, (), Uint8Array, Status, false>;
+/// 远程画面的声音：收一段 PCM（48 kHz、立体声、左右交错的 16 位整数）
+type PcmCallback = ThreadsafeFunction<Int16Array, (), Int16Array, Status, false>;
 
 fn to_json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".into())
@@ -84,6 +86,24 @@ impl ffi::TerminalListener for TermEvents {
     fn on_closed(&self, exit_code: Option<u32>, reason: Option<String>) {
         let v = json!({ "exit_code": exit_code, "reason": reason });
         self.closed.call(v.to_string(), ThreadsafeFunctionCallMode::NonBlocking);
+    }
+}
+
+/// 对方电脑的声音：Rust 解好的 f32 转成 16 位整数交给 ArkTS 的 AudioRenderer 播。
+/// 转成整数是为了让过线程、进 ArkTS 的数据少一半，播放器用 S16LE 正好直接写
+struct AudioEvents {
+    pcm: PcmCallback,
+    closed: StrCallback,
+}
+
+impl ffi::ScreenAudioListener for AudioEvents {
+    fn on_pcm(&self, pcm: Vec<f32>) {
+        // -1~1 对应 16 位满幅；超出的先夹住（as 转换本身也是饱和的，不会翻成反向的爆音）
+        let out: Vec<i16> = pcm.into_iter().map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).collect();
+        self.pcm.call(Int16Array::new(out), ThreadsafeFunctionCallMode::NonBlocking);
+    }
+    fn on_audio_closed(&self, reason: Option<String>) {
+        self.closed.call(json!({ "reason": reason }).to_string(), ThreadsafeFunctionCallMode::NonBlocking);
     }
 }
 
@@ -302,7 +322,7 @@ pub struct ScreenSession {
 
 #[napi]
 impl ScreenSession {
-    /// ScreenStartedView 的 JSON：屏幕列表、正在看哪块、能不能操作、能不能直接输入文字
+    /// ScreenStartedView 的 JSON：屏幕列表、正在看哪块、能不能操作、能不能直接输入文字、能不能传声音
     #[napi]
     pub fn started(&self) -> String {
         to_json(&self.inner.started())
@@ -350,6 +370,21 @@ impl ScreenSession {
         let quality: ffi::ScreenQuality = serde_json::from_value(json!(quality)).map_err(bad_input)?;
         self.inner.set_quality(quality);
         Ok(())
+    }
+
+    /// 开声音：对方电脑这才开始抓系统声音。on_pcm 收约 20 毫秒一段的 PCM（48 kHz、立体声、左右交错的 16 位整数）；
+    /// on_closed 收 {"reason":…}：声音断了（reason 有值是出错或连接断了）。自己调 stop_audio 关掉时不回调。
+    /// 对方传不了声音（started 里 audio 为假）时抛错
+    #[napi]
+    pub fn start_audio(&self, on_pcm: PcmCallback, on_closed: StrCallback) -> Result<()> {
+        let listener: Arc<dyn ffi::ScreenAudioListener> = Arc::new(AudioEvents { pcm: on_pcm, closed: on_closed });
+        self.inner.start_audio(listener).map_err(err)
+    }
+
+    /// 关声音：对方电脑停止抓声音
+    #[napi]
+    pub fn stop_audio(&self) {
+        self.inner.stop_audio();
     }
 
     /// 切回前台：解码器重来，要一个关键帧
