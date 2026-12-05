@@ -1,0 +1,239 @@
+.nav-links a.is-cur { color: var(--text); font-weight: 600; }
+
+.docs-shell {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 1fr) 190px;
+  gap: 44px;
+  padding: 36px 0 72px;
+  align-items: start;
+}
+
+.docs-mobile-bar { display: none; }
+
+/* 左侧文档导航 */
+.docs-side {
+  position: sticky;
+  top: 76px;
+  display: grid;
+  gap: 20px;
+}
+.ds-group-title {
+  font: 600 11px var(--mono);
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  margin-bottom: 6px;
+  padding-left: 10px;
+}
+.ds-list { display: grid; gap: 2px; }
+.ds-link {
+  display: block;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 13.5px;
+  color: var(--text-2);
+  transition: color 0.15s, background 0.15s;
+}
+.ds-link:hover { color: var(--text); background: rgba(255, 255, 255, 0.035); }
+.ds-link.is-active {
+  color: var(--text);
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+/* 正文排版 */
+.docs-main { min-width: 0; }
+.docs-prose { max-width: 740px; color: #b4b6bd; font-size: 15px; line-height: 1.75; }
+.docs-prose h1 {
+  font-size: clamp(28px, 3.6vw, 38px);
+  line-height: 1.18;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: var(--text);
+  margin-bottom: 20px;
+}
+.docs-prose h2 {
+  font-size: 21px;
+  line-height: 1.3;
+  font-weight: 700;
+  color: var(--text);
+  margin: 40px 0 12px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+  scroll-margin-top: 74px;
+}
+.docs-prose h3 {
+  font-size: 16.5px;
+  font-weight: 700;
+  color: var(--text);
+  margin: 26px 0 8px;
+  scroll-margin-top: 74px;
+}
+.docs-prose h4 {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--text);
+  margin: 20px 0 6px;
+}
+.docs-prose p { margin: 12px 0; }
+.docs-prose ul, .docs-prose ol { margin: 12px 0 14px 20px; display: grid; gap: 6px; }
+.docs-prose li > ul { margin: 6px 0 2px 18px; }
+.docs-prose strong { color: var(--text); font-weight: 600; }
+.docs-prose a {
+  color: var(--mint);
+  border-bottom: 1px solid rgba(52, 211, 153, 0.35);
+}
+.docs-prose a:hover { border-bottom-color: var(--mint); }
+.docs-prose blockquote {
+  margin: 16px 0;
+  padding: 10px 16px;
+  border-left: 2px solid var(--line-2);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-2);
+  border-radius: 0 6px 6px 0;
+}
+.docs-prose blockquote p { margin: 0; }
+.docs-prose hr { border: 0; border-top: 1px solid var(--line); margin: 28px 0; }
+
+/* 代码块 */
+.doc-pre {
+  margin: 16px 0;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+  background: #0b0c0f;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.doc-pre pre {
+  padding: 14px 18px;
+  overflow-x: auto;
+  font: 400 12.5px/1.7 var(--mono);
+  color: #e4e4e7;
+}
+.doc-pre pre code {
+  background: none;
+  padding: 0;
+  white-space: pre;
+  font-size: inherit;
+  color: inherit;
+}
+.doc-copy {
+  align-self: stretch;
+  text-align: right;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+  font: 500 11px var(--mono);
+  color: var(--text-3);
+  transition: color 0.15s;
+}
+.doc-copy:hover { color: var(--text); }
+
+.doc-table-wrap {
+  margin: 16px 0;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+}
+.docs-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  text-align: left;
+}
+.docs-prose th, .docs-prose td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+.docs-prose tr:last-child td { border-bottom: 0; }
+.docs-prose th { font-weight: 650; color: var(--text); background: rgba(255, 255, 255, 0.035); }
+.docs-prose td code, .docs-prose th code { white-space: normal; }
+
+/* 页底上下篇与原文链接 */
+.docs-foot {
+  max-width: 740px;
+  margin-top: 48px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 18px;
+}
+.docs-pager {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.pager-card {
+  display: block;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  transition: border-color 0.15s, background 0.15s;
+}
+.pager-card:hover { border-color: rgba(255, 255, 255, 0.28); background: rgba(255, 255, 255, 0.035); }
+.pager-card.is-next { text-align: right; }
+.pager-card small { display: block; font: 500 11px var(--mono); color: var(--text-3); }
+.pager-card strong { display: block; margin-top: 3px; font-size: 13.5px; color: var(--text); }
+.docs-src {
+  font-size: 12.5px;
+  color: var(--text-3);
+  justify-self: start;
+}
+.docs-src:hover { color: var(--text); }
+
+/* 右侧本页目录 */
+.docs-toc {
+  position: sticky;
+  top: 76px;
+  font-size: 12.5px;
+}
+.toc-title {
+  font: 600 11px var(--mono);
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  margin-bottom: 10px;
+}
+.toc-list { display: grid; gap: 6px; border-left: 1px solid var(--line); padding-left: 12px; }
+.toc-link { color: var(--text-3); line-height: 1.45; transition: color 0.15s; }
+.toc-link:hover { color: var(--text); }
+.toc-link.is-sub { padding-left: 10px; font-size: 12px; }
+
+@media (max-width: 1080px) {
+  .docs-shell { grid-template-columns: 200px minmax(0, 1fr); }
+  .docs-toc { display: none; }
+}
+
+@media (max-width: 780px) {
+  .docs-shell { grid-template-columns: 1fr; gap: 20px; padding-top: 20px; }
+  .docs-side { display: none; }
+  .docs-mobile-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.035);
+  }
+  .docs-mobile-bar label { font-size: 12.5px; color: var(--text-3); white-space: nowrap; }
+  .docs-mobile-bar select {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    color: var(--text);
+    border: 0;
+    font: 600 13.5px var(--font);
+    outline: none;
+  }
+  .docs-mobile-bar option { background: #0e1013; color: #ededef; }
+  .docs-pager { grid-template-columns: 1fr; }
+  .pager-card.is-next { text-align: left; }
+}
+
+/* 暗色下的细节：正文里的行内代码、选中当前文档的标记 */
+.docs-prose code { color: #e6e7ea; }
+.ds-link.is-active { box-shadow: inset 2px 0 0 var(--mint); border-radius: 0 7px 7px 0; }
+.docs-prose h1 { background: linear-gradient(180deg, #fff 40%, #a5a7ae 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
