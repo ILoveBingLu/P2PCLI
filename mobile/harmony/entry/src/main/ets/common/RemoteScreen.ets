@@ -136,6 +136,7 @@ export class RemoteScreenModel {
         return;
       }
       const detail = parseError(e).detail;
+      hilog.warn(0x0001, 'p2pcli', 'screen: open failed %{public}s', detail);
       this.phase = 'closed';
       this.closedReason = detail.startsWith('relay:')
         ? t('现在这条连接走的是中继，远程画面只走直连。终端照常能用；直连接通后再打开画面') : tr(detail);

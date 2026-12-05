@@ -132,6 +132,8 @@ export struct RemoteScreenPage {
   /** 进远控页之前 App 的方向设置：离开时恢复 */
   private origOrientation: window.Orientation = window.Orientation.UNSPECIFIED;
   private pip: PiPWindow.PiPController | null = null;
+  /** 页面已经关了：拿窗口是异步的，关得比拿到窗口还早时，拿到后就别再藏状态栏、改方向 */
+  private gone: boolean = false;
   /** 滚轮条上手指上一次的位置 */
   private stripY: number = 0;
   private onKeyboard: (h: number) => void = (h: number) => {
@@ -173,6 +175,9 @@ export struct RemoteScreenPage {
     const ctx = this.core.ctx;
     if (ctx !== undefined) {
       window.getLastWindow(ctx).then((w: window.Window) => {
+        if (this.gone) {
+          return;
+        }
         this.win = w;
         w.setSpecificSystemBarEnabled('status', false).catch(() => {
         });
@@ -195,6 +200,7 @@ export struct RemoteScreenPage {
   }
 
   aboutToDisappear(): void {
+    this.gone = true;
     clearTimeout(this.longTimer);
     const pip = this.pip;
     this.pip = null;
