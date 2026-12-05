@@ -54,24 +54,18 @@ struct DeviceScreen: View {
                     .listRowBackground(Color.clear)
                 }
             } else {
-                if core.supportsScreen(endpointId) {
-                    Section {
-                        Button { core.openScreen(endpointId) } label: {
-                            HStack(spacing: 12) {
-                                Tile { Icon("monitor").foregroundStyle(Hero.foreground) }
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(t("远程控制")).font(.body.weight(.medium))
-                                    Text(t("看对方的屏幕，用手指操作鼠标和键盘")).font(.caption).foregroundStyle(Hero.muted)
-                                }
-                                Spacer(minLength: 0)
-                                Icon("chevron-right", size: 16).foregroundStyle(Hero.muted.opacity(0.7))
-                            }
-                            .contentShape(Rectangle())
+                // 远程控制、新建终端放在一起，都是连上以后最常用的两件事
+                Section {
+                    if core.supportsScreen(endpointId) {
+                        actionRow(icon: "monitor", title: t("远程控制"), subtitle: t("看对方的屏幕，用手指操作鼠标和键盘")) {
+                            core.openScreen(endpointId)
                         }
-                        .buttonStyle(.plain)
-                        .listRowBackground(Hero.surface)
                         .accessibilityIdentifier("remote-control")
                     }
+                    actionRow(icon: "square-terminal", title: t("新建终端"), subtitle: t("在对方电脑上开一个新的终端会话")) {
+                        core.openTerminal(endpointId, nil)
+                    }
+                    .accessibilityIdentifier("new-terminal")
                 }
                 Section {
                     if let err = state?.error {
@@ -122,11 +116,6 @@ struct DeviceScreen: View {
         .refreshable { await core.loadSessions(endpointId) }
         .heroToolbar {
             if conn != nil {
-                // 竖排工具栏（iPhone Duo）上方是返回，接着是最常用的“新建终端”
-                ToolbarItem(placement: .primaryAction) {
-                    Button { core.openTerminal(endpointId, nil) } label: { lucideLabel(t("新建终端"), "plus") }
-                        .accessibilityIdentifier("new-terminal")
-                }
                 ToolbarItem(placement: .secondaryAction) {
                     Button { picking = true } label: { lucideLabel(t("发送文件"), "file-up") }
                 }
@@ -153,6 +142,24 @@ struct DeviceScreen: View {
                 try? await Task.sleep(for: .seconds(3))
             }
         }
+    }
+
+    /// 设备页上的一行大按钮：左边图标块、标题和一句说明、右边箭头
+    private func actionRow(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Tile { Icon(icon).foregroundStyle(Hero.foreground) }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.body.weight(.medium))
+                    Text(subtitle).font(.caption).foregroundStyle(Hero.muted)
+                }
+                Spacer(minLength: 0)
+                Icon("chevron-right", size: 16).foregroundStyle(Hero.muted.opacity(0.7))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(Hero.surface)
     }
 }
 

@@ -190,17 +190,25 @@ private struct ScreenKeyBar: View {
             GlassGroup(spacing: 4) {
                 HStack(spacing: 4) {
                     KeyButton(label: "Esc") { screen.tapKey("Escape") }
+                        .frame(width: Self.keyWidth)
                     KeyButton(label: "Tab") { screen.tapKey("Tab") }
+                        .frame(width: Self.keyWidth)
                     modifier("Ctrl", "ControlLeft")
                     modifier(screen.isMac ? "⌥" : "Alt", "AltLeft")
                     modifier(screen.isMac ? "⌘" : "Win", "MetaLeft")
                     modifier("⇧", "ShiftLeft")
                     KeyButton(label: "←", icon: "arrow-left") { screen.tapKey("ArrowLeft") }
+                        .frame(width: Self.keyWidth)
                     KeyButton(label: "↑", icon: "arrow-up") { screen.tapKey("ArrowUp") }
+                        .frame(width: Self.keyWidth)
                     KeyButton(label: "↓", icon: "arrow-down") { screen.tapKey("ArrowDown") }
+                        .frame(width: Self.keyWidth)
                     KeyButton(label: "→", icon: "arrow-right") { screen.tapKey("ArrowRight") }
+                        .frame(width: Self.keyWidth)
                     KeyButton(label: t("删除"), icon: "delete") { screen.tapKey("Delete") }
+                        .frame(width: Self.keyWidth)
                     KeyButton(label: t("收起键盘"), icon: "keyboard-off") { screen.canvas.hideKeyboard() }
+                        .frame(width: Self.keyWidth)
                 }
             }
             .padding(.horizontal, 6)
@@ -211,5 +219,9 @@ private struct ScreenKeyBar: View {
 
     private func modifier(_ label: String, _ code: String) -> some View {
         KeyButton(label: label, active: screen.modifiers.contains(code)) { screen.toggleModifier(code) }
+            .frame(width: Self.keyWidth)
     }
+
+    /// 按键条在横向滚动里，KeyButton 自己的“占满宽度”在这里拿不到宽度，会缩成字那么窄；每个键给定宽度（按 Ctrl 这样四个字符算，够放）
+    static let keyWidth: CGFloat = 48
 }

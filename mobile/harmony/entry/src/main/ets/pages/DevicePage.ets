@@ -88,23 +88,19 @@ export struct DevicePage {
             }.padding(20).width('100%')
           }
         } else {
-          if (this.core.supportsScreen(this.endpointId)) {
-            ListItem() {
-              Row({ space: 12 }) {
-                Stack() {
-                  Image($r('app.media.lucide_monitor')).width(20).height(20)
-                }.width(42).height(42).borderRadius(13).backgroundColor(Hero.tile)
-                Column({ space: 3 }) {
-                  Text(t('远程控制')).fontSize(16).fontWeight(FontWeight.Medium).fontColor(Hero.foreground)
-                  Text(t('看对方的屏幕，用手指操作鼠标和键盘')).fontSize(13).fontColor(Hero.muted)
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                Image($r('app.media.lucide_chevron_right_muted')).width(16).height(16)
+          // 远程控制、新建终端放在一起，都是连上以后最常用的两件事
+          ListItem() {
+            Column() {
+              if (this.core.supportsScreen(this.endpointId)) {
+                this.actionRow($r('app.media.lucide_monitor'), t('远程控制'), t('看对方的屏幕，用手指操作鼠标和键盘'),
+                  () => this.core.openScreen(this.endpointId))
+                Divider().color(Hero.surfaceSecondary).margin({ left: 68 })
               }
-              .width('100%').padding({ left: 14, right: 12, top: 11, bottom: 11 })
-              .backgroundColor(Hero.surface).borderRadius(16)
-              .margin({ top: 12 })
-              .onClick(() => this.core.openScreen(this.endpointId))
+              this.actionRow($r('app.media.lucide_square_terminal'), t('新建终端'), t('在对方电脑上开一个新的终端会话'),
+                () => this.core.openTerminal(this.endpointId, null, true))
             }
+            .width('100%').backgroundColor(Hero.surface).borderRadius(16).clip(true)
+            .margin({ top: 12 })
           }
           ListItem() {
             sectionHeader(t('会话'))
@@ -163,7 +159,6 @@ export struct DevicePage {
     // 页面背景延伸到顶部状态栏、底部手势条下面（系统的安全区），不留窗口的黑底
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .menus(this.conn() !== undefined ? [
-      { value: t('新建终端'), icon: $r('app.media.menu_plus'), action: () => this.core.openTerminal(this.endpointId, null, true) },
       { value: t('发送文件'), icon: $r('app.media.menu_file_up'), action: () => this.pickFiles() },
       { value: t('刷新会话'), icon: $r('app.media.menu_refresh_cw'), action: () => this.core.loadSessions(this.endpointId) }
     ] : [])
@@ -176,6 +171,23 @@ export struct DevicePage {
         this.ending = null;
       }
     })
+  }
+
+  /** 设备页上的一行大按钮：左边图标块、标题和一句说明、右边箭头 */
+  @Builder
+  actionRow(icon: Resource, title: string, subtitle: string, action: () => void) {
+    Row({ space: 12 }) {
+      Stack() {
+        Image(icon).width(20).height(20)
+      }.width(42).height(42).borderRadius(13).backgroundColor(Hero.tile)
+      Column({ space: 3 }) {
+        Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(Hero.foreground)
+        Text(subtitle).fontSize(13).fontColor(Hero.muted)
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Image($r('app.media.lucide_chevron_right_muted')).width(16).height(16)
+    }
+    .width('100%').padding({ left: 14, right: 12, top: 11, bottom: 11 })
+    .onClick(action)
   }
 
   @Builder
