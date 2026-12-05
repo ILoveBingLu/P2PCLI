@@ -245,8 +245,23 @@ pub(crate) fn parse_response(data: &[u8], tid: &[u8; 12]) -> Result<Response> {
     }
     Ok(Response {
         mapped: xor_mapped.or(mapped).ok_or_else(|| anyhow!("回包里没有外网地址"))?,
-        other,
+        other: other.filter(|o| !is_private_addr(o.ip())),
     })
+}
+
+/// 服务器告诉的“另一个地址”是内网地址时没法用（斗鱼的 STUN 会回 10.x），往那发包只会白等超时。
+/// 回环地址留着，测试里用假服务器要用到
+fn is_private_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_private() || a.is_link_local() || a.is_unspecified() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(a) => {
+            let seg = a.segments()[0];
+            a.is_unspecified() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 /// 发一次 Binding 请求，丢包重试
@@ -1254,6 +1269,11 @@ mod tests {
         let r = parse_response(&msg, &tid).unwrap();
         assert_eq!(r.mapped, "112.49.245.73:18762".parse().unwrap());
         assert_eq!(r.other, Some("111.206.174.3:3479".parse().unwrap()));
+        // 斗鱼这种回内网“另一个地址”的不要
+        let mut private = msg.clone();
+        let n = private.len();
+        private[n - 4..].copy_from_slice(&[10, 245, 181, 3]);
+        assert_eq!(parse_response(&private, &tid).unwrap().other, None);
         // 别的请求的回包不认
         let (_, other_tid) = build_request();
         assert!(parse_response(&msg, &other_tid).is_err());
