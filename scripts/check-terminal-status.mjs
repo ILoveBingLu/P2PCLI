@@ -6,7 +6,7 @@ import { chmodSync, copyFileSync, mkdtempSync, readFileSync, writeFileSync } fro
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { emptyShellPrompt } from "../app/src/lib/launcherPrompt.ts";
+import { emptyShellPrompt, isRightPromptOnly } from "../app/src/lib/launcherPrompt.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const windows = process.platform === "win32";
@@ -41,6 +41,24 @@ const source = readFileSync(path.join(root, "crates/core/src/sessions.rs"), "utf
 const format = JSON.parse(source.match(/const SESSION_FORMAT: &str = ("[^"\r\n]*");/)[1]);
 const healthFormat = JSON.parse(source.match(/const HEALTH_FORMAT: &str = ("[^"\r\n]*");/)[1]);
 const launcherFormat = JSON.parse(source.match(/const LAUNCHER_FORMAT: &str = ("[^"\r\n]*");/)[1]);
+function splitAtDisplayCol(line, col) {
+  let used = 0;
+  let i = 0;
+  for (const ch of line) {
+    const cp = ch.codePointAt(0);
+    const w = ch === "\t"
+      ? 8 - (used % 8)
+      : cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)
+        ? 0
+        : /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe6f\uff00-\uff60\uffe0-\uffe6]/u.test(ch) || cp >= 0x1f300
+          ? 2
+          : 1;
+    if (used + w > col && (w > 0 || used >= col)) break;
+    used += w;
+    i += ch.length;
+  }
+  return [line.slice(0, i), line.slice(i)];
+}
 function emptyPrompt() {
   const fields = run("display-message", "-p", "-t", "check", launcherFormat).split("\t");
   assert.equal(fields.length, 6);
@@ -48,7 +66,8 @@ function emptyPrompt() {
   assert.equal(fields[4], "0");
   assert.equal(fields[5], "0");
   const line = run("capture-pane", "-p", "-t", "check").split(/\r?\n/)[Number(fields[3])] ?? "";
-  return Number(fields[2]) >= [...line.trimEnd()].length && emptyShellPrompt(line);
+  const [before, after] = splitAtDisplayCol(line, Number(fields[2]));
+  return isRightPromptOnly(after) && emptyShellPrompt(before);
 }
 function details() {
   const values = run("list-sessions", "-F", format).split("\t");

@@ -177,6 +177,14 @@ pub fn win_mic_status() -> MicEndpointView {
     }
 }
 
+/// 仅记录已选的虚拟麦克风端点名称，不初始化 COM 或枚举音频设备（可在 UI 主线程启动阶段安全调用）。
+pub fn set_win_mic_device(device: Option<String>) {
+    #[cfg(windows)]
+    win::mic::set_selected_mic_device(device);
+    #[cfg(not(windows))]
+    let _ = device;
+}
+
 /// 选择并应用远程麦克风写入的目标虚拟声卡端点。
 pub fn win_mic_select(device: Option<String>) -> MicEndpointView {
     #[cfg(windows)]

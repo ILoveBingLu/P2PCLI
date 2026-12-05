@@ -192,6 +192,16 @@ impl Default for Processes {
     }
 }
 
+fn is_ignorable_shell_helper(name: &str) -> bool {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let base = base.trim_end_matches(".exe");
+    base.starts_with("gitstatusd") || matches!(base, "conhost" | "openconsole")
+}
+
 impl Processes {
     pub fn fresh_agent_under(&mut self, root: u32) -> Option<(u32, &'static str, &'static str)> {
         self.at = None;
@@ -204,7 +214,13 @@ impl Processes {
         let Some(process) = self.sys.process(pid) else { return false };
         crate::launchers::is_shell(command)
             && crate::launchers::is_shell(&process.name().to_string_lossy())
-            && self.children.get(&pid).is_none_or(|children| children.is_empty())
+            && self.children.get(&pid).is_none_or(|children| {
+                children.iter().all(|child| {
+                    self.sys
+                        .process(*child)
+                        .is_some_and(|p| is_ignorable_shell_helper(&p.name().to_string_lossy()))
+                })
+            })
     }
 
     fn refresh(&mut self) {
@@ -1325,5 +1341,15 @@ Type to filter · number selects · Up/Down choose · Ctrl+O details · ←/→ 
         // 关掉了推理的、没写强度的都没有
         assert_eq!(catalog.levels.len(), 1);
         assert!(!format!("{catalog:?}").contains("not-a-real-key"), "配置里的 key 不能带出来");
+    }
+
+    #[test]
+    fn ignorable_shell_helpers_exclude_interactive_programs() {
+        for helper in ["gitstatusd", "gitstatusd-darwin-arm64", "conhost.exe", "OpenConsole.exe"] {
+            assert!(is_ignorable_shell_helper(helper), "{helper}");
+        }
+        for app in ["claude", "codex", "vim", "python3", "bash", "powershell.exe"] {
+            assert!(!is_ignorable_shell_helper(app), "{app}");
+        }
     }
 }

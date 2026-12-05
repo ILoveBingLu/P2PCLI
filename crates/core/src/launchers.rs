@@ -47,9 +47,149 @@ pub fn launch_command(agent: &InstalledAgent, commands: &BTreeMap<String, String
     })
 }
 
+/// 补齐本机已在设置里显式配置启动命令、但自动扫描未覆盖到的 AI（绝不把自定义命令本身暴露给远端）。
+pub fn merge_configured_agents(
+    detected: Vec<InstalledAgent>,
+    commands: &BTreeMap<String, String>,
+) -> Vec<InstalledAgent> {
+    let mut by_kind: BTreeMap<String, InstalledAgent> = detected
+        .into_iter()
+        .map(|agent| (agent.kind.clone(), agent))
+        .collect();
+    let mut out = Vec::new();
+    for (kind, name, default_cmds) in crate::agents::launcher_candidates() {
+        if let Some(agent) = by_kind.remove(kind) {
+            out.push(agent);
+        } else if commands.get(kind).is_some_and(|c| !c.trim().is_empty()) {
+            out.push(InstalledAgent {
+                kind: kind.into(),
+                name: name.into(),
+                command: default_cmds.first().copied().unwrap_or(kind).into(),
+            });
+        }
+    }
+    out
+}
+
 pub fn is_shell(command: &str) -> bool {
     let name = command.rsplit(['/', '\\']).next().unwrap_or(command).trim_start_matches('-').to_ascii_lowercase();
-    matches!(name.trim_end_matches(".exe"), "sh" | "bash" | "zsh" | "fish" | "pwsh" | "powershell" | "cmd")
+    matches!(
+        name.trim_end_matches(".exe"),
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" | "csh" | "tcsh" | "nu" | "pwsh" | "powershell" | "cmd"
+    )
+}
+
+fn strip_env_prefixes(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(rest) = s.strip_prefix('(') else { return s };
+        let Some(end) = rest.find(')') else { return s };
+        let inner = &rest[..end];
+        if inner.is_empty() || inner.contains('(') || inner.chars().any(char::is_whitespace) {
+            return s;
+        }
+        let after = &rest[end + 1..];
+        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            return s;
+        }
+        s = after.trim_start();
+    }
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic)
+        && b.get(1) == Some(&b':')
+        && matches!(b.get(2), Some(b'\\') | Some(b'/'))
+}
+
+fn is_shell_version_prompt(core: &str) -> bool {
+    let Some((shell, ver)) = core.split_once('-') else {
+        return false;
+    };
+    let shell = shell.to_ascii_lowercase();
+    if !matches!(
+        shell.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "csh" | "tcsh" | "pwsh"
+    ) {
+        return false;
+    }
+    !ver.is_empty()
+        && ver
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn char_display_width(c: char, used: usize) -> usize {
+    let cp = c as u32;
+    if c == '\t' {
+        return 8 - (used % 8);
+    }
+    if cp < 0x20 || (0x7f..=0x9f).contains(&cp) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FBFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// 按终端显示列（兼容 CJK/Emoji 宽字符）将一行拆分为光标左侧与右侧。
+pub fn split_at_display_col(line: &str, col: usize) -> (&str, &str) {
+    let mut used = 0usize;
+    let mut split_byte = line.len();
+    for (idx, ch) in line.char_indices() {
+        let w = char_display_width(ch, used);
+        if used + w > col && (w > 0 || used >= col) {
+            split_byte = idx;
+            break;
+        }
+        used += w;
+    }
+    line.split_at(split_byte)
+}
+
+/// 与客户端 `isRightPromptOnly` 一致：允许空白或相距 >= 4 空格的右对齐提示符（RPROMPT）。
+pub fn is_right_prompt_only(after: &str) -> bool {
+    after.trim().is_empty() || (after.starts_with("    ") && !after.trim().is_empty())
+}
+
+/// 结合光标列号判断当前行是否为空 Shell 提示符（支持宽字符路径与右侧 RPROMPT）。
+pub fn empty_prompt_at_cursor(line: &str, cursor_x: usize) -> bool {
+    let (before, after) = split_at_display_col(line, cursor_x);
+    is_right_prompt_only(after) && empty_prompt(before)
 }
 
 /// 保守识别空提示符：不能把续行提示符或已输入命令当成空行。
@@ -59,13 +199,20 @@ pub fn empty_prompt(line: &str) -> bool {
     if !"$#%❯➜>".contains(mark) { return false; }
     let prefix = line[..line.len() - mark.len_utf8()].trim();
     if prefix.chars().any(|c| "$#%❯➜>".contains(c)) { return false; }
+    let core = strip_env_prefixes(prefix).trim();
     if mark == '>' {
-        return prefix.starts_with("PS ") || prefix.contains('@')
-            || (prefix.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && prefix.as_bytes().get(1) == Some(&b':') && prefix.as_bytes().get(2) == Some(&b'\\'));
+        return core.starts_with("PS ") || core.contains('@') || has_windows_drive_prefix(core);
     }
-    prefix.is_empty() || prefix.contains('@') || (prefix.starts_with('[') && prefix.ends_with(']'))
-        || prefix.starts_with('/') || prefix.starts_with('~')
+    core.is_empty()
+        || core.contains('@')
+        || (core.starts_with('[') && core.ends_with(']'))
+        || core.starts_with('/')
+        || core.starts_with('~')
+        || has_windows_drive_prefix(core)
+        || is_shell_version_prompt(core)
+        || ((mark == '❯' || mark == '➜')
+            && core.chars().count() <= 120
+            && !core.chars().any(|c| "?!,;\"'=|&".contains(c)))
 }
 
 /// 手机端（关掉 host）上没有命令行 AI 可开，也不起子进程去找
@@ -85,7 +232,7 @@ pub async fn scan() -> Result<Vec<InstalledAgent>> {
         // 加载用户 profile，覆盖 npm/pnpm 等在 profile 里扩展的 PATH。
         let script = names.iter().map(|name| format!(
             "if (Get-Command '{name}' -CommandType Application,ExternalScript -ErrorAction SilentlyContinue) {{ Write-Output '__P2PCLI_AI__{name}' }}"
-        )).collect::<Vec<_>>().join("; ");
+        )).collect::<Vec<_>>().join("; ") + "; exit 0";
         cmd.args(["-NoLogo", "-NonInteractive", "-Command", &script]);
         cmd.creation_flags(0x08000000);
         cmd
@@ -149,14 +296,72 @@ mod tests {
 
     #[test]
     fn only_empty_prompts_are_launchable() {
-        for line in ["PS C:\\work> ", "C:\\work>", "me@mac project % ", "[me@host dir]$ ", "❯ ", "$ "] {
+        for line in [
+            "PS C:\\work> ",
+            "(base) PS C:\\Users\\foo> ",
+            "(.venv) PS D:\\work> ",
+            "C:\\work>",
+            "(base) C:\\work> ",
+            "me@mac project % ",
+            "[me@host dir]$ ",
+            "me@host ~/src>",
+            "(venv) ~/proj % ",
+            "(venv) $ ",
+            "sh-3.2$",
+            "sh-3.2$ ",
+            "bash-5.2$ ",
+            "P2PCLI ❯ ",
+            "C:\\work ❯ ",
+            "me@mac 项目 % ",
+            "❯ ",
+            "$ ",
+        ] {
             assert!(empty_prompt(line), "{line}");
         }
-        for line in ["", "> ", ">> ", "PS C:\\work> claude", "me@mac project % echo $", "Password:", "Do you agree?", "❯ draft"] {
+        for line in [
+            "",
+            "> ",
+            ">> ",
+            "(base) > ",
+            "PS C:\\work> claude",
+            "me@mac project % echo $",
+            "Password:",
+            "Do you agree?",
+            "❯ draft",
+            "❯ echo ❯",
+            "1:\\work>",
+        ] {
             assert!(!empty_prompt(line), "{line}");
         }
         assert!(is_shell("/bin/zsh"));
         assert!(is_shell("powershell.exe"));
         assert!(!is_shell("vim"));
+    }
+
+    #[test]
+    fn cursor_split_handles_wide_chars_and_right_prompts() {
+        assert!(empty_prompt_at_cursor("PS C:\\Users\\张三> ", 18));
+        assert!(!empty_prompt_at_cursor("PS C:\\work> ", 4));
+        assert!(empty_prompt_at_cursor("me@mac ~/proj %                       git:main 12:30", 16));
+        assert!(!empty_prompt_at_cursor("me@mac ~/proj % ls", 16));
+    }
+
+    #[test]
+    fn configured_agent_commands_include_agent_without_exposing_custom_command() {
+        let detected = vec![InstalledAgent {
+            kind: "codex".into(),
+            name: "Codex".into(),
+            command: "codex".into(),
+        }];
+        let custom = BTreeMap::from([
+            ("claude".into(), "C:\\tools\\claude.exe --secret-flag".into()),
+            ("codex".into(), "codex --profile fast".into()),
+        ]);
+        let merged = merge_configured_agents(detected, &custom);
+        let kinds: Vec<&str> = merged.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["claude", "codex"]);
+        let claude = merged.iter().find(|a| a.kind == "claude").unwrap();
+        assert_eq!(claude.command, "claude");
+        assert!(!claude.command.contains("secret-flag"));
     }
 }

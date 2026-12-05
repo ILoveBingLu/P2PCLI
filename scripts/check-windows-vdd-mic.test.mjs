@@ -118,3 +118,17 @@ test("zh-CN and en locale dictionaries have parity and zero duplicate top-level 
   assert.deepEqual(missingInEn, []);
   assert.deepEqual(missingInZh, []);
 });
+
+test("Windows startup never initializes MTA COM before window creation and mic enumerator balances CoUninitialize", () => {
+  const libRs = fs.readFileSync(path.join(root, "app/src-tauri/src/lib.rs"), "utf8");
+  const setupBlock = libRs.match(/\.setup\(\|app\|[\s\S]*?\.invoke_handler\(/);
+  assert.ok(setupBlock, ".setup block not found in app/src-tauri/src/lib.rs");
+  assert.match(setupBlock[0], /p2pcli_screen::set_win_mic_device\(/);
+  assert.doesNotMatch(setupBlock[0], /p2pcli_screen::win_mic_select\(/);
+  assert.doesNotMatch(setupBlock[0], /p2pcli_screen::win_mic_status\(/);
+
+  const micRs = fs.readFileSync(path.join(root, "crates/screen/src/win/mic.rs"), "utf8");
+  assert.match(micRs, /struct ComGuard/);
+  assert.match(micRs, /CoUninitialize\(\)/);
+  assert.match(micRs, /fn enumerate_render_devices\(\)[\s\S]*?ComGuard::init_mta\(\)/);
+});

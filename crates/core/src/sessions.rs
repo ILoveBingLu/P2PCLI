@@ -521,22 +521,34 @@ impl SessionManager {
     }
 
     pub async fn installed_agents(&self, refresh: bool) -> Result<Vec<crate::launchers::InstalledAgent>> {
-        let mut cache = self.installed.lock().await;
-        if !refresh {
-            if let Some((at, agents)) = cache.as_ref() {
-                if at.elapsed() < Duration::from_secs(300) { return Ok(agents.clone()); }
+        let agents = {
+            let mut cache = self.installed.lock().await;
+            let hit = (!refresh)
+                .then(|| {
+                    cache
+                        .as_ref()
+                        .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
+                        .map(|(_, agents)| agents.clone())
+                })
+                .flatten();
+            match hit {
+                Some(agents) => agents,
+                None => {
+                    let agents = crate::launchers::scan().await?;
+                    *cache = Some((std::time::Instant::now(), agents.clone()));
+                    agents
+                }
             }
-        }
-        let agents = crate::launchers::scan().await?;
-        *cache = Some((std::time::Instant::now(), agents.clone()));
-        Ok(agents)
+        };
+        let commands = self.agent_commands.read().unwrap().clone();
+        Ok(crate::launchers::merge_configured_agents(agents, &commands))
     }
 
     async fn shell_ready(&self, name: &str, fresh: bool) -> Result<bool> {
         let out = self.command(&["display-message", "-p", "-t", name, LAUNCHER_FORMAT]).await?;
         if !out.status.success() { return Ok(false); }
         let text = String::from_utf8_lossy(&out.stdout);
-        let fields: Vec<_> = text.trim_end().split('\t').collect();
+        let fields: Vec<_> = text.trim_end_matches(['\r', '\n']).split('\t').collect();
         if fields.len() != 6 || fields[4] != "0" || fields[5] != "0" { return Ok(false); }
         let (Ok(pid), Ok(x), Ok(y)) = (fields[0].parse::<u32>(), fields[2].parse::<usize>(), fields[3].parse::<usize>()) else { return Ok(false) };
         if !self.processes.lock().unwrap().idle_shell(pid, fields[1], fresh) { return Ok(false); }
@@ -544,8 +556,8 @@ impl SessionManager {
         if !screen.status.success() { return Ok(false); }
         let text = String::from_utf8_lossy(&screen.stdout);
         let Some(line) = text.lines().nth(y) else { return Ok(false) };
-        // 宽字符占多列；光标必须在整行文字之后，不能位于已输入命令的中间。
-        Ok(x >= line.trim_end().chars().count() && crate::launchers::empty_prompt(line))
+        // 按显示列拆分后再校验：支持宽字符路径、右对齐 RPROMPT，并确保光标不处于已键入命令中间。
+        Ok(crate::launchers::empty_prompt_at_cursor(line, x))
     }
 
     pub async fn launch_agent(&self, owner: &str, id: &str, kind: &str, allow_bypass: bool) -> Result<()> {
