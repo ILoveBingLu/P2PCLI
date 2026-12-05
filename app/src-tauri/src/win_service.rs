@@ -257,7 +257,20 @@ mod imp {
             data_dir: None,
             auth_token: current_auth_token(),
         };
-        matches!(pipe_call(&req), Some(ServiceCtlResp::Ok))
+        matches!(pipe_call_within(req, Duration::from_secs(3)), Some(ServiceCtlResp::Ok))
+    }
+
+    /// 限时问服务：服务卡住时（比如旧版服务的死锁）它要 12 秒才回“超时”，
+    /// 在界面主线程上等这么久窗口就“未响应”。放到别的线程问，超时就不等了，那个线程自己收尾
+    fn pipe_call_within(req: ServiceCtlReq, timeout: Duration) -> Option<ServiceCtlResp> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("p2pcli-svc-call".into())
+            .spawn(move || {
+                let _ = tx.send(pipe_call(&req));
+            })
+            .ok()?;
+        rx.recv_timeout(timeout).ok().flatten()
     }
 
     /// 每 30 秒再报一次到：服务比桌面版后装上、重启过、或者上次报到没处理到，都能自己纠正过来，
@@ -287,12 +300,14 @@ mod imp {
             });
     }
 
+    /// 退出时告诉服务“桌面版走了”。在主线程上调：最多等 1.5 秒，服务卡住也不拖着不让退出。
+    /// 没送到也没关系：服务每 2 秒看一眼桌面版的控制口，没了照样会接班
     pub fn notify_gui_exiting() {
         let req = ServiceCtlReq::GuiExiting {
             pid: std::process::id(),
             auth_token: current_auth_token(),
         };
-        let _ = pipe_call(&req);
+        let _ = pipe_call_within(req, Duration::from_millis(1500));
     }
 
     pub fn status(data_dir: &Path) -> WinServiceStatusView {
@@ -304,7 +319,8 @@ mod imp {
             false
         };
         let snap = if probe.service_running {
-            match pipe_call(&ServiceCtlReq::Status) {
+            // 设置页打开时在主线程上查：服务卡住也最多等 2 秒
+            match pipe_call_within(ServiceCtlReq::Status, Duration::from_secs(2)) {
                 Some(ServiceCtlResp::Status(s)) => Some(s),
                 _ => None,
             }
