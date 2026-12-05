@@ -1087,7 +1087,7 @@ fn direct(kind: PathKind) -> Result<(), PauseReason> {
 pub fn check_path_with_policy(info: &path::PathInfo, policy: &ScreenRelayPolicy) -> Result<()> {
     match policy.check(info) {
         Err(PauseReason::Relay) => bail!(
-            "relay: 当前连接走的是官方公共中继（或未允许画面的中继），为保护公共带宽远程画面已暂停。可等待直连接通，或在 设置 → 连接设置 中添加自建/分享中继并开启「允许画面」"
+            "relay: 当前连接走的是官方公共中继（或未允许画面的中继），为保护公共带宽远程画面已暂停。可等待直连接通，或在 设置 → 中继 中添加自建/分享中继并开启「允许画面」"
         ),
         _ => Ok(()),
     }

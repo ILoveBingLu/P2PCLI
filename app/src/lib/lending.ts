@@ -21,7 +21,7 @@ export async function lendProxy(connId: number, deviceName: string): Promise<Rev
     if (path?.kind === "relay") toast.notice(t("现在走的是中继，转发能用但会比较慢；直连接通后会自动切过去"));
     return view;
   } catch (e) {
-    toast.error(t("借网没成功：{{error}}。本机代理不在常用端口的话，在「设置 → 代理设置」里填代理地址，或者在「端口转发」里手动填", { error: tr(String(e)) }));
+    toast.error(t("借网没成功：{{error}}。本机代理不在常用端口的话，在「设置 → 网络」里填代理地址，或者在「端口转发」里手动填", { error: tr(String(e)) }));
     return null;
   }
 }

@@ -2370,7 +2370,7 @@ function ScreenSessionPane({
     const sid = screenId.current;
     if (sid == null || micBusy || !started?.mic_token) return;
     if (!started.mic_driver_ready) {
-      toast.notice(t("被控端未检测到虚拟麦克风驱动（推荐在被控端安装 VB-Audio Virtual Cable 后于「设置 → 远程画面」选择 CABLE Input）。"));
+      toast.notice(t("被控端未检测到虚拟麦克风驱动（推荐在被控端安装 VB-Audio Virtual Cable 后于「设置 → 远程控制」选择 CABLE Input）。"));
     }
     if (micOnRef.current) {
       stopMic();

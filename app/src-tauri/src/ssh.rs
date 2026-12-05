@@ -275,7 +275,7 @@ pub(crate) async fn open_in_editor(state: State<'_, AppState>, conn_id: u64, pat
     let cli = tauri::async_runtime::spawn_blocking(move || crate::cli::status(&dir)).await.map_err(|e| e.to_string())?;
     let cli = match (cli.installed, cli.path) {
         (true, Some(p)) => p,
-        _ => return Err("先在「设置 → 文件传输」里安装命令行工具 p2pcli：SSH 要用它接通对方".into()),
+        _ => return Err("先在「设置 → AI 与命令行」里安装命令行工具 p2pcli：SSH 要用它接通对方".into()),
     };
     let data_dir = state.data_dir.clone();
     let key = tauri::async_runtime::spawn_blocking(move || client_key(&data_dir)).await.map_err(|e| e.to_string())?;

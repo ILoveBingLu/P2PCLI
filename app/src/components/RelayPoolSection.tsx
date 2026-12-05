@@ -178,11 +178,13 @@ export function RelayPoolSection({
     return [...seen.values()];
   }, [ov.trusted, ov.paired, ov.recent]);
 
+  /** 设置页的改动都是改了就保存：有 onPersistPool 时等它存好再提示，没有就只改本地 */
   const commitPool = async (next: RelayPoolConfig, immediateToast?: string) => {
-    onChange(next);
-    if (immediateToast && onPersistPool) {
+    if (onPersistPool) {
       await onPersistPool(next);
-      toast.success(immediateToast);
+      if (immediateToast) toast.success(immediateToast);
+    } else {
+      onChange(next);
     }
   };
 
