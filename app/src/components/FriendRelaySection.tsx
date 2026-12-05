@@ -21,7 +21,7 @@ import {
   UserX,
   Users,
 } from "lucide-react";
-import { Switch } from "@heroui/react";
+import { Label, ListBox, Select, Switch, ToggleButton, ToggleButtonGroup } from "@heroui/react";
 import { renderSVG } from "uqr";
 import {
   api,
@@ -545,7 +545,7 @@ export function FriendRelaySection({
           <KeyRound className="size-3.5 text-muted-foreground" />
           <span>{t("签发短期邀请 Token（HMAC-SHA256 防伪且可随时秒级吊销）")}</span>
         </div>
-        <div className="grid gap-2 sm:grid-cols-3">
+        <div className="grid gap-2 sm:grid-cols-2">
           <Input
             variant="secondary"
             value={tokenLabel}
@@ -553,33 +553,59 @@ export function FriendRelaySection({
             placeholder={t("备注名称，如：小王周末用")}
             disabled={issuingToken || disabled}
           />
-          <select
+          <Select
             aria-label={t("绑定指定好友设备（可选）")}
-            className="h-9 rounded-md border border-border bg-background px-2.5 text-xs"
-            value={tokenBoundId}
-            onChange={(e) => setTokenBoundId(e.target.value)}
-            disabled={issuingToken || disabled}
+            selectedKey={tokenBoundId || "__any__"}
+            isDisabled={issuingToken || disabled}
+            onSelectionChange={(key) => {
+              const val = String(key ?? "__any__");
+              setTokenBoundId(val === "__any__" ? "" : val);
+            }}
           >
-            <option value="">{t("不限好友公钥（持有效 Token 即可）")}</option>
-            {knownFriends.map((f) => (
-              <option key={f.endpoint_id} value={f.endpoint_id}>
-                {t("仅限：{{name}}", { name: f.name })}
-              </option>
-            ))}
-          </select>
-          <div className="flex items-center gap-1.5">
+            <Select.Trigger className="w-full min-w-0 text-xs">
+              <Select.Value />
+              <Select.Indicator />
+            </Select.Trigger>
+            <Select.Popover>
+              <ListBox>
+                <ListBox.Item id="__any__" textValue={t("不限好友公钥（持有效 Token 即可）")}>
+                  <Label>{t("不限好友公钥（持有效 Token 即可）")}</Label>
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+                {knownFriends.map((f) => {
+                  const label = t("仅限：{{name}}", { name: f.name });
+                  return (
+                    <ListBox.Item key={f.endpoint_id} id={f.endpoint_id} textValue={label}>
+                      <Label>{label}</Label>
+                      <ListBox.ItemIndicator />
+                    </ListBox.Item>
+                  );
+                })}
+              </ListBox>
+            </Select.Popover>
+          </Select>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="shrink-0 text-[11px] text-muted-foreground">{t("有效期")}</span>
+          <ToggleButtonGroup
+            aria-label={t("邀请 Token 有效期")}
+            size="sm"
+            fullWidth
+            selectionMode="single"
+            disallowEmptySelection
+            className="min-w-0 flex-1"
+            selectedKeys={[String(tokenTtl)]}
+            onSelectionChange={(keys) => {
+              const key = [...keys][0];
+              if (key != null) setTokenTtl(Number(key));
+            }}
+          >
             {TTL_PRESETS.map((p) => (
-              <Button
-                key={p.key}
-                type="button"
-                size="xs"
-                variant={tokenTtl === p.secs ? "secondary" : "outline"}
-                onClick={() => setTokenTtl(p.secs)}
-              >
+              <ToggleButton key={p.key} id={String(p.secs)} isDisabled={issuingToken || disabled}>
                 {ttlLabel(p.key)}
-              </Button>
+              </ToggleButton>
             ))}
-          </div>
+          </ToggleButtonGroup>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="outline" disabled={issuingToken || disabled} onClick={() => void issueToken()}>

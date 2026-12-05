@@ -2098,6 +2098,8 @@
   "绑定指定好友设备（可选）": "Bind to specific friend (optional)",
   "不限好友公钥（持有效 Token 即可）": "Any friend with this valid token",
   "仅限：{{name}}": "Bound to: {{name}}",
+  "有效期": "Valid for",
+  "邀请 Token 有效期": "Invite token lifetime",
   "签发邀请 Token": "Issue invite token",
   "提示：开启共享中继后将自动生成包含本机地址与 TLS 指纹的完整分享二维码。": "Tip: enabling the shared relay generates share links & QR codes with your address and TLS fingerprint.",
   "已吊销": "Revoked",
