@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Tabs } from "@heroui/react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -554,27 +555,31 @@ export function RescueScreenView({
           </label>
         )}
 
-        <div className="inline-flex gap-0.5 rounded-lg border border-border bg-muted-surface/40 p-0.5">
-          {(
-            [
-              ["balanced", rt("均衡", locale)],
-              ["sharp", rt("清晰", locale)],
-              ["smooth", rt("流畅", locale)],
-            ] as const
-          ).map(([q, label]) => (
-            <Button
-              key={q}
-              variant={quality === q ? "secondary" : "ghost"}
-              size="xs"
-              onClick={() => {
-                setQuality(q);
-                client.sendScreenViewer({ t: "set_quality", quality: q });
-              }}
-            >
-              {label}
-            </Button>
-          ))}
-        </div>
+        <Tabs
+          selectedKey={quality}
+          onSelectionChange={(key) => {
+            const q = key as RescueQuality;
+            setQuality(q);
+            client.sendScreenViewer({ t: "set_quality", quality: q });
+          }}
+        >
+          <Tabs.ListContainer>
+            <Tabs.List aria-label={rt("画质", locale)}>
+              {(
+                [
+                  ["balanced", rt("均衡", locale)],
+                  ["sharp", rt("清晰", locale)],
+                  ["smooth", rt("流畅", locale)],
+                ] as const
+              ).map(([q, label]) => (
+                <Tabs.Tab key={q} id={q}>
+                  {label}
+                  <Tabs.Indicator />
+                </Tabs.Tab>
+              ))}
+            </Tabs.List>
+          </Tabs.ListContainer>
+        </Tabs>
 
         <Button
           variant={viewport.mode === "native" ? "secondary" : "outline"}

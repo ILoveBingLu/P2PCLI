@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { LoaderCircle } from "lucide-react";
+import { Tabs } from "@heroui/react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -217,23 +218,29 @@ export function RescueApp() {
             {snapshot.pingMs != null && <span className="text-xs text-muted-foreground">{snapshot.pingMs} ms</span>}
           </div>
 
-          <div className="inline-flex gap-0.5 rounded-lg border border-border bg-muted-surface/40 p-0.5">
-            {snapshot.screenSupported && (
-              <Button variant={activeTab === "screen" ? "secondary" : "ghost"} size="sm" onClick={() => setActiveTab("screen")}>
-                {rt("远程屏幕", locale)}
-              </Button>
-            )}
-            <Button
-              variant={activeTab === "terminal" ? "secondary" : "ghost"}
-              size="sm"
-              onClick={() => {
-                setActiveTab("terminal");
-                setTermMounted(true);
-              }}
-            >
-              {rt("虚拟终端", locale)}
-            </Button>
-          </div>
+          <Tabs
+            selectedKey={activeTab}
+            onSelectionChange={(key) => {
+              const tab = key === "terminal" ? "terminal" : "screen";
+              setActiveTab(tab);
+              if (tab === "terminal") setTermMounted(true);
+            }}
+          >
+            <Tabs.ListContainer>
+              <Tabs.List aria-label={rt("远程屏幕", locale)}>
+                {snapshot.screenSupported && (
+                  <Tabs.Tab id="screen">
+                    {rt("远程屏幕", locale)}
+                    <Tabs.Indicator />
+                  </Tabs.Tab>
+                )}
+                <Tabs.Tab id="terminal">
+                  {rt("虚拟终端", locale)}
+                  <Tabs.Indicator />
+                </Tabs.Tab>
+              </Tabs.List>
+            </Tabs.ListContainer>
+          </Tabs>
 
           <div className="ml-auto flex items-center gap-2">
             {langButton}

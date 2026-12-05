@@ -39,6 +39,7 @@ const EN_MAP: Record<string, string> = {
   "正在请求开启远程屏幕…": "Requesting remote screen stream…",
   "当前浏览器不支持 WebCodecs VideoDecoder，无法解码视频画面，但你仍可使用「虚拟终端」标签页进行命令行救火。": "This browser lacks WebCodecs VideoDecoder support. Video streaming is unavailable, but you can still use the Virtual Terminal tab.",
   "清晰": "Sharp",
+  "画质": "Quality",
   "均衡": "Balanced",
   "流畅": "Smooth",
   "适应": "Fit",
