@@ -292,7 +292,8 @@ pub fn gui_pipe_present(data_dir: &Path) -> bool {
     if unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1) }.as_bool() {
         return true;
     }
-    unsafe { GetLastError() } == ERROR_SEM_TIMEOUT
+    let err = unsafe { GetLastError() };
+    err == ERROR_SEM_TIMEOUT
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
