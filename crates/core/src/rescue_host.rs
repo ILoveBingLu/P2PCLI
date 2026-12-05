@@ -135,6 +135,9 @@ struct ActiveSessionState {
     ws_out: mpsc::UnboundedSender<Message>,
     viewer_outs: HashMap<u32, mpsc::UnboundedSender<OutFrame>>,
     task: Option<AbortHandle>,
+    /// 开会话时所在的 tokio 运行时。吊销、踢人是从界面的同步命令（主线程，没有运行时）调过来的，
+    /// 收尾的延时任务要放回这个运行时里跑，直接 tokio::spawn 会 panic，软件闪退
+    rt: tokio::runtime::Handle,
 }
 
 struct Inner {
@@ -269,6 +272,7 @@ impl RescueHostManager {
                 ws_out: ws_out_tx.clone(),
                 viewer_outs: HashMap::new(),
                 task: None,
+                rt: tokio::runtime::Handle::current(),
             });
         }
 
@@ -325,7 +329,7 @@ impl RescueHostManager {
     }
 
     pub fn kick_viewer(&self, viewer_id: u32) -> bool {
-        let (ws_out, viewer_out, viewer_name) = {
+        let (ws_out, viewer_out, viewer_name, rt) = {
             let mut guard = self.inner.session.lock().unwrap();
             let Some(s) = guard.as_mut() else {
                 return false;
@@ -333,7 +337,7 @@ impl RescueHostManager {
             let removed = s.viewers.remove(&viewer_id);
             let out = s.viewer_outs.remove(&viewer_id);
             let name = removed.map(|v| v.viewer_label);
-            (s.ws_out.clone(), out, name)
+            (s.ws_out.clone(), out, name, s.rt.clone())
         };
         if viewer_out.is_none() && viewer_name.is_none() {
             return false;
@@ -343,7 +347,7 @@ impl RescueHostManager {
                 reason: "被控端已断开当前救援连接".into(),
             }));
         }
-        tokio::spawn(async move {
+        rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(60)).await;
             send_relay_text(
                 &ws_out,
@@ -385,7 +389,7 @@ impl RescueHostManager {
             let _ = s.ws_out.send(Message::Close(None));
             if let Some(abort) = s.task.take() {
                 let ws_out = s.ws_out.clone();
-                tokio::spawn(async move {
+                s.rt.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(80)).await;
                     let _ = ws_out.send(Message::Close(None));
                     abort.abort();
@@ -1803,4 +1807,73 @@ async fn run_rescue_screen(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 放一个“正在进行”的会话进去：后台任务在 rt 里挂着，带一个已连上的浏览器
+    fn manager_with_session(rt: &tokio::runtime::Runtime) -> (RescueHostManager, mpsc::UnboundedReceiver<Message>, mpsc::UnboundedReceiver<OutFrame>, AbortHandle) {
+        let m = RescueHostManager::new(Arc::new(NoopRescueCallbacks));
+        let (ws_tx, ws_rx) = mpsc::unbounded_channel();
+        let (viewer_tx, viewer_rx) = mpsc::unbounded_channel();
+        let task = rt.spawn(async { tokio::time::sleep(Duration::from_secs(3600)).await }).abort_handle();
+        let mut viewers = HashMap::new();
+        viewers.insert(7, RescueActiveViewer { viewer_id: 7, viewer_label: "Chrome".into(), remote_ip: None, sas_code: "123456".into(), control: true, connected_at: 0 });
+        let mut viewer_outs = HashMap::new();
+        viewer_outs.insert(7, viewer_tx);
+        *m.inner.session.lock().unwrap() = Some(ActiveSessionState {
+            session_id: 1,
+            server_url: "https://example.invalid".into(),
+            viewer_url: None,
+            passcode: Some("ABCD-EFGH-JKLM".into()),
+            room_id: "room".into(),
+            psk: [7; 32],
+            created_at_unix: 0,
+            expires_at_unix: 0,
+            expires_at: Instant::now() + Duration::from_secs(600),
+            passcode_expired: false,
+            view_only: false,
+            revoked: false,
+            viewers,
+            pending: HashMap::new(),
+            ws_out: ws_tx,
+            viewer_outs,
+            task: Some(task.clone()),
+            rt: rt.handle().clone(),
+        });
+        (m, ws_rx, viewer_rx, task)
+    }
+
+    /// 界面上点“一键吊销”走的是同步命令，在主线程上调，那里没有 tokio 运行时：以前直接 panic 闪退
+    #[test]
+    fn revoke_from_thread_without_runtime_does_not_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (m, mut ws_rx, mut viewer_rx, task) = manager_with_session(&rt);
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err(), "这个线程不该有运行时");
+            m.revoke();
+            assert!(!m.status().active);
+        })
+        .join()
+        .expect("吊销不该 panic");
+        // 通知了浏览器、告诉了中继，后台任务也被停掉
+        assert!(matches!(viewer_rx.try_recv(), Ok(OutFrame::Control(RescueHostMsg::Revoked { .. }))));
+        assert!(matches!(ws_rx.try_recv(), Ok(Message::Text(_))));
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
+        assert!(task.is_finished(), "吊销后会话的后台任务要停掉");
+    }
+
+    #[test]
+    fn kick_viewer_from_thread_without_runtime_does_not_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (m, mut ws_rx, mut viewer_rx, _task) = manager_with_session(&rt);
+        let kicked = std::thread::spawn(move || m.kick_viewer(7)).join().expect("踢人不该 panic");
+        assert!(kicked);
+        assert!(matches!(viewer_rx.try_recv(), Ok(OutFrame::Control(RescueHostMsg::Revoked { .. }))));
+        // 延时 60 毫秒后让中继断开这个浏览器
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
+        assert!(matches!(ws_rx.try_recv(), Ok(Message::Text(t)) if t.as_str().contains("kick_viewer")));
+    }
 }
