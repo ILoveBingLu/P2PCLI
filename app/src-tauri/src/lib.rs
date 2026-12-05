@@ -1929,7 +1929,7 @@ async fn open_editor_window(app: AppHandle, state: State<'_, AppState>, endpoint
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(14.0, 24.0));
+        .traffic_light_position(tauri::LogicalPosition::new(14.0, 30.0));
     #[cfg(target_os = "windows")]
     let builder = {
         use tauri_plugin_window_controls::WindowControlsBuilderExt;
