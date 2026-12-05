@@ -23,12 +23,20 @@ inputs:
     description: Mac 代码签名证书的密码
     required: false
     default: ""
+  channel:
+    description: 发布通道（stable 或 canary）
+    required: false
+    default: "stable"
+  version-override:
+    description: 可选构建期版本号覆盖（例如 0.1.34-canary.42）
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
     - name: 标签要和软件版本一致
-      if: github.ref_type == 'tag'
+      if: github.ref_type == 'tag' && inputs.channel != 'canary'
       shell: bash
       run: |
         want="v$(node -p "require('./app/src-tauri/tauri.conf.json').version")"
@@ -116,6 +124,9 @@ runs:
       env:
         TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.signing-key }}
         TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        P2PCLI_CHANNEL: ${{ inputs.channel }}
+        VITE_P2PCLI_CHANNEL: ${{ inputs.channel }}
+        CANARY_VERSION_OVERRIDE: ${{ inputs.version-override }}
         # Tauri 发现在 CI 里就跳过 dmg 窗口的排版（背景图、图标位置），GitHub 的 Mac 机器能排，让它照常排
         TAURI_BUNDLER_DMG_IGNORE_CI: "true"
         APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -124,36 +135,65 @@ runs:
           echo "仓库 Secrets 里没有 TAURI_SIGNING_PRIVATE_KEY，在线更新包签不了名"
           exit 1
         fi
-        pnpm tauri build --target ${{ inputs.target }} --bundles ${{ inputs.bundles }} \
-          --config '{"bundle":{"createUpdaterArtifacts":true}}'
+        if [ "${{ inputs.channel }}" = "canary" ]; then
+          canary_json="$(node -e '
+            const fs = require("fs");
+            const canary = JSON.parse(fs.readFileSync("app/src-tauri/tauri.canary.conf.json", "utf8"));
+            const ver = (process.env.CANARY_VERSION_OVERRIDE || "").trim();
+            if (ver) canary.version = ver;
+            canary.bundle = { ...(canary.bundle || {}), createUpdaterArtifacts: true };
+            process.stdout.write(JSON.stringify(canary));
+          ')"
+          pnpm tauri build --target ${{ inputs.target }} --bundles ${{ inputs.bundles }} --config "$canary_json"
+        else
+          pnpm tauri build --target ${{ inputs.target }} --bundles ${{ inputs.bundles }} \
+            --config '{"bundle":{"createUpdaterArtifacts":true}}'
+        fi
 
     - name: 验证 Linux CLI 安装
       if: runner.os == 'Linux'
       shell: bash
+      env:
+        P2PCLI_CHANNEL: ${{ inputs.channel }}
       run: cargo test --locked --release -p p2pcli-app --lib cli::tests --target ${{ inputs.target }}
 
     - name: 收集安装包
       shell: bash
+      env:
+        CANARY_VERSION_OVERRIDE: ${{ inputs.version-override }}
       run: |
-        # 推 ci/ 分支试编时没有标签，版本号从配置里读
-        ver="$(node -p "require('./app/src-tauri/tauri.conf.json').version")"
+        # 推 ci/ 分支或 Canary 构建设有构建期版本号覆盖；其余从配置里读
+        ver="${CANARY_VERSION_OVERRIDE:-$(node -p "require('./app/src-tauri/tauri.conf.json').version")}"
+        if [ "${{ inputs.channel }}" = "canary" ]; then
+          app_name="P2PCLI Canary"
+          file_prefix="P2PCLI-Canary"
+        else
+          app_name="P2PCLI"
+          file_prefix="P2PCLI"
+        fi
         b="target/${{ inputs.target }}/release/bundle"
         mkdir -p dist
+        shopt -s nullglob
         if [ -d "$b/macos" ]; then
           # 整个 app 要有完整的签名，只有编译器自带的签名时，下载后会提示“已损坏，无法打开”
-          codesign --verify --deep --strict --verbose=2 "$b/macos/P2PCLI.app"
+          codesign --verify --deep --strict --verbose=2 "$b/macos/${app_name}.app"
           # 用了证书就要真的签上：认人规则是证书，不是程序指纹
-          req="$(codesign -dr - "$b/macos/P2PCLI.app" 2>&1)"
+          req="$(codesign -dr - "$b/macos/${app_name}.app" 2>&1)"
           echo "$req"
           if [ -n "$APPLE_SIGNING_IDENTITY" ] && ! echo "$req" | grep -q "certificate root"; then
             echo "::error::Mac 安装包没有用签名证书签上"
             exit 1
           fi
-          cp "$b/dmg/P2PCLI_${ver}_${{ inputs.arch }}.dmg" dist/
-          cp "$b/macos/P2PCLI.app.tar.gz" "dist/P2PCLI_${ver}_${{ inputs.arch }}.app.tar.gz"
-          cp "$b/macos/P2PCLI.app.tar.gz.sig" "dist/P2PCLI_${ver}_${{ inputs.arch }}.app.tar.gz.sig"
+          dmg_files=("$b/dmg/"*.dmg)
+          tar_files=("$b/macos/"*.app.tar.gz)
+          if [ "${#dmg_files[@]}" -ne 1 ] || [ "${#tar_files[@]}" -ne 1 ]; then
+            echo "期望 1 个 DMG 与 1 个 app.tar.gz，实际找到 ${#dmg_files[@]} / ${#tar_files[@]}"
+            exit 1
+          fi
+          cp "${dmg_files[0]}" "dist/${file_prefix}_${ver}_${{ inputs.arch }}.dmg"
+          cp "${tar_files[0]}" "dist/${file_prefix}_${ver}_${{ inputs.arch }}.app.tar.gz"
+          cp "${tar_files[0]}.sig" "dist/${file_prefix}_${ver}_${{ inputs.arch }}.app.tar.gz.sig"
         elif [ "$RUNNER_OS" = "Linux" ]; then
-          shopt -s nullglob
           for kind in appimage deb rpm; do
             ext="$kind"
             [ "$kind" != "appimage" ] || ext="AppImage"
@@ -162,17 +202,22 @@ runs:
               echo "期望一个 $kind 安装包，实际找到 ${#files[@]} 个"
               exit 1
             fi
-            out="dist/P2PCLI_${ver}_${{ inputs.arch }}.$ext"
+            out="dist/${file_prefix}_${ver}_${{ inputs.arch }}.$ext"
             cp "${files[0]}" "$out"
             cp "${files[0]}.sig" "$out.sig"
           done
         else
-          cp "$b/nsis/P2PCLI_${ver}_${{ inputs.arch }}-setup.exe" dist/
-          cp "$b/nsis/P2PCLI_${ver}_${{ inputs.arch }}-setup.exe.sig" dist/
+          nsis_files=("$b/nsis/"*-setup.exe)
+          if [ "${#nsis_files[@]}" -ne 1 ]; then
+            echo "期望一个 Windows 安装包，实际找到 ${#nsis_files[@]} 个"
+            exit 1
+          fi
+          cp "${nsis_files[0]}" "dist/${file_prefix}_${ver}_${{ inputs.arch }}-setup.exe"
+          cp "${nsis_files[0]}.sig" "dist/${file_prefix}_${ver}_${{ inputs.arch }}-setup.exe.sig"
           # 便携版（绿色版）：和安装目录里一样的几样东西、一样的文件名，加一个 portable 标记，解压就能用。
           # 主程序不能叫 P2PCLI.exe：Windows 文件名不分大小写，会和命令行工具 p2pcli.exe 撞成同一个文件（安装版也叫 p2pcli-app.exe）
           # 有标记时数据放在旁边的 data 文件夹里，不往系统里写东西（见 p2pcli_core::control::PORTABLE_MARKER）
-          p="target/portable/P2PCLI"
+          p="target/portable/${file_prefix}"
           rm -rf target/portable
           mkdir -p "$p/session-tools"
           cp "target/${{ inputs.target }}/release/p2pcli-app.exe" "$p/p2pcli-app.exe"
@@ -182,7 +227,7 @@ runs:
           cp -R app/src-tauri/resources/session-tools/windows/. "$p/session-tools/"
           : > "$p/portable"
           printf '%s\r\n' \
-            "P2PCLI ${ver} 便携版" \
+            "${app_name} ${ver} 便携版" \
             "" \
             "解压后双击 p2pcli-app.exe 就能用，不用安装（p2pcli.exe 是命令行工具，不是主程序）。" \
             "设备、身份、设置和日志都放在旁边的 data 文件夹里（第一次打开时建）：整个文件夹拷到 U 盘、换台电脑接着用；删掉文件夹就清干净了。" \
@@ -190,8 +235,8 @@ runs:
             "有新版时软件会提示，到发布页下载新的便携版 zip，解压覆盖这个文件夹（data 文件夹不用动）。" \
             "别删 portable 这个文件：没有它就当成安装版，数据改放到系统的用户目录。" \
             "需要系统自带的 WebView2（Windows 11 和更新过的 Windows 10 都有）。" > "$p/便携版说明.txt"
-          (cd target/portable && 7z a -tzip -mx=9 "../../dist/P2PCLI_${ver}_${{ inputs.arch }}-portable.zip" P2PCLI > /dev/null)
-          7z l "dist/P2PCLI_${ver}_${{ inputs.arch }}-portable.zip"
+          (cd target/portable && 7z a -tzip -mx=9 "../../dist/${file_prefix}_${ver}_${{ inputs.arch }}-portable.zip" "${file_prefix}" > /dev/null)
+          7z l "dist/${file_prefix}_${ver}_${{ inputs.arch }}-portable.zip"
           # 五样东西都要在（主程序、命令行、psmux、系统服务组件、标记），少一个这次就不发
           for f in p2pcli-app.exe p2pcli.exe psmux.exe p2pcli-service.exe portable; do
             test -f "$p/$f" || { echo "::error::便携版里缺 $f"; exit 1; }

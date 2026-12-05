@@ -96,15 +96,23 @@ pub(crate) enum ProxyMode {
     Manual,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_autostart_off() -> bool {
+    !p2pcli_core::channel::default_autostart_enabled(p2pcli_core::channel::current())
+}
+
+fn default_ai_hint_off() -> bool {
+    !p2pcli_core::channel::default_ai_hint_auto(p2pcli_core::channel::current())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Settings {
     #[serde(default)]
     proxy: Option<String>,
     /// 代理模式（off / system / manual）；旧配置缺省时按是否填过 manual proxy 推断
     #[serde(default)]
     proxy_mode: Option<ProxyMode>,
-    /// 关掉开机自动启动；桌面端默认开启自启（`!autostart_off == true`）
-    #[serde(default)]
+    /// 关掉开机自动启动；正式版默认开启自启（`!autostart_off == true`），Canary 默认关闭
+    #[serde(default = "default_autostart_off")]
     autostart_off: bool,
     /// 开机自启时弹出主窗口；默认 false（静默收敛至系统托盘）
     #[serde(default)]
@@ -127,8 +135,8 @@ pub(crate) struct Settings {
     /// 本机作为被控端时，各 AI 的自定义启动命令
     #[serde(default)]
     agent_commands: BTreeMap<String, String>,
-    /// 不给本机的 AI 自动安装 p2pcli 使用说明；默认装
-    #[serde(default)]
+    /// 不给本机的 AI 自动安装 p2pcli 使用说明；正式版默认装，Canary 默认不自动装
+    #[serde(default = "default_ai_hint_off")]
     ai_hint_off: bool,
     /// 不让别的设备看本机画面；默认能看（受信设备直接看，别的设备要本机点同意）
     #[serde(default)]
@@ -176,6 +184,41 @@ pub(crate) struct Settings {
     /// 临时浏览器救援默认使用的服务器地址
     #[serde(default)]
     pub(crate) rescue_server: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            proxy: None,
+            proxy_mode: None,
+            autostart_off: default_autostart_off(),
+            autostart_show_window: false,
+            screen_single_window_off: false,
+            server: None,
+            device_name: None,
+            relay: None,
+            relay_pool: None,
+            lan_hidden: false,
+            agent_commands: BTreeMap::new(),
+            ai_hint_off: default_ai_hint_off(),
+            screen_off: false,
+            screen_view_only: false,
+            inbox_dir: None,
+            screen_guide_done: false,
+            screen_privacy: Default::default(),
+            screen_disconnect_lock: Default::default(),
+            web_ide_license_accepted: false,
+            dual_rendezvous_off: false,
+            screen_clip_hdrop_off: false,
+            screen_clip_hdrop_max_mb: None,
+            bind_physical_nic: false,
+            trust_overlay_nics: false,
+            screen_mic_device: None,
+            #[cfg(desktop)]
+            friend_relay: None,
+            rescue_server: None,
+        }
+    }
 }
 
 pub(crate) fn settings_path(dir: &Path) -> PathBuf {
@@ -2955,19 +2998,29 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let dir = data_dir.clone();
-                // 便携版不往系统里写东西：命令行工具、AI 使用说明都等用户在设置里自己点
+                // 便携版与 Canary 不在启动时自动覆写全局命令行、SSH 配置与 AI 使用说明
                 let portable = portable();
+                let canary = p2pcli_core::channel::is_canary();
+                let auto_global = p2pcli_core::channel::should_auto_install_global_entries(
+                    p2pcli_core::channel::current(),
+                    portable,
+                );
                 if portable {
                     info!(dir = %data_dir.display(), "便携版：数据放在程序旁边");
                 }
+                if canary {
+                    info!("Canary 通道：跳过启动时自动覆写全局命令行、SSH 配置与 AI 使用说明");
+                }
                 std::thread::spawn(move || {
-                    if !portable {
+                    if auto_global {
                         cli::auto_install(&dir);
                     }
-                    // 命令行装好以后：已经生成过的 SSH 配置按现在的格式重写一遍
-                    ssh::refresh(&dir);
+                    // 命令行装好以后：已经生成过的 SSH 配置按现在的格式重写一遍（Canary 不碰全局 ~/.ssh/p2pcli_hosts）
+                    if !canary {
+                        ssh::refresh(&dir);
+                    }
                 });
-                let hint_on = !portable && !app.state::<AppState>().settings.lock().unwrap().ai_hint_off;
+                let hint_on = auto_global && !app.state::<AppState>().settings.lock().unwrap().ai_hint_off;
                 std::thread::spawn(move || ai_hint::auto_install(hint_on));
                 autostart::auto_sync_on_startup(autostart_enabled, autostart_silent, portable);
             }
@@ -3016,6 +3069,14 @@ pub fn run() {
                 }
             });
 
+            // macOS / Linux Canary 更新主窗口标题以便与正式版区分
+            #[cfg(all(desktop, not(windows)))]
+            if p2pcli_core::channel::is_canary()
+                && let Some(win) = app.get_webview_window("main")
+            {
+                let _ = win.set_title(p2pcli_core::channel::APP_NAME);
+            }
+
             // macOS 主窗口一创建先隐藏红绿灯，等前端启动屏淡出后再恢复显示
             #[cfg(target_os = "macos")]
             if let Some(win) = app.get_webview_window("main") {
@@ -3037,6 +3098,7 @@ pub fn run() {
                     .find(|window| window.label == "main")
                     .ok_or_else(|| anyhow::anyhow!("缺少主窗口配置"))?;
                 let mut builder = tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .title(p2pcli_core::channel::APP_NAME)
                     .visible(false)
                     // 与 styles.css 的标题栏高度一致，控件由 Win32 层承载。
                     .window_controls_height(44);
@@ -3049,11 +3111,12 @@ pub fn run() {
             // 托盘图标：只有桌面端有
             #[cfg(desktop)]
             {
-            let show = MenuItem::with_id(app, "show", "显示 P2PCLI", true, None::<&str>)?;
+            let show_label = format!("显示 {}", p2pcli_core::channel::APP_NAME);
+            let show = MenuItem::with_id(app, "show", &show_label, true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             let mut tray = TrayIconBuilder::with_id("main")
-                .tooltip("P2PCLI")
+                .tooltip(p2pcli_core::channel::APP_NAME)
                 .menu(&menu)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "show" => show_main(app),
@@ -3070,7 +3133,12 @@ pub fn run() {
             // Mac 菜单栏按苹果的规矩用单色模板图，系统按菜单栏深浅自动染色；Windows 托盘用彩色图标
             #[cfg(target_os = "macos")]
             {
-                tray = tray.icon(tauri::include_image!("icons/tray-template.png")).icon_as_template(true);
+                let tray_icon = if p2pcli_core::channel::is_canary() {
+                    tauri::include_image!("icons/canary/tray-template.png")
+                } else {
+                    tauri::include_image!("icons/tray-template.png")
+                };
+                tray = tray.icon(tray_icon).icon_as_template(true);
             }
             #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() {
@@ -3339,4 +3407,20 @@ pub fn run() {
         #[cfg(not(target_os = "macos"))]
         let _ = (app, event);
     });
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_follow_release_channel() {
+        let s = Settings::default();
+        let parsed: Settings = serde_json::from_str("{}").unwrap();
+        let expect_canary = p2pcli_core::channel::is_canary();
+        assert_eq!(s.autostart_off, expect_canary);
+        assert_eq!(s.ai_hint_off, expect_canary);
+        assert_eq!(parsed.autostart_off, expect_canary);
+        assert_eq!(parsed.ai_hint_off, expect_canary);
+    }
 }

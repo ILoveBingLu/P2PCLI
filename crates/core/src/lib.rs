@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod approval;
+pub mod channel;
 pub mod launchers;
 pub mod client;
 pub mod collaboration;

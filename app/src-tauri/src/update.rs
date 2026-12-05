@@ -26,7 +26,7 @@ pub struct UpdateView {
 }
 
 /// 发布页：便携版有新版时打开这里下载
-const RELEASE_PAGE: &str = "https://github.com/ILoveBingLu/P2PCLI/releases/latest";
+const RELEASE_PAGE: &str = p2pcli_core::channel::RELEASE_PAGE;
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

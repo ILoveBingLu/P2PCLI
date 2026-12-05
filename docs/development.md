@@ -184,3 +184,12 @@ node --test scripts/check-session-tools.test.mjs
 默认使用 Tauri 传入的 `TAURI_ENV_TARGET_TRIPLE`，因此 `pnpm run build --target ...` 自动适配；手动校验可指定 `--target`，否则读取 Rust 主机目标。旧命令 `pnpm run prepare:session-tools` 保留为本地校验兼容入口，已移除下载和源码编译流程。历史 `.cache/session-tools` 缓存不再使用，也不参与打包。
 
 维护者升级组件时应从清单中的官方项目获取发布文件，核对发布归档哈希，将二进制、许可证与清单一并更新，并运行全平台校验；不要在开发启动脚本中添加下载或编译逻辑。
+
+## Canary 预览版与双线自动更新
+
+`P2PCLI Canary` 作为独立并存桌面应用与正式版并行运行，用于开发者日常自测与跨版本互连，不干扰面向普通用户的 `main` 分支与正式版 `latest` 更新通道：
+
+- **同机并存与彻底隔离**：通过编译期环境变量 `P2PCLI_CHANNEL=canary` 与叠加配置 `app/src-tauri/tauri.canary.conf.json` 切换应用名（`P2PCLI Canary`）、标识（`io.github.ilovebinglu.p2pcli.canary`）、独立图标、独立数据目录与设备身份、独立系统自启项与 Windows 服务名/命名管道；区域网 mDNS 协议（`p2pcli`）保持互通，便于直接测试 Canary ↔ 正式版互连。
+- **不覆写正式版全局入口**：Canary 默认关闭开机自启与启动时自动覆盖全局 `p2pcli` CLI、`~/.ssh/p2pcli_hosts` 与 AI `SKILL.md`（需要时可在设置页手动触发）。
+- **零分支污染与双线发布**：日常开发分支（如 `dev/p2pcli-polish`）保持正式版配置，仅在 CI 打包阶段由 `.github/workflows/canary-release.yml`（`workflow_dispatch`，可选 `fast` 双平台或 `desktop` 桌面 7 平台；推送 `canary-ci/**` 触发全桌面 7 平台 dry-run）动态叠加版本号 `<主次修订>-canary.<run_number>`。若 `main` 先发布了新正式版，只需将 `origin/main` 合并进开发分支，Canary 版号即自动跟随递增。
+- **Pre-release 双层托管**：每次发布创建不可变版本化 Pre-release `canary-v<version>`（承载安装包与 `.sig`，自动保留最近 5 版）并更新固定 Pre-release 标签 `canary` 上的 `latest.json`（均严格使用 `--prerelease --latest=false`，不污染正式版 `/releases/latest`）。
