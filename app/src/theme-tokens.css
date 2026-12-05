@@ -1,0 +1,56 @@
+/* 软件和救火页面共用的主题变量：把 HeroUI 的变量接到 Tailwind 的颜色名上，再起几个本软件用的别名。
+   styles.css、rescue/rescue.css 都在引入 HeroUI 之后引入它 */
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-surface: var(--muted-surface);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --font-sans:
+    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-mono: "Cascadia Code", "SF Mono", Consolas, monospace;
+}
+
+:root,
+.terminal-scope {
+  /* 本软件用的别名，指向 HeroUI 的主题变量。终端区域（.terminal-scope）换成暗色变量后要重新算一遍，所以也写在它上面 */
+  --card: var(--surface);
+  --card-foreground: var(--surface-foreground);
+  --popover: var(--overlay);
+  --popover-foreground: var(--overlay-foreground);
+  --primary: var(--accent);
+  --primary-foreground: var(--accent-foreground);
+  --secondary: var(--default);
+  --secondary-foreground: var(--default-foreground);
+  --muted-surface: var(--surface-secondary);
+  --muted-foreground: var(--muted);
+  --destructive: var(--danger);
+  --input: var(--field-border);
+  --ring: var(--focus);
+  --sidebar: var(--background);
+
+  /* User preference: no added focus outline, ring or focused field border. */
+  --field-border-focus: var(--field-border);
+  --focus: transparent;
+}

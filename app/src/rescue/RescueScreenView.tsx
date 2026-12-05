@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   buildCursorLook,
   formatBitrateMbps,
@@ -529,12 +532,12 @@ export function RescueScreenView({
 
   return (
     <div ref={wrapRef} className="rescue-screen-root" style={{ display: active ? "flex" : "none" }}>
-      <div className="rescue-screen-toolbar">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface/80 px-3 py-1.5 text-xs">
         {started && started.displays.length > 1 && (
           <label className="flex items-center gap-1">
             <span>{rt("屏幕：", locale)}</span>
             <select
-              className="rescue-select"
+              className="rounded-md border border-border bg-muted-surface px-2 py-1 text-xs"
               value={displayId}
               onChange={(e) => {
                 const next = e.target.value;
@@ -551,7 +554,7 @@ export function RescueScreenView({
           </label>
         )}
 
-        <div className="rescue-tabs">
+        <div className="inline-flex gap-0.5 rounded-lg border border-border bg-muted-surface/40 p-0.5">
           {(
             [
               ["balanced", rt("均衡", locale)],
@@ -559,23 +562,23 @@ export function RescueScreenView({
               ["smooth", rt("流畅", locale)],
             ] as const
           ).map(([q, label]) => (
-            <button
+            <Button
               key={q}
-              type="button"
-              className={`rescue-btn rescue-btn-sm ${quality === q ? "is-active" : ""}`}
+              variant={quality === q ? "secondary" : "ghost"}
+              size="xs"
               onClick={() => {
                 setQuality(q);
                 client.sendScreenViewer({ t: "set_quality", quality: q });
               }}
             >
               {label}
-            </button>
+            </Button>
           ))}
         </div>
 
-        <button
-          type="button"
-          className={`rescue-btn rescue-btn-sm ${viewport.mode === "native" ? "is-active" : ""}`}
+        <Button
+          variant={viewport.mode === "native" ? "secondary" : "outline"}
+          size="xs"
           onClick={() =>
             setViewport((v) =>
               v.mode === "native"
@@ -590,49 +593,35 @@ export function RescueScreenView({
           }
         >
           {viewport.mode === "native" ? rt("适应", locale) : rt("原始像素 1:1", locale)}
-        </button>
+        </Button>
 
         {effectiveControl && (
           <>
-            <div style={{ position: "relative" }}>
-              <button
-                type="button"
-                className="rescue-btn rescue-btn-sm"
-                onClick={() => setShortcutOpen((v) => !v)}
-              >
+            <div className="relative">
+              <Button variant={shortcutOpen ? "secondary" : "outline"} size="xs" onClick={() => setShortcutOpen((v) => !v)}>
                 {rt("快捷指令", locale)}
-              </button>
+              </Button>
               {shortcutOpen && (
-                <div className="rescue-dropdown">
+                <div className="absolute top-full right-0 z-30 mt-1.5 flex w-60 flex-col gap-1 rounded-xl border border-border bg-overlay p-1.5 shadow-2xl">
                   {shortcuts.map((sc) => (
-                    <button
-                      key={sc.id}
-                      type="button"
-                      className="rescue-btn rescue-btn-sm"
-                      style={{ justifyContent: "space-between", width: "100%" }}
-                      onClick={() => sendChord(sc.codes)}
-                    >
+                    <Button key={sc.id} variant="ghost" size="xs" className="w-full justify-between" onClick={() => sendChord(sc.codes)}>
                       <span>{sc.label}</span>
-                      <span style={{ opacity: 0.7 }}>{sc.keys}</span>
-                    </button>
+                      <span className="text-muted-foreground">{sc.keys}</span>
+                    </Button>
                   ))}
                 </div>
               )}
             </div>
 
-            <button
-              type="button"
-              className={`rescue-btn rescue-btn-sm ${textOpen ? "is-active" : ""}`}
-              onClick={() => setTextOpen((v) => !v)}
-            >
+            <Button variant={textOpen ? "secondary" : "outline"} size="xs" onClick={() => setTextOpen((v) => !v)}>
               {rt("发送文字", locale)}
-            </button>
+            </Button>
           </>
         )}
 
-        <button
-          type="button"
-          className="rescue-btn rescue-btn-sm"
+        <Button
+          variant="outline"
+          size="xs"
           onClick={() => {
             if (document.fullscreenElement === wrapRef.current) {
               void document.exitFullscreen?.();
@@ -642,12 +631,10 @@ export function RescueScreenView({
           }}
         >
           {isFullscreen ? rt("退出全屏", locale) : rt("全屏", locale)}
-        </button>
+        </Button>
 
-        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8, color: "#9ca3af" }}>
-          {!effectiveControl && started && (
-            <span className="rescue-badge rescue-badge-amber">{rt("对方当前只允许观看画面", locale)}</span>
-          )}
+        <div className="ml-auto flex items-center gap-2 text-muted-foreground">
+          {!effectiveControl && started && <Badge variant="warning">{rt("对方当前只允许观看画面", locale)}</Badge>}
           {stats && phase === "live" && (
             <span>
               {stats.codec ? `${videoCodecDisplayName(stats.codec)} · ` : ""}
@@ -659,10 +646,9 @@ export function RescueScreenView({
       </div>
 
       {textOpen && effectiveControl && (
-        <div className="rescue-text-bar">
-          <input
+        <div className="flex items-center gap-2 border-b border-border bg-surface px-3 py-2">
+          <Input
             type="text"
-            className="rescue-input"
             autoFocus
             value={textDraft}
             placeholder={rt("在这里输入要发送到对方电脑的文本（回车发送）", locale)}
@@ -680,9 +666,8 @@ export function RescueScreenView({
               }
             }}
           />
-          <button
-            type="button"
-            className="rescue-btn rescue-btn-primary rescue-btn-sm"
+          <Button
+            size="sm"
             disabled={!textDraft}
             onClick={() => {
               if (!textDraft) return;
@@ -693,7 +678,7 @@ export function RescueScreenView({
             }}
           >
             {rt("发送", locale)}
-          </button>
+          </Button>
         </div>
       )}
 
@@ -771,7 +756,7 @@ export function RescueScreenView({
 
         {phase === "live" && noFrame && (
           <div className="rescue-overlay" style={{ background: "rgba(5, 6, 8, 0.55)" }}>
-            <p style={{ maxWidth: 420, fontSize: 13 }}>
+            <p className="max-w-[420px] text-[13px]">
               {rt("暂无画面（对方显示器可能处于休眠或锁屏中，尝试点击或按键唤醒）", locale)}
             </p>
           </div>
@@ -785,7 +770,7 @@ export function RescueScreenView({
 
         {phase === "unsupported" && (
           <div className="rescue-overlay">
-            <p style={{ maxWidth: 460, lineHeight: 1.6 }}>
+            <p className="max-w-[460px] leading-relaxed">
               {rt(
                 "当前浏览器不支持 WebCodecs VideoDecoder，无法解码视频画面，但你仍可使用「虚拟终端」标签页进行命令行救火。",
                 locale,
@@ -797,13 +782,7 @@ export function RescueScreenView({
         {phase === "ended" && (
           <div className="rescue-overlay">
             <p>{endMessage || rt("画面已结束", locale)}</p>
-            <button
-              type="button"
-              className="rescue-btn rescue-btn-primary"
-              onClick={() => setRestartToken((n) => n + 1)}
-            >
-              {rt("重新连接画面", locale)}
-            </button>
+            <Button onClick={() => setRestartToken((n) => n + 1)}>{rt("重新连接画面", locale)}</Button>
           </div>
         )}
       </div>
