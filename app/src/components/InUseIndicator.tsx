@@ -14,7 +14,10 @@ function connectedFor(since: number) {
   return minutes % 60 ? t("连了 {{hours}} 小时 {{value}} 分钟", { hours, value: minutes % 60 }) : t("连了 {{hours}} 小时", { hours });
 }
 
-/** 别人正连着本机用终端或看本机画面时，标题栏右边亮一个琥珀色的提示，点开看是谁、断开谁。没人连就不显示 */
+/**
+ * 别人正连着本机用终端或看本机画面时，标题栏右边亮一个琥珀色的提示：平时只显示几台设备，
+ * 鼠标放上去（或键盘移到它上面、面板打开时）展开成“谁在用”。点开看是谁、断开谁。没人连就不显示
+ */
 export function InUseIndicator({ sessions, screens = [], onKick, onStopScreen }: {
   sessions: SessionSummary[];
   /** 正在看本机画面的 */
@@ -30,9 +33,10 @@ export function InUseIndicator({ sessions, screens = [], onKick, onStopScreen }:
     : sessions.length === 1 ? t("{{value}} 在用本机", { value: sessions[0].name }) : t("{{length}} 台设备在用本机", { length: sessions.length });
   return (
     <Popover>
-      <Button variant="ghost" size="sm" className="titlebar-in-use" data-screen={watching ? "" : undefined} aria-label={t("本机终端正在被远程使用：{{names}}", { names })} title={t("{{names}} 正在用本机的终端", { names })}>
+      <Button variant="ghost" size="sm" className="titlebar-in-use titlebar-in-use-compact" data-screen={watching ? "" : undefined} aria-label={t("本机终端正在被远程使用：{{names}}", { names })}>
         <span className="titlebar-in-use-dot" aria-hidden="true" />
-        <span className="truncate">{label}</span>
+        <span className="in-use-count tabular-nums" aria-hidden="true">{sessions.length}</span>
+        <span className="in-use-label truncate">{label}</span>
       </Button>
       <Popover.Content placement="bottom" offset={8} className="w-80 max-w-[calc(100vw-24px)]">
         <Popover.Arrow />
