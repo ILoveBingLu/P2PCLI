@@ -478,7 +478,7 @@ pub async fn stun_probe_v6(servers: &[&str]) -> Result<StunResult> {
 }
 
 /// 同时问 [`STUN_V4_SERVERS`]，用最先回来的；哪个坏了都不用等它
-async fn stun_probe_v4_parallel() -> (std::result::Result<StunResult, String>, Vec<StunProbeDetail>) {
+pub async fn stun_probe_v4_parallel() -> (std::result::Result<StunResult, String>, Vec<StunProbeDetail>) {
     let targets = resolve_stun_targets(STUN_V4_SERVERS, false).await;
     if targets.is_empty() {
         return (Err("解析不到 IPv4 STUN 服务器地址，可能是 DNS 不通".to_string()), Vec::new());
@@ -1285,6 +1285,70 @@ mod tests {
         msg.extend_from_slice(tid);
         msg.extend_from_slice(&body);
         msg
+    }
+
+    fn build_stun_v4_response(tid: &[u8; 12], mapped: SocketAddr) -> Vec<u8> {
+        let SocketAddr::V4(m4) = mapped else { unreachable!() };
+        let port = m4.port() ^ (MAGIC_COOKIE >> 16) as u16;
+        let xip: Vec<u8> = m4.ip().octets().iter().zip(MAGIC_COOKIE.to_be_bytes()).map(|(a, k)| a ^ k).collect();
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0x0101u16.to_be_bytes());
+        msg.extend_from_slice(&12u16.to_be_bytes());
+        msg.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        msg.extend_from_slice(tid);
+        msg.extend_from_slice(&ATTR_XOR_MAPPED.to_be_bytes());
+        msg.extend_from_slice(&8u16.to_be_bytes());
+        msg.extend_from_slice(&[0, 1]);
+        msg.extend_from_slice(&port.to_be_bytes());
+        msg.extend_from_slice(&xip);
+        msg
+    }
+
+    /// 排在最前的服务器不回时，不用等它超时，直接用后面回来的两个
+    #[tokio::test]
+    async fn probe_v4_targets_skips_dead_server_without_waiting() {
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (d, a1, a2) = (dead.local_addr().unwrap(), s1.local_addr().unwrap(), s2.local_addr().unwrap());
+        let mapped: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+        let spawn_mock = |sock: UdpSocket| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                loop {
+                    let Ok((n, peer)) = sock.recv_from(&mut buf).await else { break };
+                    if n >= 20 {
+                        let tid: [u8; 12] = buf[8..20].try_into().unwrap();
+                        let _ = sock.send_to(&build_stun_v4_response(&tid, mapped), peer).await;
+                    }
+                }
+            })
+        };
+        let (t1, t2) = (spawn_mock(s1), spawn_mock(s2));
+        let targets = vec![("dead".to_string(), d), ("a".to_string(), a1), ("b".to_string(), a2)];
+        let t0 = Instant::now();
+        let (res, details) = probe_targets_detailed(&targets, "ipv4").await;
+        let res = res.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(800), "等了坏的服务器：{:?}", t0.elapsed());
+        assert_eq!(res.mapped, mapped);
+        assert_eq!(res.nat, NatKind::Cone);
+        let dead_detail = details.iter().find(|p| p.server == "dead").unwrap();
+        assert_eq!(dead_detail.family, "ipv4");
+        assert!(dead_detail.mapped.is_none());
+        assert!(details.iter().filter(|p| p.mapped.is_some()).count() == 2);
+        drop(dead);
+        t1.abort();
+        t2.abort();
+    }
+
+    /// 列表里不能再有实测不回的服务器，也要国内外都有
+    #[test]
+    fn v4_stun_servers_mix_domestic_and_overseas() {
+        assert!(STUN_V4_SERVERS.len() <= 8);
+        assert!(!STUN_V4_SERVERS.iter().any(|s| s.contains("qq.com")));
+        assert!(STUN_V4_SERVERS.iter().take(4).all(|s| s.ends_with(".cn:18000") || s.contains("miwifi") || s.contains("bilibili") || s.contains("hitv")));
+        assert!(STUN_V4_SERVERS.iter().any(|s| s.contains("google.com")));
+        assert!(STUN_V4_SERVERS.iter().any(|s| s.contains("cloudflare.com")));
     }
 
     #[test]
