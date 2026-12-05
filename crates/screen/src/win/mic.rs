@@ -20,7 +20,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, STGM_READ,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -73,8 +74,31 @@ fn device_friendly_name(dev: &IMMDevice) -> Result<String> {
     Ok(name)
 }
 
+struct ComGuard(bool);
+
+impl ComGuard {
+    /// Ensure COM is initialized on caller threads (e.g. Tokio blocking pool) and balanced
+    /// on drop so shared worker threads are not left pinned to MTA for subsequent STA callers.
+    fn init_mta() -> Self {
+        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(init.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 pub fn enumerate_render_devices() -> Result<Vec<MicDeviceCandidate>> {
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard::init_mta();
+    enumerate_render_devices_inner()
+}
+
+fn enumerate_render_devices_inner() -> Result<Vec<MicDeviceCandidate>> {
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .context("无法初始化 Windows 音频设备枚举器")?;
@@ -243,7 +267,7 @@ impl WinMicOutput {
         let thread = std::thread::Builder::new()
             .name("p2pcli-mic-out".into())
             .spawn(move || {
-                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let _com = ComGuard::init_mta();
                 let stream = match RenderStream::open(&target_id) {
                     Ok(s) => {
                         let _ = init_tx.send(Ok(()));
@@ -272,6 +296,7 @@ impl WinMicOutput {
                     }
                     std::thread::sleep(POLL_INTERVAL);
                 }
+                drop(stream);
                 debug!(device = %target_name, "虚拟麦克风写入通道已停止");
             })
             .context("无法启动虚拟麦克风播放线程")?;

@@ -205,10 +205,10 @@ pub(crate) fn effective_proxy_mode(s: &Settings) -> ProxyMode {
 pub(crate) fn resolve_proxy_settings(
     s: &Settings,
 ) -> Result<(Option<String>, Option<p2pcli_core::proxy::SystemProxyInfo>), String> {
-    let sys = p2pcli_core::proxy::detect_system_proxy();
     match effective_proxy_mode(s) {
-        ProxyMode::Off => Ok((None, Some(sys))),
+        ProxyMode::Off => Ok((None, None)),
         ProxyMode::System => {
+            let sys = p2pcli_core::proxy::detect_system_proxy();
             let valid = sys
                 .url
                 .as_deref()
@@ -219,9 +219,9 @@ pub(crate) fn resolve_proxy_settings(
         ProxyMode::Manual => match s.proxy.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
             Some(raw) => {
                 p2pcli_core::proxy::parse_proxy(raw).map_err(|e| format!("{e:#}"))?;
-                Ok((Some(raw.to_string()), Some(sys)))
+                Ok((Some(raw.to_string()), None))
             }
-            None => Ok((None, Some(sys))),
+            None => Ok((None, None)),
         },
     }
 }
@@ -2693,8 +2693,17 @@ async fn save_settings(
     Ok(())
 }
 
+#[cfg(desktop)]
+pub(crate) fn restart_show_window(app: &AppHandle) -> ! {
+    autostart::mark_restart_show_window(&app.state::<AppState>().data_dir);
+    app.restart();
+}
+
 #[tauri::command]
 fn restart(app: AppHandle) {
+    #[cfg(desktop)]
+    restart_show_window(&app);
+    #[cfg(not(desktop))]
     app.restart();
 }
 
@@ -2826,7 +2835,9 @@ pub fn run() {
             let settings = load_settings(&data_dir);
             #[cfg(desktop)]
             {
-                let _ = p2pcli_screen::win_mic_select(settings.screen_mic_device.clone());
+                // tauri.windows.conf.json 禁用了自动建窗，main 窗稍后才通过 OleInitialize 初始化 STA COM；
+                // 此处绝不能提前触发 CoInitializeEx(COINIT_MULTITHREADED)，否则 builder.build() 会因 RPC_E_CHANGED_MODE 崩溃。
+                p2pcli_screen::set_win_mic_device(settings.screen_mic_device.clone());
                 p2pcli_screen::set_win_service_data_dir(data_dir.clone());
                 // 若启用了 Windows 系统服务，先通知其停止无人值守待命 Node，确保单一 Node 互不冲突
                 win_service::notify_gui_started(&data_dir);
@@ -2836,7 +2847,12 @@ pub fn run() {
                 let args: Vec<String> = std::env::args().collect();
                 let enabled = !settings.autostart_off;
                 let silent_pref = !settings.autostart_show_window;
-                (enabled, silent_pref, autostart::should_launch_silent(&args, silent_pref))
+                let force_show = autostart::consume_restart_show_window(&data_dir);
+                (
+                    enabled,
+                    silent_pref,
+                    !force_show && autostart::should_launch_silent(&args, silent_pref),
+                )
             };
             let initial_proxy = match resolve_proxy_settings(&settings) {
                 Ok((p, _)) => p,

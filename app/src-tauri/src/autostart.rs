@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 /// 开机自启时附加的命令行参数，用于识别“应静默缩入托盘、不主动弹出主窗口”。
 pub(crate) const AUTOSTART_ARG: &str = "--autostart";
+const RESTART_SHOW_MARKER: &str = ".restart-show-window";
+const RESTART_SHOW_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(crate) fn is_autostart_arg_present<S: AsRef<str>>(args: &[S]) -> bool {
     args.iter().any(|a| a.as_ref() == AUTOSTART_ARG)
@@ -13,6 +15,26 @@ pub(crate) fn is_autostart_arg_present<S: AsRef<str>>(args: &[S]) -> bool {
 
 pub(crate) fn should_launch_silent<S: AsRef<str>>(args: &[S], autostart_silent: bool) -> bool {
     autostart_silent && is_autostart_arg_present(args)
+}
+
+/// Record that the next startup comes from an explicit update/restart so `--autostart`
+/// inherited from the original session does not keep the window hidden in the tray.
+pub(crate) fn mark_restart_show_window(data_dir: &std::path::Path) {
+    let _ = std::fs::write(data_dir.join(RESTART_SHOW_MARKER), b"1");
+}
+
+pub(crate) fn consume_restart_show_window(data_dir: &std::path::Path) -> bool {
+    let path = data_dir.join(RESTART_SHOW_MARKER);
+    let fresh = match std::fs::metadata(&path) {
+        Ok(meta) => meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|elapsed| elapsed <= RESTART_SHOW_TTL),
+        Err(_) => return false,
+    };
+    let _ = std::fs::remove_file(&path);
+    fresh
 }
 
 /// 当 Windows 可选系统服务接管开机自启与锁屏待命时，不再写入登录用户注册表自启，避免双开冲突。
@@ -362,5 +384,20 @@ mod tests {
         assert!(!is_ephemeral_macos_path(std::path::Path::new(
             "/Applications/P2PCLI.app/Contents/MacOS/P2PCLI"
         )));
+    }
+
+    #[test]
+    fn restart_show_window_marker_is_one_shot() {
+        let dir = std::env::temp_dir().join(format!(
+            "p2pcli-restart-marker-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!consume_restart_show_window(&dir));
+        mark_restart_show_window(&dir);
+        assert!(consume_restart_show_window(&dir));
+        assert!(!consume_restart_show_window(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

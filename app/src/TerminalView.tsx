@@ -11,7 +11,7 @@ import type { TermStatus, OpenedTerminal } from "./api";
 import { useContextMenu } from "./components/ContextMenu";
 import { toast } from "./components/ui/toast";
 import { terminalResizeFrame } from "./lib/terminalResizeFrame";
-import { emptyShellPrompt, promptGuard } from "./lib/launcherPrompt";
+import { emptyShellPrompt, isRightPromptOnly, isTerminalProtocolReply, promptGuard } from "./lib/launcherPrompt";
 import { readClipboardText, writeClipboardText } from "./lib/clipboard";
 import { t } from "@/i18n";
 import { currentTheme, onThemeChange, type AppTheme } from "@/lib/theme";
@@ -236,10 +236,10 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
       const before = line?.translateToString(false, 0, buffer.cursorX) ?? "";
       const after = line?.translateToString(true, buffer.cursorX) ?? "";
       return {
-        signature: `${buffer.type}:${row}:${buffer.cursorX}:${line?.translateToString(true) ?? ""}`,
+        signature: `${buffer.type}:${row}:${buffer.cursorX}:${before}`,
         // tmux attach 本身就在外层备用屏幕中；内层是否运行全屏程序由被控端
         // 的 alternate_on / pane_in_mode 和进程检查决定，不能用外层 buffer.type 判断。
-        empty: inputReady.current && !line?.isWrapped && !after.trim() && emptyShellPrompt(before),
+        empty: inputReady.current && !line?.isWrapped && isRightPromptOnly(after) && emptyShellPrompt(before),
       };
     };
     const canLaunch = () => { const p = prompt(); return guard.ready(p.signature, p.empty); };
@@ -387,6 +387,10 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
     const subs = [
       term.onWriteParsed(reportPrompt),
       term.onData((d) => {
+        if (isTerminalProtocolReply(d)) {
+          if (termId != null) invoke("term_input", { termId, data: d, binary: false });
+          return;
+        }
         typed(d);
         send(d);
       }),

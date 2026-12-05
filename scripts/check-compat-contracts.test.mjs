@@ -142,3 +142,21 @@ test("Rescue relay and NSIS installer hooks keep defensive defaults", () => {
   assert.match(nsh, /Delete \/REBOOTOK "\$INSTDIR\\p2pcli-service\.exe\.old"/);
   assert.match(nsh, /Delete \/REBOOTOK "\$INSTDIR\\psmux\.exe\.old"/);
 });
+
+test("Startup COM isolation, update restart visibility, and launcher protocol guards remain intact", () => {
+  const updateRs = read("app/src-tauri/src/update.rs");
+  assert.match(updateRs, /crate::restart_show_window\(app\)/);
+  assert.doesNotMatch(updateRs, /\bapp\.restart\(\)/);
+
+  const terminalView = read("app/src/TerminalView.tsx");
+  assert.match(terminalView, /if\s*\(isTerminalProtocolReply\(d\)\)/);
+
+  const launchersRs = read("crates/core/src/launchers.rs");
+  assert.match(launchersRs, /#\[cfg\(windows\)\][\s\S]*?; exit 0"/);
+
+  const libRs = read("app/src-tauri/src/lib.rs");
+  const setupBlock = libRs.match(/\.setup\(\|app\|[\s\S]*?\.invoke_handler\(/);
+  assert.ok(setupBlock, ".setup block not found");
+  assert.match(setupBlock[0], /p2pcli_screen::set_win_mic_device\(/);
+  assert.doesNotMatch(setupBlock[0], /p2pcli_screen::win_mic_select\(/);
+});

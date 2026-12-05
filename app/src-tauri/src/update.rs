@@ -105,7 +105,7 @@ pub async fn install(app: &AppHandle, progress: Channel<UpdateProgress>) -> Resu
             format!("更新失败：{e}")
         })?;
     info!(version = %update.version, "新版本已装好，重启");
-    app.restart();
+    crate::restart_show_window(app);
 }
 
 /// 测试用：P2PCLI_UPDATE_AUTO 设了就启动后自己检查并安装，不用点界面。
