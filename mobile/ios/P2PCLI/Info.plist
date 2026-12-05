@@ -33,6 +33,11 @@
 	<true/>
 	<key>UIFileSharingEnabled</key>
 	<true/>
+	<!-- 远程画面的小窗（画中画）要这一项系统才肯开；切到别的 App 时对方电脑的声音也能接着放 -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the QR code shown by P2PCLI on your computer to connect to it.</string>
 	<key>NSLocalNetworkUsageDescription</key>

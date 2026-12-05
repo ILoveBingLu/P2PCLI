@@ -4,6 +4,12 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { P2p, ScreenSession } from 'libp2pcli.so';
 import { parseError, ScreenEvent, ScreenInput, ScreenStartedView } from './Model';
 import { t, tr } from './I18n';
+import { ScreenAudioPlayer } from './ScreenAudio';
+
+/** 声音断了时 Rust 交过来的：reason 有值是出错或连接断了 */
+interface AudioClosedInfo {
+  reason: string | null;
+}
 
 /**
  * 手机上正在看的一路远程画面，和安卓、iOS 的 RemoteScreen 一样。
@@ -38,6 +44,14 @@ export class RemoteScreenModel {
   @Trace hasVideo: boolean = false;
   /** 收起工具栏，只留一个小圆钮 */
   @Trace toolbarCollapsed: boolean = false;
+  /** 仅观看：本机这边锁住，不发任何点击、键盘、滚轮（防误触；对方电脑上照样能操作） */
+  @Trace viewOnly: boolean = false;
+  /** 正在放对方电脑的声音 */
+  @Trace audioOn: boolean = false;
+  /** 画面上浮着鼠标左右键和滚轮条 */
+  @Trace mouseButtons: boolean = false;
+  /** 画面上浮着游戏按键（WASD 那些） */
+  @Trace keyMapping: boolean = false;
   /** 画面的像素尺寸 */
   @Trace videoW: number = 16;
   @Trace videoH: number = 10;
@@ -59,6 +73,14 @@ export class RemoteScreenModel {
   private dragMods: string[] = [];
   /** 最近一次本机挪指针的时间：这之后一小会儿不信对方报回来的位置，免得指针往回跳 */
   lastLocalMove: number = 0;
+  /** 最近一次点、拖的位置：直接点模式下浮动鼠标按键按在这里（还没点过时是画面中心） */
+  private tapX: number = 0.5;
+  private tapY: number = 0.5;
+  /** 浮动鼠标按键按下时带上的粘住的修饰键，松开时一起松 */
+  private mouseMods: string[] = [];
+  private player: ScreenAudioPlayer = new ScreenAudioPlayer();
+  /** 第几次开声音：关了又开以后，上一次的回调就不认了 */
+  private audioGen: number = 0;
   private notify: (text: string) => void;
 
   constructor(p2p: P2p, endpointId: string, connId: number, name: string, platform: string, notify: (text: string) => void) {
@@ -79,8 +101,19 @@ export class RemoteScreenModel {
     return this.started?.control ?? false;
   }
 
+  /** 现在能发键鼠：对方让操作，本机也没开仅观看 */
+  get canInput(): boolean {
+    return this.canControl && !this.viewOnly;
+  }
+
+  /** 对方电脑能传声音 */
+  get audioAvailable(): boolean {
+    return this.started?.audio ?? false;
+  }
+
   open(): void {
     const gen = ++this.gen;
+    this.stopAudio();
     this.phase = 'opening';
     this.hasVideo = false;
     this.closedReason = null;
@@ -111,6 +144,7 @@ export class RemoteScreenModel {
 
   stop(): void {
     this.gen++;
+    this.stopAudio();
     this.session?.send(JSON.stringify({ k: 'release_all' } as ScreenInput));
     this.session?.stop();
     this.session = null;
@@ -140,10 +174,79 @@ export class RemoteScreenModel {
     this.session?.setQuality(q);
   }
 
+  // ---- 声音 ----
+
+  /** 开、关对方电脑的声音 */
+  setAudio(on: boolean): void {
+    if (!on) {
+      this.stopAudio();
+      return;
+    }
+    const s = this.session;
+    if (s === null || this.audioOn) {
+      return;
+    }
+    if (!this.audioAvailable) {
+      this.notify(t('对方电脑传不了声音'));
+      return;
+    }
+    const ag = ++this.audioGen;
+    try {
+      s.startAudio((pcm: Int16Array) => {
+        if (ag === this.audioGen) {
+          this.player.push(pcm);
+        }
+      }, (info: string) => this.onAudioClosed(ag, info));
+    } catch (e) {
+      this.notify(tr(parseError(e as Error).detail));
+      return;
+    }
+    this.audioOn = true;
+    this.player.start();
+  }
+
+  private stopAudio(): void {
+    this.audioGen++;
+    if (this.audioOn) {
+      this.session?.stopAudio();
+    }
+    this.audioOn = false;
+    this.player.stop();
+  }
+
+  private onAudioClosed(ag: number, info: string): void {
+    if (ag !== this.audioGen) {
+      return;
+    }
+    this.audioGen++;
+    this.audioOn = false;
+    this.player.stop();
+    const reason = (JSON.parse(info) as AudioClosedInfo).reason;
+    if (reason !== null && reason !== undefined && reason.length > 0) {
+      this.notify(t('声音断了：{{reason}}', ['reason', tr(reason)]));
+    }
+  }
+
   // ---- 输入 ----
 
+  /** 开、关仅观看。开的时候先把按着的键、鼠标键都松开，免得对方那边一直按着 */
+  setViewOnly(on: boolean): void {
+    if (on) {
+      this.releaseAll();
+    }
+    this.viewOnly = on;
+  }
+
+  /** 松开所有按着的键和鼠标键（不管能不能操作都发：本来就是为了收尾） */
+  releaseAll(): void {
+    this.session?.send(JSON.stringify({ k: 'release_all' } as ScreenInput));
+    this.modifiers = [];
+    this.dragMods = [];
+    this.mouseMods = [];
+  }
+
   send(input: ScreenInput): void {
-    if (!this.canControl) {
+    if (!this.canInput) {
       return;
     }
     this.session?.send(JSON.stringify(input));
@@ -157,14 +260,19 @@ export class RemoteScreenModel {
     this.cursorX = Math.min(1, Math.max(0, x));
     this.cursorY = Math.min(1, Math.max(0, y));
     this.lastLocalMove = Date.now();
+    // 直接点模式下按着浮动鼠标键拖时，松开也要在拖到的地方松
+    this.tapX = this.cursorX;
+    this.tapY = this.cursorY;
     this.send({ k: 'move', x: this.cursorX, y: this.cursorY } as ScreenInput);
   }
 
   /** 点一下：带上粘住的修饰键，点完松开 */
   click(button: string, x: number, y: number): void {
-    if (!this.canControl) {
+    if (!this.canInput) {
       return;
     }
+    this.tapX = x;
+    this.tapY = y;
     const mods = this.takeModifiers();
     mods.forEach((m: string) => this.key(m, true));
     this.send({ k: 'move', x: x, y: y } as ScreenInput);
@@ -175,9 +283,11 @@ export class RemoteScreenModel {
 
   /** 拖动开始：修饰键按住到拖完 */
   dragBegan(x: number, y: number): void {
-    if (!this.canControl) {
+    if (!this.canInput) {
       return;
     }
+    this.tapX = x;
+    this.tapY = y;
     this.dragMods = this.takeModifiers();
     this.dragMods.forEach((m: string) => this.key(m, true));
     this.send({ k: 'move', x: x, y: y } as ScreenInput);
@@ -185,6 +295,8 @@ export class RemoteScreenModel {
   }
 
   dragEnded(x: number, y: number): void {
+    this.tapX = x;
+    this.tapY = y;
     this.send({ k: 'button', button: 'left', down: false, x: x, y: y } as ScreenInput);
     this.dragMods.reverse().forEach((m: string) => this.key(m, false));
     this.dragMods = [];
@@ -194,15 +306,59 @@ export class RemoteScreenModel {
     this.send({ k: 'wheel', dx: dx, dy: dy, x: x, y: y } as ScreenInput);
   }
 
+  /** 浮动鼠标按键、滚轮条作用的位置：触控板模式是指针所在处，直接点模式是上一次点的地方 */
+  private pointerX(): number {
+    return this.mode === 'trackpad' ? this.cursorX : this.tapX;
+  }
+
+  private pointerY(): number {
+    return this.mode === 'trackpad' ? this.cursorY : this.tapY;
+  }
+
+  /** 浮动鼠标按键：按下、松开分开发。按住时另一只手指在画面上挪指针（触控板模式）就是拖动、框选 */
+  mouseButton(button: string, down: boolean): void {
+    if (!this.canInput) {
+      return;
+    }
+    const x = this.pointerX();
+    const y = this.pointerY();
+    if (down) {
+      // 粘住的修饰键按住到松开鼠标键：Shift 加点选、Ctrl 加点选都能用
+      const mods = this.takeModifiers();
+      this.mouseMods = this.mouseMods.concat(mods);
+      mods.forEach((m: string) => this.key(m, true));
+      this.send({ k: 'move', x: x, y: y } as ScreenInput);
+      this.send({ k: 'button', button: button, down: true, x: x, y: y } as ScreenInput);
+    } else {
+      this.send({ k: 'button', button: button, down: false, x: x, y: y } as ScreenInput);
+      this.mouseMods.reverse().forEach((m: string) => this.key(m, false));
+      this.mouseMods = [];
+    }
+  }
+
+  /** 滚轮条：dy 为正往下滚 */
+  wheelAtPointer(dy: number): void {
+    this.wheel(0, dy, this.pointerX(), this.pointerY());
+  }
+
+  /** 按一下组合键（快捷键、工具栏的“显示桌面”这些），粘住的修饰键也带上 */
+  shortcut(code: string, mods: string[]): void {
+    if (!this.canInput) {
+      return;
+    }
+    const held = this.takeModifiers().filter((m: string) => !mods.includes(m));
+    this.session?.tapKey(code, mods.concat(held));
+  }
+
   typeText(text: string): void {
-    if (!this.canControl || text.length === 0) {
+    if (!this.canInput || text.length === 0) {
       return;
     }
     this.session?.typeText(text, this.takeModifiers());
   }
 
   tapKey(code: string): void {
-    if (!this.canControl) {
+    if (!this.canInput) {
       return;
     }
     this.session?.tapKey(code, this.takeModifiers());
@@ -277,6 +433,7 @@ export class RemoteScreenModel {
         break;
       }
       case 'closed':
+        this.stopAudio();
         this.session = null;
         if (this.phase !== 'closed') {
           this.phase = 'closed';

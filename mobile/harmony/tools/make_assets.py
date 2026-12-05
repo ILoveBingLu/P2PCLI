@@ -26,6 +26,9 @@ LUCIDE = [
     "arrow-down", "arrow-left", "arrow-right", "bot", "plug", "settings", "copy", "check", "chevron-right",
     "clipboard-paste", "languages", "folder-open", "lock-keyhole", "image", "info", "folder", "house",
     "corner-down-left", "play", "monitor", "mouse-pointer-2", "pointer", "delete", "keyboard-off", "circle-pause",
+    # 远程画面的工具栏、操作面板、浮动鼠标按键
+    "layout-grid", "sliders-horizontal", "log-out", "rotate-cw", "volume-2", "volume-x", "eye", "picture-in-picture-2",
+    "mouse-left", "mouse-right", "chevrons-up-down",
 ]
 COLORS = {"": "#FCFCFC", "_accent": "#0485F7", "_muted": "#9F9FA9", "_danger": "#DB3B3E", "_warning": "#F5A524"}
 PLATFORMS = ["apple", "windows", "linux", "android", "harmonyos"]

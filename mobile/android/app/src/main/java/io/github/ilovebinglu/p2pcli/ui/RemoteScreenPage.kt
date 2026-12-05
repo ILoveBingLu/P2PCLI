@@ -1,21 +1,35 @@
 package io.github.ilovebinglu.p2pcli.ui
 
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.RectF
+import android.os.Build
+import android.util.Rational
 import android.view.ViewGroup
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,28 +39,56 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.PictureInPictureModeChangedInfo
+import androidx.core.util.Consumer
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -56,27 +98,38 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.screen.PointerMode
 import io.github.ilovebinglu.p2pcli.screen.RemoteScreen
+import io.github.ilovebinglu.p2pcli.screen.Shortcut
 import io.github.ilovebinglu.p2pcli.t
 import io.github.ilovebinglu.p2pcli.tr
+import uniffi.p2pcli_mobile.ScreenMouseButton
 import uniffi.p2pcli_mobile.ScreenQuality
 
 /**
- * 远程控制页：铺满屏幕的对方画面，底下一条浮着的工具栏；弹出键盘时换成按键条（Esc、Tab、修饰键、方向键）。
+ * 远程控制页：铺满屏幕的对方画面，底下一排浮着的圆按钮（展开所有窗口、显示桌面、键盘、操作）；
+ * 弹出键盘时换成按键条（Esc、Tab、修饰键、方向键）。“操作”打开半屏面板：退出、转屏、声音、仅观看、小窗、
+ * 按键映射、触控方式、鼠标按键、画质、快捷键。
  * 盖在所有页面上面，藏起状态栏和导航栏；系统返回键关掉这一页（键盘弹着时先收键盘）。
+ * 手机横过来（系统没锁方向）时跟着转，画面重新按比例铺满；小窗（画中画）里只留画面。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
     val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
     val conns by core.conns.collectAsStateWithLifecycle()
     val keyboardUp = WindowInsets.isImeVisible
-    var menu by remember { mutableStateOf(false) }
+    var panel by remember { mutableStateOf(false) }
+    val inPip = rememberInPictureInPicture(activity)
+    val pipSupported = remember(activity) { pipSupported(activity) }
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // 进远控页之前 App 的方向设置：点了“旋转屏幕”以后固定成横屏或竖屏，离开这一页还原
+    val originalOrientation = remember(activity) { activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
+    var orientation by remember { mutableStateOf<Int?>(null) }
+    val controller = remember(activity) { activity?.window?.let { WindowCompat.getInsetsController(it, it.decorView) } }
 
     BackHandler { core.closeScreen() }
     // 全屏、不锁屏；离开时还原
     DisposableEffect(Unit) {
-        val window = context.findActivity()?.window
-        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         screen.canvas.keepScreenOn = true
@@ -84,7 +137,15 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
             controller?.show(WindowInsetsCompat.Type.systemBars())
             screen.canvas.keepScreenOn = false
             screen.canvas.hideKeyboard()
+            activity?.requestedOrientation = originalOrientation
         }
+    }
+    // 转屏、从小窗回来以后系统栏可能又冒出来，再藏一次
+    LaunchedEffect(inPip, landscape) {
+        if (!inPip) controller?.hide(WindowInsetsCompat.Type.systemBars())
+    }
+    LaunchedEffect(orientation) {
+        activity?.requestedOrientation = orientation ?: originalOrientation
     }
     // 从后台回来：要一个关键帧
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { screen.resume() }
@@ -94,39 +155,37 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
             factory = { (screen.canvas.parent as? ViewGroup)?.removeView(screen.canvas); screen.canvas },
             modifier = Modifier.fillMaxSize(),
         )
-        Status(core, screen, reconnectable = conns.containsKey(screen.endpointId))
-        Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) {
-            when {
-                keyboardUp && screen.canControl -> KeyBar(screen)
-                screen.toolbarCollapsed -> Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp), contentAlignment = Alignment.BottomEnd) {
-                    RoundButton(Lucide.Ellipsis, t("显示工具栏")) { screen.toolbarCollapsed = false }
+        // 小窗里只留画面：工具栏、面板、浮动按键都不要
+        if (!inPip) {
+            Status(core, screen, reconnectable = conns.containsKey(screen.endpointId))
+            val live = screen.phase == RemoteScreen.Phase.Live && screen.hasVideo
+            if (live && screen.viewOnly) ViewOnlyBadge()
+            if (live && screen.canInput && !keyboardUp && (screen.mouseButtons || screen.keyMapping)) FloatingControls(screen)
+            Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) {
+                when {
+                    keyboardUp && screen.canInput -> KeyBar(screen)
+                    screen.toolbarCollapsed -> Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp), contentAlignment = Alignment.BottomEnd) {
+                        RoundButton(Lucide.Ellipsis, t("显示工具栏")) { screen.toolbarCollapsed = false }
+                    }
+                    else -> Toolbar(screen) { panel = true }
                 }
-                else -> Toolbar(core, screen) { menu = true }
             }
         }
     }
 
-    if (menu) {
-        HeroSheet(onDismiss = { menu = false }, title = screen.name) {
-            val displays = screen.started?.displays.orEmpty()
-            if (displays.size > 1) {
-                SheetLabel(t("屏幕"))
-                displays.forEach { d ->
-                    SheetAction(if (d.id == screen.display) Lucide.Check else Lucide.Monitor, d.name, { menu = false; screen.switchDisplay(d.id) })
-                }
-            }
-            SheetLabel(t("画质"))
-            listOf(ScreenQuality.SHARP, ScreenQuality.BALANCED, ScreenQuality.SMOOTH).forEach { q ->
-                SheetAction(if (q == screen.quality) Lucide.Check else Lucide.Monitor, qualityName(q), { menu = false; screen.changeQuality(q) },
-                    description = qualityNote(q))
-            }
-            screen.stats?.let { s ->
-                Text("${s.fps} fps · ${"%.1f".format(s.bitrate.toDouble() / 1_000_000)} Mbps", color = Hero.Muted, fontSize = 12.5.sp,
-                    fontFamily = Hero.Mono, modifier = Modifier.padding(start = 10.dp, top = 6.dp, bottom = 6.dp))
-            }
-            Spacer(Modifier.height(6.dp))
-            SheetAction(Lucide.ArrowDown, t("收起工具栏"), { menu = false; screen.toolbarCollapsed = true })
-        }
+    if (panel && !inPip) {
+        ControlSheet(
+            core, screen, pipSupported,
+            onRotate = {
+                // 竖着就固定成横屏，横着（不管是转过来的还是点出来的）就固定成竖屏
+                orientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            },
+            onPip = {
+                panel = false
+                if (!enterPictureInPicture(activity, screen)) core.notices.tryEmit(t("这台手机不支持小窗"))
+            },
+            onDismiss = { panel = false },
+        )
     }
 }
 
@@ -181,36 +240,443 @@ private fun Card(content: @Composable () -> Unit) {
     }
 }
 
-/** 平时的工具栏：关闭、键盘、操作方式、更多（换屏幕、画质、收起） */
+/** 平时的工具栏：展开所有窗口、显示桌面、键盘、操作。不能操作（对方没允许、开了仅观看）时前三个置灰 */
 @Composable
-private fun Toolbar(core: Core, screen: RemoteScreen, onMore: () -> Unit) {
+private fun Toolbar(screen: RemoteScreen, onPanel: () -> Unit) {
+    val can = screen.canInput
     Row(
         Modifier.navigationBarsPadding().padding(bottom = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        RoundButton(Lucide.X, t("关闭远程画面")) { core.closeScreen() }
-        if (screen.canControl) {
-            RoundButton(Lucide.Keyboard, t("键盘")) { screen.canvas.showKeyboard() }
-            val trackpad = screen.mode == PointerMode.TRACKPAD
-            RoundButton(if (trackpad) Lucide.MousePointer2 else Lucide.Pointer, if (trackpad) t("触控板模式") else t("直接点模式")) {
-                screen.mode = if (trackpad) PointerMode.TOUCH else PointerMode.TRACKPAD
-                core.notices.tryEmit(
-                    if (screen.mode == PointerMode.TRACKPAD) t("触控板模式：手指滑动挪指针，点一下点在指针上")
-                    else t("直接点模式：手指点哪儿就点哪儿"),
-                )
-            }
-        }
-        RoundButton(Lucide.Ellipsis, t("更多"), onMore)
+        RoundButton(Lucide.LayoutGrid, t("展开所有窗口"), enabled = can) { screen.press(Shortcut.SHOW_ALL_WINDOWS) }
+        RoundButton(Lucide.Monitor, t("显示桌面"), enabled = can) { screen.press(Shortcut.SHOW_DESKTOP) }
+        RoundButton(Lucide.Keyboard, t("键盘"), enabled = can) { screen.canvas.showKeyboard() }
+        RoundButton(Lucide.SlidersHorizontal, t("操作"), onClick = onPanel)
     }
 }
 
-/** 画面上浮着的圆按钮：半透明黑底，不抢画面 */
+/** 画面上浮着的圆按钮：半透明黑底，不抢画面；只放图标，读屏念 label */
 @Composable
-private fun RoundButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun RoundButton(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     Box(
-        Modifier.size(48.dp).clip(RoundedCornerShape(24.dp)).background(Color.Black.copy(alpha = 0.55f)).clickable(onClick = onClick),
+        Modifier.size(48.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, label, Modifier.size(21.dp), tint = Color.White) }
+    ) { Icon(icon, label, Modifier.size(21.dp), tint = Color.White.copy(alpha = if (enabled) 1f else 0.35f)) }
+}
+
+/** 开了仅观看：画面左上角一个小标记，免得以为卡了 */
+@Composable
+private fun ViewOnlyBadge() {
+    Box(
+        Modifier.fillMaxSize().statusBarsPadding().windowInsetsPadding(WindowInsets.displayCutout).padding(12.dp),
+        contentAlignment = Alignment.TopStart,
+    ) {
+        Row(
+            Modifier.clip(RoundedCornerShape(999.dp)).background(Color.Black.copy(alpha = 0.6f)).padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(Lucide.Eye, null, Modifier.size(14.dp), tint = Color.White)
+            Text(t("仅观看"), color = Color.White, fontSize = 12.sp)
+        }
+    }
+}
+
+// ---- 浮动鼠标键、按键映射 ----
+
+/**
+ * 画面上浮着的鼠标左右键、滚轮条和游戏按键，都在工具栏上方。
+ * 只开鼠标键：左键左下、右键右下、滚轮条贴右边；开了按键映射：WASD 左下，其余键右下，鼠标左右键并到右下那一组的最上面，
+ * 滚轮条不放（右边位置让给按键）。
+ */
+@Composable
+private fun FloatingControls(screen: RemoteScreen) {
+    Box(
+        Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).navigationBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 76.dp),
+    ) {
+        if (screen.keyMapping) {
+            DirectionKeys(screen, Modifier.align(Alignment.BottomStart))
+            Column(
+                Modifier.align(Alignment.BottomEnd),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (screen.mouseButtons) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MouseKey(screen, ScreenMouseButton.LEFT)
+                        MouseKey(screen, ScreenMouseButton.RIGHT)
+                    }
+                }
+                ActionKeys(screen)
+            }
+        } else {
+            MouseKey(screen, ScreenMouseButton.LEFT, Modifier.align(Alignment.BottomStart))
+            MouseKey(screen, ScreenMouseButton.RIGHT, Modifier.align(Alignment.BottomEnd))
+            WheelStrip(screen, Modifier.align(Alignment.CenterEnd))
+        }
+    }
+}
+
+/** W 在上，A S D 在下，排成方向键 */
+@Composable
+private fun DirectionKeys(screen: RemoteScreen, modifier: Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        GameKey(screen, "W", "KeyW")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GameKey(screen, "A", "KeyA")
+            GameKey(screen, "S", "KeyS")
+            GameKey(screen, "D", "KeyD")
+        }
+    }
+}
+
+/** 右下那一组：Esc Q E / R F Shift / 空格。三个一行，竖屏时和左边的 WASD 也碰不到 */
+@Composable
+private fun ActionKeys(screen: RemoteScreen) {
+    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GameKey(screen, "Esc", "Escape")
+            GameKey(screen, "Q", "KeyQ")
+            GameKey(screen, "E", "KeyE")
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GameKey(screen, "R", "KeyR")
+            GameKey(screen, "F", "KeyF")
+            GameKey(screen, "⇧", "ShiftLeft", label = "Shift")
+        }
+        GameKey(screen, t("空格"), "Space", width = 160.dp)
+    }
+}
+
+@Composable
+private fun GameKey(screen: RemoteScreen, text: String, code: String, label: String = text, width: Dp = 48.dp) {
+    HoldKey(screen, label, width = width, height = 48.dp, text = text, onDown = { screen.keyDown(code) }, onUp = { screen.keyUp(code) })
+}
+
+@Composable
+private fun MouseKey(screen: RemoteScreen, button: ScreenMouseButton, modifier: Modifier = Modifier) {
+    val left = button == ScreenMouseButton.LEFT
+    HoldKey(
+        screen, if (left) t("左键") else t("右键"), modifier, width = 56.dp, height = 56.dp,
+        icon = if (left) Lucide.MouseLeft else Lucide.MouseRight,
+        onDown = { screen.mouseButton(button, true) }, onUp = { screen.mouseButton(button, false) },
+    )
+}
+
+/**
+ * 按住才算按着的圆键：手指按下发按下，抬起（或手指滑走、这个键被收起）发松开。每个键自己收自己的手指，几个键能一起按（W + Shift）。
+ * 不用 clickable：它要等抬手才算一次点击，按住拖、按住跑都做不到。
+ */
+@Composable
+private fun HoldKey(
+    screen: RemoteScreen,
+    label: String,
+    modifier: Modifier = Modifier,
+    width: Dp,
+    height: Dp,
+    text: String = label,
+    icon: ImageVector? = null,
+    onDown: () -> Unit,
+    onUp: () -> Unit,
+) {
+    var pressed by remember { mutableStateOf(false) }
+    val down by rememberUpdatedState(onDown)
+    val up by rememberUpdatedState(onUp)
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier.size(width, height).canvasOverlay(screen).clip(shape)
+            .background(if (pressed) Hero.Accent.copy(alpha = 0.6f) else Color.Black.copy(alpha = 0.42f))
+            .border(1.dp, Color.White.copy(alpha = if (pressed) 0.5f else 0.18f), shape)
+            .semantics {
+                contentDescription = label
+                role = Role.Button
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val first = awaitFirstDown(requireUnconsumed = false)
+                    first.consume()
+                    pressed = true
+                    down()
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { it.consume() }
+                        } while (event.changes.any { it.id == first.id && it.pressed })
+                    } finally {
+                        pressed = false
+                        up()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (icon != null) Icon(icon, null, Modifier.size(24.dp), tint = Color.White)
+        else Text(text, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, fontFamily = Hero.Mono, maxLines = 1)
+    }
+}
+
+/** 竖着的滚轮条：手指在条上往上拖就往上滚，往下拖往下滚 */
+@Composable
+private fun WheelStrip(screen: RemoteScreen, modifier: Modifier) {
+    val shape = RoundedCornerShape(50)
+    val label = t("滚轮")
+    Box(
+        modifier.size(40.dp, 150.dp).canvasOverlay(screen).clip(shape)
+            .background(Color.Black.copy(alpha = 0.42f))
+            .border(1.dp, Color.White.copy(alpha = 0.18f), shape)
+            .semantics { contentDescription = label }
+            .pointerInput(screen) {
+                detectVerticalDragGestures { change, dy ->
+                    change.consume()
+                    // 按位移放大一点：拖一小段就能滚过一屏
+                    screen.wheel(dy / density * 4.0)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) { Icon(Lucide.ChevronsUpDown, null, Modifier.size(20.dp), tint = Color.White.copy(alpha = 0.8f)) }
+}
+
+/**
+ * 把这个浮动按钮的位置告诉画面：Compose 会把按在按钮上的手指也塞给画面那个 View，画面按这些位置把它们去掉，
+ * 免得“左手按住左键、右手在画面上滑”被当成两指缩放
+ */
+@Composable
+private fun Modifier.canvasOverlay(screen: RemoteScreen): Modifier {
+    val key = remember { Any() }
+    DisposableEffect(screen, key) { onDispose { screen.canvas.setOverlay(key, null) } }
+    return onGloballyPositioned { c ->
+        val b = c.boundsInWindow()
+        screen.canvas.setOverlay(key, RectF(b.left, b.top, b.right, b.bottom))
+    }
+}
+
+// ---- “操作”面板 ----
+
+/** “操作”半屏面板：常用、操作、画面、快捷键、收起工具栏。开关都存在 RemoteScreen 里，关了面板还在 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ControlSheet(
+    core: Core,
+    screen: RemoteScreen,
+    pipSupported: Boolean,
+    onRotate: () -> Unit,
+    onPip: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val can = screen.canInput
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(),
+        containerColor = Hero.Surface,
+        contentColor = Hero.Foreground,
+        // 遮罩淡一点：面板开着也能看见后面的画面
+        scrimColor = Color.Black.copy(alpha = 0.4f),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
+            Box(Modifier.padding(top = 8.dp, bottom = 12.dp).size(38.dp, 5.dp).clip(RoundedCornerShape(3.dp)).background(Hero.Foreground.copy(alpha = 0.22f)))
+        },
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 18.dp).navigationBarsPadding(),
+        ) {
+            Text(screen.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp))
+
+            // 常用
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QuickTile(Lucide.LogOut, t("退出远控")) {
+                    onDismiss()
+                    core.closeScreen()
+                }
+                QuickTile(Lucide.RotateCwSquare, t("旋转屏幕"), onClick = onRotate)
+                QuickTile(
+                    if (screen.audioOn) Lucide.Volume2 else Lucide.VolumeX, t("声音"),
+                    active = screen.audioOn, enabled = screen.hasAudio,
+                ) { screen.changeAudio(!screen.audioOn) }
+                if (screen.canControl) {
+                    QuickTile(Lucide.Eye, t("仅观看"), active = screen.viewOnly) { screen.changeViewOnly(!screen.viewOnly) }
+                } else {
+                    // 对方没允许操作：本来就只能看，锁着点不动
+                    QuickTile(Lucide.Lock, t("仅观看"), active = true, enabled = false, onClick = null)
+                }
+                QuickTile(Lucide.PictureInPicture2, t("小窗"), enabled = pipSupported) {
+                    if (pipSupported) onPip() else core.notices.tryEmit(t("这台手机不支持小窗"))
+                }
+            }
+
+            // 操作
+            SheetLabel(t("操作"))
+            SheetGroup {
+                ToggleRow(Lucide.Gamepad2, t("启用按键映射"), screen.keyMapping, enabled = can) { screen.keyMapping = it }
+                GroupDivider()
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    RowLabel(Lucide.MousePointer2, t("触控方式"), enabled = can)
+                    Segmented(
+                        listOf(PointerMode.TOUCH to t("屏幕触控"), PointerMode.TRACKPAD to t("鼠标指针")),
+                        screen.mode, enabled = can,
+                    ) { m ->
+                        if (m != screen.mode) {
+                            screen.mode = m
+                            core.notices.tryEmit(
+                                if (m == PointerMode.TRACKPAD) t("触控板模式：手指滑动挪指针，点一下点在指针上")
+                                else t("直接点模式：手指点哪儿就点哪儿"),
+                            )
+                        }
+                    }
+                }
+                GroupDivider()
+                ToggleRow(Lucide.MousePointerClick, t("显示鼠标按键"), screen.mouseButtons, enabled = can) { screen.mouseButtons = it }
+            }
+
+            // 画面
+            SheetLabel(t("画面"))
+            SheetGroup {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    RowLabel(Lucide.Monitor, t("画质"))
+                    Segmented(
+                        listOf(ScreenQuality.SHARP, ScreenQuality.BALANCED, ScreenQuality.SMOOTH).map { it to qualityName(it) },
+                        screen.quality,
+                    ) { q -> if (q != screen.quality) screen.changeQuality(q) }
+                    Text(qualityNote(screen.quality), color = Hero.Muted, fontSize = 12.5.sp)
+                }
+                val displays = screen.started?.displays.orEmpty()
+                if (displays.size > 1) {
+                    GroupDivider()
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp)) {
+                        Text(t("屏幕"), color = Hero.Muted, fontSize = 12.5.sp, modifier = Modifier.padding(start = 10.dp, top = 4.dp))
+                        displays.forEach { d ->
+                            SheetAction(if (d.id == screen.display) Lucide.Check else Lucide.Monitor, d.name, { screen.switchDisplay(d.id) })
+                        }
+                    }
+                }
+                screen.stats?.let { s ->
+                    GroupDivider()
+                    Text("${s.fps} fps · ${"%.1f".format(s.bitrate.toDouble() / 1_000_000)} Mbps", color = Hero.Muted, fontSize = 12.5.sp,
+                        fontFamily = Hero.Mono, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                }
+            }
+
+            // 快捷键：按对方系统换修饰键（见 RemoteScreen.keysFor）
+            SheetLabel(t("快捷键"))
+            val shortcuts = listOf(
+                Triple(Lucide.Copy, t("复制"), Shortcut.COPY),
+                Triple(Lucide.ClipboardPaste, t("粘贴"), Shortcut.PASTE),
+                Triple(Lucide.Undo2, t("撤销"), Shortcut.UNDO),
+                Triple(Lucide.SquareDashedText, t("全选"), Shortcut.SELECT_ALL),
+                Triple(Lucide.ArrowLeftRight, t("切换应用"), Shortcut.SWITCH_APP),
+                Triple(Lucide.Lock, t("锁屏"), Shortcut.LOCK_SCREEN),
+                Triple(Lucide.Activity, if (screen.isMac) t("强制退出") else t("任务管理器"), Shortcut.TASK_MANAGER),
+            )
+            shortcuts.chunked(4).forEach { row ->
+                Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { (icon, label, shortcut) ->
+                        QuickTile(icon, label, Modifier.weight(1f), enabled = can, onClick = if (can) ({ screen.press(shortcut) }) else null)
+                    }
+                    repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
+            SheetAction(Lucide.PanelBottomClose, t("收起工具栏"), {
+                onDismiss()
+                screen.toolbarCollapsed = true
+            })
+        }
+    }
+}
+
+/** 面板里的方块按钮：图标 + 一行字。active 是开着的开关（蓝），enabled 为假时置灰 */
+@Composable
+private fun QuickTile(
+    icon: ImageVector,
+    label: String,
+    modifier: Modifier = Modifier.width(78.dp),
+    active: Boolean = false,
+    enabled: Boolean = true,
+    onClick: (() -> Unit)?,
+) {
+    val shape = RoundedCornerShape(16.dp)
+    val base = if (active) Hero.Accent else Hero.Foreground
+    val color = if (enabled) base else base.copy(alpha = 0.4f)
+    Column(
+        modifier.clip(shape).background(if (active) Hero.AccentSoft else Hero.Tile)
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+            .semantics { selected = active }
+            .padding(horizontal = 4.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(icon, null, Modifier.size(22.dp), tint = color)
+        Text(label, color = color, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+    }
+}
+
+/** 面板里的一组：底色比面板亮一点（Hero 的 Group 和面板同色，放在面板里看不出来） */
+@Composable
+private fun SheetGroup(content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Hero.SurfaceSecondary), content = content)
+}
+
+/** 一行开关：整行都能点 */
+@Composable
+private fun ToggleRow(icon: ImageVector, title: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        RowLabel(icon, title, enabled, Modifier.weight(1f))
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = Hero.Accent,
+                checkedBorderColor = Hero.Accent,
+                uncheckedThumbColor = Hero.Muted,
+                uncheckedTrackColor = Hero.Default,
+                uncheckedBorderColor = Hero.Foreground.copy(alpha = 0.16f),
+            ),
+        )
+    }
+}
+
+@Composable
+private fun RowLabel(icon: ImageVector, title: String, enabled: Boolean = true, modifier: Modifier = Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Icon(icon, null, Modifier.size(20.dp), tint = if (enabled) Hero.Muted else Hero.Muted.copy(alpha = 0.45f))
+        Text(title, color = if (enabled) Hero.Foreground else Hero.Foreground.copy(alpha = 0.45f), fontSize = 15.5.sp)
+    }
+}
+
+/** 分段选择（系统的 SegmentedButton，配色换成 Hero 的），选中的不打勾 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun <T> Segmented(options: List<Pair<T, String>>, selected: T, enabled: Boolean = true, onSelect: (T) -> Unit) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        options.forEachIndexed { i, (value, label) ->
+            SegmentedButton(
+                selected = value == selected,
+                onClick = { onSelect(value) },
+                shape = SegmentedButtonDefaults.itemShape(index = i, count = options.size),
+                enabled = enabled,
+                colors = SegmentedButtonDefaults.colors(
+                    activeContainerColor = Hero.AccentSoft,
+                    activeContentColor = Hero.Accent,
+                    activeBorderColor = Hero.Accent.copy(alpha = 0.5f),
+                    inactiveContainerColor = Color.Transparent,
+                    inactiveContentColor = Hero.Foreground,
+                    inactiveBorderColor = Hero.Foreground.copy(alpha = 0.16f),
+                ),
+                icon = {},
+                label = { Text(label, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            )
+        }
+    }
 }
 
 /** 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它 */
@@ -259,7 +725,7 @@ private fun Key(label: String, icon: ImageVector? = null, active: Boolean = fals
 
 @Composable
 private fun SheetLabel(text: String) {
-    Text(text, color = Hero.Muted, fontSize = 12.5.sp, modifier = Modifier.padding(start = 10.dp, top = 6.dp, bottom = 2.dp))
+    Text(text, color = Hero.Muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, top = 20.dp, bottom = 8.dp))
 }
 
 fun qualityName(q: ScreenQuality): String = when (q) {
@@ -272,6 +738,44 @@ private fun qualityNote(q: ScreenQuality): String = when (q) {
     ScreenQuality.SHARP -> t("原始分辨率，看小字")
     ScreenQuality.BALANCED -> t("最高 1080p")
     ScreenQuality.SMOOTH -> t("720p、30 帧，网差时用")
+}
+
+// ---- 小窗（画中画） ----
+
+/** 系统能不能画中画：安卓 8 以上，而且厂商没关掉 */
+private fun pipSupported(activity: Activity?): Boolean =
+    activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+/** 进小窗：窗口比例和画面一样（系统只认 1:2.39 到 2.39:1 之间，超出的按 2.3 算，离边界留点余量） */
+private fun enterPictureInPicture(activity: Activity?, screen: RemoteScreen): Boolean {
+    if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+    val w = screen.canvas.videoWidth.coerceAtLeast(1)
+    val h = screen.canvas.videoHeight.coerceAtLeast(1)
+    val ratio = w.toFloat() / h
+    val aspect = when {
+        ratio > 2.3f -> Rational(23, 10)
+        ratio < 1 / 2.3f -> Rational(10, 23)
+        else -> Rational(w, h)
+    }
+    return try {
+        activity.enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(aspect).build())
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/** 现在是不是在小窗里：进出小窗时 Activity 不重建（Manifest 的 configChanges），靠监听拿到 */
+@Composable
+private fun rememberInPictureInPicture(activity: Activity?): Boolean {
+    var inPip by remember { mutableStateOf(activity?.isInPictureInPictureMode == true) }
+    DisposableEffect(activity) {
+        val owner = activity as? ComponentActivity
+        val listener = Consumer<PictureInPictureModeChangedInfo> { inPip = it.isInPictureInPictureMode }
+        owner?.addOnPictureInPictureModeChangedListener(listener)
+        onDispose { owner?.removeOnPictureInPictureModeChangedListener(listener) }
+    }
+    return inPip
 }
 
 private fun Context.findActivity(): Activity? {

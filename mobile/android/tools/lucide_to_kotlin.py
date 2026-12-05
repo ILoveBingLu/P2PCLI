@@ -16,6 +16,12 @@ NAMES = {
     "Folder": "folder", "FolderOpen": "folder-open", "House": "house", "CornerDownLeft": "corner-down-left", "Play": "play", "Image": "image",
     "Monitor": "monitor", "MousePointer2": "mouse-pointer-2", "Pointer": "pointer", "Delete": "delete", "KeyboardOff": "keyboard-off",
     "CirclePause": "circle-pause",
+    # 远程画面的工具栏、“操作”面板、浮动鼠标键
+    "LayoutGrid": "layout-grid", "SlidersHorizontal": "sliders-horizontal", "LogOut": "log-out", "RotateCwSquare": "rotate-cw-square",
+    "Volume2": "volume-2", "VolumeX": "volume-x", "Eye": "eye", "PictureInPicture2": "picture-in-picture-2",
+    "MouseLeft": "mouse-left", "MouseRight": "mouse-right", "ChevronsUpDown": "chevrons-up-down", "Undo2": "undo-2",
+    "SquareDashedText": "square-dashed-text", "ArrowLeftRight": "arrow-left-right", "Lock": "lock", "Activity": "activity",
+    "Gamepad2": "gamepad-2", "PanelBottomClose": "panel-bottom-close",
 }
 OUT = "mobile/android/app/src/main/java/io/github/ilovebinglu/p2pcli/ui/Lucide.kt"
 

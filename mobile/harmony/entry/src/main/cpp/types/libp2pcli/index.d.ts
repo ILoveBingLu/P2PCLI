@@ -48,6 +48,11 @@ export class ScreenSession {
   tapKey(code: string, modifiers: string[]): void;
   switchDisplay(display: string): void;
   setQuality(quality: string): void;
+  /** 开声音：对方电脑这才开始抓系统声音。onPcm 收约 20 毫秒一段的 PCM（48 kHz、立体声、左右交错的 16 位整数）；
+   *  onClosed 收 {"reason":…}：声音断了（reason 有值是出错或连接断了），自己 stopAudio 时不回调。对方传不了声音时抛错 */
+  startAudio(onPcm: (pcm: Int16Array) => void, onClosed: (info: string) => void): void;
+  /** 关声音：对方电脑停止抓声音 */
+  stopAudio(): void;
   /** 切回前台：解码器重来，要一个关键帧 */
   resume(): void;
   stop(): void;

@@ -12,6 +12,7 @@ import io.github.ilovebinglu.p2pcli.terminal.errorText
 import io.github.ilovebinglu.p2pcli.tr
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import uniffi.p2pcli_mobile.ScreenAudioListener
 import uniffi.p2pcli_mobile.ScreenCodec
 import uniffi.p2pcli_mobile.ScreenCursorShape
 import uniffi.p2pcli_mobile.ScreenInput
@@ -29,6 +30,9 @@ enum class PointerMode {
     /** 直接点：手指点哪儿就点哪儿 */
     TOUCH,
 }
+
+/** 工具栏和“操作”面板里的组合键；按对方系统换成不同的键，见 [RemoteScreen.keysFor] */
+enum class Shortcut { SHOW_ALL_WINDOWS, SHOW_DESKTOP, COPY, PASTE, UNDO, SELECT_ALL, SWITCH_APP, LOCK_SCREEN, TASK_MANAGER }
 
 /**
  * 手机上正在看的一路远程画面，和 iOS 的 RemoteScreen 一样。
@@ -77,6 +81,16 @@ class RemoteScreen(
         private set
     /** 收起工具栏，只留一个小圆钮 */
     var toolbarCollapsed by mutableStateOf(false)
+    /** 仅观看：本机这边锁住，不发任何点击、键盘、滚轮（只在这次远控里有效） */
+    var viewOnly by mutableStateOf(false)
+        private set
+    /** 画面上浮着游戏按键（WASD、空格这些），按住就是按住 */
+    var keyMapping by mutableStateOf(false)
+    /** 画面上浮着鼠标左右键和滚轮条 */
+    var mouseButtons by mutableStateOf(false)
+    /** 正在放对方电脑的声音 */
+    var audioOn by mutableStateOf(false)
+        private set
 
     private val main = Handler(Looper.getMainLooper())
     private var handle: ScreenView? = null
@@ -92,6 +106,10 @@ class RemoteScreen(
 
     val isMac: Boolean get() = platform.lowercase().let { it.contains("mac") || it == "darwin" }
     val canControl: Boolean get() = started?.control ?: false
+    /** 现在能不能往对方发键鼠：对方允许，而且本机没开“仅观看” */
+    val canInput: Boolean get() = canControl && !viewOnly
+    /** 对方能传声音（老版本、抓不了系统声音的电脑不行） */
+    val hasAudio: Boolean get() = started?.audio ?: false
 
     fun open() {
         phase = Phase.Opening
@@ -123,6 +141,7 @@ class RemoteScreen(
     }
 
     fun stop() {
+        releaseAudio()
         handle?.stop()
         handle = null
         bridge = null
@@ -152,13 +171,13 @@ class RemoteScreen(
     // ---- 输入 ----
 
     fun send(input: ScreenInput) {
-        if (!canControl) return
+        if (!canInput) return
         handle?.send(input)
     }
 
     /** 点一下：带上粘住的修饰键，点完松开 */
     fun click(button: ScreenMouseButton, x: Double, y: Double) {
-        if (!canControl) return
+        if (!canInput) return
         val mods = takeModifiers()
         for (m in mods) send(ScreenInput.Key(m, true))
         send(ScreenInput.Move(x, y))
@@ -171,7 +190,7 @@ class RemoteScreen(
     private var dragMods: List<String> = emptyList()
 
     fun dragBegan(x: Double, y: Double) {
-        if (!canControl) return
+        if (!canInput) return
         dragMods = takeModifiers()
         for (m in dragMods) send(ScreenInput.Key(m, true))
         send(ScreenInput.Move(x, y))
@@ -185,14 +204,144 @@ class RemoteScreen(
     }
 
     fun typeText(text: String) {
-        if (!canControl || text.isEmpty()) return
+        if (!canInput || text.isEmpty()) return
         handle?.typeText(text, takeModifiers())
     }
 
     /** 按一个键；extra 是实体键盘上按着的修饰键 */
     fun tapKey(code: String, extra: List<String> = emptyList()) {
-        if (!canControl) return
+        if (!canInput) return
         handle?.tapKey(code, (takeModifiers() + extra).distinct())
+    }
+
+    /** 按一次组合键 */
+    fun press(shortcut: Shortcut) {
+        val (code, mods) = keysFor(shortcut)
+        tapKey(code, mods)
+    }
+
+    /** 组合键在对方系统上是哪几个键：Mac 上 ⌘（MetaLeft）当 Ctrl 用，Windows、Linux 上 MetaLeft 是 Win 键 */
+    fun keysFor(shortcut: Shortcut): Pair<String, List<String>> {
+        val mac = isMac
+        val primary = if (mac) "MetaLeft" else "ControlLeft"
+        return when (shortcut) {
+            // Mac：调度中心；Windows：任务视图
+            Shortcut.SHOW_ALL_WINDOWS -> if (mac) "ArrowUp" to listOf("ControlLeft") else "Tab" to listOf("MetaLeft")
+            Shortcut.SHOW_DESKTOP -> if (mac) "F3" to listOf("MetaLeft") else "KeyD" to listOf("MetaLeft")
+            Shortcut.COPY -> "KeyC" to listOf(primary)
+            Shortcut.PASTE -> "KeyV" to listOf(primary)
+            Shortcut.UNDO -> "KeyZ" to listOf(primary)
+            Shortcut.SELECT_ALL -> "KeyA" to listOf(primary)
+            Shortcut.SWITCH_APP -> "Tab" to listOf(if (mac) "MetaLeft" else "AltLeft")
+            Shortcut.LOCK_SCREEN -> if (mac) "KeyQ" to listOf("ControlLeft", "MetaLeft") else "KeyL" to listOf("MetaLeft")
+            // Mac 上是“强制退出应用”窗口
+            Shortcut.TASK_MANAGER -> if (mac) "Escape" to listOf("MetaLeft", "AltLeft") else "Escape" to listOf("ControlLeft", "ShiftLeft")
+        }
+    }
+
+    /**
+     * 开关“仅观看”。打开时先让对方把按着的键、鼠标都松开：浮动按键、拖动可能正按着，锁住以后就再也发不出松开了
+     */
+    fun changeViewOnly(on: Boolean) {
+        if (on == viewOnly) return
+        if (on) {
+            handle?.send(ScreenInput.ReleaseAll)
+            heldKeys.clear()
+            heldButtons.clear()
+            dragMods = emptyList()
+            modifiers.clear()
+            canvas.hideKeyboard()
+        }
+        viewOnly = on
+    }
+
+    // ---- 浮动鼠标键、按键映射：按下和松开分开发，能按住拖、能多个键一起按 ----
+
+    private val heldButtons = mutableSetOf<ScreenMouseButton>()
+    private val heldKeys = mutableSetOf<String>()
+
+    /** 浮动的鼠标键正按着：直接点模式下另一只手指滑动只挪指针，不再自己按下左键 */
+    val mouseHeld: Boolean get() = heldButtons.isNotEmpty()
+
+    /** 浮动鼠标键按下、松开：点在当前指针的位置（触控板模式就是指针所在处，直接点模式是上一次点的地方） */
+    fun mouseButton(button: ScreenMouseButton, down: Boolean) {
+        val x = canvas.pointerX
+        val y = canvas.pointerY
+        if (down) {
+            if (!canInput || !heldButtons.add(button)) return
+            send(ScreenInput.Move(x, y))
+            send(ScreenInput.Button(button, true, x, y))
+        } else {
+            if (!heldButtons.remove(button)) return
+            send(ScreenInput.Button(button, false, x, y))
+        }
+    }
+
+    /** 滚轮条：dy 是像素，正数往下滚 */
+    fun wheel(dy: Double) {
+        send(ScreenInput.Wheel(0.0, dy, canvas.pointerX, canvas.pointerY))
+    }
+
+    /** 按键映射的键按下 */
+    fun keyDown(code: String) {
+        if (!canInput || !heldKeys.add(code)) return
+        send(ScreenInput.Key(code, true))
+    }
+
+    fun keyUp(code: String) {
+        if (!heldKeys.remove(code)) return
+        send(ScreenInput.Key(code, false))
+    }
+
+    // ---- 声音 ----
+
+    private var audio: ScreenAudioPlayer? = null
+    /** 当前这一路声音的回调；关掉或重开以后旧的回调就不认了 */
+    @Volatile
+    private var audioBridge: AudioBridge? = null
+
+    /** 开关声音。对方传不了时给一句提示 */
+    fun changeAudio(on: Boolean) {
+        if (!on) {
+            handle?.stopAudio()
+            releaseAudio()
+            return
+        }
+        if (audioOn) return
+        val h = handle ?: return
+        if (!hasAudio) {
+            notify(t("对方电脑传不了声音"))
+            return
+        }
+        val player = try {
+            ScreenAudioPlayer()
+        } catch (e: Exception) {
+            notify(t("这台手机放不了声音：{{error}}", "error" to (e.message ?: e.toString())))
+            return
+        }
+        val b = AudioBridge(this, player)
+        audio = player
+        audioBridge = b
+        try {
+            h.startAudio(b)
+            audioOn = true
+        } catch (e: Exception) {
+            releaseAudio()
+            notify(errorText(e))
+        }
+    }
+
+    /** 停播放器（Rust 那边的声音由调用的地方关） */
+    private fun releaseAudio() {
+        audioBridge = null
+        audio?.release()
+        audio = null
+        audioOn = false
+    }
+
+    private fun onAudioClosed(reason: String?) {
+        releaseAudio()
+        if (reason != null) notify(t("声音断了：{{reason}}", "reason" to tr(reason)))
     }
 
     fun toggleModifier(code: String) {
@@ -227,6 +376,7 @@ class RemoteScreen(
 
     private fun onClosed(reason: String?) {
         handle = null
+        releaseAudio()
         if (phase is Phase.Closed) return
         phase = Phase.Closed(reason?.let { tr(it) })
     }
@@ -263,5 +413,19 @@ class RemoteScreen(
         override fun onSwitched(display: String) = ui { this.display = display }
         override fun onStats(bitrate: UInt, fps: UInt) = ui { stats = Stats(bitrate, fps) }
         override fun onClosed(reason: String?) = ui { onClosed(reason) }
+    }
+
+    /** Rust 那边的声音回调：PCM 在 Rust 的线程上直接写进播放器，断开切回主线程 */
+    private class AudioBridge(private val owner: RemoteScreen, private val player: ScreenAudioPlayer) : ScreenAudioListener {
+        private val main = Handler(Looper.getMainLooper())
+
+        override fun onPcm(pcm: List<Float>) {
+            if (owner.audioBridge !== this) return
+            player.write(pcm)
+        }
+
+        override fun onAudioClosed(reason: String?) {
+            main.post { if (owner.audioBridge === this) owner.onAudioClosed(reason) }
+        }
     }
 }

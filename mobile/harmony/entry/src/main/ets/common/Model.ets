@@ -184,6 +184,8 @@ export interface ScreenStartedView {
   control_note: string | null;
   /** 能直接输入文字（中文、表情）；对方是老版本时为假 */
   text_input: boolean;
+  /** 对方能传声音；对方是老版本、或者那台电脑抓不了系统声音时为假 */
+  audio: boolean;
 }
 
 /** 远程画面的状态变化，type 是 config、first_frame、cursor、cursor_shape、paused、resumed、switched、stats、closed、unsupported */
