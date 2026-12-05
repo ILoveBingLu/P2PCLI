@@ -202,10 +202,13 @@ struct TerminalScreen: View {
                 .onSubmit { send(term) }
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .heroGlass(cornerRadius: 21)
+            // 系统的玻璃按钮（iOS 26 以上带颜色的液态玻璃，旧系统是实心的圆钮），没字时系统自己变灰
             Button { send(term) } label: {
-                Icon("send-horizontal").foregroundStyle(.white).frame(width: 44, height: 44)
+                Icon("send-horizontal").frame(width: 28, height: 28)
             }
-            .background(Circle().fill(draft.isEmpty ? Hero.tile : Hero.accent))
+            .heroProminent()
+            .buttonBorderShape(.circle)
+            .controlSize(.large)
             .disabled(draft.isEmpty)
             .accessibilityLabel(t("发送"))
         }
