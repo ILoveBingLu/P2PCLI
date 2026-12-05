@@ -327,8 +327,8 @@ export function RescueApp() {
               }}
             >
               {(ended || formError) && (
-                <Alert variant="destructive">
-                  <AlertDescription>{formError || snapshot.reason || rt("已断开或会话已结束", locale)}</AlertDescription>
+                <Alert variant="destructive" className="border border-destructive/40 bg-destructive/10">
+                  <AlertDescription className="text-destructive">{formError || snapshot.reason || rt("已断开或会话已结束", locale)}</AlertDescription>
                 </Alert>
               )}
 
