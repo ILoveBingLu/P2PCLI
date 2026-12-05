@@ -1,0 +1,113 @@
+import { BAKED_VERSION, REPO, type Release } from "../lib/github";
+
+export type Os = "mac" | "win" | "linux" | "mobile";
+
+/** 一种安装包：文件名最后那段（版本号后面的部分）和怎么叫它 */
+export interface AssetSpec {
+  suffix: string;
+  os: Os;
+  zh: string;
+  en: string;
+  ext: string;
+}
+
+/** 下载区按这个顺序排；正式版、测试版共用，测试版只列它真有的 */
+export const ASSET_SPECS: AssetSpec[] = [
+  { suffix: "aarch64.dmg", os: "mac", zh: "Apple 芯片", en: "Apple silicon", ext: ".dmg" },
+  { suffix: "x64.dmg", os: "mac", zh: "Intel 芯片", en: "Intel", ext: ".dmg" },
+  { suffix: "x64-setup.exe", os: "win", zh: "x64", en: "x64", ext: ".exe" },
+  { suffix: "arm64-setup.exe", os: "win", zh: "ARM64", en: "ARM64", ext: ".exe" },
+  { suffix: "x86-setup.exe", os: "win", zh: "32 位", en: "x86", ext: ".exe" },
+  { suffix: "x64-portable.zip", os: "win", zh: "便携版", en: "Portable", ext: ".zip" },
+  { suffix: "x64.AppImage", os: "linux", zh: "x64", en: "x64", ext: "AppImage" },
+  { suffix: "x64.deb", os: "linux", zh: "x64", en: "x64", ext: ".deb" },
+  { suffix: "x64.rpm", os: "linux", zh: "x64", en: "x64", ext: ".rpm" },
+  { suffix: "arm64.AppImage", os: "linux", zh: "ARM64", en: "ARM64", ext: "AppImage" },
+  { suffix: "arm64.deb", os: "linux", zh: "ARM64", en: "ARM64", ext: ".deb" },
+  { suffix: "arm64.rpm", os: "linux", zh: "ARM64", en: "ARM64", ext: ".rpm" },
+  { suffix: "android-arm64.apk", os: "mobile", zh: "Android", en: "Android", ext: ".apk" },
+  { suffix: "ios-unsigned.ipa", os: "mobile", zh: "iPhone", en: "iPhone", ext: ".ipa" },
+];
+
+/** 一个版本能下的东西：文件名最后那段 → 下载地址 */
+export interface Build {
+  version: string;
+  tag: string;
+  url: string;
+  publishedAt?: string;
+  files: Map<string, string>;
+}
+
+const NAME = /^P2PCLI(?:-Canary)?_[^_]+_(.+)$/;
+
+export function buildFromRelease(rel: Release): Build {
+  const files = new Map<string, string>();
+  for (const a of rel.assets) {
+    const m = NAME.exec(a.name);
+    if (m) files.set(m[1], a.browser_download_url);
+  }
+  return {
+    version: rel.tag_name.replace(/^canary-v|^v/, ""),
+    tag: rel.tag_name,
+    url: rel.html_url,
+    publishedAt: rel.published_at,
+    files,
+  };
+}
+
+/** GitHub 还没回话时：按构建时的版本号拼出正式版的下载地址 */
+export function bakedStable(): Build {
+  const files = new Map<string, string>();
+  for (const s of ASSET_SPECS) {
+    files.set(s.suffix, `https://github.com/${REPO}/releases/download/v${BAKED_VERSION}/P2PCLI_${BAKED_VERSION}_${s.suffix}`);
+  }
+  return { version: BAKED_VERSION, tag: `v${BAKED_VERSION}`, url: `https://github.com/${REPO}/releases/latest`, files };
+}
+
+export interface Platform {
+  os: Os;
+  asset: string | null;
+  label: [string, string];
+  sub: [string, string];
+}
+
+/** 认访客的系统和芯片，首屏的大按钮直接给对应的安装包 */
+export async function detectPlatform(): Promise<Platform | null> {
+  const ua = navigator.userAgent;
+  const uad = (navigator as Navigator & {
+    userAgentData?: { getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string; bitness?: string }> };
+  }).userAgentData;
+  const high = uad?.getHighEntropyValues ? await uad.getHighEntropyValues(["architecture", "bitness"]).catch(() => ({})) : {};
+  const h = high as { architecture?: string; bitness?: string };
+  const arch = (h.architecture || "").toLowerCase();
+  if (/Android/i.test(ua)) return { os: "mobile", asset: "android-arm64.apk", label: ["下载 Android 版", "Download for Android"], sub: ["预览版", "Preview"] };
+  if (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) {
+    return { os: "mobile", asset: null, label: ["iPhone 预览版", "iPhone preview"], sub: ["需自签", "Unsigned"] };
+  }
+  if (/Mac/.test(ua)) {
+    const intel = arch === "x86";
+    return {
+      os: "mac",
+      asset: intel ? "x64.dmg" : "aarch64.dmg",
+      label: ["下载 macOS 版", "Download for macOS"],
+      sub: intel ? ["Intel 芯片", "Intel"] : ["Apple 芯片", "Apple silicon"],
+    };
+  }
+  if (/Win/.test(ua)) {
+    let asset = "x64-setup.exe";
+    let sub: [string, string] = ["64 位", "64-bit"];
+    if (arch === "arm") {
+      asset = "arm64-setup.exe";
+      sub = ["ARM64", "ARM64"];
+    } else if (h.bitness === "32" || (!uad && !/Win64|WOW64|x64/.test(ua))) {
+      asset = "x86-setup.exe";
+      sub = ["32 位", "32-bit"];
+    }
+    return { os: "win", asset, label: ["下载 Windows 版", "Download for Windows"], sub };
+  }
+  if (/Linux|X11/.test(ua)) {
+    const arm = arch === "arm" || /aarch64|arm64/i.test(ua);
+    return { os: "linux", asset: arm ? "arm64.AppImage" : "x64.AppImage", label: ["下载 Linux 版", "Download for Linux"], sub: arm ? ["ARM64", "ARM64"] : ["x64", "x64"] };
+  }
+  return null;
+}

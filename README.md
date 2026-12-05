@@ -16,7 +16,7 @@ A peer-to-peer remote terminal. Enter another computer's device code and pairing
 - **Open in local VS Code**: VS Code and Cursor Remote-SSH connect through P2PCLI; a Mac or Linux computer needs no Remote Login and no password.
 - **The `p2pcli` command-line tool**: send files, run commands, and read or edit files on other devices from a terminal. Your local AI can use it too, and `p2pcli mcp` serves AIs like Cursor, Claude Desktop and Cline, including screenshots of the other screen.
 
-The interface follows the system language: Chinese locales use Simplified Chinese, every other locale uses English. Change it under Settings → Connection → Language.
+The interface follows the system language: Chinese locales use Simplified Chinese, every other locale uses English. Change it under Settings → General → Language.
 
 ## Download and install
 

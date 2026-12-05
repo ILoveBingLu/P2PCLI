@@ -1,4 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { LoaderCircle } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import {
   extractCodeFromFragment,
   formatRescueCode,
@@ -184,69 +191,55 @@ export function RescueApp() {
     setLocale((prev) => (prev === "zh-CN" ? "en" : "zh-CN"));
   };
 
+  const langButton = (
+    <Button variant="ghost" size="sm" onClick={toggleLocale}>
+      {locale === "zh-CN" ? "EN" : "中文"}
+    </Button>
+  );
+  const ended = snapshot.phase === "error" || snapshot.phase === "closed";
+
   if (snapshot.phase === "connected" && clientRef.current) {
     return (
       <div className="rescue-shell">
-        <header className="rescue-topbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <strong>{snapshot.hostName || rt("被控设备", locale)}</strong>
-            {snapshot.hostPlatform && (
-              <span className="rescue-badge">{snapshot.hostPlatform}</span>
-            )}
-            <span
-              className={`rescue-badge ${snapshot.control ? "rescue-badge-green" : "rescue-badge-amber"}`}
-            >
+        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <strong className="text-sm">{snapshot.hostName || rt("被控设备", locale)}</strong>
+            {snapshot.hostPlatform && <Badge variant="secondary">{snapshot.hostPlatform}</Badge>}
+            <Badge variant={snapshot.control ? "success" : "warning"}>
               {snapshot.control ? rt("可远控", locale) : rt("仅观看", locale)}
-            </span>
-            <span
-              className="rescue-badge rescue-badge-gold"
-              title={
-                snapshot.sasCode
-                  ? `${rt("安全校验码（SAS）", locale)}: ${snapshot.sasCode}`
-                  : undefined
-              }
-            >
-              {rt("端到端加密已就绪", locale)}
-              {snapshot.sasCode ? ` · ${snapshot.sasCode}` : ""}
-            </span>
-            {snapshot.pingMs != null && (
-              <span style={{ fontSize: 12, color: "#9ca3af" }}>{snapshot.pingMs} ms</span>
-            )}
+            </Badge>
+            <Badge variant="outline">
+              <span title={snapshot.sasCode ? `${rt("安全校验码（SAS）", locale)}: ${snapshot.sasCode}` : undefined}>
+                {rt("端到端加密已就绪", locale)}
+                {snapshot.sasCode ? ` · ${snapshot.sasCode}` : ""}
+              </span>
+            </Badge>
+            {snapshot.pingMs != null && <span className="text-xs text-muted-foreground">{snapshot.pingMs} ms</span>}
           </div>
 
-          <div className="rescue-tabs">
+          <div className="inline-flex gap-0.5 rounded-lg border border-border bg-muted-surface/40 p-0.5">
             {snapshot.screenSupported && (
-              <button
-                type="button"
-                className={`rescue-btn rescue-btn-sm ${activeTab === "screen" ? "is-active" : ""}`}
-                onClick={() => setActiveTab("screen")}
-              >
+              <Button variant={activeTab === "screen" ? "secondary" : "ghost"} size="sm" onClick={() => setActiveTab("screen")}>
                 {rt("远程屏幕", locale)}
-              </button>
+              </Button>
             )}
-            <button
-              type="button"
-              className={`rescue-btn rescue-btn-sm ${activeTab === "terminal" ? "is-active" : ""}`}
+            <Button
+              variant={activeTab === "terminal" ? "secondary" : "ghost"}
+              size="sm"
               onClick={() => {
                 setActiveTab("terminal");
                 setTermMounted(true);
               }}
             >
               {rt("虚拟终端", locale)}
-            </button>
+            </Button>
           </div>
 
-          <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
-            <button type="button" className="rescue-btn rescue-btn-sm" onClick={toggleLocale}>
-              {locale === "zh-CN" ? "EN" : "中文"}
-            </button>
-            <button
-              type="button"
-              className="rescue-btn rescue-btn-danger rescue-btn-sm"
-              onClick={disconnectAndWipe}
-            >
+          <div className="ml-auto flex items-center gap-2">
+            {langButton}
+            <Button variant="destructive" size="sm" onClick={disconnectAndWipe}>
               {rt("断开并销毁密钥", locale)}
-            </button>
+            </Button>
           </div>
         </header>
 
@@ -262,10 +255,8 @@ export function RescueApp() {
             />
           ) : (
             activeTab === "screen" && (
-              <div className="rescue-center">
-                <div className="rescue-card" style={{ textAlign: "center" }}>
-                  <p>{rt("被控端不允许或不支持屏幕共享", locale)}</p>
-                </div>
+              <div className="flex flex-1 items-center justify-center p-5">
+                <Card className="w-full max-w-md p-6 text-center text-sm">{rt("被控端不允许或不支持屏幕共享", locale)}</Card>
               </div>
             )
           )}
@@ -286,86 +277,67 @@ export function RescueApp() {
 
   return (
     <div className="rescue-shell">
-      <div className="rescue-center">
-        <div className="rescue-card">
-          <div className="rescue-brand">
+      <div className="flex flex-1 items-center justify-center overflow-auto p-5">
+        <Card className="flex w-full max-w-[480px] flex-col gap-4 p-6 shadow-2xl">
+          <div className="flex items-start justify-between gap-3">
             <div>
-              <div className="rescue-brand-title">
-                <span>P2PCLI Rescue</span>
-              </div>
-              <div className="rescue-subtitle">
+              <div className="text-lg font-semibold">P2PCLI Rescue</div>
+              <div className="mt-1 text-xs text-muted-foreground">
                 {rt("免安装 · WebCrypto 端到端加密 · 关页即毁密钥", locale)}
               </div>
             </div>
-            <button type="button" className="rescue-btn rescue-btn-sm" onClick={toggleLocale}>
-              {locale === "zh-CN" ? "EN" : "中文"}
-            </button>
+            {langButton}
           </div>
 
           {snapshot.phase === "awaiting_approval" ? (
             <>
-              <div className="rescue-sas-box">
-                <div style={{ fontSize: 13, fontWeight: 600 }}>
-                  {rt("等待对方确认授权", locale)}
-                </div>
-                <p style={{ fontSize: 12, color: "#cbd5e1", margin: "8px 0 4px" }}>
-                  {rt(
-                    "请让被控端主人在弹窗中核对以下 6 位端到端安全校验码并点击允许：",
-                    locale,
-                  )}
+              <div className="rounded-xl border border-border bg-muted-surface/50 p-4">
+                <div className="text-sm font-semibold">{rt("等待对方确认授权", locale)}</div>
+                <p className="mt-2 mb-1 text-xs text-muted-foreground">
+                  {rt("请让被控端主人在弹窗中核对以下 6 位端到端安全校验码并点击允许：", locale)}
                 </p>
-                <div className="rescue-sas-code">{snapshot.sasCode}</div>
+                <div className="font-mono text-3xl font-semibold tracking-[0.3em] text-accent">{snapshot.sasCode}</div>
                 {snapshot.hostName && (
-                  <div style={{ marginTop: 8, fontSize: 12, color: "#cbd5e1" }}>
-                    {rt("被控设备", locale)}: <strong>{snapshot.hostName}</strong>
+                  <div className="mt-2 text-xs text-muted-foreground">
+                    {rt("被控设备", locale)}: <strong className="text-foreground">{snapshot.hostName}</strong>
                     {snapshot.hostPlatform ? ` (${snapshot.hostPlatform})` : ""}
                   </div>
                 )}
               </div>
-              <button
-                type="button"
-                className="rescue-btn rescue-btn-danger"
-                onClick={disconnectAndWipe}
-              >
+              <Button variant="destructive" onClick={disconnectAndWipe}>
                 {rt("取消等待并销毁密钥", locale)}
-              </button>
+              </Button>
             </>
           ) : snapshot.phase === "connecting" || snapshot.phase === "handshaking" ? (
-            <div style={{ padding: "18px 0", textAlign: "center" }}>
-              <p style={{ margin: "0 0 14px", fontSize: 14 }}>
-                {snapshot.phase === "connecting"
-                  ? rt("正在连接中继…", locale)
-                  : rt("正在执行端到端密钥握手…", locale)}
+            <div className="flex flex-col items-center gap-3 py-4 text-center">
+              <p className="flex items-center gap-2 text-sm">
+                <LoaderCircle className="size-4 animate-spin" />
+                {snapshot.phase === "connecting" ? rt("正在连接中继…", locale) : rt("正在执行端到端密钥握手…", locale)}
               </p>
-              <button
-                type="button"
-                className="rescue-btn rescue-btn-danger"
-                onClick={disconnectAndWipe}
-              >
+              <Button variant="destructive" onClick={disconnectAndWipe}>
                 {rt("取消等待并销毁密钥", locale)}
-              </button>
+              </Button>
             </div>
           ) : (
             <form
-              style={{ display: "flex", flexDirection: "column", gap: 14 }}
+              className="flex flex-col gap-3.5"
               onSubmit={(e) => {
                 e.preventDefault();
                 startConnect(codeInput, serverUrl, viewerLabel);
               }}
             >
-              {(snapshot.phase === "error" || snapshot.phase === "closed" || formError) && (
-                <div className="rescue-alert">
-                  {formError || snapshot.reason || rt("已断开或会话已结束", locale)}
-                </div>
+              {(ended || formError) && (
+                <Alert variant="destructive" className="border border-destructive/40 bg-destructive/10">
+                  <AlertDescription className="text-destructive">{formError || snapshot.reason || rt("已断开或会话已结束", locale)}</AlertDescription>
+                </Alert>
               )}
 
-              <div className="rescue-field">
-                <label className="rescue-label" htmlFor="rescue-code-input">
-                  {rt("救援口令（12 位，自动忽略横杠）", locale)}
-                </label>
-                <input
+              <Field>
+                <FieldLabel htmlFor="rescue-code-input">{rt("救援口令（12 位，自动忽略横杠）", locale)}</FieldLabel>
+                <Input
+                  variant="secondary"
                   id="rescue-code-input"
-                  className="rescue-input rescue-code-input"
+                  className="text-center font-mono text-lg tracking-[0.2em] uppercase"
                   type="text"
                   autoComplete="off"
                   autoCorrect="off"
@@ -379,72 +351,61 @@ export function RescueApp() {
                     setCodeInput(e.target.value);
                   }}
                 />
-              </div>
+              </Field>
 
-              <button
-                type="button"
-                className="rescue-btn rescue-btn-sm"
-                style={{ alignSelf: "flex-start" }}
-                onClick={() => setShowAdvanced((v) => !v)}
-              >
+              <Button variant="ghost" size="sm" className="self-start" onClick={() => setShowAdvanced((v) => !v)}>
                 {rt("高级设置：修改中继服务器 / 昵称", locale)}
-              </button>
+              </Button>
 
               {showAdvanced && (
                 <>
-                  <div className="rescue-field">
-                    <label className="rescue-label" htmlFor="rescue-server-input">
-                      {rt("救援中继服务器地址", locale)}
-                    </label>
-                    <input
+                  <Field>
+                    <FieldLabel htmlFor="rescue-server-input">{rt("救援中继服务器地址", locale)}</FieldLabel>
+                    <Input
+                      variant="secondary"
                       id="rescue-server-input"
-                      className="rescue-input"
                       type="url"
                       autoComplete="off"
                       placeholder={rt("与托管页同源（自动识别）", locale)}
                       value={serverUrl}
                       onChange={(e) => setServerUrl(e.target.value)}
                     />
-                  </div>
-                  <div className="rescue-field">
-                    <label className="rescue-label" htmlFor="rescue-label-input">
-                      {rt("你的设备标识（可选，仅发给对方弹窗展示）", locale)}
-                    </label>
-                    <input
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="rescue-label-input">{rt("你的设备标识（可选，仅发给对方弹窗展示）", locale)}</FieldLabel>
+                    <Input
+                      variant="secondary"
                       id="rescue-label-input"
-                      className="rescue-input"
                       type="text"
                       autoComplete="off"
                       placeholder={rt("例如：应急浏览器", locale)}
                       value={viewerLabel}
                       onChange={(e) => setViewerLabel(e.target.value)}
                     />
-                  </div>
+                  </Field>
                 </>
               )}
 
-              <div style={{ display: "flex", gap: 8 }}>
-                <button type="submit" className="rescue-btn rescue-btn-primary" style={{ flex: 1 }}>
-                  {snapshot.phase === "error" || snapshot.phase === "closed"
-                    ? rt("返回重连", locale)
-                    : rt("立即连接", locale)}
-                </button>
-                {(snapshot.phase === "error" || snapshot.phase === "closed") && (
-                  <button type="button" className="rescue-btn" onClick={resetToIdle}>
+              <div className="flex gap-2">
+                <Button type="submit" className="flex-1">
+                  {ended ? rt("返回重连", locale) : rt("立即连接", locale)}
+                </Button>
+                {ended && (
+                  <Button variant="outline" onClick={resetToIdle}>
                     {rt("清除状态", locale)}
-                  </button>
+                  </Button>
                 )}
               </div>
             </form>
           )}
 
-          <div className="rescue-security-note">
+          <p className="border-t border-border pt-3 text-xs leading-relaxed text-muted-foreground">
             {rt(
               "安全承诺：所有口令与会话密钥仅存当前页面内存，关闭标签页后立即销毁，不在本机留存任何缓存或连接历史。",
               locale,
             )}
-          </div>
-        </div>
+          </p>
+        </Card>
       </div>
     </div>
   );

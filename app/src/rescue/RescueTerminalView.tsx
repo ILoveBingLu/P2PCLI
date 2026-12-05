@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Terminal } from "@xterm/xterm";
 import type { RescueClient, RescueHostMsg } from "@/lib/rescueTransport";
 import { rt, type RescueLocale } from "./rescueI18n";
@@ -151,29 +154,18 @@ export function RescueTerminalView({
 
   if (!control) {
     return (
-      <div className="rescue-center" style={{ display: active ? "flex" : "none" }}>
-        <div className="rescue-card" style={{ textAlign: "center" }}>
-          <p>{rt("本次救援以【仅观看】模式建立，被控端未开放虚拟终端权限。", locale)}</p>
-        </div>
+      <div className="flex-1 items-center justify-center p-5" style={{ display: active ? "flex" : "none" }}>
+        <Card className="w-full max-w-md p-6 text-center text-sm">
+          {rt("本次救援以【仅观看】模式建立，被控端未开放虚拟终端权限。", locale)}
+        </Card>
       </div>
     );
   }
 
   return (
     <div className="rescue-terminal-root" style={{ display: active ? "flex" : "none" }}>
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          marginBottom: 6,
-          fontSize: 12,
-          color: "#9ca3af",
-        }}
-      >
-        <span className="rescue-badge rescue-badge-gold">
-          {shellName || rt("正在启动远端虚拟终端…", locale)}
-        </span>
+      <div className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">
+        <Badge variant="outline">{shellName || rt("正在启动远端虚拟终端…", locale)}</Badge>
         {exited && (
           <>
             <span>
@@ -181,13 +173,9 @@ export function RescueTerminalView({
                 rt("虚拟终端已退出", locale) +
                   (exited.code != null ? ` · ${rt("退出码：{{code}}", locale, { code: exited.code })}` : "")}
             </span>
-            <button
-              type="button"
-              className="rescue-btn rescue-btn-sm rescue-btn-primary"
-              onClick={() => setBootSeq((n) => n + 1)}
-            >
+            <Button size="xs" onClick={() => setBootSeq((n) => n + 1)}>
               {rt("重新打开终端", locale)}
-            </button>
+            </Button>
           </>
         )}
       </div>

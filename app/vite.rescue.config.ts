@@ -3,6 +3,7 @@ import { existsSync, renameSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
 
 const appDir = fileURLToPath(new URL(".", import.meta.url));
 const outDir = path.resolve(appDir, "dist-rescue");
@@ -24,7 +25,7 @@ function renameRescueHtmlPlugin() {
 export default defineConfig({
   root: appDir,
   base: "./",
-  plugins: [react(), renameRescueHtmlPlugin()],
+  plugins: [react(), tailwindcss(), renameRescueHtmlPlugin()],
   resolve: {
     alias: {
       "@": path.resolve(appDir, "src"),

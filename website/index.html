@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>P2PCLI — 两台电脑，一根线 | 开源点对点远程终端</title>
+  <meta name="description" content="P2PCLI 是开源的点对点远程终端和远程控制软件：输入设备码和配对密码，另一台电脑的终端、文件和屏幕就在你这一个窗口里。直连优先、端到端加密，认得 Claude Code、Codex 等 20 种命令行 AI，支持 macOS、Windows、Linux、Android 和 iOS。" />
+  <meta name="keywords" content="P2PCLI,远程终端,远程控制,远程桌面,点对点,P2P,SSH 替代,内网穿透,端到端加密,Claude Code,Codex,命令行 AI,远程协助,开源,tmux,remote terminal,remote desktop" />
+  <meta name="author" content="ILoveBingLu" />
+  <meta name="robots" content="index,follow,max-image-preview:large" />
+  <meta name="applicable-device" content="pc,mobile" />
+  <meta http-equiv="Cache-Control" content="no-transform" />
+  <meta name="theme-color" content="#060708" />
+  <meta name="color-scheme" content="dark" />
+  <link rel="canonical" href="https://www.p2pcli.cn/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://www.p2pcli.cn/?lang=zh" />
+  <link rel="alternate" hreflang="en" href="https://www.p2pcli.cn/?lang=en" />
+  <link rel="alternate" hreflang="x-default" href="https://www.p2pcli.cn/" />
+
+  <!-- 分享卡片：微信、QQ、飞书、X、Telegram、Slack 等都读 Open Graph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="P2PCLI" />
+  <meta property="og:title" content="P2PCLI — 两台电脑，一根线" />
+  <meta property="og:description" content="开源点对点远程终端。不经过谁的服务器，输入设备码和配对密码，那台电脑的终端、文件和屏幕就在你手里。" />
+  <meta property="og:url" content="https://www.p2pcli.cn/" />
+  <meta property="og:image" content="https://www.p2pcli.cn/assets/og.png" />
+  <meta property="og:image:secure_url" content="https://www.p2pcli.cn/assets/og.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="P2PCLI：两台电脑，一根线。开源点对点远程终端，直连优先，端到端加密。" />
+  <meta property="og:locale" content="zh_CN" />
+  <meta property="og:locale:alternate" content="en_US" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="P2PCLI — Two computers. One wire." />
+  <meta name="twitter:description" content="Open-source peer-to-peer remote terminal. Direct first, end-to-end encrypted, and it knows Claude Code, Codex and 18 more CLI AIs." />
+  <meta name="twitter:image" content="https://www.p2pcli.cn/assets/og.png" />
+  <meta name="twitter:image:alt" content="P2PCLI: two computers, one wire." />
+  <!-- 微信内置浏览器、QQ 等用的 itemprop -->
+  <meta itemprop="name" content="P2PCLI — 两台电脑，一根线" />
+  <meta itemprop="description" content="开源点对点远程终端。输入设备码和配对密码，那台电脑的终端、文件和屏幕就在你手里。" />
+  <meta itemprop="image" content="https://www.p2pcli.cn/assets/og.png" />
+
+  <link rel="icon" href="/favicon.ico" sizes="32x32" />
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png" />
+  <link rel="manifest" href="site.webmanifest" />
+  <link rel="preconnect" href="https://api.github.com" crossorigin />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://www.p2pcli.cn/#app",
+        "name": "P2PCLI",
+        "alternateName": "P2PCLI 点对点远程终端",
+        "description": "开源的点对点远程终端和远程控制软件：直连优先、端到端加密，认得 Claude Code、Codex 等命令行 AI。",
+        "url": "https://www.p2pcli.cn/",
+        "image": "https://www.p2pcli.cn/assets/og.png",
+        "applicationCategory": "DeveloperApplication",
+        "applicationSubCategory": "Remote terminal",
+        "operatingSystem": "macOS, Windows, Linux, Android, iOS",
+        "softwareVersion": "%P2PCLI_VERSION%",
+        "license": "https://opensource.org/licenses/MIT",
+        "downloadUrl": "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
+        "installUrl": "https://www.p2pcli.cn/#download",
+        "releaseNotes": "https://www.p2pcli.cn/docs?doc=releases",
+        "isAccessibleForFree": true,
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "CNY" },
+        "author": { "@type": "Person", "name": "ILoveBingLu", "url": "https://github.com/ILoveBingLu" },
+        "sameAs": ["https://github.com/ILoveBingLu/P2PCLI"],
+        "featureList": [
+          "点对点直连，IPv6 直连、IPv4 打洞，不通才走中继",
+          "端到端加密，中继只看得到密文",
+          "基于 tmux 的持久会话，断网不断",
+          "识别 Claude Code、Codex、Gemini CLI 等 20 种命令行 AI",
+          "8 路并发文件传输，BLAKE3 校验",
+          "显卡硬件编解码的远程画面",
+          "端口转发与借网",
+          "p2pcli 命令行工具，供脚本和 AI 使用"
+        ]
+      },
+      {
+        "@type": "WebSite",
+        "@id": "https://www.p2pcli.cn/#website",
+        "url": "https://www.p2pcli.cn/",
+        "name": "P2PCLI",
+        "inLanguage": ["zh-CN", "en"],
+        "publisher": { "@type": "Person", "name": "ILoveBingLu" }
+      }
+    ]
+  }
+  </script>
+    <script>
+    (function () {
+      var saved = null;
+      var q = /[?&]lang=(zh|en)/.exec(location.search);
+      try { saved = localStorage.getItem("p2pcli-lang"); } catch (e) {}
+      if (q) saved = q[1] === "zh" ? "zh-CN" : "en";
+      var lang = saved || ((navigator.language || "").toLowerCase().indexOf("zh") === 0 ? "zh-CN" : "en");
+      document.documentElement.lang = lang;
+    })();
+  </script>
+  <script
+    defer
+    src="https://vibefriends.com/telemetry/v1.js"
+    data-vc-product-id="cmwxnwh4x002e01pmiogrbq9v"
+    data-vc-auth-key="vc_web_O9eKICvSa85DSGQEGiY_F3gHuJJ_PwbVwNqQVEK_u6c"
+  ></script>
+</head>
+<body>
+  <div id="root"><!--app--></div>
+  <script type="module" src="/src/entry-home.tsx"></script>
+</body>
+</html>

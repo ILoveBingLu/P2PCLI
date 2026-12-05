@@ -1,34 +1,23 @@
+/* 浏览器救火端：和软件一样用 Tailwind + HeroUI，主题变量共用 theme-tokens.css，固定暗色。
+   按钮、输入框、徽标、提示用 components/ui 里的组件；这里只剩画面、终端这些得自己摆的布局 */
+@import "tailwindcss" source("..");
+@import "@heroui/styles";
+@import "../theme-tokens.css";
 @import "@xterm/xterm/css/xterm.css";
 
-:root {
-  color-scheme: dark;
-  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK TC", sans-serif;
-  background: #090a0f;
-  color: #f3f4f8;
-}
-
-* {
-  box-sizing: border-box;
-}
-
-html,
-body,
-#root {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: #090a0f;
-  color: #f3f4f8;
-}
-
-button,
-input,
-select,
-textarea {
-  font: inherit;
-  color: inherit;
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-size: 13px;
+  }
 }
 
 .rescue-shell {
@@ -36,234 +25,10 @@ textarea {
   flex-direction: column;
   width: 100%;
   height: 100%;
-  background: radial-gradient(circle at top right, rgba(215, 180, 106, 0.08), transparent 40%), #090a0f;
+  background: radial-gradient(circle at top right, color-mix(in oklab, var(--accent) 10%, transparent), transparent 40%), var(--background);
 }
 
-.rescue-center {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  overflow: auto;
-}
-
-.rescue-card {
-  width: 100%;
-  max-width: 480px;
-  background: rgba(18, 21, 31, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 16px;
-  padding: 26px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.rescue-brand {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.rescue-brand-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
-}
-
-.rescue-subtitle {
-  font-size: 12px;
-  color: #b8bece;
-  margin-top: 2px;
-}
-
-.rescue-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.05);
-}
-
-.rescue-badge-gold {
-  border-color: rgba(215, 180, 106, 0.45);
-  background: rgba(215, 180, 106, 0.12);
-  color: #f3d796;
-}
-
-.rescue-badge-green {
-  border-color: rgba(34, 197, 94, 0.45);
-  background: rgba(34, 197, 94, 0.12);
-  color: #86efac;
-}
-
-.rescue-badge-amber {
-  border-color: rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.12);
-  color: #fcd34d;
-}
-
-.rescue-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.rescue-label {
-  font-size: 12px;
-  font-weight: 500;
-  color: #c2c8d8;
-}
-
-.rescue-input {
-  width: 100%;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(8, 10, 15, 0.85);
-  padding: 10px 12px;
-  font-size: 14px;
-  outline: none;
-  transition: border-color 0.15s;
-}
-
-.rescue-input:focus {
-  border-color: #d7b46a;
-}
-
-.rescue-code-input {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 20px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  text-align: center;
-  text-transform: uppercase;
-}
-
-.rescue-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: #f3f4f8;
-  padding: 8px 14px;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
-}
-
-.rescue-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
-}
-
-.rescue-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.rescue-btn-primary {
-  background: linear-gradient(135deg, #d7b46a, #b78d3d);
-  border-color: rgba(255, 232, 179, 0.45);
-  color: #161108;
-  font-weight: 600;
-}
-
-.rescue-btn-primary:hover:not(:disabled) {
-  background: linear-gradient(135deg, #e5c37b, #c59b49);
-}
-
-.rescue-btn-danger {
-  background: rgba(220, 38, 38, 0.22);
-  border-color: rgba(239, 68, 68, 0.55);
-  color: #fecaca;
-}
-
-.rescue-btn-danger:hover:not(:disabled) {
-  background: rgba(220, 38, 38, 0.36);
-}
-
-.rescue-btn-sm {
-  padding: 5px 10px;
-  font-size: 12px;
-  border-radius: 7px;
-}
-
-.rescue-btn.is-active {
-  background: rgba(215, 180, 106, 0.2);
-  border-color: rgba(215, 180, 106, 0.55);
-  color: #f3d796;
-}
-
-.rescue-sas-box {
-  background: rgba(215, 180, 106, 0.1);
-  border: 1px solid rgba(215, 180, 106, 0.45);
-  border-radius: 12px;
-  padding: 16px;
-  text-align: center;
-}
-
-.rescue-sas-code {
-  margin-top: 6px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 32px;
-  font-weight: 700;
-  letter-spacing: 0.22em;
-  color: #fae1a5;
-}
-
-.rescue-alert {
-  border-radius: 10px;
-  padding: 10px 12px;
-  font-size: 12px;
-  line-height: 1.5;
-  border: 1px solid rgba(239, 68, 68, 0.4);
-  background: rgba(239, 68, 68, 0.12);
-  color: #fecaca;
-}
-
-.rescue-security-note {
-  font-size: 12px;
-  line-height: 1.55;
-  color: #9ba3b8;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 10px;
-  padding: 10px 12px;
-}
-
-.rescue-topbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-  background: #10131c;
-  flex-shrink: 0;
-}
-
-.rescue-tabs {
-  display: inline-flex;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 8px;
-  padding: 2px;
-  gap: 2px;
-}
-
+/* 连上以后：顶栏 + 工作区（画面或终端） */
 .rescue-workspace {
   flex: 1;
   min-height: 0;
@@ -278,17 +43,6 @@ textarea {
   display: flex;
   flex-direction: column;
   position: relative;
-}
-
-.rescue-screen-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  background: #0d1018;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  font-size: 12px;
 }
 
 .rescue-stage {
@@ -306,6 +60,7 @@ textarea {
   touch-action: none;
 }
 
+/* 接中文输入法的隐藏输入框：放在屏幕外，焦点在它上面才能用输入法 */
 .rescue-ime-proxy {
   position: fixed;
   left: -9999px;
@@ -322,8 +77,8 @@ textarea {
   transform: translateX(-50%);
   padding: 4px 10px;
   border-radius: 8px;
-  background: rgba(16, 19, 28, 0.92);
-  border: 1px solid rgba(215, 180, 106, 0.5);
+  background: var(--overlay);
+  border: 1px solid color-mix(in oklab, var(--accent) 50%, transparent);
   font-size: 13px;
   pointer-events: none;
 }
@@ -349,32 +104,6 @@ textarea {
   z-index: 10;
 }
 
-.rescue-dropdown {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  margin-top: 6px;
-  width: 240px;
-  background: #141824;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 10px;
-  padding: 6px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  z-index: 30;
-}
-
-.rescue-text-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  background: #131724;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
-
 .rescue-terminal-root {
   flex: 1;
   min-height: 0;
@@ -391,22 +120,4 @@ textarea {
   width: 100%;
   height: 100%;
   overflow: hidden;
-}
-
-.rescue-select {
-  border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  padding: 4px 8px;
-  font-size: 12px;
-}
-
-.rescue-spin {
-  animation: rescue-spin 1s linear infinite;
-}
-
-@keyframes rescue-spin {
-  to {
-    transform: rotate(360deg);
-  }
 }

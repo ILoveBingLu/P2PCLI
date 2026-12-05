@@ -2,7 +2,7 @@
 
 # 命令行工具 p2pcli
 
-装好软件会带一个命令行工具 `p2pcli`（Mac 放在 `~/.local/bin`，Windows 自动加进 PATH；Linux 将副本保存在应用数据目录的 `bin` 中，避免 AppImage 临时挂载路径失效。设置 → 文件传输 里能看状态、一键加 PATH），P2PCLI 开着就能用：
+装好软件会带一个命令行工具 `p2pcli`（Mac 放在 `~/.local/bin`，Windows 自动加进 PATH；Linux 将副本保存在应用数据目录的 `bin` 中，避免 AppImage 临时挂载路径失效。设置 → AI 与命令行 里能看状态、一键加 PATH），P2PCLI 开着就能用：
 
 ```sh
 p2pcli devices                       # 列出设备、在线和延迟
@@ -37,11 +37,11 @@ p2pcli send 设备名 a.txt --json       # 输出 JSON 给程序和 AI 读；失
 - Antigravity CLI（`agy`）：`~/.gemini/antigravity-cli/skills/p2pcli/`
 - Qwen Code：`~/.qwen/skills/p2pcli/`；CodeBuddy：`~/.codebuddy/skills/p2pcli/`
 
-只往已经存在的 AI 配置目录里写，不替没装的 AI 建目录；只写一个叫 `p2pcli` 的文件夹，不改 `CLAUDE.md`、`AGENTS.md`。文件里带 `managed-by: p2pcli` 标记，软件升级时只覆盖带标记的，别人放的同名技能不动。设置 → 多机互动 里能看到检测到哪些 AI、各自装没装，可以单个或全部安装、更新、删除，也能关掉“启动时自动安装和更新”（关掉只是不再自动动，已装的不会被删；开发版也能手动装，只是不自动装）。已经开着的 AI 窗口要重开才会读到。说明的原文在 `app/src-tauri/src/p2pcli-skill.md`，加了命令或改了用法要同步改它。
+只往已经存在的 AI 配置目录里写，不替没装的 AI 建目录；只写一个叫 `p2pcli` 的文件夹，不改 `CLAUDE.md`、`AGENTS.md`。文件里带 `managed-by: p2pcli` 标记，软件升级时只覆盖带标记的，别人放的同名技能不动。设置 → AI 与命令行 里能看到检测到哪些 AI、各自装没装，可以单个或全部安装、更新、删除，也能关掉“启动时自动安装和更新”（关掉只是不再自动动，已装的不会被删；开发版也能手动装，只是不自动装）。已经开着的 AI 窗口要重开才会读到。说明的原文在 `app/src-tauri/src/p2pcli-skill.md`，加了命令或改了用法要同步改它。
 
 ## 给讲 MCP 的 AI 用（p2pcli mcp）
 
-Cursor、Claude Desktop、Cline 这类 AI 用 MCP 接工具，不读上面的使用说明。把下面的配置加进它们的 MCP 设置，它们就能直接操作你的其他设备（要 P2PCLI 开着）。设置 → 多机互动 里能一键复制，里面写的是命令行工具的完整路径（图形界面的 AI 拿不到终端的 PATH）；Claude Code 也可以用那里的“复制 Claude Code 的添加命令”。
+Cursor、Claude Desktop、Cline 这类 AI 用 MCP 接工具，不读上面的使用说明。把下面的配置加进它们的 MCP 设置，它们就能直接操作你的其他设备（要 P2PCLI 开着）。设置 → AI 与命令行 里能一键复制，里面写的是命令行工具的完整路径（图形界面的 AI 拿不到终端的 PATH）；Claude Code 也可以用那里的“复制 Claude Code 的添加命令”。
 
 ```json
 { "mcpServers": { "p2pcli": { "command": "p2pcli 的完整路径", "args": ["mcp"] } } }

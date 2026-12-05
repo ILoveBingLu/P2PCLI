@@ -29,4 +29,8 @@ devices.db*
 .env*
 .workbuddy/
 /.claude/launch.json
-docs/
+/docs/
+# 官网构建产物和生成的文档数据
+website/public/docs-data.json
+website/dist/
+website/dist-ssr/
