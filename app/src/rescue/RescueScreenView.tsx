@@ -648,6 +648,7 @@ export function RescueScreenView({
       {textOpen && effectiveControl && (
         <div className="flex items-center gap-2 border-b border-border bg-surface px-3 py-2">
           <Input
+            variant="secondary"
             type="text"
             autoFocus
             value={textDraft}

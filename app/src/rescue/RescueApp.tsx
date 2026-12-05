@@ -335,6 +335,7 @@ export function RescueApp() {
               <Field>
                 <FieldLabel htmlFor="rescue-code-input">{rt("救援口令（12 位，自动忽略横杠）", locale)}</FieldLabel>
                 <Input
+                  variant="secondary"
                   id="rescue-code-input"
                   className="text-center font-mono text-lg tracking-[0.2em] uppercase"
                   type="text"
@@ -361,6 +362,7 @@ export function RescueApp() {
                   <Field>
                     <FieldLabel htmlFor="rescue-server-input">{rt("救援中继服务器地址", locale)}</FieldLabel>
                     <Input
+                      variant="secondary"
                       id="rescue-server-input"
                       type="url"
                       autoComplete="off"
@@ -372,6 +374,7 @@ export function RescueApp() {
                   <Field>
                     <FieldLabel htmlFor="rescue-label-input">{rt("你的设备标识（可选，仅发给对方弹窗展示）", locale)}</FieldLabel>
                     <Input
+                      variant="secondary"
                       id="rescue-label-input"
                       type="text"
                       autoComplete="off"
