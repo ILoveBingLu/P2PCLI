@@ -1,0 +1,22 @@
+/* 官网样式：Tailwind（不带 preflight，重置用 home.css 自己的）+ HeroUI 组件样式 + 官网原来的样式。
+   官网样式放在 base 层，HeroUI 组件（components 层）和 Tailwind 工具类（utilities 层）能盖过它的全局重置 */
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@import "@heroui/styles";
+@import "./home.css" layer(base);
+@import "./docs.css" layer(base);
+
+@source "./";
+@source "../*.html";
+
+/* HeroUI 跟着官网的暗色和薄荷绿 */
+.dark {
+  --accent: #34d399;
+  --accent-foreground: #04110b;
+  --background: #060708;
+  --foreground: #ededef;
+  --surface: #0e1013;
+  --border: rgba(255, 255, 255, 0.12);
+  --muted: #9b9ca3;
+}

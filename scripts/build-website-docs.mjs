@@ -251,10 +251,7 @@ const docs = DOC_SOURCES.map((spec) => {
 
 docs.push(buildReleasesDoc());
 
-const outPath = path.join(root, "website/public/docs-data.js");
-writeFileSync(
-  outPath,
-  `// 由 scripts/build-website-docs.mjs 自动从仓库 docs/ 生成，勿手改\nwindow.P2PCLI_DOCS = ${JSON.stringify(docs)};\n`,
-  "utf8"
-);
+// 文档页（website/src/docs）运行时从 /docs-data.json 读；构建官网时生成，不进仓库
+const outPath = path.join(root, "website/public/docs-data.json");
+writeFileSync(outPath, JSON.stringify(docs), "utf8");
 console.log(`Generated ${docs.length} docs into ${path.relative(root, outPath)} (${Math.round(readFileSync(outPath).length / 1024)} KiB)`);

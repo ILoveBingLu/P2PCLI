@@ -1,0 +1,18 @@
+/** 命令行那一段的三个例子：raw 是复制出去的命令，zh / en 是带高亮的显示（HTML） */
+export const CLI: Record<"exec" | "edit" | "files", { raw: string; zh: string; en: string }> = {
+  exec: {
+    raw: "p2pcli devices\np2pcli exec mini -- cargo test --quiet",
+    zh: '<span class="c"># 连过的设备、在不在线、延迟多少</span>\n<span class="p">❯</span> p2pcli devices\n<span class="o">工作室 Mac mini   </span><span class="g">● 12 ms</span><span class="o">    办公室 PC   </span><span class="g">● 24 ms</span>\n\n<span class="c"># 在那台电脑上跑命令，输出和退出码原样回来</span>\n<span class="p">❯</span> p2pcli exec mini -- cargo test --quiet\n<span class="o">test result: </span><span class="g">ok</span><span class="o">. 142 passed; 0 failed</span>\n\n<span class="c"># 输出 JSON，给脚本和本机的 AI 读</span>\n<span class="p">❯</span> p2pcli exec mini --cwd ~/Projects/api --json -- git status -sb',
+    en: '<span class="c"># Paired devices, online status and latency</span>\n<span class="p">❯</span> p2pcli devices\n<span class="o">studio-mac   </span><span class="g">● 12 ms</span><span class="o">    office-pc   </span><span class="g">● 24 ms</span>\n\n<span class="c"># Run a command over there; output and exit code come back as-is</span>\n<span class="p">❯</span> p2pcli exec mini -- cargo test --quiet\n<span class="o">test result: </span><span class="g">ok</span><span class="o">. 142 passed; 0 failed</span>\n\n<span class="c"># JSON output for scripts and your local AI</span>\n<span class="p">❯</span> p2pcli exec mini --cwd ~/Projects/api --json -- git status -sb'
+  },
+  edit: {
+    raw: "p2pcli cat mini ~/Projects/api/src/auth.rs -n\np2pcli edit mini ~/Projects/api/src/auth.rs --old 'unwrap()' --new 'unwrap_or_default()'",
+    zh: '<span class="c"># 直接读那台电脑上的文件，不用拉回来</span>\n<span class="p">❯</span> p2pcli cat mini ~/Projects/api/src/auth.rs -n\n\n<span class="c"># 按原文精确替换，写回前核对有没有被别人改过</span>\n<span class="p">❯</span> p2pcli edit mini ~/Projects/api/src/auth.rs \\\n    --old <span class="s">\'unwrap()\'</span> --new <span class="s">\'unwrap_or_default()\'</span>\n\n<span class="c"># 还有 grep / ls / find / mkdir / mv / rm（移到废纸篓）</span>\n<span class="p">❯</span> p2pcli grep mini <span class="s">\'SessionExpired\'</span> ~/Projects/api/src',
+    en: '<span class="c"># Read remote files directly, no pulling</span>\n<span class="p">❯</span> p2pcli cat mini ~/Projects/api/src/auth.rs -n\n\n<span class="c"># Exact-match edit, checked for conflicting changes first</span>\n<span class="p">❯</span> p2pcli edit mini ~/Projects/api/src/auth.rs \\\n    --old <span class="s">\'unwrap()\'</span> --new <span class="s">\'unwrap_or_default()\'</span>\n\n<span class="c"># Also grep, ls, find, mkdir, mv and rm (to Trash)</span>\n<span class="p">❯</span> p2pcli grep mini <span class="s">\'SessionExpired\'</span> ~/Projects/api/src'
+  },
+  files: {
+    raw: "p2pcli send mini report.pdf ./assets --to ~/inbox\np2pcli pull mini ~/Projects/api/out.log",
+    zh: '<span class="c"># 发文件或文件夹：8 路并发，BLAKE3 校验</span>\n<span class="p">❯</span> p2pcli send mini report.pdf ./assets --to ~/inbox\n<span class="o">sent 42.6 MiB in 1.4s (8 streams, BLAKE3 verified)</span>\n\n<span class="c"># 把那边的日志拉到当前目录</span>\n<span class="p">❯</span> p2pcli pull mini ~/Projects/api/out.log\n\n<span class="c"># 最近收到的文件</span>\n<span class="p">❯</span> p2pcli inbox',
+    en: '<span class="c"># Send files or folders: 8 streams, BLAKE3-verified</span>\n<span class="p">❯</span> p2pcli send mini report.pdf ./assets --to ~/inbox\n<span class="o">sent 42.6 MiB in 1.4s (8 streams, BLAKE3 verified)</span>\n\n<span class="c"># Pull a log from over there into this folder</span>\n<span class="p">❯</span> p2pcli pull mini ~/Projects/api/out.log\n\n<span class="c"># Recently received files</span>\n<span class="p">❯</span> p2pcli inbox'
+  }
+};

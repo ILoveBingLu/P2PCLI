@@ -11,6 +11,8 @@
     "check": "tsc --project app/tsconfig.json --noEmit",
     "check:i18n": "node scripts/check-ui-i18n.mjs",
     "build:web": "tsc --project app/tsconfig.json --noEmit && vite build app",
+    "build:website": "node website/build.mjs",
+    "dev:website": "node scripts/build-website-docs.mjs && vite website",
     "build:rescue": "tsc --project app/tsconfig.json --noEmit && vite build --config app/vite.rescue.config.ts",
     "check:session-tools": "node scripts/check-session-tools.mjs",
     "prepare:session-tools": "node scripts/prepare-session-tools.mjs",

@@ -1,10 +1,10 @@
 {
   // P2PCLI 官网（Cloudflare Workers Static Assets）
-  // 部署：cd website && wrangler deploy
+  // 部署：仓库根目录 pnpm run build:website，再 cd website && wrangler deploy（发 dist/）
   "name": "p2pcli-website",
   "compatibility_date": "2026-11-27",
   "assets": {
-    "directory": "./public",
+    "directory": "./dist",
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "none"
   },
