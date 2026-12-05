@@ -37,7 +37,8 @@ import kotlin.math.min
  * - 直接点模式：点哪儿点哪儿，按住拖动就是拖，长按是右键。
  * - 两指上下左右拖是滚轮；两指捏合放大画面，放大后两指一起挪是平移，指针走到边上画面跟着走。
  *
- * 画面用 TextureView 显示：放大、平移只改一个变换矩阵，不用重建解码器。
+ * 画面用 TextureView 显示：放大、平移只改一个变换矩阵，不用重建解码器。转屏、进出小窗时 View 尺寸变了，
+ * [onSizeChanged] 重新按比例摆，坐标换算都从 [contentRect] 来，所以跟着对。
  * 这个 View 自己就是输入框：系统键盘（包括中文输入法）打的字从 [onCreateInputConnection] 拿，选好字才发。
  */
 @SuppressLint("ViewConstructor")
@@ -62,6 +63,13 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
     private val cursorPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     /** 最近一次本机挪指针的时间：这之后一小会儿不信对方报回来的位置，免得指针往回跳 */
     private var lastLocalMove = 0L
+
+    /** 指针现在在对方屏幕上的位置（0~1）：浮动鼠标键按在这里。没点过、对方也没报过时是画面中心 */
+    val pointerX: Double get() = cursorX
+    val pointerY: Double get() = cursorY
+    /** 画面的像素尺寸，进小窗时按它定窗口比例 */
+    val videoWidth: Int get() = videoW.toInt()
+    val videoHeight: Int get() = videoH.toInt()
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -259,7 +267,8 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
     private var startCy = 0f
 
     private val longPress = Runnable {
-        if (maxPointers != 1 || moved) return@Runnable
+        // 浮动鼠标键按着时不长按：长按会自己按下、松开左键（或点右键），把那个键按着的状态搅乱
+        if (maxPointers != 1 || moved || !screen.canInput || screen.mouseHeld) return@Runnable
         longPressed = true
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         if (screen.mode == PointerMode.TOUCH) {
@@ -278,8 +287,86 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
         }
     }
 
+    // ---- 浮在画面上的按钮 ----
+
+    /**
+     * 浮动鼠标键、按键映射这些 Compose 按钮在窗口里的位置。
+     * Compose 交给这个 View 的触摸事件是整条 MotionEvent，按在那些按钮上的手指也在里面（比如左手按住左键、右手在画面上滑），
+     * 不去掉的话会被当成两指手势。按下时落在这些地方的手指，画面手势不认。
+     */
+    private val overlays = HashMap<Any, RectF>()
+    private val location = IntArray(2)
+    /** 归画面手势管的手指（pointer id） */
+    private val ownPointers = mutableSetOf<Int>()
+
+    fun setOverlay(key: Any, rect: RectF?) {
+        if (rect == null) overlays.remove(key) else overlays[key] = rect
+    }
+
+    private fun onOverlay(x: Float, y: Float): Boolean {
+        if (overlays.isEmpty()) return false
+        getLocationInWindow(location)
+        val wx = x + location[0]
+        val wy = y + location[1]
+        return overlays.values.any { it.contains(wx, wy) }
+    }
+
+    /** 只留归画面管的手指；全是按钮上的手指、和画面无关时返回 null */
+    private fun ownTouches(e: MotionEvent): MotionEvent? {
+        val index = e.actionIndex
+        val id = e.getPointerId(index)
+        var action = e.actionMasked
+        var leaving = -1
+        when (action) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (action == MotionEvent.ACTION_DOWN) ownPointers.clear()
+                if (onOverlay(e.getX(index), e.getY(index))) return null
+                ownPointers.add(id)
+                action = if (ownPointers.size == 1) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_POINTER_DOWN
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                if (id !in ownPointers) {
+                    if (action == MotionEvent.ACTION_UP) ownPointers.clear()
+                    return null
+                }
+                action = if (ownPointers.size == 1) MotionEvent.ACTION_UP else MotionEvent.ACTION_POINTER_UP
+                leaving = id
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_CANCEL -> if (ownPointers.isEmpty()) return null
+            else -> return null
+        }
+        val keep = (0 until e.pointerCount).filter { e.getPointerId(it) in ownPointers }
+        if (leaving >= 0) ownPointers.remove(leaving)
+        if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) ownPointers.clear()
+        if (keep.isEmpty()) return null
+        // 没有要去掉的手指：原样用（保留历史点，速度算得准）
+        if (keep.size == e.pointerCount && action == e.actionMasked) return e
+        val props = Array(keep.size) { MotionEvent.PointerProperties().also { p -> e.getPointerProperties(keep[it], p) } }
+        val coords = Array(keep.size) { MotionEvent.PointerCoords().also { c -> e.getPointerCoords(keep[it], c) } }
+        val masked = if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP) {
+            val i = keep.indexOfFirst { e.getPointerId(it) == id }.coerceAtLeast(0)
+            action or (i shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        } else {
+            action
+        }
+        return MotionEvent.obtain(
+            e.downTime, e.eventTime, masked, keep.size, props, coords,
+            e.metaState, e.buttonState, e.xPrecision, e.yPrecision, e.deviceId, e.edgeFlags, e.source, e.flags,
+        )
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        val own = ownTouches(e) ?: return true
+        try {
+            handleTouch(own)
+        } finally {
+            if (own !== e) own.recycle()
+        }
+        return true
+    }
+
+    private fun handleTouch(e: MotionEvent) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 velocity?.recycle()
@@ -348,10 +435,16 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
                 velocity = null
             }
         }
-        return true
     }
 
     private fun tap(x: Float, y: Float) {
+        // 仅观看、不能操作：点了也不发，指针也别在本机这边乱动
+        if (!screen.canInput) return
+        // 浮动鼠标键按着：点一下只当挪指针，不再自己点（会把按着的键松开）
+        if (screen.mouseHeld) {
+            if (screen.mode == PointerMode.TOUCH) moveCursor(normX(x), normY(y))
+            return
+        }
         if (screen.mode == PointerMode.TOUCH) {
             cursorX = normX(x)
             cursorY = normY(y)
@@ -368,8 +461,8 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
             if (hypot(e.x - downX, e.y - downY) < slop) return
             moved = true
             removeCallbacks(longPress)
-            if (screen.mode == PointerMode.TOUCH && !longPressed) {
-                // 直接点：从按下的地方开始拖
+            if (screen.mode == PointerMode.TOUCH && !longPressed && screen.canInput && !screen.mouseHeld) {
+                // 直接点：从按下的地方开始拖（浮动鼠标键已经按着时只挪指针，由那个键管按下松开）
                 dragging = true
                 cursorX = normX(downX)
                 cursorY = normY(downY)
@@ -378,8 +471,9 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
         }
         lastX = e.x
         lastY = e.y
+        if (!screen.canInput) return
         if (screen.mode == PointerMode.TOUCH) {
-            if (dragging) moveCursor(normX(e.x), normY(e.y))
+            if (dragging || screen.mouseHeld) moveCursor(normX(e.x), normY(e.y))
             return
         }
         // 触控板：手指挪多少，指针挪多少（快的时候多挪一点）；按没放大时的画面算，放大以后挪得慢一点、更细
