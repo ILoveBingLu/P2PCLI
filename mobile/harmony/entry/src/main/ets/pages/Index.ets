@@ -37,7 +37,6 @@ struct Index {
   @Monitor('core.screen')
   onScreen(): void {
     this.showScreen = this.core.screen !== null;
-    hilog.info(0x0001, 'p2pcli', 'index: showScreen=%{public}s', String(this.showScreen));
   }
 
   @Monitor('core.fileRequest')
@@ -110,7 +109,9 @@ struct Index {
 
   build() {
     if (this.core.startState === 'ready') {
-      // 两个面板挂在不同的组件上：同一个组件挂两个 bindSheet，后挂的会把前一个顶掉
+      // 三个弹出层各挂在一个组件上：一个组件只能挂一个模态（bindSheet、bindContentCover 都算），
+      // 后挂的会把前一个顶掉。远程画面以前和发文件面板挂在同一个组件上，一打开就被顶掉，只剩后台在收画面
+      Stack() {
       Stack() {
       Navigation(this.core.stack) {
         this.home()
@@ -148,15 +149,6 @@ struct Index {
       }
       .width('100%')
       .height('100%')
-      // 返回键、返回手势关掉远程画面
-      .bindContentCover(this.showScreen, this.screenCover(), {
-        modalTransition: ModalTransition.NONE,
-        backgroundColor: Color.Black,
-        onWillDismiss: (action: DismissContentCoverAction) => {
-          this.core.closeScreen();
-          action.dismiss();
-        }
-      })
       .bindSheet(this.showFileRequest!!, this.fileRequestSheet(), {
         height: SheetSize.FIT_CONTENT,
         backgroundColor: sheetBackground(),
@@ -165,6 +157,18 @@ struct Index {
           if (this.core.fileRequest !== null) {
             this.core.respondFiles(false);
           }
+        }
+      })
+      }
+      .width('100%')
+      .height('100%')
+      // 返回键、返回手势关掉远程画面
+      .bindContentCover(this.showScreen, this.screenCover(), {
+        modalTransition: ModalTransition.NONE,
+        backgroundColor: Color.Black,
+        onWillDismiss: (action: DismissContentCoverAction) => {
+          this.core.closeScreen();
+          action.dismiss();
         }
       })
     } else if (this.core.startState === 'failed') {

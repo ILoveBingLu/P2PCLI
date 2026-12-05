@@ -1,4 +1,3 @@
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import { PiPWindow, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { Core } from '../common/Core';
@@ -133,6 +132,8 @@ export struct RemoteScreenPage {
   /** 进远控页之前 App 的方向设置：离开时恢复 */
   private origOrientation: window.Orientation = window.Orientation.UNSPECIFIED;
   private pip: PiPWindow.PiPController | null = null;
+  /** 页面已经关了：拿窗口是异步的，关得比拿到窗口还早时，拿到后就别再藏状态栏、改方向 */
+  private gone: boolean = false;
   /** 滚轮条上手指上一次的位置 */
   private stripY: number = 0;
   private onKeyboard: (h: number) => void = (h: number) => {
@@ -163,7 +164,6 @@ export struct RemoteScreenPage {
   private longTimer: number = -1;
 
   aboutToAppear(): void {
-    hilog.info(0x0001, 'p2pcli', 'screen page: appear');
     this.xc.onCreated = (id: string) => this.screen.setSurface(id);
     this.xc.onDestroyed = () => this.screen.setSurface(null);
     try {
@@ -175,6 +175,9 @@ export struct RemoteScreenPage {
     const ctx = this.core.ctx;
     if (ctx !== undefined) {
       window.getLastWindow(ctx).then((w: window.Window) => {
+        if (this.gone) {
+          return;
+        }
         this.win = w;
         w.setSpecificSystemBarEnabled('status', false).catch(() => {
         });
@@ -197,7 +200,7 @@ export struct RemoteScreenPage {
   }
 
   aboutToDisappear(): void {
-    hilog.info(0x0001, 'p2pcli', 'screen page: disappear');
+    this.gone = true;
     clearTimeout(this.longTimer);
     const pip = this.pip;
     this.pip = null;
@@ -1124,8 +1127,6 @@ export struct RemoteScreenPage {
     .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
     .onAreaChange((_: Area, a: Area) => {
-      hilog.info(0x0001, 'p2pcli', 'screen page: area %{public}s x %{public}s at %{public}s,%{public}s',
-        String(a.width), String(a.height), String(a.globalPosition.x), String(a.globalPosition.y));
       this.w = a.width as number;
       this.h = a.height as number;
       this.clampPan();
