@@ -31,6 +31,10 @@ pub const RESCUE_HOST_WS_PATH: &str = "/v1/rescue/host";
 pub const RESCUE_VIEWER_WS_PATH: &str = "/v1/rescue/viewer";
 pub const RESCUE_HEALTH_PATH: &str = "/v1/rescue/health";
 pub const RESCUE_WEB_PREFIX: &str = "/rescue";
+/// 官网上的救火页面。用官方牵线服务器时，救援链接打开这里；数据照样经 `server=` 指的服务器转发
+pub const RESCUE_OFFICIAL_PAGE: &str = "https://www.p2pcli.cn/rescue/";
+/// 救援链接用官网页面的服务器（只认主机名）
+const RESCUE_OFFICIAL_SERVER_HOSTS: &[&str] = &["p2pcli.aiqji.cn"];
 
 /// 加密后内层帧类型（位于 AES-GCM 明文首字节）
 pub const FRAME_CONTROL: u8 = 1;
@@ -145,9 +149,20 @@ pub fn build_rescue_urls(server_base: &str, code: &str, ttl_secs: u64) -> Result
     let room_id = derive_room_id(&norm);
     let ttl = ttl_secs.clamp(1, RESCUE_MAX_TTL_SECS);
     let formatted = format_rescue_code(&norm);
+    let server_origin = format!("{http_scheme}://{authority}");
+    // 官方服务器：页面用官网的（域名好认），转发还是走这台服务器，地址放在 # 后面，不会发给官网。
+    // 自建服务器：页面就用服务器自己带的，内网里打不开官网也能用
+    let official = http_scheme == "https"
+        && parsed.port().is_none()
+        && RESCUE_OFFICIAL_SERVER_HOSTS.contains(&host);
+    let viewer_url = if official {
+        format!("{RESCUE_OFFICIAL_PAGE}#code={formatted}&server={server_origin}")
+    } else {
+        format!("{server_origin}{RESCUE_WEB_PREFIX}/#code={formatted}")
+    };
     Ok(RescueUrls {
-        server_origin: format!("{http_scheme}://{authority}"),
-        viewer_url: format!("{http_scheme}://{authority}{RESCUE_WEB_PREFIX}/#code={formatted}"),
+        server_origin,
+        viewer_url,
         host_ws_url: format!("{ws_scheme}://{authority}{RESCUE_HOST_WS_PATH}?room={room_id}&ttl={ttl}"),
         viewer_ws_url: format!("{ws_scheme}://{authority}{RESCUE_VIEWER_WS_PATH}?room={room_id}"),
         room_id,
@@ -786,6 +801,18 @@ mod tests {
         assert!(!urls.viewer_url.contains("?code="));
         assert_eq!(urls.host_ws_url, format!("wss://relay.example.com:8444/v1/rescue/host?room={}&ttl=600", urls.room_id));
         assert_eq!(urls.viewer_ws_url, format!("wss://relay.example.com:8444/v1/rescue/viewer?room={}", urls.room_id));
+
+        // 官方服务器：页面在官网，转发服务器放在 # 后面
+        let urls = build_rescue_urls("wss://p2pcli.aiqji.cn", "23456789ABCD", 600).unwrap();
+        assert_eq!(
+            urls.viewer_url,
+            "https://www.p2pcli.cn/rescue/#code=2345-6789-ABCD&server=https://p2pcli.aiqji.cn"
+        );
+        assert_eq!(urls.server_origin, "https://p2pcli.aiqji.cn");
+        assert_eq!(urls.viewer_ws_url, format!("wss://p2pcli.aiqji.cn/v1/rescue/viewer?room={}", urls.room_id));
+        // 同一台服务器换了端口、走明文：当自建的处理
+        let urls = build_rescue_urls("https://p2pcli.aiqji.cn:8444", "23456789ABCD", 600).unwrap();
+        assert!(urls.viewer_url.starts_with("https://p2pcli.aiqji.cn:8444/rescue/#code="));
     }
 
     #[test]
