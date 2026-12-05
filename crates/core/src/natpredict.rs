@@ -22,8 +22,17 @@ use tracing::{debug, info};
 
 use crate::diag::{STUN_SERVER, binding, build_request, local_addr_for, parse_response};
 
-/// 小米的服务器凑不齐目标时补的公共 STUN 服务器（都有 IPv4）
-const MORE_SERVERS: &[&str] = &["stun.cloudflare.com:3478", "stun.nextcloud.com:3478", "stun.l.google.com:19302"];
+/// 小米的服务器不回或凑不齐目标时补的公共 STUN 服务器（都有 IPv4，2026-12 国内外实测能回）。
+/// 斗鱼和小米一样支持 RFC 5780（会告诉另一个地址），排最前；其余每个只取一个 IP，当不同目标用
+const MORE_SERVERS: &[&str] = &[
+    "stun.douyucdn.cn:18000",
+    "stun.chat.bilibili.com:3478",
+    "stun.hitv.com:3478",
+    "stun.cloudflare.com:3478",
+    "stun.l.google.com:19302",
+    "global.stun.twilio.com:3478",
+    "stun.nextcloud.com:3478",
+];
 /// 按顺序开端口时，相邻两次最多差多少还算“按顺序”
 const MAX_STEP: i32 = 16;
 /// 每个起点往后猜几个端口
@@ -310,11 +319,14 @@ async fn resolve_v4(server: &str) -> Vec<SocketAddr> {
 
 /// 测本机 IPv4 NAT 开端口的规律和放包规则，大约一两秒
 pub async fn probe() -> Result<PortPattern> {
-    // 小米的服务器有好几个 IP，有的会不回：挨个试，都不通再试别的服务器
-    let mut servers = resolve_v4(STUN_SERVER).await;
-    for server in MORE_SERVERS {
-        servers.extend(resolve_v4(server).await.into_iter().take(1));
-    }
+    // 小米的服务器有好几个 IP，有的会不回：挨个试，都不通再试别的服务器。域名一次并行解析完，后面补目标也用它
+    let (miwifi, more) = tokio::join!(
+        resolve_v4(STUN_SERVER),
+        futures_util::future::join_all(MORE_SERVERS.iter().map(|s| resolve_v4(s)))
+    );
+    let more: Vec<SocketAddr> = more.into_iter().filter_map(|a| a.into_iter().next()).collect();
+    let mut servers = miwifi;
+    servers.extend(more.iter().copied());
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     let mut answered = None;
     for server in &servers {
@@ -340,12 +352,12 @@ pub async fn probe() -> Result<PortPattern> {
         targets.push(SocketAddr::new(other.ip(), first.port()));
         targets.push(other);
     }
-    for server in MORE_SERVERS {
+    for t in &more {
         if targets.len() >= 3 {
             break;
         }
-        if let Some(t) = resolve_v4(server).await.into_iter().find(|t| !targets.contains(t) && *t != first) {
-            targets.push(t);
+        if !targets.contains(t) && *t != first {
+            targets.push(*t);
         }
     }
     let mut ports = vec![r1.mapped.port()];
