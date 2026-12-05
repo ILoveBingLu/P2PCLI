@@ -2884,6 +2884,7 @@ pub fn run() {
                 p2pcli_screen::set_win_service_data_dir(data_dir.clone());
                 // 若启用了 Windows 系统服务，先通知其停止无人值守待命 Node，确保单一 Node 互不冲突
                 win_service::notify_gui_started(&data_dir);
+                win_service::keep_reporting_gui();
             }
             #[cfg(desktop)]
             let (autostart_enabled, autostart_silent, silent_launch) = {

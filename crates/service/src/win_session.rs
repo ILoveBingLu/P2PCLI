@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FreeLibrary, HANDLE,
-    HLOCAL, LocalFree, STILL_ACTIVE,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT,
+    FreeLibrary, GetLastError, HANDLE, HLOCAL, LocalFree, STILL_ACTIVE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -283,6 +283,16 @@ fn open_pipe_with_retry(name: &str) -> Result<OwnedHandle> {
         }
     }
     bail!("连接管道超时：{name}")
+}
+
+/// 这个数据目录的桌面版开着没有：看它的本机控制口在不在。只问在不在（等 1 毫秒），不连上去，
+/// 桌面版那边什么都不会收到。管道在但正忙（没有空闲实例）也算在
+pub fn gui_pipe_present(data_dir: &Path) -> bool {
+    let name = to_wide(&p2pcli_core::control::pipe_name(data_dir));
+    if unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1) }.as_bool() {
+        return true;
+    }
+    unsafe { GetLastError() } == ERROR_SEM_TIMEOUT
 }
 
 pub fn is_process_alive(pid: u32) -> bool {

@@ -247,12 +247,44 @@ mod imp {
     pub fn notify_gui_started(data_dir: &Path) {
         *SERVICE_DATA_DIR.lock().unwrap() = Some(data_dir.to_path_buf());
         p2pcli_screen::set_win_service_data_dir(data_dir.to_path_buf());
+        report_gui_started();
+    }
+
+    /// 告诉系统服务“桌面版在跑”，它就关掉无人值守的待命节点。返回服务有没有收下
+    fn report_gui_started() -> bool {
         let req = ServiceCtlReq::GuiStarted {
             pid: std::process::id(),
             data_dir: None,
             auth_token: current_auth_token(),
         };
-        let _ = pipe_call(&req);
+        matches!(pipe_call(&req), Some(ServiceCtlResp::Ok))
+    }
+
+    /// 每 30 秒再报一次到：服务比桌面版后装上、重启过、或者上次报到没处理到，都能自己纠正过来，
+    /// 不会两份同身份的节点同时在线。服务没装就什么都不做（连不上管道马上返回）
+    pub fn keep_reporting_gui() {
+        let _ = std::thread::Builder::new()
+            .name("p2pcli-svc-report".into())
+            .spawn(|| {
+                let mut last_ok: Option<bool> = None;
+                loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    let ok = report_gui_started();
+                    if ok {
+                        if last_ok != Some(true) {
+                            tracing::info!("已向 P2PCLI 系统服务报到（桌面版在跑，待命节点让位）");
+                        }
+                        last_ok = Some(true);
+                    } else if p2pcli_screen::win_service_probe().service_running {
+                        if last_ok != Some(false) {
+                            tracing::warn!("向 P2PCLI 系统服务报到没成功，30 秒后再试");
+                        }
+                        last_ok = Some(false);
+                    } else {
+                        last_ok = None;
+                    }
+                }
+            });
     }
 
     pub fn notify_gui_exiting() {
@@ -367,6 +399,8 @@ mod imp {
 
     pub fn notify_gui_started(_data_dir: &Path) {}
 
+    pub fn keep_reporting_gui() {}
+
     pub fn notify_gui_exiting() {}
 
     pub fn status(_data_dir: &Path) -> WinServiceStatusView {
@@ -400,6 +434,6 @@ mod imp {
 
 #[cfg_attr(mobile, allow(unused_imports))]
 pub(crate) use imp::{
-    install, is_service_autostart_active, notify_gui_exiting, notify_gui_started, start, status,
+    install, is_service_autostart_active, keep_reporting_gui, notify_gui_exiting, notify_gui_started, start, status,
     stop, uninstall,
 };
