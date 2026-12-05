@@ -14,6 +14,7 @@ fn main() {
         assert!(std::path::Path::new(&sidecar).is_file(),
             "Bundled session component is missing. Restore {sidecar} from Git, then run pnpm run check:session-tools --target {target}.");
     }
+    println!("cargo:rerun-if-env-changed=P2PCLI_CHANNEL");
     println!("cargo:rerun-if-changed=windows-app-manifest.xml");
     let windows = tauri_build::WindowsAttributes::new()
         .app_manifest(include_str!("windows-app-manifest.xml"));

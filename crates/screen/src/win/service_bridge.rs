@@ -35,9 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{HRESULT, PCWSTR};
 
-pub const SERVICE_CTL_PIPE: &str = r"\\.\pipe\p2pcli-service-ctl";
-pub const ELEVATED_HELPER_PIPE: &str = r"\\.\pipe\p2pcli-elevated-helper";
-const SERVICE_NAME: &str = "P2PCLIService";
+pub const SERVICE_CTL_PIPE: &str = p2pcli_core::channel::WIN_SERVICE_CTL_PIPE;
+pub const ELEVATED_HELPER_PIPE: &str = p2pcli_core::channel::WIN_ELEVATED_HELPER_PIPE;
+const SERVICE_NAME: &str = p2pcli_core::channel::WIN_SERVICE_NAME;
 
 #[derive(Serialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]

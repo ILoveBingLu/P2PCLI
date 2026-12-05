@@ -34,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{HRESULT, PCWSTR, PWSTR};
 
-pub const SERVICE_NAME: &str = "P2PCLIService";
-pub const SERVICE_DISPLAY_NAME: &str = "P2PCLI Remote Service";
+pub const SERVICE_NAME: &str = p2pcli_core::channel::WIN_SERVICE_NAME;
+pub const SERVICE_DISPLAY_NAME: &str = p2pcli_core::channel::WIN_SERVICE_DISPLAY_NAME;
 
 #[derive(Debug, Clone, Default)]
 pub struct WinScmStatus {

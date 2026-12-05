@@ -160,3 +160,32 @@ test("Startup COM isolation, update restart visibility, and launcher protocol gu
   assert.match(setupBlock[0], /p2pcli_screen::set_win_mic_device\(/);
   assert.doesNotMatch(setupBlock[0], /p2pcli_screen::win_mic_select\(/);
 });
+
+test("Canary channel isolation, updater config, and prerelease workflow contracts", () => {
+  const canaryConf = JSON.parse(read("app/src-tauri/tauri.canary.conf.json"));
+  assert.equal(canaryConf.productName, "P2PCLI Canary");
+  assert.equal(canaryConf.identifier, "io.github.ilovebinglu.p2pcli.canary");
+  assert.equal(canaryConf.app?.windows, undefined);
+  assert.deepEqual(canaryConf.plugins?.updater?.endpoints, [
+    "https://github.com/ILoveBingLu/P2PCLI/releases/download/canary/latest.json",
+  ]);
+  for (const iconRel of canaryConf.bundle?.icon ?? []) {
+    assert.ok(fs.existsSync(path.join(root, "app/src-tauri", iconRel)), `Missing canary icon: ${iconRel}`);
+  }
+  assert.ok(fs.existsSync(path.join(root, "app/src-tauri/icons/canary/tray-template.png")));
+
+  const channelRs = read("crates/core/src/channel.rs");
+  assert.match(channelRs, /option_env!\("P2PCLI_CHANNEL"\)/);
+  assert.match(channelRs, /io\.github\.ilovebinglu\.p2pcli\.canary/);
+  assert.match(channelRs, /P2PCLICanaryService/);
+  assert.match(channelRs, /p2pcli-canary-service-ctl/);
+
+  const libRs = read("app/src-tauri/src/lib.rs");
+  assert.match(libRs, /should_auto_install_global_entries/);
+  assert.match(libRs, /if !canary \{\s*ssh::refresh\(&dir\);/);
+
+  const workflow = read(".github/workflows/canary-release.yml");
+  assert.match(workflow, /--prerelease/);
+  assert.match(workflow, /--latest=false/);
+  assert.doesNotMatch(workflow, /--latest\b(?!\s*=false)/);
+});

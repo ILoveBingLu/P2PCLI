@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { toast } from "@/components/ui/toast";
+import { isCanaryVersion, useAppVersion } from "./useAppVersion";
 import { t } from "@/i18n";
 
 function stateLabel(state: AiHintState): { text: string; variant: "success" | "warning" | "secondary" } {
@@ -22,6 +23,7 @@ function stateLabel(state: AiHintState): { text: string; variant: "success" | "w
 
 /** 给本机的 AI 装 p2pcli 使用说明：检测到哪些 AI、各自装没装，可以自己决定装还是删 */
 export function AiHintSettings() {
+  const canary = isCanaryVersion(useAppVersion());
   const [status, setStatus] = useState<AiHintStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** 正在操作的那一行的路径；"all" 是全部 */
@@ -105,6 +107,11 @@ export function AiHintSettings() {
           {t("开着：每次打开 P2PCLI 都检查一遍，缺了就装、旧了就更新（也会补上之后才装的 AI）。关掉：不再自动动，下面的安装和删除只在你点的时候做，已装的不会因为关掉而被删。")}
         </Description>
       </Checkbox>
+      {canary && (
+        <p className="detail-note">
+          {t("Canary 通道默认关闭启动时自动覆写全局 AI 技能目录，以免影响正式版配置；需要时可手动点击安装。")}
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <p className="detail-note mr-auto">{t("检测到的 AI（以它们的配置目录在不在为准）")}</p>

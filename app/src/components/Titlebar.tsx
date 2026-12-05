@@ -12,7 +12,7 @@ import { LocalDevicePopover } from "./LocalDevicePopover";
 import { PhonePairPopover } from "./PhonePairPopover";
 import { RescueHostPopover } from "./RescueHostPopover";
 import { sidebarShortcut } from "./useSidebar";
-import { useAppVersion } from "./useAppVersion";
+import { isCanaryVersion, useAppVersion } from "./useAppVersion";
 import { t } from "@/i18n";
 
 export function Titlebar({
@@ -46,6 +46,7 @@ export function Titlebar({
   onKick: (session: SessionSummary) => void;
 }) {
   const version = useAppVersion();
+  const canary = isCanaryVersion(version);
   const nativeMac = isTauri() && /Macintosh/.test(navigator.userAgent);
   const nativeWindows = isTauri() && /Windows/.test(navigator.userAgent);
 
@@ -58,6 +59,7 @@ export function Titlebar({
         <img className="brand-symbol" src={logo} alt="" draggable={false} />
         <div className="flex items-center gap-1.5">
           <strong>P2PCLI</strong>
+          {canary && <Badge className="border border-amber-400/60 bg-amber-500/15 text-amber-300">Canary</Badge>}
           {version && <Badge className="border border-[#b78c3f]/50 bg-[#17130c] tabular-nums text-[#e7c477]">v{version}</Badge>}
         </div>
       </div>

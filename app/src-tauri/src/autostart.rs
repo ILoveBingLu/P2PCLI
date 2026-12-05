@@ -63,7 +63,8 @@ pub(crate) fn strip_windows_verbatim(path: &str) -> &str {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn build_macos_plist(exe_path: &str, silent: bool) -> String {
+pub(crate) fn build_macos_plist_for(label: &str, exe_path: &str, silent: bool) -> String {
+    let escaped_label = xml_escape(label);
     let escaped = xml_escape(exe_path);
     let extra = if silent {
         format!("\n        <string>{AUTOSTART_ARG}</string>")
@@ -76,7 +77,7 @@ pub(crate) fn build_macos_plist(exe_path: &str, silent: bool) -> String {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>io.github.ilovebinglu.p2pcli</string>
+    <string>{escaped_label}</string>
     <key>ProgramArguments</key>
     <array>
         <string>{escaped}</string>{extra}
@@ -91,6 +92,11 @@ pub(crate) fn build_macos_plist(exe_path: &str, silent: bool) -> String {
 </plist>
 "#
     )
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn build_macos_plist(exe_path: &str, silent: bool) -> String {
+    build_macos_plist_for(p2pcli_core::channel::MACOS_LAUNCH_AGENT_LABEL, exe_path, silent)
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -121,7 +127,7 @@ fn escape_desktop_exec_arg(raw: &str) -> String {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn build_linux_desktop_entry(exe_path: &str, silent: bool) -> String {
+pub(crate) fn build_linux_desktop_entry_for(name: &str, exe_path: &str, silent: bool) -> String {
     let quoted_exe = escape_desktop_exec_arg(exe_path.trim());
     let exec = if silent {
         format!("{quoted_exe} {AUTOSTART_ARG}")
@@ -129,8 +135,13 @@ pub(crate) fn build_linux_desktop_entry(exe_path: &str, silent: bool) -> String 
         quoted_exe
     };
     format!(
-        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=P2PCLI\nComment=P2P remote terminal and desktop\nExec={exec}\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={name}\nComment=P2P remote terminal and desktop\nExec={exec}\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
     )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn build_linux_desktop_entry(exe_path: &str, silent: bool) -> String {
+    build_linux_desktop_entry_for(p2pcli_core::channel::APP_NAME, exe_path, silent)
 }
 
 /// macOS 若从 DMG 挂载卷（`/Volumes/...`）或 AppTranslocation 临时路径直接启动，不写入永久 LaunchAgent。
@@ -149,7 +160,7 @@ fn launch_agent_path() -> Result<PathBuf, String> {
     Ok(home
         .join("Library")
         .join("LaunchAgents")
-        .join("io.github.ilovebinglu.p2pcli.plist"))
+        .join(p2pcli_core::channel::MACOS_LAUNCH_AGENT_FILENAME))
 }
 
 #[cfg(target_os = "linux")]
@@ -163,7 +174,7 @@ fn desktop_entry_path() -> Result<PathBuf, String> {
                 .map(|h| PathBuf::from(h).join(".config"))
         })
         .ok_or_else(|| "找不到 ~/.config 目录".to_string())?;
-    Ok(cfg.join("autostart").join("p2pcli.desktop"))
+    Ok(cfg.join("autostart").join(p2pcli_core::channel::LINUX_DESKTOP_FILENAME))
 }
 
 #[cfg(target_os = "linux")]
@@ -177,7 +188,7 @@ fn linux_exe_path() -> Result<PathBuf, String> {
 #[cfg(target_os = "windows")]
 const WIN_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(target_os = "windows")]
-const WIN_RUN_VALUE: &str = "P2PCLI";
+const WIN_RUN_VALUE: &str = p2pcli_core::channel::WIN_RUN_VALUE;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -302,6 +313,9 @@ pub(crate) fn auto_sync_on_startup(enabled: bool, silent: bool, portable: bool) 
     if cfg!(debug_assertions) || portable {
         return;
     }
+    if !enabled && p2pcli_core::channel::is_canary() && !is_registered() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     if enabled
         && std::env::current_exe()
@@ -336,10 +350,28 @@ mod tests {
         let plist = build_macos_plist("/Applications/P2P&CLI.app/Contents/MacOS/p2pcli", true);
         assert!(plist.contains("<string>/Applications/P2P&amp;CLI.app/Contents/MacOS/p2pcli</string>"));
         assert!(plist.contains("<string>--autostart</string>"));
-        assert!(plist.contains("io.github.ilovebinglu.p2pcli"));
+        assert!(plist.contains(&format!("<string>{}</string>", p2pcli_core::channel::MACOS_LAUNCH_AGENT_LABEL)));
 
         let no_silent = build_macos_plist("/Applications/P2PCLI.app/Contents/MacOS/p2pcli", false);
         assert!(!no_silent.contains("--autostart"));
+    }
+
+    #[test]
+    fn canary_plist_and_desktop_entry_are_isolated() {
+        use p2pcli_core::channel::{ReleaseChannel, app_name, macos_launch_agent_label};
+        let canary_plist = build_macos_plist_for(
+            macos_launch_agent_label(ReleaseChannel::Canary),
+            "/Applications/P2PCLI Canary.app/Contents/MacOS/p2pcli-app",
+            false,
+        );
+        assert!(canary_plist.contains("<string>io.github.ilovebinglu.p2pcli.canary</string>"));
+
+        let canary_desktop = build_linux_desktop_entry_for(
+            app_name(ReleaseChannel::Canary),
+            "/usr/bin/p2pcli-canary",
+            false,
+        );
+        assert!(canary_desktop.contains("Name=P2PCLI Canary\n"));
     }
 
     #[test]

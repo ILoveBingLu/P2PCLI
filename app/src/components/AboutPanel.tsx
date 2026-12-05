@@ -13,6 +13,7 @@ import { GithubMark, REPO_URL } from "./GithubMark";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
+import { isCanaryVersion } from "./useAppVersion";
 import { progressText, type useUpdater } from "./useUpdater";
 import { t } from "@/i18n";
 import { isMobile } from "@/lib/platform";
@@ -59,6 +60,7 @@ function StackRow({ items }: { items: { name: string; icon: string }[] }) {
 
 /** 设置 → 关于：项目入口、特点、更新 */
 export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater> }) {
+  const canary = isCanaryVersion(updater.version);
   const open = (path = "") => {
     api.openUrl(REPO_URL + path).catch((e) => toast.error(String(e)));
   };
@@ -85,7 +87,8 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
             <GlassLogo className="size-16" />
             <div className="flex min-w-0 flex-col gap-1">
               <div className="flex items-center gap-2">
-                <h2 className="text-xl font-semibold tracking-tight">P2PCLI</h2>
+                <h2 className="text-xl font-semibold tracking-tight">{canary ? "P2PCLI Canary" : "P2PCLI"}</h2>
+                {canary && <Badge className="border border-amber-400/60 bg-amber-500/15 text-amber-300">Canary</Badge>}
                 {updater.version && <Badge className="border border-[#b78c3f]/50 bg-[#17130c] tabular-nums text-[#e7c477]">v{updater.version}</Badge>}
               </div>
               <p className="text-sm text-muted-foreground">{t("点对点远程终端")}</p>
@@ -103,7 +106,7 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
             <Button variant="outline" onClick={() => open("/issues")}>
               <Bug data-icon="inline-start" />{t("反馈问题")}
             </Button>
-            <Button variant="outline" onClick={() => open("/releases")}>
+            <Button variant="outline" onClick={() => open(canary ? "/releases/tag/canary" : "/releases")}>
               <Package data-icon="inline-start" />{t("版本发布")}
             </Button>
           </div>
@@ -116,6 +119,11 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="text-sm font-medium">{t("软件更新")}</span>
             <span className="text-xs text-muted-foreground" aria-live="polite">{status}</span>
+            {canary && (
+              <span className="text-xs text-amber-300/90">
+                {t("当前为 Canary 开发者预览通道，仅检测 Canary 线更新，与正式版独立并存。")}
+              </span>
+            )}
           </div>
           <div className="flex flex-wrap gap-2">
             {updater.update ? (

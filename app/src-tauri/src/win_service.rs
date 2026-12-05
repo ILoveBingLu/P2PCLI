@@ -41,8 +41,8 @@ mod imp {
 
     use super::WinServiceStatusView;
 
-    const SERVICE_CTL_PIPE: &str = r"\\.\pipe\p2pcli-service-ctl";
-    const SERVICE_NAME: &str = "P2PCLIService";
+    const SERVICE_CTL_PIPE: &str = p2pcli_core::channel::WIN_SERVICE_CTL_PIPE;
+    const SERVICE_NAME: &str = p2pcli_core::channel::WIN_SERVICE_NAME;
     static SERVICE_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     #[derive(Serialize)]

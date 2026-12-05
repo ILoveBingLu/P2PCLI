@@ -6,9 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const SERVICE_CTL_PIPE: &str = r"\\.\pipe\p2pcli-service-ctl";
+pub const SERVICE_CTL_PIPE: &str = p2pcli_core::channel::WIN_SERVICE_CTL_PIPE;
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const ELEVATED_HELPER_PIPE: &str = r"\\.\pipe\p2pcli-elevated-helper";
+pub const ELEVATED_HELPER_PIPE: &str = p2pcli_core::channel::WIN_ELEVATED_HELPER_PIPE;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]

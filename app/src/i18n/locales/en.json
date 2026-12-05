@@ -2313,5 +2313,9 @@
   "被控端当前正处于 UAC / 安全桌面，未启用系统服务时鼠标与键盘可能无法穿透。": "The host is currently showing a UAC / Secure Desktop prompt. Input may be blocked until the optional system service is installed.",
   "被控端前台窗口「{{process}}」正以管理员或高权限身份运行（UIPI 隔离），未启用系统服务时鼠标与键盘可能无法穿透。": "The host's active window \"{{process}}\" is running with elevated privileges (UIPI isolation). Input may be blocked until the optional system service is installed.",
   "窗口": "Window",
-  "置顶角落、可调透明度与防误触": "Always-on-top corner, adjustable opacity & view-only lock"
+  "置顶角落、可调透明度与防误触": "Always-on-top corner, adjustable opacity & view-only lock",
+  "当前为 Canary 开发者预览通道，仅检测 Canary 线更新，与正式版独立并存。": "Running on the Canary developer preview channel. Updates are fetched exclusively from the Canary track alongside Stable.",
+  "Canary 默认关闭开机自动启动，开启后也会写入独立的 Canary 启动项，不覆盖正式版。": "Canary disables autostart by default; when enabled, it registers an isolated Canary startup entry without overwriting Stable.",
+  "Canary 启动时不会自动覆写正式版的命令行工具、SSH 配置与 AI 使用说明；仅在手动点击安装时写入。": "Canary skips auto-overwriting Stable's CLI binary, SSH config, and AI skills at startup; they are written only if you install manually.",
+  "Canary 通道默认关闭启动时自动覆写全局 AI 技能目录，以免影响正式版配置；需要时可手动点击安装。": "Canary disables startup auto-overwrite of global AI skill folders by default so Stable stays untouched; click Install manually if needed."
 }

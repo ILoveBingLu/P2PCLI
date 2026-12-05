@@ -19,6 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { OverlayScroll } from "./OverlayScroll";
 import { PlatformIcon } from "./PlatformIcon";
+import { isCanaryVersion } from "./useAppVersion";
 import { type useUpdater } from "./useUpdater";
 import { applyLocaleChoice, intlLocale, storedLocaleChoice, t, tr, type LocaleChoice } from "@/i18n";
 import { isMobile } from "@/lib/platform";
@@ -292,6 +293,7 @@ export function SettingsPage({
   const [permissionsLoading, setPermissionsLoading] = useState(true);
   const [permissionBusy, setPermissionBusy] = useState<string | null>(null);
   const mac = ov.platform === "macos";
+  const canary = isCanaryVersion(updater.version);
   // 手机只当连接的一方：没有本机的 AI、命令行工具和系统权限，也不能被别人连，受信设备用不上
   const sections = isMobile
     ? settingsSections().filter((section) => MOBILE_SECTIONS.includes(section.id))
@@ -638,6 +640,11 @@ export function SettingsPage({
                             {t("已启用 P2PCLI Windows 系统服务：开机与锁屏待命由服务接管，不再重复写入当前用户启动项。")}
                           </p>
                         )}
+                        {canary && (
+                          <p className="text-xs text-muted-foreground">
+                            {t("Canary 默认关闭开机自动启动，开启后也会写入独立的 Canary 启动项，不覆盖正式版。")}
+                          </p>
+                        )}
                         <Checkbox
                           isSelected={autostartEnabled}
                           onChange={(enabled) => void updateAutostart(enabled, autostartSilent)}
@@ -845,6 +852,11 @@ export function SettingsPage({
                         </Button>
                       )}
                     </div>
+                    {canary && (
+                      <FieldDescription>
+                        {t("Canary 启动时不会自动覆写正式版的命令行工具、SSH 配置与 AI 使用说明；仅在手动点击安装时写入。")}
+                      </FieldDescription>
+                    )}
                   </Field>
                   </>}
                 </FieldGroup>

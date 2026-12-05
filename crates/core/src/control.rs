@@ -20,8 +20,8 @@ use crate::collaboration::{delivery, model::Request as CollaborationRequest};
 use crate::files::{InboxItem, Transfer};
 use crate::node::{KnownDevice, Node};
 
-/// 桌面端的应用标识，数据目录按它起名，要和 tauri.conf.json 里的 identifier 一致
-pub const APP_IDENTIFIER: &str = "io.github.ilovebinglu.p2pcli";
+/// 桌面端的应用标识，数据目录按它起名，要和 tauri.conf.json（或 Canary 叠加配置）里的 identifier 一致
+pub const APP_IDENTIFIER: &str = crate::channel::APP_IDENTIFIER;
 
 /// 取当前在用的节点：桌面端改了设置会换节点，每个请求现取
 pub type NodeSource = Arc<dyn Fn() -> Arc<Node> + Send + Sync>;
