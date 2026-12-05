@@ -1,7 +1,9 @@
 import SwiftUI
+import UIKit
 
 @main
 struct P2PCLIApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var core = Core.shared
     @Environment(\.scenePhase) private var phase
 
@@ -21,6 +23,51 @@ struct P2PCLIApp: App {
             default: break
             }
         }
+    }
+}
+
+/// 只为管界面方向：平时按 Info.plist（iPhone 竖屏、横屏都行，iPad 四个方向）；
+/// 远程画面点“旋转屏幕”时临时锁到横屏，SwiftUI 没有别的地方能告诉系统“现在只许横屏”
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    /// 临时锁定的方向；nil 是没锁，按平时的来
+    @MainActor static var orientationLock: UIInterfaceOrientationMask?
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        MainActor.assumeIsolated { Self.orientationLock ?? Orientation.normal }
+    }
+}
+
+/// 界面方向：远程画面的“旋转屏幕”用
+@MainActor
+enum Orientation {
+    /// 平时支持的方向，和 Info.plist 一致（不能问系统要：系统会回头来问 AppDelegate）
+    static var normal: UIInterfaceOrientationMask {
+        UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+
+    private static var scene: UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    }
+
+    /// 现在界面是不是横着的
+    static var isLandscape: Bool { scene?.interfaceOrientation.isLandscape ?? false }
+
+    /// 锁到 lock（nil 是放开，回到平时），再请系统转到 target。
+    /// 要先让各层页面重新报一遍支持的方向（全屏盖着的远程画面是最上层那个），系统才认新的限制
+    static func set(lock: UIInterfaceOrientationMask?, rotateTo target: UIInterfaceOrientationMask) {
+        AppDelegate.orientationLock = lock
+        guard let scene else { return }
+        for window in scene.windows {
+            var vc = window.rootViewController
+            while let v = vc {
+                v.setNeedsUpdateOfSupportedInterfaceOrientations()
+                vc = v.presentedViewController
+            }
+        }
+        // iPad 分屏、台前调度时转不了，系统会报错，不用管
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
     }
 }
 
@@ -99,8 +146,8 @@ private struct DetailRoot: View {
     }
 }
 
-/// 一句提示：在顶上停一会儿自己消失
-private struct NoticeView: View {
+/// 一句提示：在顶上停一会儿自己消失。远程画面是盖在最上面的全屏页，根视图上这条看不到，那边自己也挂一条
+struct NoticeView: View {
     @Environment(Core.self) private var core
 
     var body: some View {

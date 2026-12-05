@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import CoreMedia
 import Observation
 import SwiftUI
@@ -53,10 +54,27 @@ final class RemoteScreen: Identifiable {
     var hasVideo = false
     /// 收起工具栏，只留一个小圆钮
     var toolbarCollapsed = false
+    /// 仅观看：本机这边锁住，对方允许操作也不发任何点击、键盘、滚轮。只在这次远控里有效
+    var viewOnly = false
+    /// 画面上浮着左键、右键和滚轮条
+    var showMouseButtons = false
+    /// 游戏按键层：WASD 和几个常用键，能同时按住好几个
+    var keyMapping = false
+    /// 正在放对方电脑的声音
+    var audioOn = false
+    /// 点“旋转屏幕”锁到了横屏
+    var forcedLandscape = false
+    /// 正在小窗（画中画）里放
+    var pipActive = false
 
     @ObservationIgnored let canvas = ScreenCanvas()
     @ObservationIgnored private var handle: ScreenView?
     @ObservationIgnored private var bridge: ScreenBridge?
+    @ObservationIgnored private var audio: ScreenAudioPlayer?
+    @ObservationIgnored private var pip: AVPictureInPictureController?
+    @ObservationIgnored private var pipDelegate: PiPDelegate?
+    /// 浮动鼠标键按下时带上的粘住的修饰键，松开按钮时再松开它们
+    @ObservationIgnored private var buttonMods: [ScreenMouseButton: [String]] = [:]
     @ObservationIgnored private let opener: (ScreenQuality, [ScreenCodec], ScreenListener) async throws -> ScreenView
 
     init(endpointId: String, connId: UInt64, name: String, platform: String,
@@ -71,6 +89,12 @@ final class RemoteScreen: Identifiable {
 
     var isMac: Bool { platform.lowercased().contains("mac") || platform.lowercased() == "darwin" }
     var canControl: Bool { started?.control ?? false }
+    /// 现在能不能往对方发键鼠：对方允许操作，并且本机没开“仅观看”
+    var canInput: Bool { canControl && !viewOnly }
+    /// 对方电脑能传声音
+    var audioAvailable: Bool { started?.audio ?? false }
+    /// 这台手机支持小窗
+    var pipSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
 
     func open() {
         phase = .opening
@@ -94,6 +118,8 @@ final class RemoteScreen: Identifiable {
                 display = s.display
                 phase = .live
                 UIApplication.shared.isIdleTimerDisabled = true
+                // 小窗要提前建好：系统要过一会儿才认为“能进小窗”，等点按钮时再建会进不去
+                setupPiP()
             } catch {
                 let text = errorText(error)
                 phase = .closed(text.hasPrefix("relay:") ? t("现在这条连接走的是中继，远程画面只走直连。终端照常能用；直连接通后再打开画面") : text)
@@ -102,11 +128,15 @@ final class RemoteScreen: Identifiable {
     }
 
     func stop() {
+        stopAudio()
+        stopPiP()
         handle?.stop()
         handle = nil
         bridge = nil
         if case .closed = phase {} else { phase = .closed(nil) }
         UIApplication.shared.isIdleTimerDisabled = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        restoreOrientation()
     }
 
     /// 回到前台：显示层在后台会失效，清掉重来，要一个关键帧
@@ -123,16 +153,119 @@ final class RemoteScreen: Identifiable {
         handle?.setQuality(quality: q)
     }
 
+    /// 开、关“仅观看”。开的时候先把按着的键和鼠标都松开，不然对方那边会一直按着；手机键盘也收起来
+    func setViewOnly(_ on: Bool) {
+        if on {
+            handle?.send(input: .releaseAll)
+            modifiers = []
+            buttonMods = [:]
+            canvas.hideKeyboard()
+        }
+        viewOnly = on
+    }
+
+    /// 关掉按键映射、浮动鼠标键时：正按着的可能收不到松开，统一松一遍
+    func releaseAll() {
+        guard canControl else { return }
+        handle?.send(input: .releaseAll)
+        buttonMods = [:]
+    }
+
+    // MARK: 旋转屏幕
+
+    /// 横着就转回竖屏（放开方向锁，之后手机怎么拿跟着怎么转），竖着就锁到横屏
+    func toggleRotation() {
+        if Orientation.isLandscape {
+            forcedLandscape = false
+            Orientation.set(lock: nil, rotateTo: .portrait)
+        } else {
+            forcedLandscape = true
+            Orientation.set(lock: .landscape, rotateTo: .landscape)
+        }
+    }
+
+    /// 离开远程画面：点过“旋转屏幕”的放开方向锁、转回竖屏，回到 App 平时的方向设置
+    func restoreOrientation() {
+        guard forcedLandscape || AppDelegate.orientationLock != nil else { return }
+        forcedLandscape = false
+        Orientation.set(lock: nil, rotateTo: .portrait)
+    }
+
+    // MARK: 声音
+
+    func setAudio(_ on: Bool) {
+        guard on else {
+            stopAudio()
+            return
+        }
+        guard !audioOn, let handle, audioAvailable else { return }
+        let player = ScreenAudioPlayer()
+        player.owner = self
+        do {
+            try player.start()
+            try handle.startAudio(listener: player)
+            audio = player
+            audioOn = true
+        } catch {
+            player.stop()
+            Core.shared.notify(errorText(error))
+        }
+    }
+
+    private func stopAudio() {
+        if audio != nil { handle?.stopAudio() }
+        audio?.stop()
+        audio = nil
+        audioOn = false
+    }
+
+    // MARK: 小窗
+
+    /// 画面层本来就是 AVSampleBufferDisplayLayer，直接拿它进小窗
+    private func setupPiP() {
+        guard pip == nil, pipSupported else { return }
+        // 小窗要求音频会话是“播放”类并且开着（混音：不打断别的 App 正在放的声音）
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
+        let d = PiPDelegate(owner: self)
+        let source = AVPictureInPictureController.ContentSource(
+            sampleBufferDisplayLayer: canvas.decoder.view.videoLayer, playbackDelegate: d)
+        let c = AVPictureInPictureController(contentSource: source)
+        c.delegate = d
+        // 直播画面：小窗上不要快进快退
+        c.requiresLinearPlayback = true
+        pip = c
+        pipDelegate = d
+    }
+
+    func startPiP() {
+        setupPiP()
+        guard let pip else { return }
+        if pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
+        } else {
+            Core.shared.notify(t("现在进不了小窗，等画面出来后再试"))
+        }
+    }
+
+    private func stopPiP() {
+        if pip?.isPictureInPictureActive == true { pip?.stopPictureInPicture() }
+        pip = nil
+        pipDelegate = nil
+        pipActive = false
+    }
+
     // MARK: 输入
 
     func send(_ input: ScreenInput) {
-        guard canControl else { return }
+        guard canInput else { return }
         handle?.send(input: input)
     }
 
     /// 点一下：带上粘住的修饰键，点完松开
     func click(_ button: ScreenMouseButton, at p: CGPoint) {
-        guard canControl else { return }
+        guard canInput else { return }
         let mods = takeModifiers()
         for m in mods { send(.key(code: m, down: true)) }
         send(.move(x: p.x, y: p.y))
@@ -145,7 +278,7 @@ final class RemoteScreen: Identifiable {
     @ObservationIgnored private var dragMods: [String] = []
 
     func dragBegan(at p: CGPoint) {
-        guard canControl else { return }
+        guard canInput else { return }
         dragMods = takeModifiers()
         for m in dragMods { send(.key(code: m, down: true)) }
         send(.move(x: p.x, y: p.y))
@@ -159,13 +292,47 @@ final class RemoteScreen: Identifiable {
     }
 
     func typeText(_ text: String) {
-        guard canControl, !text.isEmpty else { return }
+        guard canInput, !text.isEmpty else { return }
         handle?.typeText(text: text, modifiers: takeModifiers())
     }
 
     func tapKey(_ code: String) {
-        guard canControl else { return }
+        guard canInput else { return }
         handle?.tapKey(code: code, modifiers: takeModifiers())
+    }
+
+    /// 组合键（快捷键、展开所有窗口、显示桌面）：修饰键是按对方系统定好的，不用粘住的那些
+    func shortcut(_ mods: [String], _ code: String) {
+        guard canInput else { return }
+        handle?.tapKey(code: code, modifiers: mods)
+    }
+
+    /// 按键映射：按下、松开分开发，好几个键能同时按住（比如 W 加 Shift）
+    func key(_ code: String, down: Bool) {
+        send(.key(code: code, down: down))
+    }
+
+    /// 浮动鼠标键：按下、松开分开发，点在指针现在的位置。
+    /// 按住左键时另一只手指在画面上滑（触控板模式挪指针），对方那边就是拖动、框选
+    func mouseButton(_ button: ScreenMouseButton, down: Bool) {
+        let p = canvas.pointer
+        if down {
+            guard canInput else { return }
+            let mods = takeModifiers()
+            buttonMods[button] = mods
+            for m in mods { send(.key(code: m, down: true)) }
+            send(.move(x: p.x, y: p.y))
+            send(.button(button: button, down: true, x: p.x, y: p.y))
+        } else {
+            send(.button(button: button, down: false, x: p.x, y: p.y))
+            for m in (buttonMods.removeValue(forKey: button) ?? []).reversed() { send(.key(code: m, down: false)) }
+        }
+    }
+
+    /// 滚轮条：dy 是像素，正数往下滚，在指针的位置滚
+    func wheel(dy: Double) {
+        let p = canvas.pointer
+        send(.wheel(dx: 0, dy: dy, x: p.x, y: p.y))
     }
 
     func toggleModifier(_ code: String) {
@@ -188,8 +355,29 @@ final class RemoteScreen: Identifiable {
     fileprivate func onResumed() { if case .paused = phase { phase = .live } }
     fileprivate func onSwitched(_ d: String) { display = d }
     fileprivate func onStats(bitrate: UInt32, fps: UInt32) { stats = Stats(bitrate: bitrate, fps: fps) }
+    fileprivate func onAudioClosed(_ reason: String?, from player: ScreenAudioPlayer) {
+        // 关了又开过：旧的那路的回调不管
+        guard audio === player else { return }
+        player.stop()
+        audio = nil
+        audioOn = false
+        if let reason { Core.shared.notify(t("声音断了：{{reason}}", ["reason": tr(reason)])) }
+    }
+
+    fileprivate func onPiP(active: Bool) { pipActive = active }
+
+    fileprivate func onPiPFailed(_ error: Error) {
+        pipActive = false
+        Core.shared.notify(t("进不了小窗：{{reason}}", ["reason": error.localizedDescription]))
+    }
+
     fileprivate func onClosed(_ reason: String?) {
         handle = nil
+        // 对方关了画面：声音跟着停，小窗也收起来
+        audio?.stop()
+        audio = nil
+        audioOn = false
+        stopPiP()
         if case .closed = phase { return }
         phase = .closed(reason.map(tr))
         UIApplication.shared.isIdleTimerDisabled = false
@@ -235,6 +423,175 @@ private final class ScreenBridge: ScreenListener, @unchecked Sendable {
     func onSwitched(display: String) { main { $0.onSwitched(display) } }
     func onStats(bitrate: UInt32, fps: UInt32) { main { $0.onStats(bitrate: bitrate, fps: fps) } }
     func onClosed(reason: String?) { main { $0.onClosed(reason) } }
+}
+
+// MARK: - 声音
+
+/// 对方电脑的声音：Rust 大约每 20 ms 从它自己的线程送来一段 48 kHz、立体声、左右交错的 f32，
+/// 拆成左右两个声道交给 AVAudioPlayerNode 排队放。
+/// 网络一卡一松，排着的声音会越攒越多、越听越晚：积压超过 300 ms 就把排着的全丢掉，从最新的接着放
+final class ScreenAudioPlayer: ScreenAudioListener, @unchecked Sendable {
+    /// 和 Rust 那边的 SCREEN_AUDIO_SAMPLE_RATE、SCREEN_AUDIO_CHANNELS 一致（常量没导出到 Swift）
+    static let sampleRate: Double = 48_000
+    static let channels: AVAudioChannelCount = 2
+    private static let maxBacklog = Int(sampleRate * 0.3)
+
+    weak var owner: RemoteScreen?
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    /// 标准格式就是 f32、非交错（每个声道一块），和收到的交错数据要转一下
+    private let format = AVAudioFormat(standardFormatWithSampleRate: ScreenAudioPlayer.sampleRate,
+                                               channels: ScreenAudioPlayer.channels)!
+    private let lock = NSLock()
+    /// 已经排上、还没放完的帧数
+    private var queued = 0
+    /// 每丢一次积压加一：丢掉的那些缓冲的“放完了”回调不再减 queued
+    private var generation = 0
+    private var stopped = false
+    private var configObserver: NSObjectProtocol?
+
+    func start() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try session.setActive(true)
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        try engine.start()
+        node.play()
+        // 插拔耳机、接蓝牙时引擎会自己停下，要重新开
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            self?.restart()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        generation += 1
+        queued = 0
+        lock.unlock()
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = nil
+        node.stop()
+        engine.stop()
+    }
+
+    private func restart() {
+        lock.lock()
+        let done = stopped
+        generation += 1
+        queued = 0
+        lock.unlock()
+        guard !done else { return }
+        try? engine.start()
+        node.play()
+    }
+
+    func onPcm(pcm: [Float]) {
+        let channels = Int(Self.channels)
+        let frames = pcm.count / channels
+        guard frames > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let data = buffer.floatChannelData else { return }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        let left = data[0], right = data[1]
+        pcm.withUnsafeBufferPointer { p in
+            for i in 0..<frames {
+                left[i] = p[i * channels]
+                right[i] = p[i * channels + 1]
+            }
+        }
+
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        let flush = queued + frames > Self.maxBacklog
+        if flush {
+            generation += 1
+            queued = 0
+        }
+        lock.unlock()
+        if flush {
+            // stop 会清掉排着的所有缓冲（它们的回调这时也会被调，按 generation 不算数）
+            node.stop()
+            node.play()
+        }
+
+        lock.lock()
+        queued += frames
+        let gen = generation
+        lock.unlock()
+        node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            if self.generation == gen { self.queued = max(0, self.queued - frames) }
+            self.lock.unlock()
+        }
+    }
+
+    func onAudioClosed(reason: String?) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.owner?.onAudioClosed(reason, from: self)
+            }
+        }
+    }
+}
+
+// MARK: - 小窗
+
+/// 小窗的回调。远程画面是直播：没有进度、不能暂停、不能快进快退
+private final class PiPDelegate: NSObject, AVPictureInPictureControllerDelegate,
+    AVPictureInPictureSampleBufferPlaybackDelegate, @unchecked Sendable {
+    weak var owner: RemoteScreen?
+
+    init(owner: RemoteScreen) { self.owner = owner }
+
+    private func main(_ f: @escaping @MainActor (RemoteScreen) -> Void) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                if let o = self.owner { f(o) }
+            }
+        }
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {}
+
+    func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    }
+
+    func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool { false }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
+        completionHandler()
+    }
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        main { $0.onPiP(active: true) }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        main { $0.onPiP(active: false) }
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    failedToStartPictureInPictureWithError error: Error) {
+        main { $0.onPiPFailed(error) }
+    }
+
+    /// 在小窗上点“回到 App”：远程画面页一直在，直接回去就行
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
+    }
 }
 
 // MARK: - 解码显示
@@ -393,6 +750,9 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
 
     private var mode: PointerMode { screen?.mode ?? .trackpad }
 
+    /// 指针现在在对方屏幕上的位置（0~1）。触控板模式是指针所在处；直接点模式是上一次点的地方，没点过是画面中心
+    var pointer: CGPoint { cursor }
+
     // MARK: 摆放
 
     /// 画面按比例放进来，再按放大倍数和平移挪
@@ -408,8 +768,15 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
         return CGRect(x: axis(w, b.width, pan.x), y: axis(h, b.height, pan.y), width: w, height: h)
     }
 
+    /// 上次摆放时的大小：转屏、横屏全屏后大小变了，平移量要重新收一下
+    private var laidOutSize = CGSize.zero
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        if bounds.size != laidOutSize {
+            laidOutSize = bounds.size
+            clampPan()
+        }
         layoutContent()
     }
 
