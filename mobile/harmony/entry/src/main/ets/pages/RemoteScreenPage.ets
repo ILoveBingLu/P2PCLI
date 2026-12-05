@@ -1438,7 +1438,10 @@ export struct RemoteScreenPage {
       }
     }
     .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    // 要给定高度：不给的话 Scroll 跟着内容一样高，面板装不下的部分被截掉，滚也滚不动
     .width('100%')
+    .height('100%')
   }
 
   /** 常用按钮：图标加一行字的方块 */
