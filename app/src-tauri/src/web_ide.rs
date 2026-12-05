@@ -173,6 +173,64 @@ mod desktop_impl {
         ControllerProxyExit::DirectExit
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn clean_registry_exe_path(raw: &str) -> Option<PathBuf> {
+        let before_nul = raw.split('\0').next().unwrap_or(raw).trim();
+        let unquoted = before_nul
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(before_nul)
+            .trim();
+        if unquoted.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(unquoted))
+    }
+
+    #[cfg(windows)]
+    fn query_registry_app_path(root: windows::Win32::System::Registry::HKEY, subkey: &str) -> Option<PathBuf> {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+        use windows_core::PCWSTR;
+
+        let subkey_wide = crate::links::to_wide_null(subkey).ok()?;
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut bytes: u32 = 0;
+        let size_status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_wide.as_ptr()),
+                PCWSTR::null(),
+                flags,
+                None,
+                None,
+                Some(&mut bytes),
+            )
+        };
+        if size_status != ERROR_SUCCESS || bytes < 2 || bytes > 32_768 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let read_status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_wide.as_ptr()),
+                PCWSTR::null(),
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut buf_bytes),
+            )
+        };
+        if read_status != ERROR_SUCCESS {
+            return None;
+        }
+        let u16_len = (buf_bytes as usize / 2).min(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..u16_len]);
+        clean_registry_exe_path(&raw)
+    }
+
     fn detect_app_window_browser() -> Option<(String, PathBuf)> {
         #[cfg(target_os = "macos")]
         {
@@ -191,7 +249,7 @@ mod desktop_impl {
         }
         #[cfg(windows)]
         {
-            for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+            for var in ["LOCALAPPDATA", "ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
                 if let Some(base) = std::env::var_os(var) {
                     let root = PathBuf::from(base);
                     for (rel, label) in [
@@ -204,6 +262,22 @@ mod desktop_impl {
                         if p.is_file() {
                             return Some((label.to_string(), p));
                         }
+                    }
+                }
+            }
+            for root in [
+                windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+            ] {
+                for (subkey, label) in [
+                    (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe", "Google Chrome"),
+                    (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe", "Microsoft Edge"),
+                    (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe", "Brave"),
+                ] {
+                    if let Some(p) = query_registry_app_path(root, subkey)
+                        && p.is_file()
+                    {
+                        return Some((label.to_string(), p));
                     }
                 }
             }
@@ -602,6 +676,21 @@ mod desktop_impl {
                 assert!(!label.is_empty());
                 assert!(path.is_file());
             }
+        }
+
+        #[test]
+        fn cleans_windows_registry_app_path() {
+            assert_eq!(
+                clean_registry_exe_path("\"D:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\"\0\0"),
+                Some(PathBuf::from("D:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"))
+            );
+            assert_eq!(
+                clean_registry_exe_path("  C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe \0"),
+                Some(PathBuf::from("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"))
+            );
+            assert_eq!(clean_registry_exe_path("\0\0  "), None);
+            assert_eq!(clean_registry_exe_path("\"\""), None);
+            assert_eq!(clean_registry_exe_path(""), None);
         }
     }
 }
