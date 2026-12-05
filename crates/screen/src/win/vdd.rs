@@ -598,7 +598,7 @@ pub fn open_matched_virtual_display(
 fn open_matched_virtual_display_guard(req: &VddMatchRequest) -> Result<(String, VddSessionGuard)> {
     let st = status();
     if st.state == VddDriverState::NotInstalled {
-        bail!("尚未安装 Virtual-Display-Driver，请先在设置 → 远程画面中进行一键安装");
+        bail!("尚未安装 Virtual-Display-Driver，请先在 设置 → 远程控制 中进行一键安装");
     }
 
     let planned = plan_vdd_mode(req);

@@ -196,7 +196,7 @@ function McpSettings() {
         {t("这些 AI 用 MCP 接工具，不读下面的使用说明。把这份配置加进它们的 MCP 设置（mcpServers），它们就能直接列设备、在别的电脑上跑命令、读写和搜索文件、传文件。要 P2PCLI 开着。")}
       </p>
       {cli && !cli.installed && (
-        <p className="detail-note">{t("命令行工具 p2pcli 还没装好：先到「设置 → 文件传输」里安装，配置里用的是它的完整路径。")}</p>
+        <p className="detail-note">{t("命令行工具 p2pcli 还没装好：先到「设置 → AI 与命令行」里安装，配置里用的是它的完整路径。")}</p>
       )}
       <pre className="overflow-x-auto rounded-md bg-muted-surface px-3 py-2 text-xs leading-relaxed">{config}</pre>
       <div className="flex flex-wrap gap-2">

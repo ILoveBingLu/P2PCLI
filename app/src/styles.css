@@ -817,6 +817,55 @@
 .settings-content .tabs__panel {
   padding: 0;
 }
+/* 左边菜单分组：每组第一项上面留空，写一行小字组名 */
+.settings-nav .tabs__tab[data-group-label] {
+  position: relative;
+  overflow: visible;
+  margin-top: 24px;
+}
+.settings-nav .tabs__tab[data-group-label]::before {
+  content: attr(data-group-label);
+  position: absolute;
+  top: -19px;
+  left: 10px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  opacity: 0.8;
+  pointer-events: none;
+}
+.settings-nav .tabs__tab[data-group-first] {
+  margin-top: 18px;
+}
+/* 一页里分成几段（SettingsGroup） */
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.settings-group + .settings-group {
+  padding-top: 24px;
+  border-top: 1px solid var(--border);
+}
+.settings-group-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.settings-group-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.settings-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
 /* 背景图案（lib/backdrop.ts）。图案本身的画法设置页的预览也用。 */
 .backdrop-art {
   --backdrop-ink: color-mix(in srgb, var(--foreground) 22%, transparent);
@@ -3174,6 +3223,13 @@ html[data-mobile] .settings-nav .tabs__tab {
 }
 html[data-mobile] .settings-nav .tabs__indicator {
   border-radius: 999px;
+}
+/* 手机上菜单横着排，不分组 */
+html[data-mobile] .settings-nav .tabs__tab[data-group-label] {
+  margin-top: 0;
+}
+html[data-mobile] .settings-nav .tabs__tab[data-group-label]::before {
+  content: none;
 }
 html[data-mobile] .settings-main {
   min-height: 0;

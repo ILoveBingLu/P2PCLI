@@ -8,6 +8,7 @@ import { MacScreenPermissions, isMac } from "./ScreenPermissions";
 import { WinClipSettings } from "./WinClipSettings";
 import { WinRemoteAdvancedSettings } from "./WinRemoteAdvancedSettings";
 import { isMobile } from "@/lib/platform";
+import { SettingsGroup } from "./SettingsGroup";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { toast } from "@/components/ui/toast";
@@ -76,49 +77,58 @@ export function ScreenSettings() {
     );
   }
 
+  // Windows 专有的几项（剪贴板兼容、系统服务、虚拟显示器、虚拟麦克风）各自再判断支不支持，不是 Windows 时整段不显示
+  const winAdvanced = s.clip_hdrop_supported || navigator.userAgent.includes("Windows");
   return (
-    <div className="flex flex-col gap-5">
+    <div className="settings-panel">
       <Alert>
         <AlertDescription>
           {t("点左侧的设备，在右边设备页点“远程控制”（或者在设备上右键选“远程控制”），就能在单独的窗口里查看和操作对方的屏幕。抓屏、编码、解码都用两边电脑的显卡，几乎不占 CPU。直连（IPv6、IPv4 打洞、局域网）优先；若走到官方公共中继仍会暂停画面以保护公共带宽，配置自建或好友分享中继并开启“允许画面”后即可直接流畅串流（自适应码率并优先 H.265）。")}
         </AlertDescription>
       </Alert>
 
-      <Checkbox isSelected={s.enabled} onChange={(on) => void save(on, s.view_only)} isDisabled={busy}>
-        <Checkbox.Content className="gap-3 text-sm">
-          <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
-          {t("允许别的设备查看本机画面")}
-        </Checkbox.Content>
-        <Description className="pl-7 text-xs text-muted-foreground">
-          {t("受信设备和输对配对密码连进来的设备直接打开，别的设备要你在弹窗里点允许。有人在看时标题栏右边会一直亮着，随时可以停止。")}
-        </Description>
-      </Checkbox>
+      <SettingsGroup title={t("别的设备控制本机")}>
+        <Checkbox isSelected={s.enabled} onChange={(on) => void save(on, s.view_only)} isDisabled={busy}>
+          <Checkbox.Content className="gap-3 text-sm">
+            <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+            {t("允许别的设备查看本机画面")}
+          </Checkbox.Content>
+          <Description className="pl-7 text-xs text-muted-foreground">
+            {t("受信设备和输对配对密码连进来的设备直接打开，别的设备要你在弹窗里点允许。有人在看时标题栏右边会一直亮着，随时可以停止。")}
+          </Description>
+        </Checkbox>
 
-      <Checkbox isSelected={!s.view_only} onChange={(on) => void save(s.enabled, !on)} isDisabled={busy || !s.enabled}>
-        <Checkbox.Content className="gap-3 text-sm">
-          <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
-          {t("允许对方操作键盘和鼠标")}
-        </Checkbox.Content>
-        <Description className="pl-7 text-xs text-muted-foreground">
-          {t("关掉以后别的设备只能看，不能点也不能打字。")}
-        </Description>
-      </Checkbox>
+        <Checkbox isSelected={!s.view_only} onChange={(on) => void save(s.enabled, !on)} isDisabled={busy || !s.enabled}>
+          <Checkbox.Content className="gap-3 text-sm">
+            <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+            {t("允许对方操作键盘和鼠标")}
+          </Checkbox.Content>
+          <Description className="pl-7 text-xs text-muted-foreground">
+            {t("关掉以后别的设备只能看，不能点也不能打字。")}
+          </Description>
+        </Checkbox>
 
-      {tabbedModeControl}
+        {isMac && (
+          <div className="flex flex-col gap-2">
+            <p className="detail-note">{t("macOS 要先在系统设置里允许，别的设备才能看和操作本机：")}</p>
+            <MacScreenPermissions s={s} onChange={setS} />
+          </div>
+        )}
 
-      <WinClipSettings s={s} onChange={setS} />
+        <DisconnectLockSection s={s} onChange={setS} />
 
-      <WinRemoteAdvancedSettings />
+        {s.privacy_supported && <PrivacySection s={s} onChange={setS} />}
+      </SettingsGroup>
 
-      <DisconnectLockSection s={s} onChange={setS} />
+      <SettingsGroup title={t("查看别的设备")}>
+        {tabbedModeControl}
+      </SettingsGroup>
 
-      {s.privacy_supported && <PrivacySection s={s} onChange={setS} />}
-
-      {isMac && (
-        <div className="flex flex-col gap-2">
-          <p className="detail-note">{t("macOS 要先在系统设置里允许，别的设备才能看和操作本机：")}</p>
-          <MacScreenPermissions s={s} onChange={setS} />
-        </div>
+      {winAdvanced && (
+        <SettingsGroup title={t("Windows 高级")}>
+          <WinClipSettings s={s} onChange={setS} />
+          <WinRemoteAdvancedSettings />
+        </SettingsGroup>
       )}
     </div>
   );

@@ -202,7 +202,8 @@ export default function App() {
   }, []);
   const termHandles = useRef(new Map<number, TerminalHandle>());
   const [sessionTarget, setSessionTarget] = useState<SessionTarget | null>(null);
-  const [showSettings, setShowSettings] = useState(false);
+  // ?view=settings 直接打开设置（开发预览截图用，和 view=collab 一样）
+  const [showSettings, setShowSettings] = useState(() => new URLSearchParams(location.search).get("view") === "settings");
   const [showCollaboration, setShowCollaboration] = useState(() => {
     const params = new URLSearchParams(location.search);
     return params.get("view") === "collab" || (import.meta.env.DEV && (params.get("s") ?? "").startsWith("collab"));
