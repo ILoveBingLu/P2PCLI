@@ -11,7 +11,8 @@ use windows::Win32::Foundation::{CloseHandle, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, MONITORINFOF_PRIMARY};
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -229,10 +230,15 @@ impl ScreenBackend for WinBackend {
         if service_bridge::probe_privilege().secure_desktop {
             return Ok(());
         }
-        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-            bail!("对方的 Windows 版本太旧，不支持远程画面（需要 Windows 10 1903 或更新的版本）");
+        // 系统服务的待命节点跑在 Session 0，没有桌面，抓不了屏。以前一律报“Windows 太旧”，误导人
+        if current_session_id() == Some(0) {
+            bail!("对方电脑现在是系统服务待命状态（桌面版 P2PCLI 没开或还没登录），看不了画面。打开对方的桌面版 P2PCLI 后再试");
         }
-        Ok(())
+        match GraphicsCaptureSession::IsSupported() {
+            Ok(true) => Ok(()),
+            Ok(false) => bail!("对方的 Windows 版本太旧，不支持远程画面（需要 Windows 10 1903 或更新的版本）"),
+            Err(e) => bail!("对方电脑检查屏幕捕获失败：{e}"),
+        }
     }
 
     fn check_control(&self) -> Result<()> {
@@ -392,4 +398,11 @@ impl ScreenBackend for WinBackend {
     fn prompt_service_install(&self) -> Result<()> {
         service_bridge::launch_service_install_prompt()
     }
+}
+
+/// 本进程在哪个 Windows 会话里：0 是系统服务专用的会话（没有桌面）
+fn current_session_id() -> Option<u32> {
+    let mut id = 0u32;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) }.ok()?;
+    Some(id)
 }

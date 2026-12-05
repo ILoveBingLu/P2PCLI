@@ -193,8 +193,9 @@ fn socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join("control.sock")
 }
 
+/// 这个数据目录的桌面版的本机控制口（命名管道）。Windows 系统服务也拿它判断桌面版开着没有
 #[cfg(windows)]
-fn pipe_name(data_dir: &Path) -> String {
+pub fn pipe_name(data_dir: &Path) -> String {
     let key = data_dir.to_string_lossy().to_lowercase();
     format!(r"\\.\pipe\p2pcli-{}", &blake3::hash(key.as_bytes()).to_hex()[..16])
 }

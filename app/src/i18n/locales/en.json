@@ -2355,5 +2355,7 @@
   "本机设备码、配对密码和手机扫码": "Device code, pairing password and phone pairing",
   "设备码与密码": "Code & password",
   "手机扫码": "Phone pairing",
-  "在对方电脑上开一个新的终端会话": "Open a new terminal session on the other computer"
+  "在对方电脑上开一个新的终端会话": "Open a new terminal session on the other computer",
+  "对方电脑现在是系统服务待命状态（桌面版 P2PCLI 没开或还没登录），看不了画面。打开对方的桌面版 P2PCLI 后再试": "The other computer is in system-service standby (P2PCLI desktop isn't open or no one is signed in), so its screen can't be shown. Open P2PCLI on that computer and try again",
+  "对方的 Windows 版本太旧，不支持远程画面（需要 Windows 10 1903 或更新的版本）": "The other computer's Windows is too old for remote screen (Windows 10 1903 or later is required)"
 }
