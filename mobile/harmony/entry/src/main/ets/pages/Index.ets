@@ -37,6 +37,7 @@ struct Index {
   @Monitor('core.screen')
   onScreen(): void {
     this.showScreen = this.core.screen !== null;
+    hilog.info(0x0001, 'p2pcli', 'index: showScreen=%{public}s', String(this.showScreen));
   }
 
   @Monitor('core.fileRequest')

@@ -117,6 +117,7 @@ export class RemoteScreenModel {
     this.phase = 'opening';
     this.hasVideo = false;
     this.closedReason = null;
+    hilog.info(0x0001, 'p2pcli', 'screen: open conn=%{public}d', this.connId);
     this.p2p.openScreen(this.connId, this.quality, (text: string) => this.onEvent(gen, text)).then((s: ScreenSession) => {
       // 等的时候已经关掉了
       if (gen !== this.gen || this.phase !== 'opening') {
@@ -124,6 +125,7 @@ export class RemoteScreenModel {
         return;
       }
       this.session = s;
+      hilog.info(0x0001, 'p2pcli', 'screen: opened %{public}s', s.started());
       const started = JSON.parse(s.started()) as ScreenStartedView;
       this.started = started;
       this.display = started.display;
@@ -136,6 +138,7 @@ export class RemoteScreenModel {
         return;
       }
       const detail = parseError(e).detail;
+      hilog.warn(0x0001, 'p2pcli', 'screen: open failed %{public}s', detail);
       this.phase = 'closed';
       this.closedReason = detail.startsWith('relay:')
         ? t('现在这条连接走的是中继，远程画面只走直连。终端照常能用；直连接通后再打开画面') : tr(detail);
@@ -385,6 +388,9 @@ export class RemoteScreenModel {
       return;
     }
     const ev = JSON.parse(text) as ScreenEvent;
+    if (ev.type !== 'cursor') {
+      hilog.info(0x0001, 'p2pcli', 'screen: event %{public}s', text.substring(0, 200));
+    }
     switch (ev.type) {
       case 'config':
         this.videoW = ev.width ?? 16;

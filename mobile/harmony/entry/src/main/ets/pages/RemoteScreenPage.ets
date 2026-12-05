@@ -1,3 +1,4 @@
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { PiPWindow, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { Core } from '../common/Core';
@@ -162,6 +163,7 @@ export struct RemoteScreenPage {
   private longTimer: number = -1;
 
   aboutToAppear(): void {
+    hilog.info(0x0001, 'p2pcli', 'screen page: appear');
     this.xc.onCreated = (id: string) => this.screen.setSurface(id);
     this.xc.onDestroyed = () => this.screen.setSurface(null);
     try {
@@ -195,6 +197,7 @@ export struct RemoteScreenPage {
   }
 
   aboutToDisappear(): void {
+    hilog.info(0x0001, 'p2pcli', 'screen page: disappear');
     clearTimeout(this.longTimer);
     const pip = this.pip;
     this.pip = null;
@@ -1121,6 +1124,8 @@ export struct RemoteScreenPage {
     .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
     .onAreaChange((_: Area, a: Area) => {
+      hilog.info(0x0001, 'p2pcli', 'screen page: area %{public}s x %{public}s at %{public}s,%{public}s',
+        String(a.width), String(a.height), String(a.globalPosition.x), String(a.globalPosition.y));
       this.w = a.width as number;
       this.h = a.height as number;
       this.clampPan();
