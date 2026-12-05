@@ -69,6 +69,8 @@ pub struct ScreenStartedView {
     pub control_note: Option<String>,
     /// 能直接输入文字（中文、表情）。对方是老版本时为假，那时只能按键（英文字母、数字、符号）
     pub text_input: bool,
+    /// 对方能传声音（[`ScreenView::start_audio`]）。对方是老版本、或者那台电脑抓不了系统声音时为假
+    pub audio: bool,
 }
 
 /// 解码器配置：尺寸、参数变了会再来一次，界面要重新配置解码器
@@ -168,11 +170,34 @@ pub trait ScreenListener: Send + Sync {
     fn on_closed(&self, reason: Option<String>);
 }
 
+/// 对方电脑的声音：解好的 PCM，界面直接播。从 Rust 的线程调过来
+#[uniffi::export(with_foreign)]
+pub trait ScreenAudioListener: Send + Sync {
+    /// 一段声音，约 20 毫秒：48 kHz、立体声、左右交错的 f32（-1.0 ~ 1.0）
+    fn on_pcm(&self, pcm: Vec<f32>);
+    /// 声音断了：reason 有值是出错或连接断了，空是自己关的
+    fn on_audio_closed(&self, reason: Option<String>);
+}
+
+/// 声音采样率、声道数：界面开播放器时用
+pub const SCREEN_AUDIO_SAMPLE_RATE: u32 = p2pcli_core::screen_audio::SAMPLE_RATE;
+pub const SCREEN_AUDIO_CHANNELS: u32 = p2pcli_core::screen_audio::CHANNELS as u32;
+
 /// 一路正在看的画面。丢掉或调 stop 就停
 #[derive(uniffi::Object)]
 pub struct ScreenView {
     started: ScreenStartedView,
     tx: mpsc::UnboundedSender<Cmd>,
+    /// 开声音要用的：连接、运行时、对方给的声音号。对方没有声音（或测试里）是 None
+    audio_src: Option<AudioSource>,
+    /// 正在收声音的那个任务
+    audio: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+struct AudioSource {
+    remote: Arc<RemoteHost>,
+    handle: tokio::runtime::Handle,
+    token: u64,
 }
 
 enum Cmd {
@@ -241,8 +266,38 @@ impl ScreenView {
         let _ = self.tx.send(Cmd::Msg(ViewerMsg::KeyFrame));
     }
 
+    /// 开声音：对方电脑这才开始抓系统声音。已经开着就先停掉旧的
+    pub fn start_audio(&self, listener: Arc<dyn ScreenAudioListener>) -> Result<(), P2pError> {
+        let Some(src) = &self.audio_src else {
+            return Err(P2pError::failed("对方电脑传不了声音（对方的 P2PCLI 版本较旧，或者那台电脑抓不了系统声音）"));
+        };
+        self.stop_audio();
+        let remote = src.remote.clone();
+        let token = src.token;
+        let task = src.handle.spawn(async move {
+            let reason = match run_audio(remote, token, listener.as_ref()).await {
+                Ok(()) => None,
+                Err(e) => {
+                    warn!("收对方声音出错：{e:#}");
+                    Some(format!("{e:#}"))
+                }
+            };
+            listener.on_audio_closed(reason);
+        });
+        *self.audio.lock().unwrap() = Some(task.abort_handle());
+        Ok(())
+    }
+
+    /// 关声音：对方电脑停止抓声音
+    pub fn stop_audio(&self) {
+        if let Some(task) = self.audio.lock().unwrap().take() {
+            task.abort();
+        }
+    }
+
     /// 不看了。不叫 close：UniFFI 生成的对象自带 close
     pub fn stop(&self) {
+        self.stop_audio();
         let _ = self.tx.send(Cmd::Msg(ViewerMsg::Input { ev: InputEvent::ReleaseAll }));
         let _ = self.tx.send(Cmd::Stop);
     }
@@ -326,6 +381,7 @@ fn started_view(s: core::ScreenStarted) -> ScreenStartedView {
         control_note: s.control_note,
         // 被连方认得后加的几种输入（直接送文字、锁定鼠标）时才能直接送文字
         text_input: s.input_v2,
+        audio: s.audio_token != 0,
     }
 }
 
@@ -369,12 +425,15 @@ pub(crate) async fn open(
         chroma444: false,
         // 手机屏幕按 60 帧算，多了显示不出来还费电
         refresh_hz: 60,
-        // 桌面端后加的这些手机先不接：剪贴板互通、声音、麦克风、快捷键转换（手机上修饰键是自己点的）、
+        // 能放声音：对方给个声音号，手机点开声音时才开流，对方这才开始抓
+        audio: true,
+        // 桌面端后加的这些手机先不接：剪贴板互通、麦克风、快捷键转换（手机上修饰键是自己点的）、
         // 锁定键同步、专属虚拟屏、管理员窗口提示。不带就是不要，被连方也不会发相应的消息。
         // 弱网自动降分辨率、静止补清晰按默认开着
         ..Default::default()
     };
     let (started, mut input, mut output) = remote.open_screen(open).await.map_err(P2pError::from_anyhow)?;
+    let audio_token = started.audio_token;
     let started = started_view(started);
     info!(control = started.control, text = started.text_input, "开始看对方画面");
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
@@ -458,7 +517,21 @@ pub(crate) async fn open(
         info!("不再看对方画面");
         listener.on_closed(reason);
     });
-    Ok(Arc::new(ScreenView { started, tx }))
+    let audio_src = (audio_token != 0).then(|| AudioSource { remote: remote.clone(), handle: handle.clone(), token: audio_token });
+    Ok(Arc::new(ScreenView { started, tx, audio_src, audio: std::sync::Mutex::new(None) }))
+}
+
+/// 收对方的声音，一包包解成 PCM 交给界面。任务被停（abort）时收声音的流跟着丢掉，对方就停抓
+async fn run_audio(remote: Arc<RemoteHost>, token: u64, listener: &dyn ScreenAudioListener) -> anyhow::Result<()> {
+    let mut rx = remote.open_screen_audio(token).await?;
+    let mut dec = p2pcli_core::screen_audio::Decoder::new()?;
+    while let Some((_ts, packet)) = rx.next().await? {
+        let pcm = dec.decode(&packet)?;
+        if !pcm.is_empty() {
+            listener.on_pcm(pcm.to_vec());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -467,8 +540,8 @@ mod tests {
 
     fn view(text_input: bool) -> (ScreenView, mpsc::UnboundedReceiver<Cmd>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let started = ScreenStartedView { displays: vec![], display: "1".into(), control: true, control_note: None, text_input };
-        (ScreenView { started, tx }, rx)
+        let started = ScreenStartedView { displays: vec![], display: "1".into(), control: true, control_note: None, text_input, audio: false };
+        (ScreenView { started, tx, audio_src: None, audio: std::sync::Mutex::new(None) }, rx)
     }
 
     fn events(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Vec<InputEvent> {
