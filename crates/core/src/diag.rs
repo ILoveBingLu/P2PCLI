@@ -22,11 +22,18 @@ use crate::v6;
 
 /// 小米的 STUN 服务器，国内访问快；它支持 RFC 5780，会告诉我们另一个地址（只有 IPv4）
 pub const STUN_SERVER: &str = "stun.miwifi.com:3478";
-/// 国内优先的 IPv4 STUN 回退列表
-pub const STUN_V4_FALLBACKS: &[&str] = &[
-    "stun.qq.com:3478",
+/// 诊断时同时问的 IPv4 STUN 服务器，用最先回来的：国内用户自然用上国内节点，国外用户用上海外节点，
+/// 哪个坏了也不用等它超时。2026-12 在国内、国外各一台机器上实测都能回；stun.qq.com 两边都不回，已去掉。
+/// 只用前 8 个（一次最多并行问 8 个）
+pub const STUN_V4_SERVERS: &[&str] = &[
+    "stun.miwifi.com:3478",
+    "stun.douyucdn.cn:18000",
     "stun.chat.bilibili.com:3478",
+    "stun.hitv.com:3478",
     "stun.cloudflare.com:3478",
+    "stun.l.google.com:19302",
+    "global.stun.twilio.com:3478",
+    "stun.nextcloud.com:3478",
 ];
 /// 支持 IPv6 的公共 STUN 服务器（国内低延迟节点优先 + 海外节点兜底，并行探测；两台回包端口一致为锥形 NAT66，不一致为对称）
 pub const STUN_V6_SERVERS: &[&str] = &[
@@ -238,8 +245,23 @@ pub(crate) fn parse_response(data: &[u8], tid: &[u8; 12]) -> Result<Response> {
     }
     Ok(Response {
         mapped: xor_mapped.or(mapped).ok_or_else(|| anyhow!("回包里没有外网地址"))?,
-        other,
+        other: other.filter(|o| !is_private_addr(o.ip())),
     })
+}
+
+/// 服务器告诉的“另一个地址”是内网地址时没法用（斗鱼的 STUN 会回 10.x），往那发包只会白等超时。
+/// 回环地址留着，测试里用假服务器要用到
+fn is_private_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_private() || a.is_link_local() || a.is_unspecified() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(a) => {
+            let seg = a.segments()[0];
+            a.is_unspecified() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 /// 发一次 Binding 请求，丢包重试
@@ -291,7 +313,7 @@ pub async fn stun_probe(server: &str) -> Result<StunResult> {
 
     let r1 = binding(&sock, first)
         .await
-        .context("小米 STUN 服务器连不上，可能是路由器或代理拦了 UDP 3478")?;
+        .with_context(|| format!("STUN 服务器 {server} 连不上，可能是路由器或代理拦了 UDP"))?;
     // 第二个目标：优先用服务器告诉的另一个地址，没有就用解析出来的另一个 IP
     let second = r1
         .other
@@ -310,15 +332,18 @@ pub async fn stun_probe(server: &str) -> Result<StunResult> {
     })
 }
 
-/// 同一只 IPv6 UDP socket 并行向多个目标发 STUN Binding，拿到前两个不同服务器 IP 的映射结果并记录节点延迟
-async fn probe_v6_targets_detailed(
+/// 同一只 UDP socket 并行向多个目标发 STUN Binding，拿到前两个不同服务器的映射结果并记录节点延迟。
+/// 最先回来的当主结果，第二个用来判断 NAT 是锥形还是对称。`family` 是 "ipv4" 或 "ipv6"
+async fn probe_targets_detailed(
     targets: &[(String, SocketAddr)],
+    family: &'static str,
 ) -> (Result<StunResult>, Vec<StunProbeDetail>) {
     let mut details = Vec::new();
+    let (bind_addr, name) = if family == "ipv6" { ("[::]:0", "IPv6") } else { ("0.0.0.0:0", "IPv4") };
     let Some((_, first)) = targets.first() else {
-        return (Err(anyhow!("没有可用的 IPv6 STUN 服务器地址")), details);
+        return (Err(anyhow!("没有可用的 {name} STUN 服务器地址")), details);
     };
-    let sock = match UdpSocket::bind("[::]:0").await {
+    let sock = match UdpSocket::bind(bind_addr).await {
         Ok(s) => s,
         Err(e) => return (Err(e.into()), details),
     };
@@ -326,7 +351,7 @@ async fn probe_v6_targets_detailed(
         Ok(a) => a.port(),
         Err(e) => return (Err(e.into()), details),
     };
-    let local = match local_addr_for("[::]:0", *first, local_port) {
+    let local = match local_addr_for(bind_addr, *first, local_port) {
         Ok(a) => a,
         Err(e) => return (Err(e.into()), details),
     };
@@ -364,7 +389,7 @@ async fn probe_v6_targets_detailed(
                 pending.remove(idx);
                 details.push(StunProbeDetail {
                     server: label,
-                    family: "ipv6",
+                    family,
                     mapped: Some(resp.mapped.to_string()),
                     latency_ms: Some(elapsed.as_millis() as u64),
                     error: None,
@@ -392,18 +417,20 @@ async fn probe_v6_targets_detailed(
         }
     }
 
+    // 拿够两个结果就不等了，剩下的不一定是坏的
+    let enough = results.len() >= 2;
     for (label, ..) in pending {
         details.push(StunProbeDetail {
             server: label,
-            family: "ipv6",
+            family,
             mapped: None,
             latency_ms: None,
-            error: Some("超时未响应".to_string()),
+            error: Some(if enough { "已拿到结果，没再等它" } else { "超时未响应" }.to_string()),
         });
     }
 
     let Some((_, r1)) = results.first() else {
-        return (Err(anyhow!("IPv6 STUN 服务器没有回应")), details);
+        return (Err(anyhow!("{name} STUN 服务器都没有回应，可能是路由器或代理拦了 UDP")), details);
     };
     let mapped_second = results.get(1).map(|(_, r2)| r2.mapped);
     let nat = classify_nat(local.ip(), r1.mapped, mapped_second);
@@ -424,10 +451,11 @@ async fn probe_v6_targets(targets: &[SocketAddr]) -> Result<StunResult> {
         .iter()
         .map(|a| (a.to_string(), *a))
         .collect();
-    probe_v6_targets_detailed(&labeled).await.0
+    probe_targets_detailed(&labeled, "ipv6").await.0
 }
 
-async fn stun_probe_v6_detailed(servers: &[&str]) -> (Result<StunResult>, Vec<StunProbeDetail>) {
+/// 并行解析一批 STUN 域名，每个取一个指定协议族的地址；IP 重复的只留一个（不同 IP 才能判断 NAT 类型）
+async fn resolve_stun_targets(servers: &[&str], v6: bool) -> Vec<(String, SocketAddr)> {
     let lookups = futures_util::future::join_all(
         servers
             .iter()
@@ -438,19 +466,25 @@ async fn stun_probe_v6_detailed(servers: &[&str]) -> (Result<StunResult>, Vec<St
     for (server, res) in servers.iter().zip(lookups) {
         let Ok(Ok(addrs)) = res else { continue };
         for addr in addrs {
-            if let SocketAddr::V6(v6) = addr
-                && v6.ip().to_ipv4_mapped().is_none()
-                && !targets.iter().any(|(_, t)| t.ip() == addr.ip())
-            {
+            let family_ok = match addr {
+                SocketAddr::V6(a) => v6 && a.ip().to_ipv4_mapped().is_none(),
+                SocketAddr::V4(_) => !v6,
+            };
+            if family_ok && !targets.iter().any(|(_, t)| t.ip() == addr.ip()) {
                 targets.push(((*server).to_string(), addr));
                 break;
             }
         }
     }
+    targets
+}
+
+async fn stun_probe_v6_detailed(servers: &[&str]) -> (Result<StunResult>, Vec<StunProbeDetail>) {
+    let targets = resolve_stun_targets(servers, true).await;
     if targets.is_empty() {
         return (Err(anyhow!("解析不到 IPv6 STUN 服务器地址")), Vec::new());
     }
-    probe_v6_targets_detailed(&targets).await
+    probe_targets_detailed(&targets, "ipv6").await
 }
 
 /// 并行解析一批 IPv6 STUN 域名并测出外网 IPv6 出口和 NAT66 类型
@@ -458,50 +492,14 @@ pub async fn stun_probe_v6(servers: &[&str]) -> Result<StunResult> {
     stun_probe_v6_detailed(servers).await.0
 }
 
-async fn stun_probe_v4_with_fallback() -> (std::result::Result<StunResult, String>, Vec<StunProbeDetail>) {
-    let mut details = Vec::new();
-    let mut all_servers = vec![STUN_SERVER];
-    all_servers.extend_from_slice(STUN_V4_FALLBACKS);
-
-    for (idx, server) in all_servers.into_iter().enumerate() {
-        let t0 = Instant::now();
-        let per_timeout = if idx == 0 { Duration::from_secs(4) } else { Duration::from_secs(3) };
-        match timeout(per_timeout, stun_probe(server)).await {
-            Ok(Ok(res)) => {
-                details.push(StunProbeDetail {
-                    server: server.to_string(),
-                    family: "ipv4",
-                    mapped: Some(res.mapped.to_string()),
-                    latency_ms: Some(t0.elapsed().as_millis() as u64),
-                    error: None,
-                });
-                return (Ok(res), details);
-            }
-            Ok(Err(e)) => {
-                details.push(StunProbeDetail {
-                    server: server.to_string(),
-                    family: "ipv4",
-                    mapped: None,
-                    latency_ms: None,
-                    error: Some(e.to_string()),
-                });
-            }
-            Err(_) => {
-                details.push(StunProbeDetail {
-                    server: server.to_string(),
-                    family: "ipv4",
-                    mapped: None,
-                    latency_ms: None,
-                    error: Some("超时".to_string()),
-                });
-            }
-        }
+/// 同时问 [`STUN_V4_SERVERS`]，用最先回来的；哪个坏了都不用等它
+pub async fn stun_probe_v4_parallel() -> (std::result::Result<StunResult, String>, Vec<StunProbeDetail>) {
+    let targets = resolve_stun_targets(STUN_V4_SERVERS, false).await;
+    if targets.is_empty() {
+        return (Err("解析不到 IPv4 STUN 服务器地址，可能是 DNS 不通".to_string()), Vec::new());
     }
-    let last_err = details
-        .first()
-        .and_then(|d| d.error.clone())
-        .unwrap_or_else(|| "IPv4 STUN 服务器没有回应".to_string());
-    (Err(last_err), details)
+    let (res, details) = probe_targets_detailed(&targets, "ipv4").await;
+    (res.map_err(|e| e.to_string()), details)
 }
 
 /// 基于网卡快照推导跨平台系统 IPv6 基准状态（桌面端会由系统命令进一步精准补充）
@@ -920,7 +918,7 @@ pub async fn diagnose(node: &Node) -> Diagnosis {
         .or_else(|| interfaces.first())
         .map(|(_, ip)| *ip);
 
-    let stun_fut = stun_probe_v4_with_fallback();
+    let stun_fut = stun_probe_v4_parallel();
     let report_fut = async {
         if need_report {
             let mut w = node.endpoint.net_report();
@@ -1271,6 +1269,11 @@ mod tests {
         let r = parse_response(&msg, &tid).unwrap();
         assert_eq!(r.mapped, "112.49.245.73:18762".parse().unwrap());
         assert_eq!(r.other, Some("111.206.174.3:3479".parse().unwrap()));
+        // 斗鱼这种回内网“另一个地址”的不要
+        let mut private = msg.clone();
+        let n = private.len();
+        private[n - 4..].copy_from_slice(&[10, 245, 181, 3]);
+        assert_eq!(parse_response(&private, &tid).unwrap().other, None);
         // 别的请求的回包不认
         let (_, other_tid) = build_request();
         assert!(parse_response(&msg, &other_tid).is_err());
@@ -1302,6 +1305,70 @@ mod tests {
         msg.extend_from_slice(tid);
         msg.extend_from_slice(&body);
         msg
+    }
+
+    fn build_stun_v4_response(tid: &[u8; 12], mapped: SocketAddr) -> Vec<u8> {
+        let SocketAddr::V4(m4) = mapped else { unreachable!() };
+        let port = m4.port() ^ (MAGIC_COOKIE >> 16) as u16;
+        let xip: Vec<u8> = m4.ip().octets().iter().zip(MAGIC_COOKIE.to_be_bytes()).map(|(a, k)| a ^ k).collect();
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0x0101u16.to_be_bytes());
+        msg.extend_from_slice(&12u16.to_be_bytes());
+        msg.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        msg.extend_from_slice(tid);
+        msg.extend_from_slice(&ATTR_XOR_MAPPED.to_be_bytes());
+        msg.extend_from_slice(&8u16.to_be_bytes());
+        msg.extend_from_slice(&[0, 1]);
+        msg.extend_from_slice(&port.to_be_bytes());
+        msg.extend_from_slice(&xip);
+        msg
+    }
+
+    /// 排在最前的服务器不回时，不用等它超时，直接用后面回来的两个
+    #[tokio::test]
+    async fn probe_v4_targets_skips_dead_server_without_waiting() {
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (d, a1, a2) = (dead.local_addr().unwrap(), s1.local_addr().unwrap(), s2.local_addr().unwrap());
+        let mapped: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+        let spawn_mock = |sock: UdpSocket| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                loop {
+                    let Ok((n, peer)) = sock.recv_from(&mut buf).await else { break };
+                    if n >= 20 {
+                        let tid: [u8; 12] = buf[8..20].try_into().unwrap();
+                        let _ = sock.send_to(&build_stun_v4_response(&tid, mapped), peer).await;
+                    }
+                }
+            })
+        };
+        let (t1, t2) = (spawn_mock(s1), spawn_mock(s2));
+        let targets = vec![("dead".to_string(), d), ("a".to_string(), a1), ("b".to_string(), a2)];
+        let t0 = Instant::now();
+        let (res, details) = probe_targets_detailed(&targets, "ipv4").await;
+        let res = res.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(800), "等了坏的服务器：{:?}", t0.elapsed());
+        assert_eq!(res.mapped, mapped);
+        assert_eq!(res.nat, NatKind::Cone);
+        let dead_detail = details.iter().find(|p| p.server == "dead").unwrap();
+        assert_eq!(dead_detail.family, "ipv4");
+        assert!(dead_detail.mapped.is_none());
+        assert!(details.iter().filter(|p| p.mapped.is_some()).count() == 2);
+        drop(dead);
+        t1.abort();
+        t2.abort();
+    }
+
+    /// 列表里不能再有实测不回的服务器，也要国内外都有
+    #[test]
+    fn v4_stun_servers_mix_domestic_and_overseas() {
+        assert!(STUN_V4_SERVERS.len() <= 8);
+        assert!(!STUN_V4_SERVERS.iter().any(|s| s.contains("qq.com")));
+        assert!(STUN_V4_SERVERS.iter().take(4).all(|s| s.ends_with(".cn:18000") || s.contains("miwifi") || s.contains("bilibili") || s.contains("hitv")));
+        assert!(STUN_V4_SERVERS.iter().any(|s| s.contains("google.com")));
+        assert!(STUN_V4_SERVERS.iter().any(|s| s.contains("cloudflare.com")));
     }
 
     #[test]

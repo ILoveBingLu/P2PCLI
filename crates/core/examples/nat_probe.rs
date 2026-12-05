@@ -1,4 +1,4 @@
-//! 测本机 IPv4 NAT：锥形还是对称、开端口的规律、放哪些包进来，以及按顺序开时会猜哪些端口。
+//! 测本机 IPv4 NAT：诊断页并行问的各个 STUN 谁回了、多快，锥形还是对称、开端口的规律、放哪些包进来，以及按顺序开时会猜哪些端口。
 //! cargo run -p p2pcli-core --example nat_probe
 #[tokio::main]
 async fn main() {
@@ -6,6 +6,16 @@ async fn main() {
     match p2pcli_core::diag::stun_probe(p2pcli_core::diag::STUN_SERVER).await {
         Ok(s) => println!("类型：{:?}（本机 {}，外网 {}，第二个目标看到 {:?}）", s.nat, s.local, s.mapped, s.mapped_second),
         Err(e) => println!("类型测不出：{e:#}"),
+    }
+    // 诊断页用的：同时问一批 STUN，用最先回来的
+    let (res, details) = p2pcli_core::diag::stun_probe_v4_parallel().await;
+    match res {
+        Ok(s) => println!("并行 STUN：{:?}（外网 {}，第二个目标看到 {:?}）", s.nat, s.mapped, s.mapped_second),
+        Err(e) => println!("并行 STUN 测不出：{e}"),
+    }
+    for d in &details {
+        let ms = d.latency_ms.map_or("-".to_string(), |m| format!("{m} ms"));
+        println!("  {:<32} {:<22} {:>7}  {}", d.server, d.mapped.as_deref().unwrap_or("-"), ms, d.error.as_deref().unwrap_or(""));
     }
     for round in 1..=2 {
         match p2pcli_core::natpredict::probe().await {
