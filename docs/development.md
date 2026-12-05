@@ -25,9 +25,13 @@ IPv6 直连（`crates/core/src/v6.rs`）：公网 IPv6 没有 NAT，网卡地址
 
 多网卡发现通过 `vendor/iroh-mdns-address-lookup` 补丁显式指定 IPv4 组播接口，覆盖所有已启用、支持组播的非回环、非 TUN 网卡，不依赖可能指向 VMware 的默认组播接口。常驻发现和刷新扫描使用同样的接口选择；每次扫描更新常驻实例的接口列表，桌面端每 30 秒自动扫描，也可手动刷新。IPv6 保持依赖原有行为。补丁来源和范围见该目录的 `PATCHES.md`，无需修改系统路由或停用虚拟网卡。
 
-拥塞控制（`crates/core/src/quic.rs`）：默认用 Cubic。以前往返 20 毫秒以上自动换成 BBR3：模拟的均匀随机丢包链路上它快得多（往返 106 毫秒、丢包 1.3% 时约 40 Mbps，Cubic 只有约 1 Mbps），但真实的跨境链路（往返约 80 毫秒）上，noq 的 BBR3 碰到零星丢包后带宽估计一路掉到 0.5 Mbps 左右、恢复不了，同一条线 Cubic 一直 30~80 Mbps，所以改回 Cubic。环境变量 `P2PCLI_CC=bbr3`（一直用 BBR3）或 `auto`（按延迟选）能换回来对比。单条流的窗口不要调大：接收缓冲最多容纳 1024 个不连续的数据块，窗口放大后丢包交错时会被对方直接断开连接；要提速靠并发分段（`crates/core/src/files/lanes.rs`），多条流各算各的这个限制。用模拟链路实测真实的传文件代码（`cargo test -p p2pcli-core --test lossy_link -- --ignored --nocapture --test-threads=1 file_transfer_over`）：往返 106 毫秒、丢包 1.3% 时一条流 38 Mbps，并发约 73 Mbps；往返 106 毫秒、300 Mbps、丢包 0.1% 时 58 对 208 Mbps；局域网和近距离持平。
+拥塞控制（`crates/core/src/quic.rs`）：默认用 `Resilient`（先跑 Cubic，保证局域网和干净广域网零回归；一旦在往返 40 毫秒以上的跨境链路上观察到非拥塞高丢包导致 Cubic 窗口塌陷，自动切换到带延迟护栏的 Brutal 抗丢包模式）。以前往返 20 毫秒以上自动换成 BBR3，但真实跨境链路上 noq 的 BBR3 碰到零星丢包后带宽估计会一路掉到 0.5 Mbps 恢复不了，且 BBRv3 自身 2% 的丢包阈值在晚高峰 15%~30% 跨境丢包下也会持续回退。带延迟护栏的 Brutal 按最近 5 秒实测丢包率补偿发包速率、通过 `ControllerMetrics::pacing_rate` 驱动 Pacer，并在 RTT 膨胀或浅队列交付不足时主动退让，同时把窗口封顶在 768 KB 以内。环境变量 `P2PCLI_CC=cubic`、`bbr3`、`auto`、`brutal` 或 `brutal:<Mbps>`（如 `brutal:30`）可手动指定对比。单条流的接收缓冲最多容纳 1024 个不连续的数据块，不要放大流量窗口；传大文件提速靠并发分段（`crates/core/src/files/lanes.rs`），多条流各算各的这个限制。用模拟链路实测（`cargo test -p p2pcli-core --test lossy_link --release -- --ignored --nocapture --test-threads=1`）。
 
 选路（`crates/core/src/path.rs`）：IPv6 只要不比 IPv4 慢 50 毫秒以上就用 IPv6，其次 IPv4，中继只在都不通时用。iroh 自带的规则只给 IPv6 让 3 毫秒、又要求快 5 毫秒才换路，做不到 IPv6 优先，所以用了它的选路接口（这个接口标着不稳定，iroh 版本已锁死）。
+
+大流量功能直连优先（`path::wait_direct`）：刚连上时连接常常先在中继上，几秒内打洞成功再切直连。传文件、剪贴板里的大内容、端口转发、反向转发、借网、`p2pcli pipe`、截屏开始前，还在中继上的话先等最多 3 秒（`path::DIRECT_WAIT`）直连，等不到照样走中继，并在界面或命令行上提示会慢。远程画面只走直连（中继上暂停）。
+
+这几样新功能各自是一个能力，握手时双方都报了才用，老版本不发新消息：`reverse_forward_v1`（反向端口转发、借网，`crates/core/src/reverse.rs`）、`ssh_v1`（被连方给一个 SSH 服务：Mac、Linux 上起用户态 sshd，`crates/core/src/ssh_host.rs`）、`screenshot_v1`（单帧截屏）；远程控制的剪贴板互通在 `screen_v1` 的开画面请求里协商（`crates/core/src/screen_clip.rs`）。被连方不往连接方开流，要连接方送数据时（剪贴板、反向转发）都是被连方在已有的流上说一声，由连接方开新流。
 
 ## 开发环境
 
@@ -43,6 +47,8 @@ pnpm run build --bundles app,dmg    # macOS 正式包
 pnpm run build --bundles nsis       # Windows 正式包
 pnpm run build --bundles appimage,deb,rpm  # Linux 本机架构正式包
 ```
+
+兼容性规范、跨版本互通与多分支合并测试要求见 [兼容性、跨版本与分支合并测试最佳实践](testing-best-practices.md)。
 
 ## 发布
 
@@ -110,7 +116,7 @@ p2pcli-dev --server "" nearby
 p2pcli-dev --server "" connect <公钥> --password abc234 --run 'echo hi'
 ```
 
-`--relay-only` 强制走中继，`--bind-ip` 只绑某个网卡，`--no-lan` 关掉局域网发现，`--lan-hidden` 只看别人不广播本机。
+连接方加 `--borrow-proxy 127.0.0.1:7890` 会先把本机代理借给对方再跑命令（看对方终端里 `HTTPS_PROXY`、`curl` 外网能不能通）。`--relay-only` 强制走中继，`--bind-ip` 只绑某个网卡，`--no-lan` 关掉局域网发现，`--lan-hidden` 只看别人不广播本机。
 
 ## 已验证
 
@@ -178,3 +184,12 @@ node --test scripts/check-session-tools.test.mjs
 默认使用 Tauri 传入的 `TAURI_ENV_TARGET_TRIPLE`，因此 `pnpm run build --target ...` 自动适配；手动校验可指定 `--target`，否则读取 Rust 主机目标。旧命令 `pnpm run prepare:session-tools` 保留为本地校验兼容入口，已移除下载和源码编译流程。历史 `.cache/session-tools` 缓存不再使用，也不参与打包。
 
 维护者升级组件时应从清单中的官方项目获取发布文件，核对发布归档哈希，将二进制、许可证与清单一并更新，并运行全平台校验；不要在开发启动脚本中添加下载或编译逻辑。
+
+## Canary 预览版与双线自动更新
+
+`P2PCLI Canary` 作为独立并存桌面应用与正式版并行运行，用于开发者日常自测与跨版本互连，不干扰面向普通用户的 `main` 分支与正式版 `latest` 更新通道：
+
+- **同机并存与彻底隔离**：通过编译期环境变量 `P2PCLI_CHANNEL=canary` 与叠加配置 `app/src-tauri/tauri.canary.conf.json` 切换应用名（`P2PCLI Canary`）、标识（`io.github.ilovebinglu.p2pcli.canary`）、独立图标、独立数据目录与设备身份、独立系统自启项与 Windows 服务名/命名管道；区域网 mDNS 协议（`p2pcli`）保持互通，便于直接测试 Canary ↔ 正式版互连。
+- **不覆写正式版全局入口**：Canary 默认关闭开机自启与启动时自动覆盖全局 `p2pcli` CLI、`~/.ssh/p2pcli_hosts` 与 AI `SKILL.md`（需要时可在设置页手动触发）。
+- **零分支污染与双线发布**：日常开发分支（如 `dev/p2pcli-polish`）保持正式版配置，仅在 CI 打包阶段由 `.github/workflows/canary-release.yml`（`workflow_dispatch`，可选 `fast` 双平台或 `desktop` 桌面 7 平台；推送 `canary-ci/**` 触发全桌面 7 平台 dry-run）动态叠加版本号 `<主次修订>-canary.<run_number>`。若 `main` 先发布了新正式版，只需将 `origin/main` 合并进开发分支，Canary 版号即自动跟随递增。
+- **Pre-release 双层托管**：每次发布创建不可变版本化 Pre-release `canary-v<version>`（承载安装包与 `.sig`，自动保留最近 5 版）并更新固定 Pre-release 标签 `canary` 上的 `latest.json`（均严格使用 `--prerelease --latest=false`，不污染正式版 `/releases/latest`）。

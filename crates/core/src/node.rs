@@ -1,13 +1,14 @@
 //! 一台设备上的总入口：既能被连，也能去连别人。
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::endpoint::{Connection, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
+use iroh::endpoint::{BindOpts, Connection, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -18,12 +19,13 @@ use crate::files::{Files, Transfer, default_inbox_dir};
 use crate::host::{Host, HostDelegate};
 use crate::identity::{DeviceInfo, load_or_create_key};
 use crate::lan::{Lan, NearbyDevice};
-use crate::path::PathInfo;
+use crate::path::{PathInfo, RelayPreferences};
 use crate::presence::{DeviceStatus, PresenceState, Prober};
 use crate::proto::RejectCode;
+use crate::relay::{RelayPoolConfig, RelayProbeResult, ScreenRelayPolicy, parse_relay_entry_str, probe_pool_with_http_proxy};
 use crate::rendezvous::{RdvClient, RdvPush, RdvResponse, normalize_code, parse_rdv_server};
 use crate::store::{RecentDevice, RecentStore, now_secs};
-use crate::{ALPN_FILE, ALPN_PRESENCE, ALPN_PUNCH, ALPN_TERM, v6};
+use crate::{ALPN_FILE, ALPN_HOP, ALPN_PRESENCE, ALPN_PUNCH, ALPN_TERM, v6};
 
 /// IPv6 直连先跑这么久，还没通就同时走常规流程（中继加打洞），谁先通用谁
 const V6_HEAD_START: Duration = Duration::from_millis(1500);
@@ -40,14 +42,22 @@ pub struct NodeConfig {
     pub session_program: Option<PathBuf>,
     /// 牵线服务器，见 [`parse_rdv_server`]
     pub server: Option<String>,
-    /// HTTP proxy for WebSocket rendezvous and HTTP(S) relay traffic.
+    /// 双活备选牵线服务器列表（主服务器失联或对方选了另一台内置服务器时自动容错）
+    pub extra_servers: Vec<String>,
+    /// HTTP/SOCKS5 proxy for WebSocket rendezvous, relay, and updater traffic.
     pub proxy: Option<String>,
     /// 测试中继用：完全不走直连
     pub relay_only: bool,
     /// 测试打洞用：只绑这个本机地址（比如绕开隧道网卡）
     pub bind_ip: Option<std::net::IpAddr>,
-    /// 自建中继地址；空着就用 iroh 官方的公共中继
+    /// 直连流量自动绑定到物理网卡 IP，绕开 Clash / Mihomo / Surge 等代理 TUN
+    pub bind_physical_nic: bool,
+    /// 将 Tailscale / EasyTier / WireGuard / ZeroTier 等已有覆盖组网虚拟网卡纳入直连候选
+    pub trust_overlay_nics: bool,
+    /// 自建中继地址（旧版兼容，命令行和手机配置可用）；当 `relay_pool` 为空且此处非空时生效
     pub relays: Vec<String>,
+    /// 多中继节点池（官方保底＋多个自建/分享节点＋TLS 指纹＋按设备指定优先中继）
+    pub relay_pool: Option<RelayPoolConfig>,
     /// 测试用：不连 iroh 的公共地址查询和中继，只用明确给出的地址，结果不受外网影响
     pub offline: bool,
     /// 局域网发现：看到同一网络里的 P2PCLI 设备，按公钥直接连，不经过牵线服务器
@@ -102,37 +112,182 @@ pub struct Node {
     pub files: Arc<Files>,
     /// 配合对方 IPv6 直连发过几次包，排查和测试用
     pub punches: Arc<std::sync::atomic::AtomicU64>,
+    /// 动态中继选路偏好（热更新按设备指定中继时直接生效，不必重建 Endpoint）
+    relay_prefs: Arc<std::sync::RwLock<RelayPreferences>>,
+    /// Peer-Assisted 好友双直连免开埠加密跳板管理器
+    pub hop: Arc<crate::hop::HopManager>,
     /// 命令行（跑命令、拉文件、推到指定目录）用的认证连接，连上一次留着复用
     remotes: std::sync::Mutex<HashMap<EndpointId, Arc<RemoteHost>>>,
     /// 同一时间只建一个这样的连接，免得并发的命令把对方的同意弹窗弹好几遍
     connecting: tokio::sync::Mutex<()>,
+    /// 当前自动直绑的物理网卡与 IP（开启 `bind_physical_nic` 时记录）
+    bound_physical: Option<crate::net_env::PhysicalNicBinding>,
+    /// 当 `proxy` 为 SOCKS5 时，供 `iroh` / `iroh-relay` / `reqwest` 使用的本机回环 HTTP 桥接。
+    http_proxy_bridge: Option<Arc<crate::proxy::LocalHttpProxyBridge>>,
+    /// 传给仅支持 HTTP 代理的组件（`iroh`、`iroh-relay`、`updater`）的代理 URL。
+    http_proxy: Option<url::Url>,
+}
+
+fn effective_pool_checked(cfg: &NodeConfig) -> Result<RelayPoolConfig> {
+    if let Some(pool) = &cfg.relay_pool {
+        pool.validate()?;
+        let mut p = pool.clone();
+        p.normalize();
+        return Ok(p);
+    }
+    if !cfg.relays.is_empty() {
+        let mut entries = Vec::new();
+        for raw in &cfg.relays {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            entries.push(parse_relay_entry_str(trimmed)?);
+        }
+        let mut p = RelayPoolConfig {
+            include_official: false,
+            entries,
+            device_preferred: BTreeMap::new(),
+        };
+        p.normalize();
+        return Ok(p);
+    }
+    Ok(RelayPoolConfig::default())
+}
+
+fn effective_pool(cfg: &NodeConfig) -> RelayPoolConfig {
+    effective_pool_checked(cfg).unwrap_or_default()
 }
 
 impl Node {
     pub async fn start(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let node = Self::prepare(cfg, delegate, None, None, None, None, None).await?;
+        let node = Self::prepare(cfg, delegate, None, None, None, None, None, None, None, None).await?;
         node.activate();
         Ok(node)
     }
 
+    pub fn config(&self) -> &NodeConfig {
+        &self.config
+    }
+
+    /// 供 `iroh`、`iroh-relay`、`reqwest` 等仅支持 HTTP 代理的组件使用的代理 URL。
+    /// 当用户配置了 SOCKS5 代理时，自动返回本机回环 HTTP 桥接地址。
+    pub fn http_proxy_url(&self) -> Option<url::Url> {
+        self.http_proxy.clone()
+    }
+
+    /// 开了“绑定物理网卡”时，socket 绑的是启动时那张网卡的具体 IP，换网或 DHCP 换地址后就成了死 socket。
+    /// 绑的地址已经不在本机任何网卡上，或者启动时没找到物理网卡、现在有了，都算过期，需要重建 endpoint
+    pub fn physical_binding_stale(&self) -> bool {
+        let c = &self.config;
+        if !c.bind_physical_nic || c.bind_ip.is_some() || c.relay_only || c.offline {
+            return false;
+        }
+        let ifaces = netdev::get_interfaces();
+        match &self.bound_physical {
+            Some(b) => {
+                let has_v4 = |ip: std::net::Ipv4Addr| ifaces.iter().any(|i| i.ipv4.iter().any(|n| n.addr() == ip));
+                let has_v6 = |ip: std::net::Ipv6Addr| ifaces.iter().any(|i| i.ipv6.iter().any(|n| n.addr() == ip));
+                b.ipv4.is_some_and(|ip| !has_v4(ip)) || b.ipv6.is_some_and(|ip| !has_v6(ip))
+            }
+            None => {
+                let def = netdev::get_default_interface().ok();
+                crate::net_env::select_physical_nic(&ifaces, def.as_ref()).is_some()
+            }
+        }
+    }
+
     pub fn transport_changed(&self, cfg: &NodeConfig) -> bool {
-        self.config.proxy != cfg.proxy || self.config.relays != cfg.relays ||
-        self.config.bind_ip != cfg.bind_ip || self.config.offline != cfg.offline || self.config.relay_only != cfg.relay_only ||
+        if self.physical_binding_stale() {
+            return true;
+        }
+        let cur_sig = effective_pool_checked(&self.config).map(|p| p.transport_signature());
+        let next_sig = effective_pool_checked(cfg).map(|p| p.transport_signature());
+        let pool_changed = match (cur_sig, next_sig) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        };
+        self.config.proxy != cfg.proxy || pool_changed ||
+        self.config.bind_ip != cfg.bind_ip || self.config.bind_physical_nic != cfg.bind_physical_nic ||
+        self.config.trust_overlay_nics != cfg.trust_overlay_nics ||
+        self.config.offline != cfg.offline || self.config.relay_only != cfg.relay_only ||
         self.config.lan != cfg.lan || self.config.lan_visible != cfg.lan_visible
     }
 
     pub async fn prepare_update(&self, cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let (endpoint, lan) = if self.transport_changed(&cfg) { (None, None) } else { (Some(self.endpoint.clone()), self.lan.clone()) };
-        Self::prepare(cfg, delegate, Some(self.host.clone()), endpoint, lan, Some(self.recent.clone()), Some(self.files.clone())).await
+        let (endpoint, lan, relay_prefs, hop, http_proxy_bridge) = if self.transport_changed(&cfg) {
+            (None, None, None, None, None)
+        } else {
+            (
+                Some(self.endpoint.clone()),
+                self.lan.clone(),
+                Some(self.relay_prefs.clone()),
+                Some(self.hop.clone()),
+                self.http_proxy_bridge.clone(),
+            )
+        };
+        Self::prepare(
+            cfg,
+            delegate,
+            Some(self.host.clone()),
+            endpoint,
+            lan,
+            Some(self.recent.clone()),
+            Some(self.files.clone()),
+            relay_prefs,
+            hop,
+            http_proxy_bridge,
+        )
+        .await
     }
 
     pub fn activate(self: &Arc<Self>) {
+        let pool = self.relay_pool();
         self.host.set_info(self.me.clone());
+        self.host.set_node(Arc::downgrade(self));
+        self.host.set_relay_policy(ScreenRelayPolicy::from_pool(&pool));
+        #[cfg(feature = "host")]
+        {
+            let hop = self.hop.clone();
+            self.host
+                .friend_relay
+                .set_hop_sessions_provider(Arc::new(move || hop.sessions()));
+        }
+        *self.relay_prefs.write().unwrap() = RelayPreferences::from_pool(&pool);
         // 配置写盘成功后才 activate；复用 Host 时也能立即应用，无需重连或重启。
         self.host.terminals.set_agent_commands(self.config.agent_commands.clone());
         if let Some(rdv) = &self.rdv { rdv.activate(); }
         if !self.config.offline { self.prober.start(); }
         crate::collaboration::delivery::start(self);
+    }
+
+    #[cfg(feature = "host")]
+    pub fn friend_relay(&self) -> &Arc<crate::friend_relay::FriendRelayManager> {
+        &self.host.friend_relay
+    }
+
+    pub fn relay_pool(&self) -> RelayPoolConfig {
+        effective_pool(&self.config)
+    }
+
+    pub async fn probe_relays(&self, override_pool: Option<&RelayPoolConfig>) -> Vec<RelayProbeResult> {
+        let pool = override_pool.cloned().unwrap_or_else(|| self.relay_pool());
+        let proxy = self
+            .config
+            .proxy
+            .as_deref()
+            .and_then(|p| crate::proxy::parse_proxy(p).ok());
+        probe_pool_with_http_proxy(&pool, Some(&self.endpoint), proxy.as_ref(), self.http_proxy.as_ref()).await
+    }
+
+    fn apply_device_preferred_relay(&self, mut addr: EndpointAddr) -> EndpointAddr {
+        let pool = self.relay_pool();
+        if let Some(pref_url) = pool.preferred_relay_url_for(&addr.id.to_string())
+            && !addr.relay_urls().any(|u| u == &pref_url)
+        {
+            addr = addr.with_relay_url(pref_url);
+        }
+        addr
     }
 
     /// 停掉后台任务：牵线、在线探测。换配置时旧的那份要先停
@@ -143,20 +298,48 @@ impl Node {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>) -> Result<Arc<Self>> {
+    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>, existing_relay_prefs: Option<Arc<std::sync::RwLock<RelayPreferences>>>, existing_hop: Option<Arc<crate::hop::HopManager>>, existing_http_proxy_bridge: Option<Arc<crate::proxy::LocalHttpProxyBridge>>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("建数据目录失败：{}", cfg.data_dir.display()))?;
-        let server = cfg.server.as_deref().filter(|s| !s.trim().is_empty()).map(parse_rdv_server).transpose()?;
+        v6::set_trust_overlay_nics(cfg.trust_overlay_nics);
+        let mut rdv_servers = Vec::new();
+        if let Some(raw) = cfg.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            rdv_servers.push((raw.to_string(), parse_rdv_server(raw)?));
+            for extra in &cfg.extra_servers {
+                let raw_extra = extra.trim();
+                if raw_extra.is_empty() {
+                    continue;
+                }
+                if let Ok(parsed) = parse_rdv_server(raw_extra) {
+                    rdv_servers.push((raw_extra.to_string(), parsed));
+                }
+            }
+        }
         let key = load_or_create_key(&cfg.data_dir)?;
         let local_device = key.public().to_string();
+        let hop = existing_hop.unwrap_or_else(|| crate::hop::HopManager::new(key.public()));
         let proxy = cfg.proxy.as_deref().map(crate::proxy::parse_proxy).transpose()?;
+        let (http_proxy_bridge, http_proxy) = match &proxy {
+            Some(p) if crate::proxy::is_socks5(p) => {
+                let bridge = match existing_http_proxy_bridge {
+                    Some(b) => b,
+                    None => Arc::new(crate::proxy::LocalHttpProxyBridge::start(p.clone()).await?),
+                };
+                let url = bridge.http_url();
+                (Some(bridge), Some(url))
+            }
+            Some(p) => (None, Some(p.clone())),
+            None => (None, None),
+        };
+        let pool = effective_pool_checked(&cfg)?;
+        let relay_prefs = existing_relay_prefs.unwrap_or_else(|| Arc::new(std::sync::RwLock::new(RelayPreferences::from_pool(&pool))));
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(key)
-            .alpns(vec![ALPN_TERM.to_vec(), ALPN_PRESENCE.to_vec(), ALPN_FILE.to_vec()])
-            .path_selector(std::sync::Arc::new(crate::path::Ipv6First))
+            .alpns(vec![ALPN_TERM.to_vec(), ALPN_PRESENCE.to_vec(), ALPN_FILE.to_vec(), ALPN_HOP.to_vec()])
+            .path_selector(std::sync::Arc::new(crate::path::Ipv6First::with_preferences(relay_prefs.clone())))
             .transport_config(crate::quic::transport_config());
-        if let Some(proxy) = &proxy {
-            builder = builder.proxy_url(proxy.clone());
+        if let Some(proxy_url) = &http_proxy {
+            builder = builder.proxy_url(proxy_url.clone());
         }
         if cfg.relay_only {
             builder = builder.clear_ip_transports();
@@ -164,23 +347,66 @@ impl Node {
         if let Some(transport) = &cfg.custom_transport {
             builder = builder.add_custom_transport(transport.clone());
         }
-        let relays = cfg
-            .relays
-            .iter()
-            .map(|u| u.trim())
-            .filter(|u| !u.is_empty())
-            .map(|u| u.parse::<RelayUrl>().map_err(|e| anyhow!("中继地址格式不对：{u}（{e}）")))
-            .collect::<Result<Vec<_>>>()?;
-        if !relays.is_empty() {
-            builder = builder.relay_mode(RelayMode::custom(relays));
-        }
-        if cfg.offline {
+        builder = builder.add_custom_transport(hop.transport());
+        if cfg.offline && pool.entries.is_empty() {
             builder = builder.clear_address_lookup().relay_mode(RelayMode::Disabled);
+        } else {
+            let mut ep_pool = pool.clone();
+            if cfg.offline {
+                builder = builder.clear_address_lookup();
+                ep_pool.include_official = false;
+            }
+            let relay_map = ep_pool.build_relay_map()?;
+            if relay_map.is_empty() {
+                builder = builder.relay_mode(RelayMode::Disabled);
+            } else {
+                builder = builder.relay_mode(RelayMode::Custom(relay_map));
+            }
+            let pins = ep_pool.tls_pins()?;
+            if !pins.is_empty() {
+                builder = builder.ca_tls_config(crate::relay::build_ca_tls_config(&pins));
+            }
         }
+        let mut bound_physical = None;
         if let Some(ip) = cfg.bind_ip {
             builder = builder
-                .bind_addr(std::net::SocketAddr::new(ip, 0))
+                .bind_addr(SocketAddr::new(ip, 0))
                 .map_err(|e| anyhow!("绑定地址不对：{e}"))?;
+        } else if cfg.bind_physical_nic && !cfg.relay_only && !cfg.offline {
+            let ifaces = netdev::get_interfaces();
+            let def = netdev::get_default_interface().ok();
+            if let Some(phys) = crate::net_env::select_physical_nic(&ifaces, def.as_ref()) {
+                builder = builder.clear_ip_transports();
+                if let Some(v4) = phys.ipv4 {
+                    builder = builder
+                        .bind_addr(SocketAddr::new(IpAddr::V4(v4), 0))
+                        .map_err(|e| anyhow!("绑定物理网卡 IPv4 失败：{e}"))?;
+                }
+                if let Some(v6) = phys.ipv6 {
+                    builder = builder
+                        .bind_addr_with_opts(
+                            SocketAddr::new(IpAddr::V6(v6), 0),
+                            BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(|e| anyhow!("绑定物理网卡 IPv6 失败：{e}"))?;
+                }
+                // 同时信任组网网卡时，组网地址也得各有一个 socket 在听，否则报给对方的地址收不到包。
+                // 带上子网前缀，发往组网网段的包才会走这个 socket
+                if cfg.trust_overlay_nics {
+                    for (ip, prefix) in v6::overlay_nets(&ifaces) {
+                        builder = builder
+                            .bind_addr_with_opts(
+                                SocketAddr::new(ip, 0),
+                                BindOpts::default().set_prefix_len(prefix).set_is_required(false),
+                            )
+                            .map_err(|e| anyhow!("绑定组网网卡 {ip} 失败：{e}"))?;
+                    }
+                }
+                info!(iface = %phys.iface_name, v4 = ?phys.ipv4, v6 = ?phys.ipv6, "直连流量已绑定物理网卡绕过代理");
+                bound_physical = Some(phys);
+            } else {
+                warn!("已开启直连绑定物理网卡，但未检测到可用物理网卡地址，回退默认绑定");
+            }
         }
         let collaboration = match &shared_host {
             Some(host) => host.collaboration.clone(),
@@ -196,6 +422,21 @@ impl Node {
             Some(endpoint) => endpoint,
             None => builder.bind().await.context("启动网络失败")?,
         };
+        if cfg.trust_overlay_nics && !cfg.offline && !cfg.relay_only {
+            let bound = endpoint.bound_sockets();
+            let addrs = if bound_physical.is_some() {
+                // 绑了物理网卡：socket 都是具体地址，只报实际绑在组网地址上的那几个
+                let overlay: Vec<IpAddr> = v6::overlay_nets(&netdev::get_interfaces()).into_iter().map(|(ip, _)| ip).collect();
+                bound.into_iter().filter(|s| overlay.contains(&s.ip())).collect()
+            } else {
+                let p4 = bound.iter().find(|s| s.is_ipv4()).map(|s| s.port());
+                let p6 = bound.iter().find(|s| s.is_ipv6()).map(|s| s.port());
+                v6::overlay_direct_addrs(&netdev::get_interfaces(), p4, p6)
+            };
+            for addr in addrs {
+                endpoint.add_external_addr(addr).await;
+            }
+        }
         let mut me = DeviceInfo::local(cfg.device_name.clone());
         me.version = cfg.app_version.clone();
         if let Some(p) = cfg.platform.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -206,13 +447,7 @@ impl Node {
                 lan.set_info(&me);
                 Some(lan)
             }
-            None if cfg.lan && !cfg.offline => match Lan::start(&endpoint, &me, cfg.lan_visible).await {
-                Ok(lan) => Some(lan),
-                Err(e) => {
-                    warn!("局域网发现没启动：{e:#}");
-                    None
-                }
-            },
+            None if cfg.lan && !cfg.offline => Some(Lan::start(&endpoint, &me, cfg.lan_visible).await),
             None => None,
         };
         let host = shared_host.unwrap_or_else(|| {
@@ -251,10 +486,13 @@ impl Node {
         let ep = endpoint.clone();
         let h = host.clone();
         let f = files.clone();
+        let hop_accept = hop.clone();
         tokio::spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 let h = h.clone();
                 let f = f.clone();
+                let hop_accept = hop_accept.clone();
+                let ep_accept = ep.clone();
                 tokio::spawn(async move {
                     let conn = match incoming.accept() {
                         Ok(a) => match a.await {
@@ -269,6 +507,8 @@ impl Node {
                         h.handle_presence(conn).await;
                     } else if conn.alpn() == ALPN_FILE {
                         f.handle(conn).await;
+                    } else if conn.alpn() == ALPN_HOP {
+                        hop_accept.handle_incoming(conn, h, ep_accept).await;
                     }
                 });
             }
@@ -276,17 +516,44 @@ impl Node {
 
         }
 
+        // 本机 IPv4 是对称 NAT 时猜外网端口帮打洞（连别人、被别人连都用得上）
+        if !cfg.offline && !cfg.relay_only {
+            crate::natpredict::spawn(endpoint.clone());
+        }
+
+        if start_accept && !cfg.offline {
+            let ep = endpoint.clone();
+            let lan_weak = lan.as_ref().map(Arc::downgrade);
+            let relay_only = cfg.relay_only;
+            tokio::spawn(async move {
+                use futures_util::StreamExt as _;
+                let mut stream = ep.net_report().stream();
+                while stream.next().await.is_some() {
+                    if ep.is_closed() {
+                        break;
+                    }
+                    if !relay_only {
+                        v6::record_net_report(&ep);
+                    }
+                    if let Some(lan) = lan_weak.as_ref().and_then(|w| w.upgrade()) {
+                        lan.refresh_interfaces().await;
+                    }
+                }
+            });
+        }
+
         let (push_tx, push_rx) = mpsc::unbounded_channel();
-        let rdv = match server {
-            Some(s) => Some(RdvClient::prepare(
+        let rdv = if rdv_servers.is_empty() {
+            None
+        } else {
+            Some(RdvClient::prepare_multi(
                 endpoint.clone(),
-                s,
+                rdv_servers,
                 me.clone(),
                 &cfg.data_dir,
                 push_tx,
                 proxy,
-            )),
-            None => None,
+            ))
         };
         let punches = Arc::new(std::sync::atomic::AtomicU64::new(0));
         spawn_punch_handler(endpoint.clone(), push_rx, punches.clone());
@@ -304,13 +571,46 @@ impl Node {
             files,
             config: cfg,
             punches,
+            relay_prefs,
+            hop,
             remotes: Default::default(),
             connecting: Default::default(),
+            bound_physical,
+            http_proxy_bridge,
+            http_proxy,
         }))
     }
 
     pub fn id(&self) -> iroh::EndpointId {
         self.endpoint.id()
+    }
+
+    pub(crate) fn is_offline(&self) -> bool {
+        self.config.offline
+    }
+
+    pub(crate) fn is_relay_only(&self) -> bool {
+        self.config.relay_only
+    }
+
+    pub(crate) fn configured_server(&self) -> Option<&str> {
+        self.config.server.as_deref()
+    }
+
+    pub(crate) fn configured_relays(&self) -> &[String] {
+        &self.config.relays
+    }
+
+    pub(crate) fn bind_physical_nic_enabled(&self) -> bool {
+        self.config.bind_physical_nic
+    }
+
+    pub(crate) fn trust_overlay_nics_enabled(&self) -> bool {
+        self.config.trust_overlay_nics
+    }
+
+    pub(crate) fn bound_physical_nic(&self) -> Option<&crate::net_env::PhysicalNicBinding> {
+        self.bound_physical.as_ref()
     }
 
     /// 输设备码连
@@ -320,7 +620,11 @@ impl Node {
             .rdv
             .as_ref()
             .ok_or_else(|| anyhow!("没有配置牵线服务器，没法用设备码连接"))?;
-        let found = rdv.lookup(&code).await?;
+        let expected = self
+            .recent
+            .get(&code)
+            .and_then(|d| d.endpoint_id.parse::<EndpointId>().ok());
+        let found = rdv.lookup_expected(&code, expected).await?;
         let (id, online, addr) = match found {
             RdvResponse::Found {
                 endpoint_id,
@@ -329,10 +633,12 @@ impl Node {
                 ..
             } => (endpoint_id, online, addr),
             RdvResponse::NotFound => {
-                return Err(anyhow!(
+                let msg = if rdv.is_dual() {
+                    "没有这个设备码，请确认对方在线且已登记到牵线服务器（或改用连接票据直连）"
+                } else {
                     "没有这个设备码。两边要选同一台牵线服务器，设备码在别的牵线服务器上查不到"
-                )
-                .into());
+                };
+                return Err(anyhow!("{msg}").into());
             }
             RdvResponse::Error { message } => return Err(anyhow!("{message}").into()),
             other => return Err(anyhow!("牵线服务器回了意外的结果：{other:?}").into()),
@@ -348,12 +654,13 @@ impl Node {
         if !online {
             return Err(anyhow!("对方设备不在线").into());
         }
-        let addr = addr.filter(|a| a.id == id).unwrap_or_else(|| EndpointAddr::new(id));
+        let addr = self.apply_device_preferred_relay(addr.filter(|a| a.id == id).unwrap_or_else(|| EndpointAddr::new(id)));
         debug!(?addr, "按设备码查到对方地址");
-        let conn = self.dial(rdv, &code, addr).await?;
-        let remote = self
+        let conn = self.dial(Some((rdv, &code)), addr).await?;
+        let mut remote = self
             .with_saved_password(id, password, |pw| client::handshake(conn, &self.me, pw))
             .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
         if let Err(e) = self.recent.upsert(RecentDevice {
             code,
@@ -370,16 +677,40 @@ impl Node {
         Ok(remote)
     }
 
+    /// 用自包含连接票据（`p2pcli://connect?...`）连接对方：不依赖双方选同一台牵线服务器
+    pub async fn connect_ticket_str(&self, input: &str, password: Option<String>) -> Result<RemoteHost, ConnectError> {
+        let ticket = crate::ticket::parse_connect_ticket(input)?;
+        if ticket.endpoint_id == self.id() {
+            return Err(anyhow!("这是本机的连接票据").into());
+        }
+        let id = ticket.endpoint_id;
+        let addr = self.apply_device_preferred_relay(ticket.to_endpoint_addr());
+        let conn = self.dial(None, addr).await?;
+        let given_pw = password.or(ticket.password);
+        let mut remote = self
+            .with_saved_password(id, given_pw, |pw| client::handshake(conn, &self.me, pw))
+            .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
+        self.remember_connected(id, &remote);
+        if let Err(e) = self.recent.touch(&id.to_string(), &remote.info.name, &remote.info.platform) {
+            warn!("更新连接历史失败：{e:#}");
+        }
+        self.prober.refresh_now();
+        Ok(remote)
+    }
+
     /// 两边都有公网 IPv6 时，请对方同时往我这边发包，自己直接连对方的 IPv6；
     /// 1.5 秒还没通就并行走常规流程，哪条先通用哪条。
-    async fn dial(&self, rdv: &RdvClient, code: &str, addr: EndpointAddr) -> Result<Connection> {
+    async fn dial(&self, rdv: Option<(&RdvClient, &str)>, addr: EndpointAddr) -> Result<Connection> {
         let mine = v6::local_candidates(&self.endpoint);
         let theirs = v6::pick(addr.ip_addrs());
         if mine.is_empty() || theirs.is_empty() {
             debug!(mine = mine.len(), theirs = theirs.len(), "有一边没有公网 IPv6，走常规流程");
             return client::dial(&self.endpoint, addr).await;
         }
-        if let Err(e) = rdv.punch(code, mine).await {
+        if let Some((rdv, code)) = rdv
+            && let Err(e) = rdv.punch(code, mine).await
+        {
             debug!("没能请对方配合发包：{e:#}");
         }
         let direct = EndpointAddr::from_parts(addr.id, theirs.iter().copied().map(TransportAddr::Ip));
@@ -521,9 +852,9 @@ impl Node {
             && endpoint_id == id
             && addr.id == id
         {
-            return addr;
+            return self.apply_device_preferred_relay(addr);
         }
-        EndpointAddr::new(id)
+        self.apply_device_preferred_relay(EndpointAddr::new(id))
     }
 
     /// 在后台给一台设备发文件，马上返回传输编号，进度在 files.transfers() 里看
@@ -613,10 +944,44 @@ impl Node {
         tokio::spawn(async move {
             match node.remote_for(&device).await {
                 Ok(remote) => {
-                    node.files.run_put(&t, &remote, &node.me, paths, dest).await;
+                    node.files.run_put(&t, &remote, &node.me, paths, dest, true).await;
                 }
                 Err(e) => node.files.fail(&t, format!("{e:#}")),
             }
+        });
+        Ok(transfer)
+    }
+
+    /// 在后台用已经连好的通道把本机的文件推到对方电脑上指定的目录，马上返回传输编号
+    pub fn start_put_with_remote(self: &Arc<Self>, remote: Arc<RemoteHost>, paths: Vec<PathBuf>, dest: String, overwrite: bool) -> Result<String> {
+        if remote.is_local() {
+            bail!("这是本机");
+        }
+        if paths.is_empty() {
+            bail!("没写要发哪些文件");
+        }
+        let id = remote.peer_id();
+        let transfer = self.files.begin(&id, &remote.info.name, &paths);
+        let (node, t) = (self.clone(), transfer.clone());
+        tokio::spawn(async move {
+            node.files.run_put(&t, &remote, &node.me, paths, dest, overwrite).await;
+        });
+        Ok(transfer)
+    }
+
+    /// 在后台用已经连好的通道把对方电脑上的文件拉到本机的 to 目录，马上返回传输编号
+    pub fn start_pull_with_remote(self: &Arc<Self>, remote: Arc<RemoteHost>, remote_paths: Vec<String>, to: PathBuf) -> Result<String> {
+        if remote.is_local() {
+            bail!("这是本机");
+        }
+        if remote_paths.is_empty() {
+            bail!("没写要拉哪些文件");
+        }
+        let id = remote.peer_id();
+        let transfer = self.files.begin_pull(&id, &remote.info.name, &remote_paths);
+        let (node, t) = (self.clone(), transfer.clone());
+        tokio::spawn(async move {
+            node.files.run_pull(&t, &remote, remote_paths, to).await;
         });
         Ok(transfer)
     }
@@ -649,9 +1014,11 @@ impl Node {
         if id == self.id() {
             return Err(anyhow!("这是本机").into());
         }
-        let remote = self
-            .with_saved_password(id, password, |pw| client::connect(&self.endpoint, EndpointAddr::new(id), &self.me, pw))
+        let addr = self.apply_device_preferred_relay(EndpointAddr::new(id));
+        let mut remote = self
+            .with_saved_password(id, password, |pw| client::connect(&self.endpoint, addr, &self.me, pw))
             .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
         // 只更新已有的历史记录：局域网广播里的信息没法核实，不拿它新建记录
         if let Err(e) = self.recent.touch(&id.to_string(), &remote.info.name, &remote.info.platform) {
@@ -694,9 +1061,72 @@ impl Node {
 
     /// 直接用对方公钥（加可选地址）连，开发和测试用
     pub async fn connect_addr(&self, addr: EndpointAddr, password: Option<String>) -> Result<RemoteHost, ConnectError> {
-        let remote = client::connect(&self.endpoint, addr, &self.me, password).await?;
+        let addr = self.apply_device_preferred_relay(addr);
+        let mut remote = client::connect(&self.endpoint, addr, &self.me, password).await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(remote.peer_id(), &remote);
         Ok(remote)
+    }
+
+    /// 登记本机为信任好友的跳板待命节点：即使本机位于严格对称 NAT 后且无公网端口，也可被其它对称 NAT 好友通过 C 桥接连入。
+    pub async fn register_hop_standby(&self, helper: EndpointAddr) -> Result<()> {
+        self.hop
+            .register_standby(&self.endpoint, helper, &self.me)
+            .await
+    }
+
+    /// 通过信任好友 C 作为应用层加密跳板连向目标好友 B（B 可在严格对称 NAT 后）。
+    pub async fn connect_via_hop(
+        &self,
+        helper: EndpointAddr,
+        target_id: EndpointId,
+        target_addrs: Vec<SocketAddr>,
+        password: Option<String>,
+        target_name: Option<String>,
+    ) -> Result<RemoteHost, ConnectError> {
+        if target_id == self.id() {
+            return Err(anyhow!("不能通过跳板连接本机自己").into());
+        }
+        let tunnel = self
+            .hop
+            .open_tunnel(
+                &self.endpoint,
+                helper.clone(),
+                target_id,
+                target_addrs,
+                &self.me,
+                target_name,
+            )
+            .await?;
+        let hop_target = EndpointAddr::from_parts(
+            target_id,
+            [TransportAddr::Custom(crate::hop::hop_addr(helper.id, target_id))],
+        );
+        let conn = client::dial(&self.endpoint, hop_target).await?;
+        let conn_watch = conn.clone();
+        tokio::spawn(async move {
+            let _keep_tunnel = tunnel;
+            let _ = conn_watch.closed().await;
+        });
+        let mut remote = self
+            .with_saved_password(target_id, password, |pw| client::handshake(conn, &self.me, pw))
+            .await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
+        self.remember_connected(target_id, &remote);
+        Ok(remote)
+    }
+
+    pub fn hop_sessions(&self) -> Vec<crate::hop::HopSessionView> {
+        self.hop.sessions()
+    }
+
+    pub fn stop_hop_session(&self, session_id: u64) -> bool {
+        self.hop.stop_session(session_id)
+    }
+
+    /// 注册/移除好友跳转中继包的密文审计观测回调（测试与可观测性用）。
+    pub fn set_hop_forward_tap(&self, tap: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>) {
+        self.hop.set_forward_tap(tap);
     }
 
     /// 从连接历史里删掉一台设备；它没有别的历史记录了，就不再算本机连过的设备，反过来连本机要重新输密码
@@ -718,6 +1148,22 @@ impl Node {
         }
     }
 
+    /// 生成不绑定单个牵线服务器的自包含连接票据（`p2pcli://connect?...`）
+    pub async fn connect_ticket(&self, include_password: bool) -> Result<String> {
+        if !self.config.offline {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), self.endpoint.online()).await;
+        }
+        let addr = crate::rendezvous::without_symmetric_v4(&self.endpoint, self.endpoint.addr());
+        let extra_v6 = v6::local_candidates(&self.endpoint);
+        let pw = include_password.then(|| self.host.password());
+        Ok(crate::ticket::build_connect_ticket(
+            &addr,
+            &extra_v6,
+            Some(&self.me.name),
+            pw.as_deref(),
+        ))
+    }
+
     /// 本机完整地址，给不走牵线服务器的测试用
     pub async fn ticket(&self) -> Result<String> {
         self.endpoint.online().await;
@@ -731,7 +1177,11 @@ impl Node {
 
     pub async fn shutdown(&self) {
         self.stop_rendezvous().await;
+        #[cfg(feature = "host")]
+        self.host.friend_relay.stop().await;
+        self.hop.shutdown();
         self.host.kick_all();
+        v6::invalidate_nat66_cache(self.id());
         self.endpoint.close().await;
     }
 }

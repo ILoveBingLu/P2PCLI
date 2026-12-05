@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Laptop,
+  Link,
   LoaderCircle,
   Lock,
   LockOpen,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import { api, formatCode, type Overview } from "../api";
 import { writeClipboardText } from "../lib/clipboard";
+import { INVITE_DOWNLOAD_URL } from "../lib/inviteText";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip";
@@ -28,15 +30,38 @@ function ServerStatus({ ov }: { ov: Overview | null }) {
     online: t("在线"),
     offline: t("离线"),
   };
+  const servers = ov?.servers ?? [];
+  const multi = servers.length > 1;
+  const onlineCount = servers.filter((s) => s.status.state === "online").length;
+  const text = multi && state === "online"
+    ? `${label.online} (${onlineCount}/${servers.length})`
+    : state
+      ? label[state]
+      : t("加载中");
   const status = (
     <span
       className="server-status"
       data-state={state ?? "loading"}
     >
       <span className="status-dot" />
-      {state ? label[state] : t("加载中")}
+      {text}
     </span>
   );
+  if (multi) {
+    const details = servers
+      .map((s) => {
+        const host = s.address.replace(/^wss?:\/\//, "").split("/")[0];
+        const st = label[s.status.state];
+        const extra = s.status.state === "offline" && s.status.error ? `: ${s.status.error}` : "";
+        return `${host} · ${st}${extra}`;
+      })
+      .join("\n");
+    return (
+      <Tooltip content={details}>
+        <TooltipTrigger role="group" aria-label={t("各牵线服务器状态")}>{status}</TooltipTrigger>
+      </Tooltip>
+    );
+  }
   if (ov?.server.state !== "offline" || !ov.server.error) return status;
 
   return (
@@ -61,13 +86,22 @@ export function LocalDevicePopover({
   const [locking, setLocking] = useState(false);
   const fixed = !!ov?.password_fixed;
   const [showPassword, setShowPassword] = useState(false);
-  const [copied, setCopied] = useState<"code" | "password" | null>(null);
+  const [copied, setCopied] = useState<"code" | "password" | "ticket" | "invite" | null>(null);
+  const [ticketBusy, setTicketBusy] = useState(false);
 
-  const copy = async (text: string, id: "code" | "password") => {
+  const copy = async (text: string, id: "code" | "password" | "ticket" | "invite") => {
     try {
       await writeClipboardText(text);
       setCopied(id);
-      toast.success(id === "code" ? t("设备码已复制") : t("配对密码已复制"));
+      toast.success(
+        id === "code"
+          ? t("设备码已复制")
+          : id === "password"
+            ? t("配对密码已复制")
+            : id === "invite"
+              ? t("设备码和配对密码已复制，整段发给对方就行")
+              : t("连接票据已复制（可脱离牵线服务器直连）"),
+      );
       window.setTimeout(
         () => setCopied((value) => (value === id ? null : value)),
         1800,
@@ -75,6 +109,32 @@ export function LocalDevicePopover({
     } catch {
       toast.error(t("复制失败，请手动选择并复制"));
     }
+  };
+
+  const copyTicket = async () => {
+    if (ticketBusy) return;
+    setTicketBusy(true);
+    try {
+      const ticket = await api.connectTicket(false);
+      await copy(ticket, "ticket");
+    } catch (e) {
+      toast.error(t("生成连接票据失败：{{e}}", { e: String(e) }));
+    } finally {
+      setTicketBusy(false);
+    }
+  };
+
+  /** 复制双码：设备码 + 配对密码整理成一段话，对方复制后点「新建连接」会自动填好 */
+  const copyInvite = () => {
+    if (!ov?.code) return;
+    void copy(
+      t("【P2PCLI】完整复制本消息，点击标题栏 P2PCLI「新建连接」即可对我发起远程协助\n设备ID：{{code}}\n设备验证码：{{password}}\n点击链接可前往下载：{{url}}", {
+        code: ov.code,
+        password: ov.password.toUpperCase(),
+        url: INVITE_DOWNLOAD_URL,
+      }),
+      "invite",
+    );
   };
 
   const refreshPassword = async () => {
@@ -210,10 +270,42 @@ export function LocalDevicePopover({
               </div>
             </div>
           </div>
-          <div className="device-caption">
-            <Laptop />
-            <span className="truncate">{ov?.name ?? t("正在读取本机信息")}</span>
-            {ov && <PlatformIcon platform={ov.platform} />}
+          <div className="flex flex-col gap-2 pt-1">
+            <div className="device-caption min-w-0">
+              <Laptop />
+              <span className="truncate">{ov?.name ?? t("正在读取本机信息")}</span>
+              {ov && <PlatformIcon platform={ov.platform} />}
+            </div>
+            <div className="flex items-center justify-end gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2 text-xs"
+                disabled={!ov || ticketBusy}
+                title={t("复制包含直连地址的票据，牵线服务器不可用时也能让对方直连本机")}
+                onClick={() => void copyTicket()}
+              >
+                {ticketBusy ? (
+                  <LoaderCircle className="size-3 animate-spin" />
+                ) : copied === "ticket" ? (
+                  <Check className="size-3" />
+                ) : (
+                  <Link className="size-3" />
+                )}
+                {t("复制连接票据")}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 shrink-0 px-2 text-xs"
+                disabled={!ov?.code}
+                title={t("把设备码和配对密码整理成一段话复制下来，对方复制后点「新建连接」会自动填好")}
+                onClick={copyInvite}
+              >
+                {copied === "invite" ? <Check className="size-3" /> : <Copy className="size-3" />}
+                {t("复制双码")}
+              </Button>
+            </div>
           </div>
         </Popover.Dialog>
       </Popover.Content>

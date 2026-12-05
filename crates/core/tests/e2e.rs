@@ -110,28 +110,22 @@ async fn pair_approve_and_run_terminal() {
     host.host.set_password("abc234");
     let addr = local_addr(&host);
 
-    // 不带密码、密码错、主人拒绝，三种都要被拒
+    // 不带密码、密码错，都要被拒，也不弹窗
     assert_eq!(rejected(guest.connect_addr(addr.clone(), None).await), RejectCode::NeedPassword);
     assert_eq!(
         rejected(guest.connect_addr(addr.clone(), Some("xxxxxx".into())).await),
         RejectCode::BadPassword
     );
     assert_eq!(delegate.request_count(), 0, "密码不对不该弹窗");
-    delegate.set(Decision::Deny);
-    assert_eq!(
-        rejected(guest.connect_addr(addr.clone(), Some("ABC234".into())).await),
-        RejectCode::Denied
-    );
-    assert_eq!(delegate.request_count(), 1);
 
-    // 主人同意，开终端跑命令
-    delegate.set(Decision::Allow { trust: false });
+    // 密码对了直接进，不弹窗（主人就算设成拒绝也问不到他）；大小写不论。开终端跑命令
+    delegate.set(Decision::Deny);
     let remote = guest
-        .connect_addr(addr.clone(), Some("abc234".into()))
+        .connect_addr(addr.clone(), Some("ABC234".into()))
         .await
-        .expect("应该连上");
+        .expect("密码对了应该直接连上");
     assert_eq!(remote.info.name, "被连机");
-    assert_eq!(delegate.requests.lock().unwrap()[1].name, "连接机");
+    assert_eq!(delegate.request_count(), 0, "密码对了不该弹窗");
     let (mut input, mut output) = remote.open_ephemeral_terminal(100, 30).await.unwrap();
     assert!(!output.shell.is_empty());
     input.resize(120, 40).await.unwrap();
@@ -168,10 +162,8 @@ async fn pair_approve_and_run_terminal() {
         .expect("断开没传到连接方");
     assert!(reason.contains("断开"), "原因：{reason}");
 
-    // 勾了受信之后，下次不带密码也不弹窗
-    delegate.set(Decision::Allow { trust: true });
-    let r = guest.connect_addr(addr.clone(), Some("abc234".into())).await.unwrap();
-    r.close();
+    // 受信之后，下次不带密码也不弹窗
+    host.host.trust.add(&guest.id(), "连接机", "test").unwrap();
     let before = delegate.request_count();
     let r = guest
         .connect_addr(addr.clone(), None)
@@ -289,7 +281,8 @@ async fn apply_name_without_replacing_endpoint_or_host() {
     let new_remote = guest.connect_addr(local_addr(&next), Some("abc234".into())).await.unwrap();
     assert_eq!(new_remote.info.name, "after");
     let mut invalid = cfg;
-    invalid.proxy = Some("socks5://127.0.0.1:7890".into());
+    // socks5 现在也支持了，拿一个不支持的协议当错误配置
+    invalid.proxy = Some("ftp://127.0.0.1:7890".into());
     assert!(next.prepare_update(invalid, delegate).await.is_err());
     assert!(tokio::time::timeout(Duration::from_millis(100), remote.closed()).await.is_err());
     new_remote.close();
@@ -1169,7 +1162,7 @@ async fn pull_and_put_files_to_explicit_dirs() {
     let dest = temp_dir("pullput-dest").join("新目录/再一层");
     let paths = vec![src.join("a.txt"), src.join("proj")];
     let id = guest.files.begin(&host.id(), "被连机", &paths);
-    let t = guest.files.run_put(&id, &remote, &guest.me, paths.clone(), dest.display().to_string()).await;
+    let t = guest.files.run_put(&id, &remote, &guest.me, paths.clone(), dest.display().to_string(), true).await;
     assert_eq!(t.state, TransferState::Done, "{:?}", t.error);
     assert_eq!(t.paths, [dest.join("a.txt").display().to_string(), dest.join("proj").display().to_string()]);
     assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "第二版，更长一点");
@@ -1181,7 +1174,7 @@ async fn pull_and_put_files_to_explicit_dirs() {
     // 再推：同名盖掉
     std::fs::write(src.join("a.txt"), "第三版").unwrap();
     let id = guest.files.begin(&host.id(), "被连机", &paths);
-    let t = guest.files.run_put(&id, &remote, &guest.me, paths, dest.display().to_string()).await;
+    let t = guest.files.run_put(&id, &remote, &guest.me, paths, dest.display().to_string(), true).await;
     assert_eq!(t.state, TransferState::Done, "{:?}", t.error);
     assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "第三版");
     assert!(!dest.join("a (1).txt").exists());
@@ -1304,9 +1297,10 @@ async fn connected_peer_comes_back_with_approval_only() {
     assert_eq!(rejected(a.connect_addr(b_addr.clone(), None).await), RejectCode::NeedPassword);
     assert_eq!(b_delegate.request_count(), 0);
 
-    // 乙连甲（输了密码，甲点同意）：乙记下“连过甲”
-    a_delegate.set(Decision::Allow { trust: false });
+    // 乙连甲（输对密码直接进，甲不弹窗）：乙记下“连过甲”
+    a_delegate.set(Decision::Deny);
     b.connect_addr(a_addr.clone(), Some("abc234".into())).await.expect("乙应该连上甲").close();
+    assert_eq!(a_delegate.request_count(), 0, "密码对了不该弹窗");
     assert!(b.host.connected.contains(&a.id()));
 
     // 甲反过来连乙，不带密码：乙弹窗，弹窗里写明是连过的设备；点同意就连上
@@ -1320,6 +1314,10 @@ async fn connected_peer_comes_back_with_approval_only() {
     // 带着过期的错密码也一样走弹窗，不当成“密码错”
     a.connect_addr(b_addr.clone(), Some("xxxxxx".into())).await.expect("错密码不该挡住连过的设备").close();
     assert_eq!(b_delegate.request_count(), 2);
+
+    // 连过的设备带对了密码：直接进，不弹窗
+    a.connect_addr(b_addr.clone(), Some("zzz789".into())).await.expect("密码对了应该直接连上").close();
+    assert_eq!(b_delegate.request_count(), 2, "密码对了不该弹窗");
 
     // 陌生设备照旧要密码，不弹窗
     assert_eq!(rejected(stranger.connect_addr(b_addr.clone(), None).await), RejectCode::NeedPassword);
@@ -1459,7 +1457,7 @@ async fn local_can_continue_sessions_opened_by_other_devices() {
     let phone = phone_id.to_string();
     node.host.paired.add(&phone_id, "测试手机", "harmony").unwrap();
     // 手机开的会话：直接用会话管理器以手机的身份建一个
-    let (_cmd, phone_session) = node.host.terminals.attach(&phone, None, 80, 24).await.expect("要能建会话");
+    let (_cmd, phone_session) = node.host.terminals.attach(&phone, None, 80, 24, &[]).await.expect("要能建会话");
 
     let local = node.local_remote().await;
     let compound = format!("{phone}-{phone_session}");
@@ -2024,7 +2022,291 @@ async fn port_forward_over_connection() {
 }
 
 
+/// 记住的端口转发：固定本机端口，端口被占时等着；连接断了，下一个连接进来时自己重连
+#[tokio::test]
+async fn kept_forward_reconnects() {
+    use p2pcli_core::ports::{Forward, RemoteSource};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let delegate = TestDelegate::new();
+    delegate.set(Decision::Allow { trust: false });
+    let host = Node::start(NodeConfig { data_dir: temp_dir("kf-host"), offline: true, ..Default::default() }, delegate).await.unwrap();
+    host.host.set_password("abc234");
+    let guest = Node::start(NodeConfig { data_dir: temp_dir("kf-guest"), offline: true, ..Default::default() }, TestDelegate::new()).await.unwrap();
+
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = s.read(&mut buf).await { if n == 0 || s.write_all(&buf[..n]).await.is_err() { break; } }
+            });
+        }
+    });
+
+    // 连接从这里拿：现有的还活着就用，断了就重新连，记下连了几次
+    let current: Arc<std::sync::Mutex<Option<Arc<p2pcli_core::client::RemoteHost>>>> = Default::default();
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let source: RemoteSource = {
+        let (guest, addr, current, dials) = (guest.clone(), local_addr(&host), current.clone(), dials.clone());
+        Arc::new(move || {
+            let (guest, addr, current, dials) = (guest.clone(), addr.clone(), current.clone(), dials.clone());
+            Box::pin(async move {
+                if let Some(r) = current.lock().unwrap().clone().filter(|r| !r.is_closed()) { return Ok(r); }
+                dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let r = Arc::new(guest.connect_addr(addr, Some("abc234".into())).await.map_err(|e| anyhow::anyhow!("{e:?}"))?);
+                *current.lock().unwrap() = Some(r.clone());
+                Ok(r)
+            })
+        })
+    };
+
+    // 本机端口先被别的程序占着：转发等着，说明原因
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let local_port = blocker.local_addr().unwrap().port();
+    let forward = Forward::keep(source, port, local_port);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(forward.problem().is_some_and(|p| p.contains("占着")), "{:?}", forward.problem());
+    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0, "没人用之前不该去连对方");
+    drop(blocker);
+
+    let echo = async |payload: &[u8]| {
+        let mut c = None;
+        for _ in 0..100 {
+            if let Ok(s) = tokio::net::TcpStream::connect(("127.0.0.1", local_port)).await { c = Some(s); break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut c = c.expect("本机端口一直没开始听");
+        let (mut r, mut w) = c.split();
+        let send = async { w.write_all(payload).await.unwrap(); w.shutdown().await.unwrap(); };
+        let mut back = Vec::new();
+        let recv = async { r.read_to_end(&mut back).await.unwrap(); };
+        tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(send, recv) }).await.unwrap();
+        assert_eq!(back, payload);
+    };
+    echo(b"first").await;
+    assert!(forward.problem().is_none(), "{:?}", forward.problem());
+    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 连接断了（关了标签、网络断了）：转发还在，下一个连接进来时重连
+    current.lock().unwrap().clone().unwrap().close();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    echo("第二次".as_bytes()).await;
+    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    drop(forward);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", local_port)).await.is_err(), "停止以后本机端口应该关掉");
+    if let Some(r) = current.lock().unwrap().take() { r.close(); }
+    guest.shutdown().await;
+    host.shutdown().await;
+}
+
+/// 反向端口转发：本机的服务（这里是个回显服务）接到对方电脑的 127.0.0.1 上；借网时对方新开的命令带上代理环境变量
+#[tokio::test]
+async fn reverse_forward_and_proxy() {
+    use p2pcli_core::reverse::{ProxyKind, ReverseForward};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let delegate = TestDelegate::new();
+    delegate.set(Decision::Allow { trust: false });
+    let host = Node::start(NodeConfig { data_dir: temp_dir("rf-host"), offline: true, ..Default::default() }, delegate).await.unwrap();
+    host.host.set_password("abc234");
+    let guest = Node::start(NodeConfig { data_dir: temp_dir("rf-guest"), offline: true, ..Default::default() }, TestDelegate::new()).await.unwrap();
+    let remote = Arc::new(guest.connect_addr(local_addr(&host), Some("abc234".into())).await.unwrap());
+    assert!(remote.supports_reverse_forward());
+    // 直连优先：已经是直连（本机回环）时不用等
+    let started = std::time::Instant::now();
+    assert!(remote.wait_direct(p2pcli_core::path::DIRECT_WAIT).await.kind.is_direct());
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    // “本机的服务”
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = server.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = s.read(&mut buf).await { if n == 0 || s.write_all(&buf[..n]).await.is_err() { break; } }
+            });
+        }
+    });
+
+    // 本机目标没开：开始时就报错
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    assert!(ReverseForward::start(remote.clone(), 0, closed, None).await.is_err());
+
+    let env_of = async |name: &str| {
+        let command = if cfg!(windows) { format!("$env:{name}") } else { format!("printf %s \"${name}\"") };
+        let (out, _, _) = run_exec(&remote, &command, None, None).await.unwrap();
+        String::from_utf8_lossy(&out).trim().to_string()
+    };
+    // 对方电脑自己可能就设了代理（系统环境变量），记下来
+    let before = env_of("HTTPS_PROXY").await;
+
+    {
+        let forward = ReverseForward::start(remote.clone(), 0, target.clone(), None).await.unwrap();
+        assert_ne!(forward.remote_port, 0);
+        let echo = async |payload: Vec<u8>| {
+            // 测试里两边是同一台电脑：对方电脑上的程序连它自己的 127.0.0.1
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", forward.remote_port)).await.unwrap();
+            let (mut r, mut w) = c.split();
+            let send = async { w.write_all(&payload).await.unwrap(); w.shutdown().await.unwrap(); };
+            let mut back = Vec::new();
+            let recv = async { r.read_to_end(&mut back).await.unwrap(); };
+            tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(send, recv) }).await.unwrap();
+            assert_eq!(back, payload);
+        };
+        let big: Vec<u8> = (0..1_000_000u32).map(|i| i as u8).collect();
+        tokio::join!(echo(b"hello".to_vec()), echo(big), echo("中文".as_bytes().to_vec()));
+        // 不是借网：不加环境变量
+        assert_eq!(env_of("HTTPS_PROXY").await, before);
+        let port = forward.remote_port;
+        drop(forward);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "停止以后对方的端口应该关掉");
+    }
+
+    // 借网：之后新开的命令带上代理
+    {
+        let forward = ReverseForward::start(remote.clone(), 0, target.clone(), Some(ProxyKind::Http)).await.unwrap();
+        let want = format!("http://127.0.0.1:{}", forward.remote_port);
+        assert_eq!(env_of("HTTPS_PROXY").await, want);
+        assert_eq!(env_of("HTTP_PROXY").await, want);
+        assert!(env_of("NO_PROXY").await.contains("localhost"));
+        drop(forward);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(env_of("HTTPS_PROXY").await, before, "停了以后不再带代理");
+    }
+
+    remote.close();
+    guest.shutdown().await;
+    host.shutdown().await;
+}
+
+/// 主控机内建直出 HTTP 代理（无需外部端口）：经真实 QUIC 隧道转出，并强制拦截回环/localhost 防 SSRF
+#[tokio::test]
+async fn reverse_direct_proxy_enforces_ssrf_guard() {
+    use p2pcli_core::reverse::{DIRECT_PROXY_TARGET, ProxyKind, ReverseForward};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (host, _delegate, guest, remote) = paired_pair("rf-direct").await;
+    let forward = ReverseForward::start_direct_proxy(remote.clone(), 0).await.unwrap();
+    assert_eq!(forward.target, DIRECT_PROXY_TARGET);
+    assert_eq!(forward.proxy, Some(ProxyKind::Http));
+    assert_ne!(forward.remote_port, 0);
+
+    for (req, label) in [
+        (b"CONNECT 127.0.0.1:8080 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n".as_slice(), "CONNECT 127.0.0.1"),
+        (b"GET http://localhost:80/ HTTP/1.1\r\nHost: localhost:80\r\n\r\n".as_slice(), "GET localhost"),
+    ] {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", forward.remote_port)).await.unwrap();
+        s.write_all(req).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut resp)).await.unwrap().unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden"), "{label} -> {text}");
+    }
+
+    let port = forward.remote_port;
+    drop(forward);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    remote.close();
+    guest.shutdown().await;
+    host.shutdown().await;
+}
+
+/// 借网：之后新建的后台会话（tmux -e、psmux）里也带上代理
+/// SSH：被连方没有 sshd 程序（Windows）、也没开系统的 SSH 服务时，说清楚怎么开
+#[tokio::test]
+async fn ssh_explains_when_no_service() {
+    if p2pcli_core::ssh_host::UserSshd::available() { return; }
+    // 这台电脑自己开着 22 端口的话测不出来
+    if tokio::net::TcpStream::connect(("127.0.0.1", 22)).await.is_ok() { return; }
+    let (_host, _delegate, _guest, remote) = paired_pair("ssh-none").await;
+    let err = remote.open_ssh(None).await.err().expect("没有 SSH 服务应该报错");
+    let text = format!("{err:#}");
+    assert!(text.contains("OpenSSH") || text.contains("远程登录"), "{text}");
+}
+
+#[tokio::test]
+#[ignore = "requires tmux on macOS/Linux or psmux on Windows"]
+async fn persistent_session_gets_borrowed_proxy() {
+    use p2pcli_core::reverse::{ProxyKind, ReverseForward};
+    let delegate = TestDelegate::new();
+    delegate.set(Decision::Allow { trust: false });
+    let cfg = NodeConfig {
+        data_dir: temp_dir("rfs-host"), offline: true,
+        session_program: std::env::var_os("P2PCLI_TEST_SESSION_PROGRAM").map(std::path::PathBuf::from),
+        ..Default::default()
+    };
+    let host = Node::start(cfg, delegate).await.unwrap();
+    host.host.set_password("abc234");
+    let guest = Node::start(NodeConfig { data_dir: temp_dir("rfs-guest"), offline: true, ..Default::default() }, TestDelegate::new()).await.unwrap();
+    let remote = Arc::new(guest.connect_addr(local_addr(&host), Some("abc234".into())).await.unwrap());
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = server.local_addr().unwrap().to_string();
+    let forward = ReverseForward::start(remote.clone(), 0, target, Some(ProxyKind::Http)).await.unwrap();
+    let (mut input, mut output) = remote.open_terminal(100, 30).await.unwrap();
+    #[cfg(windows)]
+    input.write(b"Write-Output ('proxy=' + $env:HTTPS_PROXY)\r").await.unwrap();
+    #[cfg(not(windows))]
+    input.write(b"printf 'proxy=%s\\n' \"$HTTPS_PROXY\"\r").await.unwrap();
+    read_until(&mut input, &mut output, &format!("proxy=http://127.0.0.1:{}", forward.remote_port)).await;
+    let id = output.session_id.clone();
+    input.close();
+    remote.end_terminal(id).await.unwrap();
+    drop(forward);
+    remote.close();
+    guest.shutdown().await;
+    host.shutdown().await;
+}
+
 /// Git 面板：经连接暂存、提交、看提交记录和领先数
+/// SSH：被连方起用户态 sshd（不用开远程登录），连接方交公钥、经 P2P 通道用系统的 ssh 免密码登录，跑一条命令
+#[tokio::test]
+#[ignore = "requires OpenSSH (sshd, ssh, ssh-keygen) on macOS/Linux"]
+async fn ssh_over_p2p_without_remote_login() {
+    use tokio::net::TcpListener;
+    if !p2pcli_core::ssh_host::UserSshd::available() { return; }
+    // 被连方的数据目录带空格（像 Mac 的 Application Support）：sshd 配置里的路径要加引号
+    let (_host, _delegate, guest, remote) = paired_pair("ssh with space").await;
+    let _ = guest;
+    let dir = temp_dir("ssh-client");
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = dir.join("id_ed25519");
+    let ok = std::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).status().unwrap();
+    assert!(ok.success());
+    let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+
+    // 本机开个端口，进来的连接接到对方的 SSH 服务（相当于 ProxyCommand 那一段）
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let remote2 = remote.clone();
+    let public2 = public.clone();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let tunnel = remote2.open_ssh(Some(public2.clone())).await.unwrap();
+            tokio::spawn(async move { let _ = tunnel.pipe(tcp).await; });
+        }
+    });
+    let user = std::env::var("USER").unwrap();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("ssh")
+            .args(["-p", &port.to_string(), "-i"]).arg(&key)
+            .args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "LogLevel=ERROR"])
+            .arg(format!("{user}@127.0.0.1"))
+            .arg("echo p2p-ssh-$((40+2))")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("p2p-ssh-42"), "stdout: {stdout}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[tokio::test]
 async fn git_panel_ops_over_connection() {
     use p2pcli_core::remote_ops::{EditReply, EditRequest};
@@ -2069,6 +2351,53 @@ async fn git_panel_ops_over_connection() {
 }
 
 /// 命令行直接读写对方电脑上的文件（p2pcli cat/write/edit/ls/find/grep/mv）：走控制口和真的连接
+/// 控制口的管道（p2pcli pipe）：接到对方电脑 localhost 的端口上原样传字节。
+/// 服务一连上就先发一行（像 sshd 的握手信息），紧跟在 PipeOpened 后面的字节也不能丢
+#[tokio::test]
+async fn control_socket_pipes_to_remote_port() {
+    use p2pcli_core::control;
+    use p2pcli_core::store::RecentDevice;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (host, _delegate, guest, remote) = paired_pair("ctlpipe").await;
+    guest.recent.upsert(RecentDevice { code: "123456781".into(), endpoint_id: host.id().to_string(), name: "管道机".into(), platform: "macos".into(), sort_at: 0, last_used: 0 }).unwrap();
+    guest.adopt_remote(remote.clone());
+    let data_dir = std::env::temp_dir().join(format!("p2pcli-ctlpipe-{}", std::process::id()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let node = guest.clone();
+    control::serve(&data_dir, Arc::new(move || node.clone())).await.unwrap();
+
+    // “对方电脑上的服务”：先发握手信息，再把收到的原样发回去
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            tokio::spawn(async move {
+                s.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = s.read(&mut buf).await { if n == 0 || s.write_all(&buf[..n]).await.is_err() { break; } }
+            });
+        }
+    });
+
+    let (mut pipe, relay) = control::open_pipe(&data_dir, "管道机", control::PipeTo::Port(port), |_| {}).await.unwrap();
+    assert!(!relay, "本机回环是直连");
+    let payload: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
+    let (mut r, mut w) = tokio::io::split(&mut pipe);
+    // 按长度收齐，不靠半关：Windows 的命名管道（控制口）没法只关写的一头
+    let send = async { w.write_all(&payload).await.unwrap(); w.flush().await.unwrap(); };
+    let mut back = vec![0u8; 14 + payload.len()];
+    let recv = async { r.read_exact(&mut back).await.unwrap(); };
+    tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(send, recv) }).await.unwrap();
+    assert!(back.starts_with(b"SSH-2.0-test\r\n"), "握手信息丢了");
+    assert_eq!(&back[14..], &payload[..]);
+
+    // 没有服务的端口：说清楚
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let err = control::open_pipe(&data_dir, "管道机", control::PipeTo::Port(closed), |_| {}).await.err().expect("没有服务的端口应该报错");
+    assert!(format!("{err:#}").contains("没有服务"), "{err:#}");
+    std::fs::remove_dir_all(&data_dir).ok();
+}
+
 #[tokio::test]
 async fn control_socket_reads_and_edits_remote_files() {
     use p2pcli_core::control::{self, Reply, Request};

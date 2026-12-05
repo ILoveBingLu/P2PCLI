@@ -25,9 +25,13 @@ LAN discovery (`crates/core/src/lan.rs`): the official [iroh-mdns-address-lookup
 
 Multi-interface discovery uses a patch in `vendor/iroh-mdns-address-lookup` to name the IPv4 multicast interfaces explicitly. It covers every enabled, multicast-capable interface that is not loopback and not a TUN device, and it does not depend on a default multicast interface that might point at VMware. The resident discovery and a refresh scan use the same interface selection. Each scan updates the resident instance's interface list. The desktop app scans every 30 seconds, and it can be refreshed by hand. IPv6 keeps the original behavior. The source and scope of the patch are in that directory's `PATCHES.md`. System routes do not need to change, and virtual adapters do not need to be disabled.
 
-Congestion control (`crates/core/src/quic.rs`): Cubic is the default. The app used to switch to BBR3 when the round trip was 20 ms or more. On a simulated link with uniform random loss BBR3 is much faster (about 40 Mbps versus about 1 Mbps for Cubic at 106 ms and 1.3% loss), but on a real cross-border link (about 80 ms round trip) noq's BBR3 kept lowering its bandwidth estimate after a few scattered losses, down to about 0.5 Mbps, and never recovered, while Cubic held 30 to 80 Mbps on the same link. So it is back to Cubic. `P2PCLI_CC=bbr3` (always BBR3) or `auto` (choose by delay) switches back for comparison. Do not enlarge a single stream's window: the receive buffer holds at most 1024 out-of-order chunks, and a larger window with interleaved loss gets the connection closed by the peer. Speed comes from parallel chunks (`crates/core/src/files/lanes.rs`), and each stream has its own copy of that limit. The real transfer code measured on a simulated link (`cargo test -p p2pcli-core --test lossy_link -- --ignored --nocapture --test-threads=1 file_transfer_over`): at 106 ms and 1.3% loss, one stream is 38 Mbps and parallel streams are about 73 Mbps; at 106 ms, 300 Mbps, and 0.1% loss, 58 versus 208 Mbps; LAN and short links stay even.
+Congestion control (`crates/core/src/quic.rs`): `Resilient` is the default. Connections start with Cubic so LAN and clean WAN links keep exact Cubic behavior; if a long-RTT path (`min_rtt >= 40 ms`) sees sustained non-congestive loss (`>= 1.5%`) that collapses Cubic's window without RTT inflation, it switches automatically to an RTT-guarded Brutal controller. Previously switching to BBR3 above 20 ms suffered from noq's BBR3 bandwidth-estimate collapse, and BBRv3's 2% loss threshold also backs off under 15%–30% peak cross-border loss. The RTT-guarded Brutal controller compensates for the 5-second sliding loss rate via `ControllerMetrics::pacing_rate`, backs off on RTT inflation or shallow-queue delivery shortfalls, and caps `cwnd` at 768 KB to stay well under noq's 1024 out-of-order block receive-buffer limit. `P2PCLI_CC=cubic`, `bbr3`, `auto`, `brutal`, or `brutal:<Mbps>` (for example `brutal:30`) overrides the mode for comparison. Do not enlarge a single stream's flow window; file transfers scale via parallel chunks (`crates/core/src/files/lanes.rs`). Simulated link benchmarks live in `crates/core/tests/lossy_link.rs`.
 
 Path selection (`crates/core/src/path.rs`): IPv6 is used unless it is more than 50 ms slower than IPv4, then IPv4, and the relay only when neither works. iroh's built-in rule gives IPv6 only 3 ms of slack and also requires a path to be 5 ms faster before switching, which cannot prefer IPv6, so the app uses iroh's path-selection interface (that interface is marked unstable, and the iroh version is pinned).
+
+Direct first for heavy traffic (`path::wait_direct`): right after connecting, a connection is often still on the relay and switches to a direct path once hole punching succeeds a few seconds later. File transfers, large clipboard content, port forwarding, reverse forwarding, proxy sharing, `p2pcli pipe` and screenshots wait up to 3 seconds (`path::DIRECT_WAIT`) for a direct path before starting; if none appears they use the relay anyway and the app or command line says it will be slower. The remote screen only uses direct paths (it pauses on a relay).
+
+Each of these newer features is a capability that is used only when both sides report it during the handshake, so older versions never receive the new messages: `reverse_forward_v1` (reverse forwarding and proxy sharing, `crates/core/src/reverse.rs`), `ssh_v1` (the other side provides an SSH service, a user-mode sshd on macOS and Linux, `crates/core/src/ssh_host.rs`) and `screenshot_v1` (single screenshots). The remote-control shared clipboard is negotiated in the `screen_v1` open request (`crates/core/src/screen_clip.rs`). The side being connected to never opens streams toward the connecting side; when it needs data from the connecting side (clipboard, reverse forwarding) it says so on an existing stream and the connecting side opens a new one.
 
 ## Setup
 
@@ -43,6 +47,8 @@ pnpm run build --bundles app,dmg    # macOS release package
 pnpm run build --bundles nsis       # Windows release package
 pnpm run build --bundles appimage,deb,rpm  # Linux release packages for the host architecture
 ```
+
+For compatibility rules, cross-version testing, and branch-merge verification, see [Compatibility, cross-version, and branch-merge testing best practices (ZH)](testing-best-practices.md).
 
 ## Releases
 
@@ -112,7 +118,7 @@ p2pcli-dev --server "" nearby
 p2pcli-dev --server "" connect <public-key> --password abc234 --run 'echo hi'
 ```
 
-`--relay-only` forces the relay. `--bind-ip` binds one interface. `--no-lan` turns off LAN discovery. `--lan-hidden` watches others without broadcasting this computer.
+Adding `--borrow-proxy 127.0.0.1:7890` on the connecting side shares that proxy with the other side before running the command (check `HTTPS_PROXY` and whether `curl` reaches the internet there). `--relay-only` forces the relay. `--bind-ip` binds one interface. `--no-lan` turns off LAN discovery. `--lan-hidden` watches others without broadcasting this computer.
 
 ## What has been verified
 

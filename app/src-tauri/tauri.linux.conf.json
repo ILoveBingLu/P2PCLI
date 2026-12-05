@@ -1,5 +1,19 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "P2PCLI",
+        "visible": false,
+        "decorations": true,
+        "width": 1180,
+        "height": 760,
+        "minWidth": 860,
+        "minHeight": 520
+      }
+    ]
+  },
   "bundle": {
     "targets": ["appimage", "deb", "rpm"],
     "externalBin": ["binaries/p2pcli-tmux", "binaries/p2pcli"],

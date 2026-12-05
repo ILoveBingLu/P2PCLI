@@ -1,6 +1,7 @@
 //! Windows.Graphics.Capture 抓屏：画面是 GPU 上的 BGRA 纹理，用 D3D11 视频处理器在 GPU 上
 //! 缩放并转成 NV12（BT.709），再交给硬件编码器。整个过程画面都不离开显存。
-//! 观看方要 4:4:4 时改用着色器把 Y、Cb、Cr 叠成三倍高的画面（见 [`super::yuv444`]），开不起来就退回 4:2:0。
+//! 观看方能解 4:4:4 时，用着色器把画面转成 AYUV、按 H.265 Main 4:4:4 编（见 [`super::yuv444`]），码流本身就是 4:4:4；
+//! 显卡的编码器不支持这个档次就照常编 4:2:0，告诉观看方的也是 4:2:0。
 //! 抓屏、转换、编码都放在一个专门的线程里，COM 和 D3D 对象只在这个线程上用。
 //!
 //! 抓屏到编码是一条流水线：上一帧还在编码器里的时候，下一帧就能抓、转好送进去，
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use p2pcli_core::host::BoxFuture;
 use p2pcli_core::screen::{
-    CaptureOptions, CaptureStats, ColorFormat, EncodedFrame, Layout, Primaries, ScreenCapture, VideoCodec, annexb_to_lengths, avcc_config,
+    CaptureOptions, CaptureStats, ColorFormat, EncodedFrame, EncoderInfo, Primaries, ScreenCapture, VideoCodec, annexb_to_lengths, avcc_config,
     hvcc_config,
 };
 use tokio::sync::oneshot;
@@ -31,9 +32,14 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HGDIOBJ,
+    HMONITOR, ReleaseDC, SRCCOPY, SelectObject,
+};
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -41,7 +47,8 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::core::{IInspectable, Interface};
 
 use super::encode::Encoder;
-use super::yuv444::Stacker;
+use super::hdr::{HDR_CHECK_INTERVAL, HdrInfo, HdrToneMapper, detect_monitor_hdr};
+use super::yuv444::AyuvConverter;
 
 /// 老接口的颜色空间（位域）：第 1 位 RGB 范围（0 是全范围 0~255），第 2 位 YCbCr 矩阵（1 是 BT.709），
 /// 第 4、5 位 YCbCr 的范围（1 是 16~235，2 是 0~255）。None 是输入的 RGB，Some(全范围) 是输出的 YCbCr
@@ -90,10 +97,13 @@ pub(super) enum Ev {
 #[derive(Default)]
 pub(super) struct Shared {
     pub want_key: AtomicBool,
+    pub crisp_bitrate: AtomicU32,
     pub bitrate: AtomicU32,
-    /// 最近交出去的那帧是不是 4:4:4。编码器建的时候才定下来，开不起来就退回 4:2:0；
+    /// 0 表示沿用 CaptureOptions::max_long_edge；非 0 时为弱网动态长边上限
+    pub max_long_edge: AtomicU32,
+    /// 最近交出去的那帧是不是 4:4:4。编码器建的时候才定下来，开不起来就是 4:2:0；
     /// 按交出去的帧记，不按正在编的记：被连方收到关键帧时读的颜色格式一定和这帧对得上
-    pub stacked: AtomicBool,
+    pub chroma444: AtomicBool,
     pub source_frames: AtomicU64,
     pub encoded_frames: AtomicU64,
     pub skipped_frames: AtomicU64,
@@ -101,6 +111,8 @@ pub(super) struct Shared {
     pub max_us: AtomicU64,
     /// 送进编码器多少帧，测试里查有没有多编
     pub submitted: AtomicU64,
+    /// 现在在用的编码器，观看方的诊断面板里显示
+    pub encoder: Mutex<Option<EncoderInfo>>,
 }
 
 impl Shared {
@@ -177,14 +189,25 @@ impl ScreenCapture for WinCapture {
         let _ = self.tx.send(Ev::Wake);
     }
 
+    fn request_crisp_frame(&self, boost_bitrate: u32) {
+        self.shared.crisp_bitrate.store(boost_bitrate.max(1), Ordering::Relaxed);
+        self.request_keyframe();
+    }
+
+    fn set_max_long_edge(&self, max_long_edge: u32) -> bool {
+        self.shared.max_long_edge.store(max_long_edge.max(1), Ordering::Relaxed);
+        let _ = self.tx.send(Ev::Wake);
+        true
+    }
+
     fn set_bitrate(&self, bps: u32) {
         self.shared.bitrate.store(bps, Ordering::Relaxed);
     }
 
     fn color(&self) -> ColorFormat {
         // 4:4:4 一定是全范围
-        if self.shared.stacked.load(Ordering::Relaxed) {
-            return ColorFormat { full_range: true, primaries: Primaries::Bt709, layout: Layout::Yuv444Stacked };
+        if self.shared.chroma444.load(Ordering::Relaxed) {
+            return ColorFormat { full_range: true, primaries: Primaries::Bt709, chroma444: true };
         }
         // Windows 抓到的画面已经是 sRGB，只有范围跟着观看方
         ColorFormat { full_range: self.full_range, primaries: Primaries::Bt709, ..Default::default() }
@@ -192,6 +215,10 @@ impl ScreenCapture for WinCapture {
 
     fn stats(&self) -> Option<CaptureStats> {
         Some(self.shared.stats())
+    }
+
+    fn encoder(&self) -> Option<EncoderInfo> {
+        self.shared.encoder.lock().unwrap().clone()
     }
 }
 
@@ -212,6 +239,9 @@ fn worker(opts: CaptureOptions, init: Sender<Result<()>>, tx: Sender<Ev>, rx: Re
     debug!("停止抓屏");
 }
 
+/// 长边超过这么多（5K、6K 屏的原生分辨率）只有 H.265 编得了；编码器开不了就缩到这么大
+const LARGE_LONG_EDGE: u32 = 3840;
+
 fn fit(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
     let long = w.max(h).max(1);
     let scale = (max_long_edge as f64 / long as f64).min(1.0);
@@ -228,8 +258,8 @@ enum Converter {
         outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
         next: usize,
     },
-    /// 4:4:4：Y、Cb、Cr 叠成三倍高
-    Stacked(Stacker),
+    /// 4:4:4：着色器转成 AYUV
+    Ayuv(AyuvConverter),
 }
 
 /// 画面从哪来
@@ -241,9 +271,21 @@ enum Source {
         session: GraphicsCaptureSession,
         latest: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
         size: SizeInt32,
+        monitor: HMONITOR,
+        hdr: HdrInfo,
+        hdr_checked: Instant,
     },
     /// 合成屏幕：定时往 latest 里放 (时刻, 第几帧)，取的时候把 frames 里对应的那张拷进输入纹理
     Synthetic(Synthetic),
+    /// 安全桌面（Winlogon / 锁屏 / UAC）或 WGC 不可用时的 GDI BitBlt 抓屏回退
+    GdiFallback {
+        rect: RECT,
+        tex: ID3D11Texture2D,
+        size: (u32, u32),
+        pixels: Vec<u8>,
+        last_capture: Option<Instant>,
+        interval: Duration,
+    },
 }
 
 pub(super) struct Synthetic {
@@ -289,9 +331,12 @@ pub(super) struct State {
     depth: Depth,
     /// 时间戳从这里算：同一帧重新编码时时间戳也要往前走
     pub started: Instant,
-    /// WGC 的纹理先拷到这里和它的尺寸：视频处理器、着色器只读自己建的纹理，不挑驱动；
+    /// 抓到的或色调映射后的 B8G8R8A8_UNORM 纹理和它的尺寸：视频处理器、着色器只读自己建的纹理，不挑驱动；
     /// 屏幕不动时也拿它重新转、重新编关键帧
     input: Option<(ID3D11Texture2D, (u32, u32))>,
+    hdr_src: Option<(ID3D11Texture2D, (u32, u32))>,
+    tone_mapper: Option<HdrToneMapper>,
+    active_max_long_edge: u32,
     converter: Option<Converter>,
     encoder: Option<Encoder>,
     sps_pps: Option<ParamSets>,
@@ -338,50 +383,115 @@ fn encoder_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
 }
 
 impl State {
+    fn open_gdi_fallback(
+        monitor: &super::Monitor,
+        device: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+        opts: &CaptureOptions,
+        shared: Arc<Shared>,
+        tx: Sender<Ev>,
+    ) -> Result<Self> {
+        let w = (monitor.rect.right - monitor.rect.left).max(2) as u32;
+        let h = (monitor.rect.bottom - monitor.rect.top).max(2) as u32;
+        let tex = texture_2d(
+            &device,
+            w,
+            h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET.0 as u32 | D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        )?;
+        let fps = opts.fps.clamp(10, 60);
+        let interval = Duration::from_millis((1_000 / fps) as u64);
+        info!(display = %opts.display, width = w, height = h, "启用 GDI 安全桌面抓屏回退通道");
+        let source = Source::GdiFallback {
+            rect: monitor.rect,
+            tex,
+            size: (w, h),
+            pixels: vec![0u8; (w * h * 4) as usize],
+            last_capture: None,
+            interval,
+        };
+        Self::with_source(device, ctx, source, opts, shared, tx, PIPELINED)
+    }
+
     fn new(opts: &CaptureOptions, shared: Arc<Shared>, tx: Sender<Ev>) -> Result<Self> {
         let monitor = super::find_monitor(&opts.display)?;
         let (device, ctx) = create_device()?;
 
-        let dxgi: IDXGIDevice = device.cast()?;
-        let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
-        let winrt_device: IDirect3DDevice = inspectable.cast()?;
+        if super::service_bridge::active_desktop_name().eq_ignore_ascii_case("Winlogon") {
+            return Self::open_gdi_fallback(&monitor, device, ctx, opts, shared, tx);
+        }
 
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }.context("抓不了这块屏幕")?;
-        let size = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
-        // 新画面一到就把帧池取空、只留最新一帧：帧池只有两块缓冲，不取空的话后来的画面会被丢掉，
-        // 观看方就会看到旧画面，还漏掉最后一次变化
-        let latest: Arc<Mutex<Option<Direct3D11CaptureFrame>>> = Arc::default();
-        let (slot, wake, counter) = (latest.clone(), tx.clone(), shared.clone());
-        pool.FrameArrived(&TypedEventHandler::new(move |sender: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
-            let Some(pool) = sender.as_ref() else { return Ok(()) };
-            let mut newest = None;
-            while let Ok(f) = pool.TryGetNextFrame() {
-                if let Some(old) = newest.replace(f) {
-                    counter.arrived(true);
-                    let _ = old.Close();
+        let wgc_res = (|| -> Result<Source> {
+            let dxgi: IDXGIDevice = device.cast()?;
+            let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
+            let winrt_device: IDirect3DDevice = inspectable.cast()?;
+
+            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }.context("抓不了这块屏幕")?;
+            let size = item.Size()?;
+            let hdr = detect_monitor_hdr(&device, monitor.handle);
+            let pixel_format = if hdr.enabled {
+                DirectXPixelFormat::R16G16B16A16Float
+            } else {
+                DirectXPixelFormat::B8G8R8A8UIntNormalized
+            };
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, pixel_format, 2, size)?;
+            // 新画面一到就把帧池取空、只留最新一帧：帧池只有两块缓冲，不取空的话后来的画面会被丢掉，
+            // 观看方就会看到旧画面，还漏掉最后一次变化
+            let latest: Arc<Mutex<Option<Direct3D11CaptureFrame>>> = Arc::default();
+            let (slot, wake, counter) = (latest.clone(), tx.clone(), shared.clone());
+            pool.FrameArrived(&TypedEventHandler::new(move |sender: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+                let Some(pool) = sender.as_ref() else { return Ok(()) };
+                let mut newest = None;
+                while let Ok(f) = pool.TryGetNextFrame() {
+                    if let Some(old) = newest.replace(f) {
+                        counter.arrived(true);
+                        let _ = old.Close();
+                    }
                 }
-            }
-            if let Some(f) = newest {
-                let old = slot.lock().unwrap().replace(f);
-                counter.arrived(old.is_some());
-                if let Some(old) = old {
-                    let _ = old.Close();
+                if let Some(f) = newest {
+                    let old = slot.lock().unwrap().replace(f);
+                    counter.arrived(old.is_some());
+                    if let Some(old) = old {
+                        let _ = old.Close();
+                    }
+                    let _ = wake.send(Ev::Wake);
                 }
-                let _ = wake.send(Ev::Wake);
+                Ok(())
+            }))?;
+            let session = pool.CreateCaptureSession(&item)?;
+            // 能单独读指针时不画进画面：观看方用本机的系统指针画，跟手
+            let _ = session.SetIsCursorCaptureEnabled(opts.show_cursor);
+            // Windows 11 上去掉黄色边框；老系统不支持就算了
+            let _ = session.SetIsBorderRequired(false);
+            // 系统默认最多 60 帧。高刷屏要按目标帧率放开（Windows 11 24H2 起才有这个设置，老系统还是 60）。
+            // 间隔比一帧短一成：正好卡在一帧的长度上时，稍早一点到的画面会被扔掉，帧率反而掉一截
+            let interval = (10_000_000.0 * 0.9 / opts.fps.max(1) as f64) as i64;
+            if let Err(e) = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval }) {
+                debug!("这个系统不能调抓屏的帧率上限（老于 Windows 11 24H2），最多 60 帧：{e}");
             }
-            Ok(())
-        }))?;
-        let session = pool.CreateCaptureSession(&item)?;
-        // 能单独读指针时不画进画面：观看方用本机的系统指针画，跟手
-        let _ = session.SetIsCursorCaptureEnabled(opts.show_cursor);
-        // Windows 11 上去掉黄色边框；老系统不支持就算了
-        let _ = session.SetIsBorderRequired(false);
-        session.StartCapture().context("开始抓屏失败")?;
-        info!(display = %opts.display, width = size.Width, height = size.Height, "开始抓屏");
-        let source = Source::Wgc { winrt_device, pool, session, latest, size };
-        Self::with_source(device, ctx, source, opts, shared, tx, PIPELINED)
+            session.StartCapture().context("开始抓屏失败")?;
+            info!(display = %opts.display, width = size.Width, height = size.Height, hdr = hdr.enabled, sdr_white_nits = hdr.sdr_white_nits, "开始抓屏");
+            Ok(Source::Wgc {
+                winrt_device,
+                pool,
+                session,
+                latest,
+                size,
+                monitor: monitor.handle,
+                hdr,
+                hdr_checked: Instant::now(),
+            })
+        })();
+
+        match wgc_res {
+            Ok(source) => Self::with_source(device, ctx, source, opts, shared, tx, PIPELINED),
+            Err(wgc_err) => {
+                warn!("Windows.Graphics.Capture 初始化失败，切换 GDI 安全桌面回退：{wgc_err:#}");
+                Self::open_gdi_fallback(&monitor, device, ctx, opts, shared, tx)
+            }
+        }
     }
 
     /// 合成屏幕：画面由定时线程放进 latest
@@ -409,6 +519,9 @@ impl State {
             depth,
             started: Instant::now(),
             input: None,
+            hdr_src: None,
+            tone_mapper: None,
+            active_max_long_edge: opts.max_long_edge,
             converter: None,
             encoder: None,
             sps_pps: None,
@@ -428,6 +541,7 @@ impl State {
             }
             // 定时线程丢掉就停
             Source::Synthetic(s) => s.ticker = None,
+            Source::GdiFallback { .. } => {}
         }
     }
 
@@ -474,6 +588,15 @@ impl State {
     /// 最多睡多久：要关键帧时到点就拿上一帧重编，别的事都会把线程叫醒
     fn wait_time(&self, has_pending: bool) -> Duration {
         let mut wait = Duration::from_millis(200);
+        if let Source::GdiFallback { last_capture, interval, .. } = &self.source
+            && self.has_room(has_pending)
+        {
+            let due = match last_capture {
+                Some(t) => (*t + *interval).saturating_duration_since(Instant::now()),
+                None => Duration::ZERO,
+            };
+            wait = wait.min(due);
+        }
         if let Some(since) = self.key_since
             && self.input.is_some()
             && self.staged.is_none()
@@ -526,11 +649,11 @@ impl State {
 
     /// 编码出错：4:4:4 时退回 4:2:0，拿输入纹理里留着的这帧接着编；4:2:0 也错就没办法了
     fn recover(&mut self, e: anyhow::Error) -> Result<()> {
-        if !matches!(self.converter, Some(Converter::Stacked(_))) {
+        if !matches!(self.converter, Some(Converter::Ayuv(_))) {
             warn!("硬件编码出错：{e:#}");
             return Err(e);
         }
-        warn!("4:4:4 编码出错，改用 4:2:0：{e:#}");
+        warn!("4:4:4 编码出错，以后用 4:2:0：{e:#}");
         self.try_yuv444 = false;
         self.reset_encoder();
         self.restage();
@@ -571,7 +694,7 @@ impl State {
             let entry = self.in_flight.pop_front();
             let ts = entry.as_ref().map(|f| f.ts).or(time).unwrap_or(0);
             let frame = package(enc, &mut self.sps_pps, &data, (ts / 10) as u64)?;
-            let stacked = matches!(self.converter, Some(Converter::Stacked(_)));
+            let chroma444 = matches!(self.converter, Some(Converter::Ayuv(_)));
             match entry {
                 Some(f) if f.discard => {}
                 entry => {
@@ -580,7 +703,7 @@ impl State {
                         self.shared.busy_us.fetch_add(us, Ordering::Relaxed);
                         self.shared.max_us.fetch_max(us, Ordering::Relaxed);
                     }
-                    self.ready.push_back((frame, stacked));
+                    self.ready.push_back((frame, chroma444));
                 }
             }
         }
@@ -597,21 +720,27 @@ impl State {
         if pending.is_none() {
             return;
         }
-        let Some((frame, stacked)) = self.ready.pop_front() else { return };
+        let Some((frame, chroma444)) = self.ready.pop_front() else { return };
         // 先记下这帧的格式再交：对面拿到关键帧马上就读 color()
-        self.shared.stacked.store(stacked, Ordering::Relaxed);
+        self.shared.chroma444.store(chroma444, Ordering::Relaxed);
         match pending.take().unwrap().send(Ok(frame)) {
             Ok(()) => {
                 self.shared.encoded_frames.fetch_add(1, Ordering::Relaxed);
             }
             // 对面刚好不要了：留着给下一个
-            Err(Ok(frame)) => self.ready.push_front((frame, stacked)),
+            Err(Ok(frame)) => self.ready.push_front((frame, chroma444)),
             Err(Err(_)) => {}
         }
     }
 
     /// 有地方就送一帧进编码器：有新画面拿新的；要关键帧而屏幕一直不动，等一会儿就拿输入纹理里留着的上一帧重编
     fn feed(&mut self, has_pending: bool, opts: &CaptureOptions) -> Result<()> {
+        let desired_edge = self.shared.max_long_edge.load(Ordering::Relaxed);
+        if desired_edge > 0 && desired_edge != self.active_max_long_edge {
+            self.active_max_long_edge = desired_edge;
+            self.reset_encoder();
+            self.restage();
+        }
         if !self.has_room(has_pending) {
             return Ok(());
         }
@@ -620,7 +749,9 @@ impl State {
             if self.staged.replace(staged).is_some() {
                 self.shared.skipped_frames.fetch_add(1, Ordering::Relaxed);
             }
-        } else if self.key_since.is_some_and(|t| t.elapsed() >= REUSE_AFTER) {
+        } else if self.shared.crisp_bitrate.load(Ordering::Relaxed) > 0
+            || self.key_since.is_some_and(|t| t.elapsed() >= REUSE_AFTER)
+        {
             self.restage();
         }
         let Some(staged) = self.staged else { return Ok(()) };
@@ -647,9 +778,13 @@ impl State {
                 f.discard = true;
             }
         }
+        let boost = if key { self.shared.crisp_bitrate.swap(0, Ordering::Relaxed) } else { 0 };
+        let target_bps = self.shared.bitrate.load(Ordering::Relaxed).max(boost);
         let enc = self.encoder.as_mut().unwrap();
-        enc.set_bitrate(self.shared.bitrate.load(Ordering::Relaxed));
+        enc.set_crisp(boost > 0);
+        enc.set_bitrate(target_bps);
         if let Err(e) = enc.submit(&self.ctx, &picture, staged.ts, key) {
+            enc.set_crisp(false);
             if key {
                 self.shared.want_key.store(true, Ordering::Relaxed);
             }
@@ -661,81 +796,259 @@ impl State {
         Ok(())
     }
 
-    /// 取最新的一帧画面拷进输入纹理；没有新画面就是空
+    /// 取最新的一帧画面拷进输入纹理（或经 HDR GPU 色调映射转成 SDR）；没有新画面就是空
     fn take(&mut self) -> Result<Option<Staged>> {
         let taken = Instant::now();
-        let (texture, src, at, frame) = match &mut self.source {
-            Source::Wgc { winrt_device, pool, latest, size, .. } => {
-                let Some(frame) = latest.lock().unwrap().take() else { return Ok(None) };
-                let content = frame.ContentSize()?;
-                if content.Width <= 0 || content.Height <= 0 {
-                    return Ok(None);
+        let device = self.device.clone();
+        let mut reset_for_hdr = false;
+        let mut hdr_info = HdrInfo::default();
+        let picked = match &mut self.source {
+            Source::Wgc { winrt_device, pool, latest, size, monitor, hdr, hdr_checked, .. } => {
+                if hdr_checked.elapsed() >= HDR_CHECK_INTERVAL {
+                    *hdr_checked = taken;
+                    let next_hdr = detect_monitor_hdr(&device, *monitor);
+                    if next_hdr != *hdr {
+                        let format_changed = next_hdr.enabled != hdr.enabled;
+                        *hdr = next_hdr;
+                        if format_changed {
+                            info!(hdr = hdr.enabled, sdr_white_nits = hdr.sdr_white_nits, "显示器 HDR 状态变化，重建抓屏池");
+                            let fmt = if hdr.enabled {
+                                DirectXPixelFormat::R16G16B16A16Float
+                            } else {
+                                DirectXPixelFormat::B8G8R8A8UIntNormalized
+                            };
+                            pool.Recreate(&*winrt_device, fmt, 2, *size)?;
+                            reset_for_hdr = true;
+                        }
+                    }
                 }
-                if content != *size {
-                    // 分辨率变了：帧池、转换器、编码器都按新尺寸重建
-                    *size = content;
-                    pool.Recreate(&*winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
-                    self.input = None;
-                    self.staged = None;
-                    self.reset_encoder();
-                    return Ok(None);
+                if reset_for_hdr {
+                    None
+                } else if let Some(frame) = latest.lock().unwrap().take() {
+                    let content = frame.ContentSize()?;
+                    if content.Width <= 0 || content.Height <= 0 {
+                        None
+                    } else if content != *size {
+                        // 分辨率变了：帧池、转换器、编码器都按新尺寸重建
+                        *size = content;
+                        let fmt = if hdr.enabled {
+                            DirectXPixelFormat::R16G16B16A16Float
+                        } else {
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized
+                        };
+                        pool.Recreate(&*winrt_device, fmt, 2, content)?;
+                        reset_for_hdr = true;
+                        None
+                    } else {
+                        hdr_info = *hdr;
+                        let surface = frame.Surface()?;
+                        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                        let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+                        Some((texture, (content.Width as u32, content.Height as u32), taken, Some(frame)))
+                    }
+                } else {
+                    None
                 }
-                let surface = frame.Surface()?;
-                let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-                let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
-                (texture, (content.Width as u32, content.Height as u32), taken, Some(frame))
             }
-            Source::Synthetic(s) => {
-                let Some((at, i)) = s.latest.lock().unwrap().take() else { return Ok(None) };
-                (s.frames[i % s.frames.len()].clone(), s.size, at, None)
+            Source::Synthetic(s) => s
+                .latest
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(at, i)| (s.frames[i % s.frames.len()].clone(), s.size, at, None)),
+            Source::GdiFallback { rect, tex, size, pixels, last_capture, interval } => {
+                if let Some(prev) = last_capture
+                    && prev.elapsed() < *interval
+                {
+                    None
+                } else {
+                    let (sw, sh) = *size;
+                    let captured = unsafe {
+                        let screen = GetDC(None);
+                        if screen.is_invalid() {
+                            false
+                        } else {
+                            let mem = CreateCompatibleDC(Some(screen));
+                            let bmp = CreateCompatibleBitmap(screen, sw as i32, sh as i32);
+                            let old = SelectObject(mem, HGDIOBJ(bmp.0));
+                            let ok = BitBlt(
+                                mem,
+                                0,
+                                0,
+                                sw as i32,
+                                sh as i32,
+                                Some(screen),
+                                rect.left,
+                                rect.top,
+                                SRCCOPY | CAPTUREBLT,
+                            )
+                            .is_ok();
+                            let mut info = BITMAPINFO {
+                                bmiHeader: BITMAPINFOHEADER {
+                                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                    biWidth: sw as i32,
+                                    biHeight: -(sh as i32),
+                                    biPlanes: 1,
+                                    biBitCount: 32,
+                                    biCompression: BI_RGB.0,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            };
+                            SelectObject(mem, old);
+                            let lines = if ok {
+                                GetDIBits(
+                                    mem,
+                                    bmp,
+                                    0,
+                                    sh,
+                                    Some(pixels.as_mut_ptr().cast()),
+                                    &mut info,
+                                    DIB_RGB_COLORS,
+                                )
+                            } else {
+                                0
+                            };
+                            let _ = DeleteObject(HGDIOBJ(bmp.0));
+                            let _ = DeleteDC(mem);
+                            ReleaseDC(None, screen);
+                            ok && lines == sh as i32
+                        }
+                    };
+                    *last_capture = Some(taken);
+                    if captured {
+                        for chunk in pixels.chunks_exact_mut(4) {
+                            chunk[3] = 255;
+                        }
+                        let res: ID3D11Resource = tex.cast()?;
+                        unsafe {
+                            self.ctx.UpdateSubresource(
+                                &res,
+                                0,
+                                None,
+                                pixels.as_ptr().cast(),
+                                sw * 4,
+                                0,
+                            );
+                        }
+                        self.shared.arrived(false);
+                        Some((tex.clone(), (sw, sh), taken, None))
+                    } else {
+                        None
+                    }
+                }
             }
+        };
+        if reset_for_hdr {
+            self.input = None;
+            self.hdr_src = None;
+            self.staged = None;
+            self.reset_encoder();
+            return Ok(None);
+        }
+        let Some((texture, src, at, frame)) = picked else {
+            return Ok(None);
         };
         if self.input.as_ref().is_none_or(|(_, size)| *size != src) {
             let input = texture_2d(&self.device, src.0, src.1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32 | D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
             self.input = Some((input, src));
+            self.hdr_src = None;
             self.staged = None;
             self.reset_encoder();
         }
-        self.copy_in(&texture);
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut src_desc) };
+        if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            if self.hdr_src.as_ref().is_none_or(|(_, size)| *size != src) {
+                let tex = texture_2d(
+                    &self.device,
+                    src.0,
+                    src.1,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                )?;
+                self.hdr_src = Some((tex, src));
+            }
+            if self.tone_mapper.is_none() {
+                self.tone_mapper = Some(HdrToneMapper::new(&self.device)?);
+            }
+            let hdr_tex = self.hdr_src.as_ref().unwrap().0.clone();
+            let region = D3D11_BOX { left: 0, top: 0, front: 0, right: src.0, bottom: src.1, back: 1 };
+            unsafe { self.ctx.CopySubresourceRegion(&hdr_tex, 0, 0, 0, 0, &texture, 0, Some(&region)) };
+            let input_tex = self.input.as_ref().unwrap().0.clone();
+            self.tone_mapper
+                .as_mut()
+                .unwrap()
+                .convert(&self.device, &self.ctx, &hdr_tex, &input_tex, src, hdr_info)?;
+        } else {
+            self.copy_in(&texture);
+        }
         if let Some(frame) = frame {
             let _ = frame.Close();
         }
         Ok(Some(Staged { ts: self.ts(at), taken }))
     }
 
+    /// 换上新开的编码器，名字和是不是硬件记给观看方看
+    fn set_encoder(&mut self, enc: Encoder) {
+        // 名字是系统给编码器起的，像“NVIDIA HEVC Encoder MFT”，本身就带着格式
+        let mut name = if enc.name.is_empty() { format!("Media Foundation {:?}", enc.format) } else { enc.name.clone() };
+        if enc.chroma444 {
+            name.push_str(" · 4:4:4");
+        }
+        *self.shared.encoder.lock().unwrap() = Some(EncoderInfo { name, hardware: enc.hardware });
+        self.encoder = Some(enc);
+    }
+
     /// 按输入尺寸建转换器和编码器。要 4:4:4 时先试三倍高的画面（只用硬件编码器，软件的编不动），
     /// 哪一步不行就退回 4:2:0，以后这一路不再试
     fn setup(&mut self, opts: &CaptureOptions, bitrate: u32) -> Result<()> {
         let (input, src) = self.input.clone().ok_or_else(|| anyhow!("还没有抓到画面"))?;
-        let dst = fit(src.0, src.1, opts.max_long_edge);
+        let mut dst = fit(src.0, src.1, self.active_max_long_edge);
         self.converter = None;
         self.encoder = None;
         self.sps_pps = None;
         self.in_flight.clear();
         self.ready.clear();
+        // 真正的 4:4:4：显卡的 H.265 编码器支持 Main 4:4:4 档次才用，不支持就是 4:2:0
         if self.try_yuv444 {
-            let stacked = Stacker::new(&self.device, &self.ctx, &self.video_device, &self.video_ctx, &input, src, dst, opts.fps).and_then(|stacker| {
-                // 4:4:4 一定是全范围
-                let enc = Encoder::new(&self.device, &self.manager, dst.0, dst.1 * 3, opts.fps, bitrate, opts.codec, true, true)?;
-                Ok((stacker, enc))
-            });
-            match stacked {
-                Ok((stacker, enc)) => {
-                    info!(width = dst.0, height = dst.1 * 3, hardware = enc.hardware, "远程画面用 4:4:4");
-                    self.converter = Some(Converter::Stacked(stacker));
-                    self.encoder = Some(enc);
+            let ready = AyuvConverter::new(&self.device, &self.video_device, &self.video_ctx, &input, src, dst, opts.fps)
+                .and_then(|conv| Ok((conv, Encoder::hevc444(&self.manager, dst.0, dst.1, opts.fps, bitrate)?)));
+            match ready {
+                Ok((conv, enc)) => {
+                    info!(width = dst.0, height = dst.1, "远程画面用 4:4:4（H.265 Main 4:4:4）");
+                    self.converter = Some(Converter::Ayuv(conv));
+                    self.set_encoder(enc);
                     return Ok(());
                 }
                 Err(e) => {
-                    warn!(width = dst.0, height = dst.1 * 3, "开不了 4:4:4，改用 4:2:0：{e:#}");
+                    warn!(width = dst.0, height = dst.1, "这块显卡编不了 4:4:4，用 4:2:0：{e:#}");
                     self.try_yuv444 = false;
                 }
             }
         }
+        // 5K、6K 的原生分辨率：只有 H.265 硬件编码器编得了（H.264 最多 4096 宽，观看方也多半解不了），开不了就缩到 3840
+        let mut enc = None;
+        if dst.0.max(dst.1) > LARGE_LONG_EDGE {
+            match Encoder::new(&self.device, &self.manager, dst.0, dst.1, opts.fps, bitrate, opts.codec, opts.full_range, true) {
+                Ok(e) if e.format == VideoCodec::H265 => enc = Some(e),
+                Ok(_) => {
+                    warn!(width = dst.0, height = dst.1, "没有 H.265 硬件编码器，编不了原生分辨率，缩到 {LARGE_LONG_EDGE}");
+                    dst = fit(src.0, src.1, LARGE_LONG_EDGE);
+                }
+                Err(e) => {
+                    warn!(width = dst.0, height = dst.1, "编不了原生分辨率，缩到 {LARGE_LONG_EDGE}：{e:#}");
+                    dst = fit(src.0, src.1, LARGE_LONG_EDGE);
+                }
+            }
+        }
         self.converter = Some(self.build_converter(&input, src, dst, opts.fps, opts.full_range)?);
-        let enc = Encoder::new(&self.device, &self.manager, dst.0, dst.1, opts.fps, bitrate, opts.codec, opts.full_range, false)?;
+        let enc = match enc {
+            Some(e) => e,
+            None => Encoder::new(&self.device, &self.manager, dst.0, dst.1, opts.fps, bitrate, opts.codec, opts.full_range, false)?,
+        };
         debug!(hardware = enc.hardware, "编码器已换新");
-        self.encoder = Some(enc);
+        self.set_encoder(enc);
         Ok(())
     }
 
@@ -770,7 +1083,7 @@ impl State {
                 vp_blt(&self.video_ctx, processor, input_view, view).context("GPU 转格式失败")?;
                 Ok(tex.clone())
             }
-            Converter::Stacked(stacker) => stacker.pack(&self.ctx, &self.video_ctx),
+            Converter::Ayuv(conv) => conv.convert(&self.ctx, &self.video_ctx),
         }
     }
 }

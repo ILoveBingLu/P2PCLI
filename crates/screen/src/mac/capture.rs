@@ -1,12 +1,13 @@
 //! ScreenCaptureKit 抓屏：在 GPU 里缩放、转成 NV12（视频范围、BT.709），画面一直在 IOSurface 里，
 //! 编码器直接拿去用。屏幕没变化时系统不给新帧，不占带宽。
 //!
-//! 4:4:4：系统抓成 BGRA，再用 Metal 排成三倍高的灰度图（见 [`super::pack`]）交给编码器。
-//! 编码器开不了这么高的画面时，同样用 Metal 转成普通的 NV12，退回 4:2:0。
+//! Mac 的硬件编码器（VideoToolbox）没有 4:4:4 的档次，所以一直是 4:2:0；观看方要 4:4:4 也照实给 4:2:0，
+//! 解码配置里不标 4:4:4。
 //!
 //! 抓到的画面交给 [`super::flow`]：单独的编码线程边排边编，不等上一帧编完。
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -15,22 +16,21 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGGetActiveDisplayList, CGMainDisplayID,
-    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
+    CGDirectDisplayID, CGDisplayCopyColorSpace, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGGetActiveDisplayList,
+    CGMainDisplayID, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
+    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCWindow,
     SCStreamOutputType,
 };
 use p2pcli_core::host::BoxFuture;
-use p2pcli_core::screen::{CaptureOptions, CaptureStats, ColorFormat, DisplayInfo, EncodedFrame, Primaries, ScreenCapture};
+use p2pcli_core::screen::{CaptureOptions, CaptureStats, ColorFormat, DisplayInfo, EncodedFrame, Primaries, ScreenCapture, VideoCodec};
 use tracing::{debug, info, warn};
 
 use super::encode::Encoder;
-use super::flow::{Frames, MODE_NV12, MODE_STACKED, PIPELINED, Pipe};
-use super::pack::{PIXEL_FORMAT_BGRA, Packer};
+use super::flow::{Frames, PIPELINED, Pipe};
 
 /// kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange（'420v'）：硬件编码器最喜欢的格式
 const PIXEL_FORMAT_NV12: u32 = 0x3432_3076;
@@ -76,12 +76,33 @@ impl Sink {
     }
 }
 
-/// 一块屏幕的像素尺寸（Retina 屏是实际像素，不是点）
-fn pixel_size(id: CGDirectDisplayID) -> (u32, u32) {
+/// 屏幕的刷新率（Hz）。ProMotion 报 120；老的内建屏报 0（读不到），那时按 60 算
+pub(crate) fn refresh_hz(id: CGDirectDisplayID) -> u32 {
     let mode = CGDisplayCopyDisplayMode(id);
-    let w = CGDisplayMode::pixel_width(mode.as_deref());
-    let h = CGDisplayMode::pixel_height(mode.as_deref());
-    (w as u32, h as u32)
+    let hz = CGDisplayMode::refresh_rate(mode.as_deref());
+    if hz.is_finite() && hz >= 1.0 { hz.round() as u32 } else { 0 }
+}
+
+/// 一块屏幕的像素尺寸（Retina 屏是实际像素，不是点）。
+/// 显示模式读不到时（刚挂上的虚拟显示器有时这样）退回按像素读、再退回按点读
+pub(crate) fn pixel_size(id: CGDirectDisplayID) -> (u32, u32) {
+    // 自己建的虚拟屏：进程里先查过屏幕信息以后，系统不再更新新屏幕的模式（读到的是空的），按抓屏框架给的算
+    if objc2_core_graphics::CGDisplayVendorNumber(id) == super::virtual_display::VENDOR
+        && let Some(size) = screen_pixel_size(id)
+    {
+        return size;
+    }
+    let mode = CGDisplayCopyDisplayMode(id);
+    let (w, h) = (CGDisplayMode::pixel_width(mode.as_deref()), CGDisplayMode::pixel_height(mode.as_deref()));
+    if w > 0 && h > 0 {
+        return (w as u32, h as u32);
+    }
+    let (w, h) = (objc2_core_graphics::CGDisplayPixelsWide(id), objc2_core_graphics::CGDisplayPixelsHigh(id));
+    if w > 0 && h > 0 {
+        return (w as u32, h as u32);
+    }
+    let b = objc2_core_graphics::CGDisplayBounds(id);
+    (b.size.width.max(0.0) as u32, b.size.height.max(0.0) as u32)
 }
 
 pub fn displays() -> Result<Vec<DisplayInfo>> {
@@ -103,23 +124,23 @@ pub fn displays() -> Result<Vec<DisplayInfo>> {
                 external += 1;
                 format!("显示器 {external}")
             };
-            DisplayInfo { id: id.to_string(), name, width, height, primary: id == main }
+            DisplayInfo { id: id.to_string(), name, width, height, primary: id == main, refresh_hz: refresh_hz(id), ..Default::default() }
         })
         .collect())
 }
 
 /// 等一个带完成回调的系统调用，最多等 timeout
-fn wait<T: Send + 'static>(timeout: Duration, start: impl FnOnce(std::sync::mpsc::Sender<T>)) -> Result<T> {
+pub(crate) fn wait<T: Send + 'static>(timeout: Duration, start: impl FnOnce(std::sync::mpsc::Sender<T>)) -> Result<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     start(tx);
     rx.recv_timeout(timeout).map_err(|_| anyhow!("系统没有及时响应"))
 }
 
-struct SendRetained<T>(T);
+pub(crate) struct SendRetained<T>(pub(crate) T);
 unsafe impl<T> Send for SendRetained<T> {}
 
-fn find_display(id: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
-    let content = wait(Duration::from_secs(5), |tx| {
+fn shareable_content() -> Result<Retained<SCShareableContent>> {
+    Ok(wait(Duration::from_secs(5), |tx| {
         let block = block2::RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
             let result = if content.is_null() {
                 let message = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()).unwrap_or_default();
@@ -132,7 +153,15 @@ fn find_display(id: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
         unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
     })?
     .map_err(|e| anyhow!("读不到可以抓的屏幕：{e}"))?
-    .0;
+    .0)
+}
+
+pub(crate) fn find_display(id: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
+    let content = shareable_content()?;
+    find_in(&content, id)
+}
+
+fn find_in(content: &SCShareableContent, id: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
     let displays = unsafe { content.displays() };
     displays
         .iter()
@@ -140,10 +169,82 @@ fn find_display(id: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
         .ok_or_else(|| anyhow!("找不到这块屏幕，可能已经拔掉了"))
 }
 
-/// 按长边上限等比缩小，宽高取偶数（H.264 要求）
-/// Mac 上 4:4:4 时画面长边最多这么大
-const YUV444_MAX_LONG_EDGE: u32 = 1920;
+/// 抓屏时排除掉的窗口（隐私屏的遮挡窗口）：远程画面和截图里没有它们，看到的是底下的桌面
+static EXCLUDED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// 正在跑的抓屏：排除的窗口变了要更新它们的过滤
+/// 一路正在跑的抓屏：编号、抓哪块屏幕、系统的抓屏对象
+type LiveStream = (u64, CGDirectDisplayID, SendRetained<Retained<SCStream>>);
+static STREAMS: Mutex<Vec<LiveStream>> = Mutex::new(Vec::new());
+static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 
+/// 抓这块屏幕、排除掉隐私屏窗口的过滤
+/// 抓屏框架眼里这块屏幕的像素：范围（点）× 每点几个像素（macOS 14 起才有，老系统是空）
+pub(crate) fn screen_pixel_size(id: CGDirectDisplayID) -> Option<(u32, u32)> {
+    let filter = content_filter(id).ok()?;
+    if !filter.respondsToSelector(objc2::sel!(pointPixelScale)) {
+        return None;
+    }
+    let (rect, scale) = unsafe { (filter.contentRect(), filter.pointPixelScale() as f64) };
+    let size = ((rect.size.width * scale).round() as u32, (rect.size.height * scale).round() as u32);
+    (size.0 > 0 && size.1 > 0).then_some(size)
+}
+
+pub(crate) fn content_filter(id: CGDirectDisplayID) -> Result<Retained<SCContentFilter>> {
+    let content = shareable_content()?;
+    let display = find_in(&content, id)?;
+    let excluded = EXCLUDED.lock().unwrap().clone();
+    let windows: Vec<Retained<SCWindow>> = if excluded.is_empty() {
+        Vec::new()
+    } else {
+        unsafe { content.windows() }.iter().filter(|w| excluded.contains(&unsafe { w.windowID() })).collect()
+    };
+    let windows = NSArray::from_retained_slice(&windows);
+    Ok(unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &windows) })
+}
+
+/// 抓屏时多排除、少排除一些窗口，正在跑的抓屏都换上新的过滤（等它们换好再返回）。
+/// 窗口要已经在屏幕上（系统才列得出来）
+pub(crate) fn set_excluded(add: &[u32], remove: &[u32]) {
+    {
+        let mut ex = EXCLUDED.lock().unwrap();
+        ex.retain(|id| !remove.contains(id));
+        ex.extend(add.iter().filter(|id| !remove.contains(id)));
+    }
+    let streams: Vec<(CGDirectDisplayID, SendRetained<Retained<SCStream>>)> =
+        STREAMS.lock().unwrap().iter().map(|(_, id, s)| (*id, SendRetained(s.0.clone()))).collect();
+    for (id, stream) in streams {
+        let filter = match content_filter(id) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(display = id, "抓屏换过滤失败：{e:#}");
+                continue;
+            }
+        };
+        let done = wait(Duration::from_secs(3), |tx| {
+            let block = block2::RcBlock::new(move |error: *mut NSError| {
+                let _ = tx.send(unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()));
+            });
+            unsafe { stream.0.updateContentFilter_completionHandler(&filter, Some(&block)) };
+        });
+        match done {
+            Ok(None) => {}
+            Ok(Some(e)) => warn!(display = id, "抓屏换过滤失败：{e}"),
+            Err(e) => warn!(display = id, "抓屏换过滤失败：{e:#}"),
+        }
+    }
+}
+
+/// 长边超过这么多（5K、6K 屏的原生分辨率）要先试开一下编码器：H.265 硬件编码器才编得了，开不了就缩到这么大
+const LARGE_LONG_EDGE: u32 = 3840;
+
+/// 这块屏幕自己的色彩空间是不是广色域（Display P3 等）：
+/// 只有屏幕本身是广色域时按 P3 抓才有意义；普通 sRGB 外接屏 / 虚拟屏按 P3 抓不会多出任何颜色，
+/// 反而压缩 8 位 sRGB 色阶并容易触发观看端解码器的 P3 兼容性色偏
+pub(crate) fn display_is_wide_gamut(id: CGDirectDisplayID) -> bool {
+    CGDisplayCopyColorSpace(id).is_wide_gamut_rgb()
+}
+
+/// 按长边上限等比缩小，宽高取偶数（H.264 要求）
 fn fit(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
     let long = w.max(h).max(1);
     let scale = (max_long_edge as f64 / long as f64).min(1.0);
@@ -152,6 +253,8 @@ fn fit(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
 }
 
 pub struct MacCapture {
+    /// 在 [`STREAMS`] 里的编号
+    key: u64,
     stream: Retained<SCStream>,
     _sink: Retained<Sink>,
     _queue: DispatchRetained<DispatchQueue>,
@@ -165,44 +268,35 @@ unsafe impl Sync for MacCapture {}
 impl MacCapture {
     pub fn start(opts: CaptureOptions) -> Result<Self> {
         let id: CGDirectDisplayID = opts.display.parse().context("屏幕编号不对")?;
-        let display = find_display(id)?;
+        let filter = content_filter(id)?;
         let (pw, ph) = pixel_size(id);
-        // 4:4:4 要编三倍高的画面：M4 上 2560×4320 每帧要 27 ms，只有三十多帧；1920×3240 流水线能稳在 60 帧
-        let max_long_edge = if opts.yuv444 { opts.max_long_edge.min(YUV444_MAX_LONG_EDGE) } else { opts.max_long_edge };
-        let (width, height) = fit(pw, ph, max_long_edge);
-        let p3 = opts.wide_gamut;
-
-        // 4:4:4：先把 Metal 和三倍高的硬件编码器开起来，开不了就照旧抓 NV12
-        let mut packer = None;
+        let (mut width, mut height) = fit(pw, ph, opts.max_long_edge);
+        // 只有观看方与本机屏幕双方都是广色域时才按 Display P3 抓，兑现 CaptureOptions::wide_gamut 的约定
+        let p3 = opts.wide_gamut && display_is_wide_gamut(id);
         let mut encoder = None;
-        if opts.yuv444 && opts.full_range {
-            let ready = Packer::new(p3).and_then(|p| {
-                let enc = Encoder::new(width as usize, height as usize * 3, opts.fps, opts.bitrate, opts.codec, p3, true)?;
-                Ok((p, enc))
-            });
-            match ready {
-                Ok((p, enc)) => {
-                    packer = Some(p);
-                    encoder = Some(enc);
+        // 5K、6K 的原生分辨率：只有 H.265 硬件编码器编得了（H.264 最多 4096 宽，观看方也多半解不了）。
+        // 先开好留给编码线程用，开不了就缩到 3840
+        if width.max(height) > LARGE_LONG_EDGE {
+            match Encoder::open_hevc(width as usize, height as usize, opts.fps, opts.bitrate, p3) {
+                Ok(enc) if opts.codec == VideoCodec::H265 => encoder = Some(enc),
+                result => {
+                    if let Err(e) = result {
+                        warn!(width, height, "编不了原生分辨率，缩到 {LARGE_LONG_EDGE}：{e:#}");
+                    }
+                    (width, height) = fit(pw, ph, LARGE_LONG_EDGE);
                 }
-                Err(e) => warn!("4:4:4 开不起来，用 4:2:0：{e:#}"),
             }
         }
-        let mode = if packer.is_some() { MODE_STACKED } else { MODE_NV12 };
 
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
             config.setWidth(width as usize);
             config.setHeight(height as usize);
-            config.setPixelFormat(match mode {
-                MODE_NV12 if opts.full_range => PIXEL_FORMAT_NV12_FULL,
-                MODE_NV12 => PIXEL_FORMAT_NV12,
-                _ => PIXEL_FORMAT_BGRA,
-            });
+            config.setPixelFormat(if opts.full_range { PIXEL_FORMAT_NV12_FULL } else { PIXEL_FORMAT_NV12 });
             config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
-            // Mac 屏幕多是广色域（Display P3）。观看方也是广色域屏幕就按 P3 抓，鲜艳的颜色不被压掉；
-            // 不然让系统抓屏时就转成 sRGB，免得 P3 的数值被当成 sRGB 显示，颜色发灰发淡
-            config.setColorSpaceName(if opts.wide_gamut { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB });
+            // Mac 内建屏多是广色域（Display P3），但外接普通显示器多是 sRGB：只有双方都支持广色域才按 P3 抓，
+            // 否则让系统抓屏时直接输出 sRGB，避免白做色域转换或触发观看端解码器丢 P3 标记造成二次偏色
+            config.setColorSpaceName(if p3 { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB });
             // 最短间隔比一帧短一成：正好卡在 1/60 秒时，屏幕刷新稍微早一点的那帧会被系统扔掉（120 Hz 的屏幕
             // 上隔一帧取一帧，抖一下就变成隔两帧），帧率到不了 60。短一成以后最多比 fps 多一成
             config.setMinimumFrameInterval(CMTime::new(9, 10 * opts.fps.max(1) as i32));
@@ -212,12 +306,8 @@ impl MacCapture {
             // 编码器里最多两帧，这里存着最新的和上一次编的，系统那边还要有空闲的缓冲
             config.setQueueDepth(6);
         }
-        let filter = unsafe {
-            SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new())
-        };
-
         let color = ColorFormat { full_range: opts.full_range, primaries: if p3 { Primaries::P3 } else { Primaries::Bt709 }, ..Default::default() };
-        let pipe = Pipe { encoder, packer, mode, fps: opts.fps, codec: opts.codec, p3 };
+        let pipe = Pipe { encoder, fps: opts.fps, codec: opts.codec, p3 };
         let frames = Frames::start(pipe, color, opts.bitrate, PIPELINED)?;
         let sink = Sink::new(frames.clone());
         let queue = DispatchQueue::new("cn.p2pcli.screen", None);
@@ -241,13 +331,16 @@ impl MacCapture {
         if let Err(e) = started {
             bail!("抓屏开不起来：{e}");
         }
-        info!(display = id, width, height, fps = opts.fps, yuv444 = mode == MODE_STACKED, "开始抓屏");
-        Ok(MacCapture { stream, _sink: sink, _queue: queue, frames })
+        info!(display = id, width, height, fps = opts.fps, p3, full_range = opts.full_range, "开始抓屏");
+        let key = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
+        STREAMS.lock().unwrap().push((key, id, SendRetained(stream.clone())));
+        Ok(MacCapture { key, stream, _sink: sink, _queue: queue, frames })
     }
 }
 
 impl Drop for MacCapture {
     fn drop(&mut self) {
+        STREAMS.lock().unwrap().retain(|(k, _, _)| *k != self.key);
         unsafe { self.stream.stopCaptureWithCompletionHandler(None) };
         self.frames.close();
         debug!("停止抓屏");
@@ -263,6 +356,10 @@ impl ScreenCapture for MacCapture {
         self.frames.request_keyframe();
     }
 
+    fn request_crisp_frame(&self, boost_bitrate: u32) {
+        self.frames.request_crisp_frame(boost_bitrate);
+    }
+
     fn set_bitrate(&self, bps: u32) {
         self.frames.set_bitrate(bps);
     }
@@ -274,10 +371,16 @@ impl ScreenCapture for MacCapture {
     fn stats(&self) -> Option<CaptureStats> {
         Some(self.frames.stats())
     }
+
+    fn encoder(&self) -> Option<p2pcli_core::screen::EncoderInfo> {
+        self.frames.encoder()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB};
+
     use super::fit;
 
     #[test]
@@ -285,5 +388,15 @@ mod tests {
         assert_eq!(fit(2880, 1800, 1920), (1920, 1200));
         assert_eq!(fit(1280, 720, 1920), (1280, 720));
         assert_eq!(fit(3025, 1965, 1920), (1920, 1246));
+        // 清晰档不缩小：5K 屏原样
+        assert_eq!(fit(5120, 2880, 8192), (5120, 2880));
+    }
+
+    #[test]
+    fn wide_gamut_detection_distinguishes_p3_and_srgb() {
+        let p3 = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 })).expect("Display P3 colorspace");
+        let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("sRGB colorspace");
+        assert!(p3.is_wide_gamut_rgb());
+        assert!(!srgb.is_wide_gamut_rgb());
     }
 }

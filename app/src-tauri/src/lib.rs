@@ -1,13 +1,23 @@
 //! 桌面端：把核心库包成界面能调的命令，管弹窗、托盘和窗口。
 
 mod ai_hint;
+#[cfg(desktop)]
+mod autostart;
 mod cli;
+mod friend_relay;
 mod links;
 mod permissions;
+mod forwards;
+mod relay;
+mod rescue;
 mod screen;
+mod ssh;
 #[cfg(desktop)]
 mod update;
 mod logging;
+mod net_fix;
+mod web_ide;
+mod win_service;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -17,12 +27,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use p2pcli_core::client::{ConnectError, LspEvent, RemoteHost, RemoteInfo, TermEvent};
 use p2pcli_core::files::Transfer;
 use p2pcli_core::host::{
-    BoxFuture, Decision, FileRequest, HostDelegate, HostEvent, IncomingRequest, SessionSummary,
+    BoxFuture, Decision, FileRequest, HopRequest, HostDelegate, HostEvent, IncomingRequest,
+    RelayOfferRequest, SessionSummary,
 };
 use p2pcli_core::node::{Node, NodeConfig};
 use p2pcli_core::path::PathInfo;
 use p2pcli_core::proto::RejectCode;
-use p2pcli_core::rendezvous::{normalize_code, parse_server};
+pub(crate) use p2pcli_core::rendezvous::{normalize_code, parse_server};
 use p2pcli_core::lan::NearbyDevice;
 use p2pcli_core::presence::DeviceStatus;
 use p2pcli_core::store::{RecentDevice, TrustedDevice};
@@ -46,10 +57,23 @@ const NEARBY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_s
 /// installed builds (Contents/MacOS on macOS). It is selected at package time.
 /// 软件版本（tauri.conf.json 里的），启动时记下，连接时告诉对方
 static APP_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// 便携版（程序旁边有 portable 标记文件）的数据目录；不是便携版是空
+static PORTABLE_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// 是不是便携版：数据放在程序旁边，不往系统里写东西（不自动加 PATH、不自动装 AI 使用说明），更新要自己下载新的 zip
+pub(crate) fn portable() -> bool {
+    PORTABLE_DIR.get().is_some_and(Option::is_some)
+}
+
+/// 便携版的网页缓存也放在程序旁边（不然 WebView2 默认写到系统的用户目录）
+#[cfg(target_os = "windows")]
+pub(crate) fn portable_webview_dir() -> Option<PathBuf> {
+    PORTABLE_DIR.get()?.as_ref().map(|d| d.join("webview"))
+}
 
 /// 手机端调到桌面专用功能时的回复
 #[cfg(mobile)]
-const MOBILE_UNSUPPORTED: &str = "手机上暂不支持这个功能";
+pub(crate) const MOBILE_UNSUPPORTED: &str = "手机上暂不支持这个功能";
 
 fn bundled_session_program() -> std::io::Result<Option<PathBuf>> {
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -63,24 +87,56 @@ fn bundled_session_program() -> std::io::Result<Option<PathBuf>> {
     { Ok(None) }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Settings {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProxyMode {
+    #[default]
+    Off,
+    System,
+    Manual,
+}
+
+fn default_autostart_off() -> bool {
+    !p2pcli_core::channel::default_autostart_enabled(p2pcli_core::channel::current())
+}
+
+fn default_ai_hint_off() -> bool {
+    !p2pcli_core::channel::default_ai_hint_auto(p2pcli_core::channel::current())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Settings {
     #[serde(default)]
     proxy: Option<String>,
+    /// 代理模式（off / system / manual）；旧配置缺省时按是否填过 manual proxy 推断
+    #[serde(default)]
+    proxy_mode: Option<ProxyMode>,
+    /// 关掉开机自动启动；正式版默认开启自启（`!autostart_off == true`），Canary 默认关闭
+    #[serde(default = "default_autostart_off")]
+    autostart_off: bool,
+    /// 开机自启时弹出主窗口；默认 false（静默收敛至系统托盘）
+    #[serde(default)]
+    autostart_show_window: bool,
+    /// 多台远控关闭单窗分页整合、每次均新开独立窗口；默认 false（开启分页整合）
+    #[serde(default)]
+    pub(crate) screen_single_window_off: bool,
     #[serde(default)]
     server: Option<String>,
     #[serde(default)]
     device_name: Option<String>,
     #[serde(default)]
     relay: Option<String>,
+    /// 多中继节点池（官方保底＋自建/分享节点＋指纹钉选＋设备偏好）
+    #[serde(default)]
+    relay_pool: Option<p2pcli_core::relay::RelayPoolConfig>,
     /// 不让局域网里的其他设备看到本机；默认看得到
     #[serde(default)]
     lan_hidden: bool,
     /// 本机作为被控端时，各 AI 的自定义启动命令
     #[serde(default)]
     agent_commands: BTreeMap<String, String>,
-    /// 不给本机的 AI 自动安装 p2pcli 使用说明；默认装
-    #[serde(default)]
+    /// 不给本机的 AI 自动安装 p2pcli 使用说明；正式版默认装，Canary 默认不自动装
+    #[serde(default = "default_ai_hint_off")]
     ai_hint_off: bool,
     /// 不让别的设备看本机画面；默认能看（受信设备直接看，别的设备要本机点同意）
     #[serde(default)]
@@ -94,9 +150,78 @@ struct Settings {
     /// macOS 第一次打开时的录屏、辅助功能权限引导已经点过“以后再说”或“完成”
     #[serde(default)]
     screen_guide_done: bool,
+    /// 隐私屏：谁能开、盖上时显示什么
+    #[serde(default)]
+    screen_privacy: screen::PrivacySettings,
+    /// 远控断开超时自动锁定本机屏幕配置（默认关闭）
+    #[serde(default)]
+    screen_disconnect_lock: p2pcli_core::screen::DisconnectLockConfig,
+    /// 已读并同意网页版 VS Code 微软许可条款
+    #[serde(default)]
+    web_ide_license_accepted: bool,
+    /// 关掉伴随双活牵线服务器，只连主选中的这一台
+    #[serde(default)]
+    dual_rendezvous_off: bool,
+    /// 关掉 Windows 远程剪贴板粘贴兼容模式（CF_HDROP 智能落地）
+    #[serde(default)]
+    screen_clip_hdrop_off: bool,
+    /// Windows 远程剪贴板 CF_HDROP 临时落地大小上限（MB）
+    #[serde(default)]
+    screen_clip_hdrop_max_mb: Option<u32>,
+    /// 直连流量自动绑定物理网卡绕过代理 TUN
+    #[serde(default)]
+    bind_physical_nic: bool,
+    /// 将 Tailscale / EasyTier / WireGuard 等覆盖组网虚拟网卡纳入直连候选
+    #[serde(default)]
+    trust_overlay_nics: bool,
+    /// Windows 被控端默认写入的虚拟麦克风设备标识或名称
+    #[serde(default)]
+    pub(crate) screen_mic_device: Option<String>,
+    /// 好友本机共享中继配置（仅桌面端可用，默认关闭且严格白名单护栏）
+    #[cfg(desktop)]
+    #[serde(default)]
+    pub(crate) friend_relay: Option<p2pcli_core::friend_relay::FriendRelayConfig>,
+    /// 临时浏览器救援默认使用的服务器地址
+    #[serde(default)]
+    pub(crate) rescue_server: Option<String>,
 }
 
-fn settings_path(dir: &Path) -> PathBuf {
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            proxy: None,
+            proxy_mode: None,
+            autostart_off: default_autostart_off(),
+            autostart_show_window: false,
+            screen_single_window_off: false,
+            server: None,
+            device_name: None,
+            relay: None,
+            relay_pool: None,
+            lan_hidden: false,
+            agent_commands: BTreeMap::new(),
+            ai_hint_off: default_ai_hint_off(),
+            screen_off: false,
+            screen_view_only: false,
+            inbox_dir: None,
+            screen_guide_done: false,
+            screen_privacy: Default::default(),
+            screen_disconnect_lock: Default::default(),
+            web_ide_license_accepted: false,
+            dual_rendezvous_off: false,
+            screen_clip_hdrop_off: false,
+            screen_clip_hdrop_max_mb: None,
+            bind_physical_nic: false,
+            trust_overlay_nics: false,
+            screen_mic_device: None,
+            #[cfg(desktop)]
+            friend_relay: None,
+            rescue_server: None,
+        }
+    }
+}
+
+pub(crate) fn settings_path(dir: &Path) -> PathBuf {
     dir.join("config.json")
 }
 
@@ -107,19 +232,76 @@ fn load_settings(dir: &Path) -> Settings {
         .unwrap_or_default()
 }
 
+pub(crate) fn effective_proxy_mode(s: &Settings) -> ProxyMode {
+    match s.proxy_mode {
+        Some(m) => m,
+        None => {
+            if s.proxy.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                ProxyMode::Manual
+            } else {
+                ProxyMode::Off
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_proxy_settings(
+    s: &Settings,
+) -> Result<(Option<String>, Option<p2pcli_core::proxy::SystemProxyInfo>), String> {
+    match effective_proxy_mode(s) {
+        ProxyMode::Off => Ok((None, None)),
+        ProxyMode::System => {
+            let sys = p2pcli_core::proxy::detect_system_proxy();
+            let valid = sys
+                .url
+                .as_deref()
+                .and_then(|u| p2pcli_core::proxy::parse_proxy(u).ok())
+                .map(|u| u.to_string());
+            Ok((valid, Some(sys)))
+        }
+        ProxyMode::Manual => match s.proxy.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(raw) => {
+                p2pcli_core::proxy::parse_proxy(raw).map_err(|e| format!("{e:#}"))?;
+                Ok((Some(raw.to_string()), None))
+            }
+            None => Ok((None, None)),
+        },
+    }
+}
+
+#[cfg(desktop)]
+fn desktop_autostart_registered() -> bool {
+    autostart::is_registered()
+}
+
+#[cfg(not(desktop))]
+fn desktop_autostart_registered() -> bool {
+    false
+}
+
 /// 编译时默认的牵线服务器，打包时可以用 P2PCLI_DEFAULT_SERVER 换掉
 fn default_server() -> &'static str {
     option_env!("P2PCLI_DEFAULT_SERVER").unwrap_or(p2pcli_core::rendezvous::DEFAULT_SERVER)
 }
 
 /// 牵线服务器：环境变量 > 配置文件 > 编译时默认
-fn effective_server(s: &Settings) -> Option<String> {
+pub(crate) fn effective_server(s: &Settings) -> Option<String> {
     std::env::var("P2PCLI_SERVER")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| s.server.clone())
         .or_else(|| Some(default_server().to_string()))
         .filter(|s| !s.trim().is_empty())
+}
+
+/// 伴随双活牵线服务器：环境变量强制单台或设置里关闭时为空，其余按主选的内置服务器自动搭配同组伴随节点
+fn effective_extra_servers(s: &Settings) -> Vec<String> {
+    if s.dual_rendezvous_off || std::env::var("P2PCLI_SERVER").ok().is_some_and(|v| !v.trim().is_empty()) {
+        return Vec::new();
+    }
+    effective_server(s)
+        .map(|p| p2pcli_core::rendezvous::companion_presets(&p))
+        .unwrap_or_default()
 }
 
 #[derive(Serialize)]
@@ -142,22 +324,73 @@ fn server_presets() -> Vec<ServerPreset> {
     list
 }
 
-/// 中继同样：环境变量 > 配置文件 > 编译时默认；都没有就用 iroh 公共中继
+pub(crate) fn effective_relay_pool(s: &Settings) -> p2pcli_core::relay::RelayPoolConfig {
+    if let Ok(env) = std::env::var("P2PCLI_RELAY")
+        && !env.trim().is_empty()
+    {
+        let mut p = p2pcli_core::relay::RelayPoolConfig::from_legacy_lossy(&env);
+        // 环境变量是显式覆盖：只走指定的中继，不混入官方中继（和核心里 cfg.relays 的处理一致）。
+        // 全都解析不了时留着官方中继，免得一个中继都没有
+        p.include_official = p.entries.is_empty();
+        p.normalize();
+        return p;
+    }
+    if let Some(pool) = &s.relay_pool {
+        let mut p = pool.clone();
+        p.normalize();
+        return p;
+    }
+    if let Some(raw) = s
+        .relay
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .or_else(|| option_env!("P2PCLI_DEFAULT_RELAY"))
+        .filter(|r| !r.trim().is_empty())
+    {
+        let mut p = p2pcli_core::relay::RelayPoolConfig::from_legacy_lossy(raw);
+        p.normalize();
+        return p;
+    }
+    p2pcli_core::relay::RelayPoolConfig::default()
+}
+
+/// 中继同样：环境变量 > 节点池 / 配置文件 > 编译时默认；都没有就用 iroh 公共中继
 fn effective_relay(s: &Settings) -> Option<String> {
-    std::env::var("P2PCLI_RELAY")
-        .ok()
-        .or_else(|| s.relay.clone())
+    if let Ok(env) = std::env::var("P2PCLI_RELAY")
+        && !env.trim().is_empty()
+    {
+        return Some(env);
+    }
+    if let Some(pool) = &s.relay_pool {
+        let urls: Vec<&str> = pool
+            .entries
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| e.url.trim())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !urls.is_empty() {
+            return Some(urls.join(", "));
+        }
+    }
+    s.relay
+        .clone()
         .or_else(|| option_env!("P2PCLI_DEFAULT_RELAY").map(String::from))
         .filter(|s| !s.trim().is_empty())
 }
 
-struct UiDelegate {
+pub(crate) struct UiDelegate {
     app: AppHandle,
     pending: Mutex<HashMap<u64, oneshot::Sender<Decision>>>,
     /// 等主人决定收不收的文件
     pending_files: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     /// 等主人决定给不给看画面
     pending_screens: Mutex<HashMap<u64, oneshot::Sender<p2pcli_core::host::ScreenDecision>>>,
+    /// 等主人决定是否采用好友推送过来的中继名片
+    pub(crate) pending_relay_offers: Mutex<HashMap<u64, (RelayOfferRequest, oneshot::Sender<bool>)>>,
+    /// 等主人决定是否允许作为两个对称 NAT 好友的应用层加密跳板
+    pub(crate) pending_hops: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
 }
 
 impl HostDelegate for UiDelegate {
@@ -192,10 +425,15 @@ impl HostDelegate for UiDelegate {
             self.pending.lock().unwrap().remove(id);
             self.pending_files.lock().unwrap().remove(id);
             self.pending_screens.lock().unwrap().remove(id);
+            self.pending_relay_offers.lock().unwrap().remove(id);
+            self.pending_hops.lock().unwrap().remove(id);
         }
         if let HostEvent::ScreenStarted { viewer } = &ev {
             let what = if viewer.control { "正在查看并操作本机画面" } else { "正在查看本机画面" };
             let _ = self.app.notification().builder().title(format!("{} {what}", viewer.name)).body("可以在 P2PCLI 标题栏右边随时停止").show();
+        }
+        if let HostEvent::ScreenshotTaken { name } = &ev {
+            let _ = self.app.notification().builder().title(format!("{name} 截了一张本机屏幕")).body("一般是它那边的 AI 要看你的屏幕；不想让它看，可以在 设置 → 远程控制 里关掉").show();
         }
         if let HostEvent::Connected { name, .. } = &ev {
             let _ = self
@@ -241,6 +479,59 @@ impl HostDelegate for UiDelegate {
     fn approve_screen(&self, req: p2pcli_core::host::ScreenRequest) -> BoxFuture<p2pcli_core::host::ScreenDecision> {
         self.approve_screen_request(req)
     }
+
+    fn privacy_style(&self, viewer: &str) -> p2pcli_core::screen::PrivacyStyle {
+        match self.app.try_state::<AppState>() {
+            Some(state) => screen::privacy_style(&state, viewer),
+            None => p2pcli_core::screen::PrivacyStyle::new(viewer),
+        }
+    }
+
+    fn approve_relay_offer(&self, req: RelayOfferRequest) -> BoxFuture<bool> {
+        let (tx, rx) = oneshot::channel();
+        let id = req.id;
+        let payload = req.clone();
+        self.pending_relay_offers.lock().unwrap().insert(id, (req, tx));
+        show_main(&self.app);
+        #[cfg(desktop)]
+        if let Some(w) = self.app.get_webview_window("main") {
+            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        }
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title("好友向你借出他的中继节点")
+            .body(format!(
+                "{} 想共享节点「{}」，确认采用后即可接通画面与终端",
+                payload.name, payload.offer.name
+            ))
+            .show();
+        let _ = self.app.emit("relay-offer-request", &payload);
+        Box::pin(async move { rx.await.unwrap_or(false) })
+    }
+
+    fn approve_hop(&self, req: HopRequest) -> BoxFuture<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.pending_hops.lock().unwrap().insert(req.id, tx);
+        show_main(&self.app);
+        #[cfg(desktop)]
+        if let Some(w) = self.app.get_webview_window("main") {
+            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        }
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title("好友请求通过本机加密跳板连接")
+            .body(format!(
+                "{} 想经由本机仅转发端到端密文连向 {}",
+                req.requester_name, req.target_name
+            ))
+            .show();
+        let _ = self.app.emit("hop-request", &req);
+        Box::pin(async move { rx.await.unwrap_or(false) })
+    }
 }
 
 /// 用户正在看着 P2PCLI：窗口可见、没最小化、有键盘焦点
@@ -279,38 +570,57 @@ enum TermCmd {
     Close,
 }
 
-struct AppState {
-    node: RwLock<Arc<Node>>,
-    config_gate: tokio::sync::Mutex<()>,
-    delegate: Arc<UiDelegate>,
-    data_dir: PathBuf,
-    settings: Mutex<Settings>,
-    remotes: Mutex<HashMap<u64, Arc<RemoteHost>>>,
+pub(crate) struct AppState {
+    pub(crate) node: RwLock<Arc<Node>>,
+    pub(crate) config_gate: tokio::sync::Mutex<()>,
+    pub(crate) delegate: Arc<UiDelegate>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) settings: Mutex<Settings>,
+    pub(crate) remotes: Mutex<HashMap<u64, Arc<RemoteHost>>>,
     terms: Mutex<HashMap<u64, mpsc::UnboundedSender<TermCmd>>>,
     /// 编辑器开着的语言服务：发给它的消息走这个通道，丢掉通道它就结束
     lsps: Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>,
-    /// 端口转发：编号 → (连接编号, 转发)。丢掉就停止；连接断了一起清掉
-    forwards: Mutex<HashMap<u64, (u64, p2pcli_core::ports::Forward)>>,
+    /// 端口转发：编号 → 转发。按设备记，关标签、断网都不停，丢掉才停（见 forwards.rs）
+    forwards: Mutex<HashMap<u64, forwards::Entry>>,
+    /// 反向端口转发（本机的端口接到对方电脑上，借网也是它）：编号 → (连接, 设备公钥, 转发)。连接断了一起清掉
+    pub(crate) reverses: Mutex<HashMap<u64, (u64, String, p2pcli_core::reverse::ReverseForward)>>,
     /// 代码编辑器窗口：窗口标签 → 它是哪台设备的、还没取走的请求（打开哪个文件、换根目录）
     editor_windows: Mutex<HashMap<String, EditorWindow>>,
     /// 正在看的远程画面：编号 → 发给对方的消息（键鼠、确认）。丢掉就停
     screens: Mutex<screen::ScreenSenders>,
     /// 远程画面窗口：窗口标签 → 哪台设备
     screen_windows: Mutex<screen::ScreenWindows>,
-    /// 主窗口已经不要、但画面还在用的连接：画面关了再断
-    screen_held: Mutex<std::collections::HashSet<u64>>,
+    #[cfg(desktop)]
+    screen_bounds: Arc<screen::ScreenBoundsStore>,
+    #[cfg(desktop)]
+    key_grab: screen::KeyGrabManager,
+    /// 不开远程画面时的独立双向剪贴板同步会话（key = endpoint_id）
+    #[cfg(desktop)]
+    clip_syncs: Mutex<HashMap<String, ClipSyncEntry>>,
+    /// 临时浏览器救援会话管理器（仅桌面端可用）
+    #[cfg(desktop)]
+    pub(crate) rescue: p2pcli_core::rescue_host::RescueHostManager,
+    /// 主窗口已经不要、但画面、端口转发、反向转发还在用的连接：都不用了再断（见 release_if_unused）
+    pub(crate) held: Mutex<std::collections::HashSet<u64>>,
     next: AtomicU64,
     /// 本机自己那条常驻连接的编号：启动时建好，一直在 remotes 里，侧边栏的“本机”用它开终端、读会话
     local_conn: AtomicU64,
 }
 
+#[cfg(desktop)]
+pub(crate) struct ClipSyncEntry {
+    conn_id: u64,
+    endpoint_id: String,
+    client: Arc<p2pcli_core::screen_clip::StandaloneClipClient>,
+}
+
 impl AppState {
-    fn node(&self) -> Arc<Node> { self.node.read().unwrap().clone() }
-    fn next(&self) -> u64 {
+    pub(crate) fn node(&self) -> Arc<Node> { self.node.read().unwrap().clone() }
+    pub(crate) fn next(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn remote(&self, id: u64) -> Result<Arc<RemoteHost>, String> {
+    pub(crate) fn remote(&self, id: u64) -> Result<Arc<RemoteHost>, String> {
         self.remotes
             .lock()
             .unwrap()
@@ -370,6 +680,8 @@ struct Overview {
     password_fixed: bool,
     /// none 表示没配牵线服务器
     server: serde_json::Value,
+    /// 各牵线服务器的逐台登记状态（双活时有多条）
+    servers: Vec<p2pcli_core::rendezvous::RdvServerState>,
     sessions: Vec<SessionSummary>,
     recent: Vec<RecentDevice>,
     remarks: std::collections::BTreeMap<String, p2pcli_core::store::Remarks>,
@@ -407,7 +719,7 @@ fn system_locale() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_controls_visible(ns_win_ptr: usize, visible: bool) {
+pub(crate) fn apply_macos_controls_visible(ns_win_ptr: usize, visible: bool) {
     use objc2_app_kit::{NSWindow, NSWindowButton};
     if ns_win_ptr == 0 {
         return;
@@ -466,6 +778,7 @@ fn overview(state: State<'_, AppState>) -> Overview {
         password: node.host.password(),
         password_fixed: node.host.password_fixed(),
         server,
+        servers: node.rdv.as_ref().map(|r| r.servers()).unwrap_or_default(),
         sessions: node.host.sessions(),
         screen_viewers: node.host.screen_viewers(),
         recent: node.recent.list(),
@@ -530,7 +843,147 @@ fn open_system_settings(permission: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn diagnose(state: State<'_, AppState>) -> Result<p2pcli_core::diag::Diagnosis, String> {
-    Ok(p2pcli_core::diag::diagnose(&state.node()).await)
+    let mut d = p2pcli_core::diag::diagnose(&state.node()).await;
+    d.os_ipv6 = net_fix::inspect_os_ipv6(&d.interfaces).await;
+    p2pcli_core::diag::recompute_checkup(&mut d);
+    Ok(d)
+}
+
+#[tauri::command]
+async fn repair_os_ipv6() -> Result<net_fix::OsFixResult, String> {
+    net_fix::repair_os_ipv6().await
+}
+
+#[tauri::command]
+fn open_router_admin(url: String) -> Result<(), String> {
+    links::open_router_admin(&url)
+}
+
+#[derive(Serialize)]
+struct NetworkBoostSettings {
+    bind_physical_nic: bool,
+    trust_overlay_nics: bool,
+}
+
+#[tauri::command]
+fn get_network_boost(state: State<'_, AppState>) -> NetworkBoostSettings {
+    let s = state.settings.lock().unwrap();
+    NetworkBoostSettings {
+        bind_physical_nic: s.bind_physical_nic,
+        trust_overlay_nics: s.trust_overlay_nics,
+    }
+}
+
+pub(crate) async fn persist_and_apply_settings(
+    state: &AppState,
+    _gate: &tokio::sync::MutexGuard<'_, ()>,
+    s: Settings,
+    err_prefix: &str,
+) -> Result<(), String> {
+    let resolved_pool = effective_relay_pool(&s);
+    resolved_pool.validate().map_err(|e| format!("{e:#}"))?;
+    let s_for_proxy = s.clone();
+    let (resolved_proxy, _) = tokio::task::spawn_blocking(move || resolve_proxy_settings(&s_for_proxy))
+        .await
+        .map_err(|e| format!("{err_prefix}：{e}"))??;
+    let cfg = NodeConfig {
+        data_dir: state.data_dir.clone(),
+        session_program: bundled_session_program().map_err(|e| e.to_string())?,
+        device_name: s.device_name.clone(),
+        server: effective_server(&s),
+        extra_servers: effective_extra_servers(&s),
+        proxy: resolved_proxy,
+        bind_physical_nic: s.bind_physical_nic,
+        trust_overlay_nics: s.trust_overlay_nics,
+        relay_pool: Some(resolved_pool),
+        lan: true,
+        lan_visible: cfg!(desktop) && !s.lan_hidden,
+        agent_commands: s.agent_commands.clone(),
+        app_version: APP_VERSION.get().cloned(),
+        inbox_dir: s.inbox_dir.as_ref().map(PathBuf::from),
+        ..Default::default()
+    };
+    let old = state.node();
+    let transport_changed = old.transport_changed(&cfg);
+    let next = old
+        .prepare_update(cfg, state.delegate.clone())
+        .await
+        .map_err(|e| format!("{err_prefix}：{e:#}"))?;
+    let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+    if let Err(e) = p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes) {
+        if transport_changed {
+            if !Arc::ptr_eq(&old.hop, &next.hop) {
+                next.hop.shutdown();
+            }
+            next.endpoint.close().await;
+        }
+        return Err(format!("保存设置失败，当前配置未更改：{e:#}"));
+    }
+    old.stop_rendezvous().await;
+    next.activate();
+    *state.node.write().unwrap() = next;
+    *state.settings.lock().unwrap() = s;
+    if transport_changed {
+        let current_hop = state.node().hop.clone();
+        if !Arc::ptr_eq(&old.hop, &current_hop) {
+            old.hop.shutdown();
+        }
+        old.endpoint.close().await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_network_boost(
+    state: State<'_, AppState>,
+    bind_physical_nic: bool,
+    trust_overlay_nics: bool,
+) -> Result<NetworkBoostSettings, String> {
+    let gate = state.config_gate.lock().await;
+    let mut s = state.settings.lock().unwrap().clone();
+    s.bind_physical_nic = bind_physical_nic;
+    s.trust_overlay_nics = trust_overlay_nics;
+    persist_and_apply_settings(&state, &gate, s, "应用直连加速设置失败").await?;
+    Ok(NetworkBoostSettings {
+        bind_physical_nic,
+        trust_overlay_nics,
+    })
+}
+
+/// 开了“直连绑定物理网卡”后 socket 绑的是具体 IP：换 Wi-Fi、DHCP 换地址后那个 socket 就废了，
+/// 直连全挂只剩中继。定时看一眼，地址没了就用同一份配置重建网络
+fn watch_physical_nic(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let state = app.state::<AppState>();
+            if !state.node().physical_binding_stale() {
+                continue;
+            }
+            let _gate = state.config_gate.lock().await;
+            let old = state.node();
+            // 拿锁期间可能刚被设置页重建过
+            if !old.physical_binding_stale() {
+                continue;
+            }
+            info!("物理网卡地址变了，重新绑定直连网络");
+            match old.prepare_update(old.config().clone(), state.delegate.clone()).await {
+                Ok(next) => {
+                    let hop_changed = !Arc::ptr_eq(&old.hop, &next.hop);
+                    old.stop_rendezvous().await;
+                    next.activate();
+                    *state.node.write().unwrap() = next;
+                    if hop_changed {
+                        old.hop.shutdown();
+                    }
+                    old.endpoint.close().await;
+                }
+                Err(e) => warn!("重新绑定物理网卡失败，稍后再试：{e:#}"),
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -564,7 +1017,7 @@ fn refresh_password(state: State<'_, AppState>) -> String {
 #[cfg(desktop)]
 #[tauri::command]
 async fn check_update(app: AppHandle, state: State<'_, AppState>) -> Result<Option<update::UpdateView>, String> {
-    let proxy = state.settings.lock().unwrap().proxy.clone();
+    let proxy = state.node().http_proxy_url().map(|u| u.to_string());
     update::check(&app, proxy).await
 }
 
@@ -621,6 +1074,199 @@ async fn send_files(state: State<'_, AppState>, target: String, paths: Vec<Strin
 #[tauri::command]
 fn transfers(state: State<'_, AppState>) -> Vec<Transfer> {
     state.node().files.transfers()
+}
+
+/// 生成自包含连接票据（不依赖牵线服务器，可贴给对方直接连）
+#[tauri::command]
+async fn connect_ticket(state: State<'_, AppState>, include_password: Option<bool>) -> Result<String, String> {
+    state
+        .node()
+        .connect_ticket(include_password.unwrap_or(false))
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 选一个本地文件夹用来存放拉回来的文件
+#[cfg(desktop)]
+#[tauri::command]
+async fn pick_local_dir(app: AppHandle, title: Option<String>) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = oneshot::channel();
+    let heading = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("选存到本地哪个文件夹");
+    app.dialog().file().set_title(heading).pick_folder(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(picked) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let dir = picked.into_path().map_err(|e| e.to_string())?;
+    Ok(Some(dir.display().to_string()))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn pick_local_dir() -> Result<Option<String>, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+/// 从已连上的远程设备拉取选中的文件或目录到本地 `local_dir`
+#[tauri::command]
+async fn pull_files(state: State<'_, AppState>, conn_id: u64, remote_paths: Vec<String>, local_dir: String) -> Result<String, String> {
+    let remote = state.remote(conn_id)?;
+    let dir = local_dir.trim();
+    if dir.is_empty() {
+        return Err("没选本地保存目录".into());
+    }
+    state
+        .node()
+        .start_pull_with_remote(remote, remote_paths, PathBuf::from(dir))
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// 通过当前连接把本地文件或目录推到远程设备的 `remote_dir`
+#[tauri::command]
+async fn put_files(
+    state: State<'_, AppState>,
+    conn_id: u64,
+    local_paths: Vec<String>,
+    remote_dir: String,
+    overwrite: Option<bool>,
+) -> Result<String, String> {
+    let remote = state.remote(conn_id)?;
+    let dest = remote_dir.trim().to_string();
+    if dest.is_empty() {
+        return Err("没写要放到远程哪个目录".into());
+    }
+    state
+        .node()
+        .start_put_with_remote(
+            remote,
+            local_paths.into_iter().map(PathBuf::from).collect(),
+            dest,
+            overwrite.unwrap_or(true),
+        )
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Serialize)]
+struct ScreenDropResult {
+    transfer_id: String,
+    conn_id: Option<u64>,
+    mode: String,
+    target: String,
+    source: Option<p2pcli_core::drop_target::DropTargetSource>,
+    clipboard_will_set: bool,
+}
+
+fn active_remote_for(state: &AppState, endpoint_id: &str, conn_id: Option<u64>) -> Option<(u64, Arc<RemoteHost>)> {
+    let remotes = state.remotes.lock().unwrap();
+    if let Some(cid) = conn_id
+        && let Some(r) = remotes.get(&cid)
+        && !r.is_closed()
+        && !r.is_local()
+        && r.info.endpoint_id == endpoint_id
+    {
+        return Some((cid, r.clone()));
+    }
+    remotes
+        .iter()
+        .filter(|(_, r)| !r.is_closed() && !r.is_local() && r.info.endpoint_id == endpoint_id)
+        .max_by_key(|(cid, _)| *cid)
+        .map(|(cid, r)| (*cid, r.clone()))
+}
+
+/// 远程画面窗口拖放文件：`mode = "inbox"` 进收件夹；`mode = "focus"` 时尽量直达对方焦点文件夹/桌面，
+/// 不覆盖重名文件，并在传完后把保存路径写入对方剪贴板（旧版本或未建立终端连接时自动回退收件夹）
+#[tauri::command]
+async fn screen_drop_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    conn_id: Option<u64>,
+    paths: Vec<String>,
+    mode: String,
+) -> Result<ScreenDropResult, String> {
+    if paths.is_empty() {
+        return Err("没有可发送的文件".into());
+    }
+    let node = state.node();
+    if mode.trim().eq_ignore_ascii_case("focus")
+        && let Some((cid, remote)) = active_remote_for(&state, &endpoint_id, conn_id)
+        && remote.supports_smart_drop()
+        && let Ok((dest, source)) = remote.resolve_drop_target().await
+    {
+        let transfer_id = node
+            .start_put_with_remote(
+                remote.clone(),
+                paths.iter().map(PathBuf::from).collect(),
+                dest.clone(),
+                false,
+            )
+            .map_err(|e| format!("{e:#}"))?;
+        let watch_node = node.clone();
+        let watch_remote = remote.clone();
+        let watch_id = transfer_id.clone();
+        let watch_dest = dest.clone();
+        let watch_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(150));
+            for _ in 0..12_000 {
+                tick.tick().await;
+                let Some(t) = watch_node.files.transfer(&watch_id) else {
+                    break;
+                };
+                if t.finished() {
+                    if t.state == p2pcli_core::files::TransferState::Done && !t.paths.is_empty() {
+                        let count = t.paths.len();
+                        let (ok, err) = match watch_remote.set_clipboard_files(t.paths).await {
+                            Ok((ok, err)) => (ok, err),
+                            Err(e) => (false, Some(format!("{e:#}"))),
+                        };
+                        let _ = watch_app.emit(
+                            "screen-drop-clipboard",
+                            serde_json::json!({
+                                "transfer_id": watch_id,
+                                "conn_id": cid,
+                                "ok": ok,
+                                "count": count,
+                                "target": watch_dest,
+                                "source": source,
+                                "error": err,
+                            }),
+                        );
+                    }
+                    break;
+                }
+                if watch_remote.is_closed() {
+                    break;
+                }
+            }
+        });
+        return Ok(ScreenDropResult {
+            transfer_id,
+            conn_id: Some(cid),
+            mode: "focus".into(),
+            target: dest,
+            source: Some(source),
+            clipboard_will_set: true,
+        });
+    }
+    let device = node.find_device(&endpoint_id).map_err(|e| format!("{e:#}"))?;
+    let transfer_id = node
+        .start_send(&device, paths.into_iter().map(PathBuf::from).collect())
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(ScreenDropResult {
+        transfer_id,
+        conn_id: None,
+        mode: "inbox".into(),
+        target: String::new(),
+        source: None,
+        clipboard_will_set: false,
+    })
 }
 
 /// 手机上选好要发的文件：界面把文件内容整个传过来（文件名放在 x-file-name 头里，URL 编码），
@@ -925,68 +1571,37 @@ fn set_session_remark(
 }
 
 #[derive(Serialize)]
-struct Connected {
-    conn_id: u64,
-    code: Option<String>,
-    info: RemoteInfo,
-    path: PathInfo,
+pub(crate) struct Connected {
+    pub(crate) conn_id: u64,
+    pub(crate) code: Option<String>,
+    pub(crate) info: RemoteInfo,
+    pub(crate) path: PathInfo,
     /// 连接时勾了互相信任，并且已经记下：对方以后可以直接连本机
-    mutual: bool,
+    pub(crate) mutual: bool,
 }
 
 #[derive(Serialize)]
-struct ConnectFail {
+pub(crate) struct ConnectFail {
     reject: Option<RejectCode>,
     message: String,
 }
 
-#[tauri::command]
-async fn connect(
+pub(crate) fn register_remote_connection(
     app: AppHandle,
-    state: State<'_, AppState>,
-    target: String,
-    password: Option<String>,
-    mutual: Option<bool>,
-) -> Result<Connected, ConnectFail> {
-    let password = password.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
-    let code = normalize_code(&target);
-    let res = match &code {
-        Some(c) => state.node().connect_code(c, password).await,
-        // 局域网设备，或者在局域网在线的历史设备：按公钥连，不经过牵线服务器
-        None if !target.contains('@') && target.trim().parse::<iroh::EndpointId>().is_ok() => {
-            let id = target.trim().parse::<iroh::EndpointId>().expect("上面刚检查过");
-            state.node().connect_endpoint(id, password).await
-        }
-        // 开发测试：直接填 公钥@地址
-        None => match parse_server(&target) {
-            Ok(addr) => state.node().connect_addr(addr, password).await,
-            Err(_) => {
-                return Err(ConnectFail {
-                    reject: None,
-                    message: "设备码是 9 位数字".into(),
-                });
-            }
-        },
-    };
-    let remote = match res {
-        Ok(r) => Arc::new(r),
-        Err(ConnectError::Rejected(c)) => {
-            return Err(ConnectFail {
-                reject: Some(c),
-                message: c.describe().into(),
-            });
-        }
-        Err(e) => {
-            return Err(ConnectFail {
-                reject: None,
-                message: e.to_string(),
-            });
-        }
-    };
+    state: &AppState,
+    remote: Arc<RemoteHost>,
+    code: Option<String>,
+    mutual: bool,
+) -> Connected {
     // 互相信任：连上的这一刻主人明确勾了，才把对方记进本机的受信设备，它以后连本机不用密码也不用点同意
-    let mutual_done = mutual.unwrap_or(false)
+    let mutual_done = mutual
         && match remote.info.endpoint_id.parse::<iroh::EndpointId>() {
-            Ok(id) => match state.node().host.trust.add(&id, &remote.info.name, &remote.info.platform) {
+            Ok(id) => match state
+                .node()
+                .host
+                .trust
+                .add(&id, &remote.info.name, &remote.info.platform)
+            {
                 Ok(()) => true,
                 Err(e) => {
                     warn!("记互相信任失败：{e:#}");
@@ -1003,20 +1618,101 @@ async fn connect(
     let watch = remote.clone();
     tauri::async_runtime::spawn(async move {
         let reason = watch.closed().await;
-        app.state::<AppState>().remotes.lock().unwrap().remove(&conn_id);
-        app.state::<AppState>().forwards.lock().unwrap().retain(|_, (conn, _)| *conn != conn_id);
+        let state = app.state::<AppState>();
+        state.remotes.lock().unwrap().remove(&conn_id);
+        state.held.lock().unwrap().remove(&conn_id);
+        // 端口转发不跟着连接走（下一个连接进来时重连）；反向转发挂在这条连接上，一起没了
+        state.reverses.lock().unwrap().retain(|_, (conn, _, _)| *conn != conn_id);
+        #[cfg(desktop)]
+        {
+            let mut stopped = Vec::new();
+            let active = {
+                let mut map = state.clip_syncs.lock().unwrap();
+                map.retain(|_, entry| {
+                    let drop_it = entry.conn_id == conn_id || entry.client.is_finished();
+                    if drop_it {
+                        stopped.push(entry.client.clone());
+                    }
+                    !drop_it
+                });
+                let mut ids: Vec<String> = map.values().map(|e| e.endpoint_id.clone()).collect();
+                ids.sort();
+                ids
+            };
+            for c in stopped {
+                c.stop();
+            }
+            let _ = app.emit("clip-sync-changed", &active);
+        }
         let _ = app.emit(
             "remote-closed",
             serde_json::json!({ "conn_id": conn_id, "reason": reason }),
         );
     });
-    Ok(Connected {
+    Connected {
         conn_id,
         code,
         path: remote.path(),
         info: remote.info.clone(),
         mutual: mutual_done,
-    })
+    }
+}
+
+#[tauri::command]
+async fn connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target: String,
+    password: Option<String>,
+    mutual: Option<bool>,
+) -> Result<Connected, ConnectFail> {
+    let password = password.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    let ticket = p2pcli_core::ticket::is_connect_ticket(&target);
+    let code = if ticket { None } else { normalize_code(&target) };
+    let res = if ticket {
+        state.node().connect_ticket_str(&target, password).await
+    } else {
+        match &code {
+            Some(c) => state.node().connect_code(c, password).await,
+            // 局域网设备，或者在局域网在线的历史设备：按公钥连，不经过牵线服务器
+            None if !target.contains('@') && target.trim().parse::<iroh::EndpointId>().is_ok() => {
+                let id = target.trim().parse::<iroh::EndpointId>().expect("上面刚检查过");
+                state.node().connect_endpoint(id, password).await
+            }
+            // 开发测试：直接填 公钥@地址
+            None => match parse_server(&target) {
+                Ok(addr) => state.node().connect_addr(addr, password).await,
+                Err(_) => {
+                    return Err(ConnectFail {
+                        reject: None,
+                        message: "设备码是 9 位数字".into(),
+                    });
+                }
+            },
+        }
+    };
+    let remote = match res {
+        Ok(r) => Arc::new(r),
+        Err(ConnectError::Rejected(c)) => {
+            return Err(ConnectFail {
+                reject: Some(c),
+                message: c.describe().into(),
+            });
+        }
+        Err(e) => {
+            return Err(ConnectFail {
+                reject: None,
+                message: e.to_string(),
+            });
+        }
+    };
+    Ok(register_remote_connection(
+        app,
+        &state,
+        remote,
+        code,
+        mutual.unwrap_or(false),
+    ))
 }
 
 #[tauri::command]
@@ -1025,18 +1721,59 @@ fn disconnect(state: State<'_, AppState>, conn_id: u64) {
     if conn_id == state.local_conn.load(Ordering::Relaxed) {
         return;
     }
-    // 远程画面还开着：等画面关了再断
-    if screen::hold_disconnect(&state, conn_id) {
+    // 远程画面、端口转发、反向转发（借网）还在用：先留着，都不用了再断
+    state.held.lock().unwrap().insert(conn_id);
+    release_if_unused(&state, conn_id);
+}
+
+#[cfg(desktop)]
+fn clip_sync_in_use(state: &AppState, conn_id: u64) -> bool {
+    let mut map = state.clip_syncs.lock().unwrap();
+    map.retain(|_, e| !e.client.is_finished());
+    map.values().any(|e| e.conn_id == conn_id)
+}
+
+#[cfg(not(desktop))]
+fn clip_sync_in_use(_state: &AppState, _conn_id: u64) -> bool {
+    false
+}
+
+#[cfg(desktop)]
+pub(crate) fn sync_clip_pause_for_endpoint(state: &AppState, endpoint_id: &str, paused: bool) {
+    let client = state
+        .clip_syncs
+        .lock()
+        .unwrap()
+        .get(endpoint_id)
+        .filter(|e| !e.client.is_finished())
+        .map(|e| e.client.clone());
+    if let Some(client) = client {
+        client.set_paused(paused);
+    }
+}
+
+#[cfg(not(desktop))]
+pub(crate) fn sync_clip_pause_for_endpoint(_state: &AppState, _endpoint_id: &str, _paused: bool) {}
+
+/// 主窗口不要了的连接：画面、端口转发、反向转发、独立剪贴板同步都不用了就断开
+pub(crate) fn release_if_unused(state: &AppState, conn_id: u64) {
+    if !state.held.lock().unwrap().contains(&conn_id) {
         return;
     }
-    close_connection(&state, conn_id);
+    let reversing = state.reverses.lock().unwrap().values().any(|(c, _, _)| *c == conn_id);
+    if screen::in_use(state, conn_id) || reversing || forwards::needs(state, conn_id) || clip_sync_in_use(state, conn_id) {
+        return;
+    }
+    state.held.lock().unwrap().remove(&conn_id);
+    info!(conn_id, "这条连接没人用了，断开");
+    close_connection(state, conn_id);
 }
 
 fn close_connection(state: &AppState, conn_id: u64) {
     if let Some(r) = state.remotes.lock().unwrap().remove(&conn_id) {
         r.close();
     }
-    state.forwards.lock().unwrap().retain(|_, (conn, _)| *conn != conn_id);
+    state.reverses.lock().unwrap().retain(|_, (conn, _, _)| *conn != conn_id);
 }
 
 /// 这条连接的对方是谁：版本、系统等（远程画面窗口的连接详情用）
@@ -1182,11 +1919,29 @@ async fn open_editor_window(app: AppHandle, state: State<'_, AppState>, endpoint
     pending.extend(request);
     state.editor_windows.lock().unwrap().insert(label.clone(), EditorWindow { endpoint_id, device_name: device_name.clone(), pending });
     let title = format!("{device_name} — 代码编辑器");
-    let built = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html?window=editor".into()))
+    let builder = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html?window=editor".into()))
         .title(title)
         .inner_size(1200.0, 820.0)
-        .min_inner_size(640.0, 420.0)
-        .build();
+        .min_inner_size(640.0, 420.0);
+    // 标题栏和主窗口、远程画面窗口一样自己画（编辑器顶上那一栏就是标题栏），窗口按钮用系统原生的：
+    // macOS 留着红绿灯，Windows 由 window-controls 插件画原生的最小化、最大化、关闭。高度和 styles.css 里一致
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(14.0, 24.0));
+    #[cfg(target_os = "windows")]
+    let builder = {
+        use tauri_plugin_window_controls::WindowControlsBuilderExt;
+        // 不写死深色：跟随系统，前端按“外观”设置再调（lib/theme.ts）
+        builder.window_controls_height(44)
+    };
+    #[cfg(target_os = "windows")]
+    let builder = match portable_webview_dir() {
+        Some(dir) => builder.data_directory(dir),
+        None => builder,
+    };
+    let built = builder.build();
     if let Err(e) = built {
         state.editor_windows.lock().unwrap().remove(&label);
         return Err(format!("打不开编辑器窗口：{e}"));
@@ -1211,57 +1966,94 @@ fn editor_connection(state: State<'_, AppState>, endpoint_id: String) -> Option<
         .max()
 }
 
-#[derive(Serialize)]
-struct ForwardView {
-    id: u64,
-    conn_id: u64,
-    remote_port: u16,
-    local_port: u16,
-    /// 正在转的连接数
-    connections: usize,
-}
-
-fn forward_view(id: u64, conn_id: u64, f: &p2pcli_core::ports::Forward) -> ForwardView {
-    ForwardView { id, conn_id, remote_port: f.remote_port, local_port: f.local_port, connections: f.connections() }
-}
-
 /// 对方电脑上正在监听的端口
 #[tauri::command]
 async fn list_ports(state: State<'_, AppState>, conn_id: u64) -> Result<Vec<p2pcli_core::ports::ListeningPort>, String> {
     state.remote(conn_id)?.list_ports().await.map_err(|e| format!("{e:#}"))
 }
 
-/// 把对方电脑上的端口接到本机；同一台设备的同一个端口已经在转发就直接用它
+#[derive(Serialize)]
+struct ReverseView {
+    id: u64,
+    conn_id: u64,
+    endpoint_id: String,
+    /// 对方电脑上监听的端口（127.0.0.1）
+    remote_port: u16,
+    /// 本机的目标，主机:端口
+    target: String,
+    /// 借网时是代理的种类
+    proxy: Option<p2pcli_core::reverse::ProxyKind>,
+    connections: usize,
+}
+
+fn reverse_view(id: u64, conn_id: u64, endpoint_id: &str, f: &p2pcli_core::reverse::ReverseForward) -> ReverseView {
+    ReverseView { id, conn_id, endpoint_id: endpoint_id.to_string(), remote_port: f.remote_port, target: f.target.clone(), proxy: f.proxy, connections: f.connections() }
+}
+
+#[derive(Serialize)]
+struct ReverseInfo {
+    /// 对方支不支持反向转发
+    supported: bool,
+    /// 设置里填的代理（主机:端口），借网时默认用它
+    proxy: Option<String>,
+}
+
 #[tauri::command]
-async fn forward_port(state: State<'_, AppState>, conn_id: u64, remote_port: u16, local_port: Option<u16>) -> Result<ForwardView, String> {
-    if let Some((id, (_, f))) = state.forwards.lock().unwrap().iter().find(|(_, (c, f))| *c == conn_id && f.remote_port == remote_port) {
-        return Ok(forward_view(*id, conn_id, f));
+fn reverse_info(state: State<'_, AppState>, conn_id: u64) -> Result<ReverseInfo, String> {
+    let supported = state.remote(conn_id)?.supports_reverse_forward();
+    let proxy = state
+        .node()
+        .config()
+        .proxy
+        .as_deref()
+        .and_then(|p| p2pcli_core::proxy::parse_proxy(p).ok())
+        .and_then(|u| {
+            let host = u.host_str()?.to_string();
+            Some(format!("{host}:{}", u.port_or_known_default()?))
+        });
+    Ok(ReverseInfo { supported, proxy })
+}
+
+/// 把本机的 target（主机:端口）接到对方电脑的 127.0.0.1 上；proxy 有值时是借网，同一条连接只借一份
+#[tauri::command]
+async fn reverse_forward(state: State<'_, AppState>, conn_id: u64, remote_port: Option<u16>, target: String, proxy: Option<p2pcli_core::reverse::ProxyKind>) -> Result<ReverseView, String> {
+    if proxy.is_some()
+        && let Some((id, (_, endpoint, f))) = state.reverses.lock().unwrap().iter().find(|(_, (c, _, f))| *c == conn_id && f.proxy.is_some())
+    {
+        return Ok(reverse_view(*id, conn_id, endpoint, f));
     }
     let remote = state.remote(conn_id)?;
-    let forward = p2pcli_core::ports::Forward::start(remote, remote_port, local_port).await.map_err(|e| format!("{e:#}"))?;
+    let endpoint_id = remote.info.endpoint_id.clone();
+    let forward = p2pcli_core::reverse::ReverseForward::start(remote, remote_port.unwrap_or(0), target, proxy).await.map_err(|e| format!("{e:#}"))?;
     let id = state.next();
-    let view = forward_view(id, conn_id, &forward);
-    state.forwards.lock().unwrap().insert(id, (conn_id, forward));
+    let view = reverse_view(id, conn_id, &endpoint_id, &forward);
+    state.reverses.lock().unwrap().insert(id, (conn_id, endpoint_id, forward));
     Ok(view)
 }
 
 #[tauri::command]
-fn stop_forward(state: State<'_, AppState>, id: u64) {
-    state.forwards.lock().unwrap().remove(&id);
+fn stop_reverse(state: State<'_, AppState>, id: u64) {
+    let stopped = state.reverses.lock().unwrap().remove(&id);
+    if let Some((conn_id, _, forward)) = stopped {
+        drop(forward);
+        release_if_unused(&state, conn_id);
+    }
 }
 
+/// 正在进行的反向转发；对方那边停了的顺手清掉
 #[tauri::command]
-fn port_forwards(state: State<'_, AppState>) -> Vec<ForwardView> {
-    let mut list: Vec<_> = state.forwards.lock().unwrap().iter().map(|(id, (conn, f))| forward_view(*id, *conn, f)).collect();
+fn reverse_forwards(state: State<'_, AppState>) -> Vec<ReverseView> {
+    let (mut list, ended) = {
+        let mut map = state.reverses.lock().unwrap();
+        let ended: Vec<u64> = map.values().filter(|(_, _, f)| f.is_finished()).map(|(c, _, _)| *c).collect();
+        map.retain(|_, (_, _, f)| !f.is_finished());
+        (map.iter().map(|(id, (conn, endpoint, f))| reverse_view(*id, *conn, endpoint, f)).collect::<Vec<_>>(), ended)
+    };
+    for conn_id in ended {
+        release_if_unused(&state, conn_id);
+    }
     list.sort_by_key(|f| f.id);
     list
-}
-
-/// 在浏览器里打开转发过来的端口；地址只能是本机的转发端口，界面只给路径
-#[tauri::command]
-fn open_forward(state: State<'_, AppState>, id: u64, path: String, https: Option<bool>) -> Result<(), String> {
-    let port = state.forwards.lock().unwrap().get(&id).map(|(_, f)| f.local_port).ok_or("这个转发已经停了")?;
-    links::open_localhost(port, &path, https.unwrap_or(false))
 }
 
 /// 本机自己的服务（终端里点了本机的 localhost 地址）：直接打开，不用转发
@@ -1357,6 +2149,56 @@ async fn choose_agent_option(state: State<'_, AppState>, conn_id: u64, session_i
 #[tauri::command]
 async fn send_agent_message(state: State<'_, AppState>, conn_id: u64, session_id: String, kind: String, request_id: String, text: String) -> Result<(), String> {
     state.remote(conn_id)?.send_agent_message(session_id, kind, request_id, text).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn collab_bind_terminal(
+    state: State<'_, AppState>,
+    conn_id: u64,
+    coordinator: Option<String>,
+    project_id: String,
+    session_id: String,
+    name: String,
+    agent_kind: String,
+) -> Result<p2pcli_core::collaboration::model::AgentSession, String> {
+    state
+        .remote(conn_id)?
+        .collab_bind_terminal(coordinator, project_id, session_id, name, agent_kind)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn collab_wake_terminal(
+    state: State<'_, AppState>,
+    conn_id: u64,
+    project_id: String,
+    session_id: String,
+) -> Result<(), String> {
+    state
+        .remote(conn_id)?
+        .collab_wake_terminal(project_id, session_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn collab_reconcile_artifacts(
+    state: State<'_, AppState>,
+    project_id: String,
+    task_id: String,
+) -> Result<usize, String> {
+    let node = state.node();
+    let groups: Vec<(String, Vec<String>)> = node
+        .files
+        .inbox(100)
+        .into_iter()
+        .map(|item| (item.from, item.paths))
+        .collect();
+    let store = node.host.collaboration.clone();
+    tokio::task::spawn_blocking(move || store.reconcile_task_artifacts(&project_id, &task_id, &groups))
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1477,9 +2319,20 @@ fn term_close(state: State<'_, AppState>, term_id: u64) {
 #[derive(Serialize)]
 struct SettingsView {
     proxy: Option<String>,
+    proxy_mode: ProxyMode,
+    detected_system_proxy: Option<String>,
+    detected_system_proxy_source: String,
+    effective_proxy: Option<String>,
+    autostart_supported: bool,
+    autostart_enabled: bool,
+    autostart_silent: bool,
+    autostart_registered: bool,
+    autostart_managed_by_service: bool,
     server: Option<String>,
     device_name: Option<String>,
     relay: Option<String>,
+    relay_pool: p2pcli_core::relay::RelayPoolConfig,
+    official_relays: Vec<String>,
     effective_server: Option<String>,
     effective_relay: Option<String>,
     default_server: &'static str,
@@ -1491,48 +2344,365 @@ struct SettingsView {
     inbox_dir: String,
     /// 收件目录是自己选的，不是默认的
     inbox_custom: bool,
+    /// 是否启用伴随双活牵线服务器（内置预设互通，默认开启）
+    dual_rendezvous: bool,
+    /// 当前主牵线服务器是否支持自动搭配内置双活
+    dual_rendezvous_available: bool,
 }
 
-#[tauri::command]
-fn get_settings(state: State<'_, AppState>) -> SettingsView {
+async fn build_settings_view(state: &AppState) -> SettingsView {
     let s = state.settings.lock().unwrap().clone();
+    let node = state.node();
+    let (sys_proxy, autostart_registered, autostart_managed_by_service) =
+        tokio::task::spawn_blocking(|| {
+            (
+                p2pcli_core::proxy::detect_system_proxy(),
+                desktop_autostart_registered(),
+                win_service::is_service_autostart_active(),
+            )
+        })
+        .await
+        .unwrap_or_default();
+    let mode = effective_proxy_mode(&s);
+    let effective_proxy = node
+        .config()
+        .proxy
+        .as_deref()
+        .and_then(|p| p2pcli_core::proxy::parse_proxy(p).ok())
+        .map(|u| p2pcli_core::proxy::redact_proxy_url(&u));
     SettingsView {
         proxy: s.proxy.clone(),
+        proxy_mode: mode,
+        detected_system_proxy: sys_proxy.url,
+        detected_system_proxy_source: sys_proxy.source,
+        effective_proxy,
+        autostart_supported: cfg!(desktop),
+        autostart_enabled: !s.autostart_off,
+        autostart_silent: !s.autostart_show_window,
+        autostart_registered,
+        autostart_managed_by_service,
         effective_server: effective_server(&s),
         effective_relay: effective_relay(&s),
+        relay_pool: effective_relay_pool(&s),
+        official_relays: p2pcli_core::relay::official_relay_urls(),
         default_server: default_server(),
         server_presets: server_presets(),
         lan_visible: !s.lan_hidden,
         agent_commands: s.agent_commands.clone(),
-        inbox_dir: state.node().files.inbox_root().display().to_string(),
+        inbox_dir: node.files.inbox_root().display().to_string(),
         inbox_custom: s.inbox_dir.is_some(),
+        dual_rendezvous: !s.dual_rendezvous_off,
+        dual_rendezvous_available: effective_server(&s)
+            .is_some_and(|p| !p2pcli_core::rendezvous::companion_presets(&p).is_empty()),
         server: s.server,
         device_name: s.device_name,
         relay: s.relay,
     }
 }
 
+#[tauri::command]
+async fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, String> {
+    Ok(build_settings_view(&state).await)
+}
+
+#[tauri::command]
+async fn detect_system_proxy() -> p2pcli_core::proxy::SystemProxyInfo {
+    tokio::task::spawn_blocking(p2pcli_core::proxy::detect_system_proxy)
+        .await
+        .unwrap_or_default()
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn set_autostart(
+    state: State<'_, AppState>,
+    enabled: bool,
+    silent: bool,
+) -> Result<SettingsView, String> {
+    let _gate = state.config_gate.lock().await;
+    let mut s = state.settings.lock().unwrap().clone();
+    s.autostart_off = !enabled;
+    s.autostart_show_window = !silent;
+    if !(cfg!(debug_assertions) || portable()) {
+        tokio::task::spawn_blocking(move || autostart::apply(enabled, silent))
+            .await
+            .map_err(|e| format!("更新开机自启任务失败：{e}"))??;
+    }
+    let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+    p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes)
+        .map_err(|e| format!("保存设置失败：{e:#}"))?;
+    *state.settings.lock().unwrap() = s;
+    Ok(build_settings_view(&state).await)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn set_autostart() -> Result<SettingsView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[tauri::command]
+async fn win_service_status(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || win_service::status(&dir))
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn win_service_install(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || win_service::install(&dir))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn win_service_install() -> Result<win_service::WinServiceStatusView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn win_service_uninstall(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    let (restore, silent) = {
+        let s = state.settings.lock().unwrap();
+        (!s.autostart_off, !s.autostart_show_window)
+    };
+    tokio::task::spawn_blocking(move || win_service::uninstall(&dir, restore, silent))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn win_service_uninstall() -> Result<win_service::WinServiceStatusView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn win_service_start(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || win_service::start(&dir))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn win_service_start() -> Result<win_service::WinServiceStatusView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn win_service_stop(state: State<'_, AppState>) -> Result<win_service::WinServiceStatusView, String> {
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || win_service::stop(&dir))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn win_service_stop() -> Result<win_service::WinServiceStatusView, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+fn active_clip_sync_endpoints(state: &AppState) -> Vec<String> {
+    let mut map = state.clip_syncs.lock().unwrap();
+    map.retain(|_, e| !e.client.is_finished());
+    let mut ids: Vec<String> = map.values().map(|e| e.endpoint_id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn clip_sync_list(state: State<'_, AppState>) -> Vec<String> {
+    active_clip_sync_endpoints(&state)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+fn clip_sync_list() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn clip_sync_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+    conn_id: Option<u64>,
+) -> Result<Vec<String>, String> {
+    let endpoint_id = endpoint_id.trim().to_string();
+    if endpoint_id.is_empty() {
+        return Err("缺少目标设备标识".into());
+    }
+    {
+        let mut map = state.clip_syncs.lock().unwrap();
+        map.retain(|_, e| !e.client.is_finished());
+        if map.contains_key(&endpoint_id) {
+            let mut ids: Vec<String> = map.values().map(|e| e.endpoint_id.clone()).collect();
+            ids.sort();
+            return Ok(ids);
+        }
+    }
+    let local_id = state.local_conn.load(Ordering::Relaxed);
+    let picked = {
+        let remotes = state.remotes.lock().unwrap();
+        conn_id
+            .filter(|&id| id != local_id)
+            .and_then(|id| {
+                remotes
+                    .get(&id)
+                    .filter(|r| r.info.endpoint_id == endpoint_id && !r.is_closed())
+                    .map(|r| (id, r.clone()))
+            })
+            .or_else(|| {
+                remotes
+                    .iter()
+                    .filter(|(id, r)| {
+                        **id != local_id && r.info.endpoint_id == endpoint_id && !r.is_closed()
+                    })
+                    .max_by_key(|(id, _)| *id)
+                    .map(|(id, r)| (*id, r.clone()))
+            })
+    };
+    let (resolved_conn_id, remote) = picked.ok_or_else(|| "请先连接这台设备后再开启独立剪贴板同步".to_string())?;
+    let platform = p2pcli_screen::clipboard().ok_or_else(|| "当前系统不支持剪贴板同步".to_string())?;
+    let client = Arc::new(
+        remote
+            .open_clipboard_sync(platform)
+            .await
+            .map_err(|e| format!("{e:#}"))?,
+    );
+    if screen::has_active_clip_for_endpoint(&state, &endpoint_id) {
+        client.set_paused(true);
+    }
+    state.clip_syncs.lock().unwrap().insert(
+        endpoint_id.clone(),
+        ClipSyncEntry {
+            conn_id: resolved_conn_id,
+            endpoint_id,
+            client,
+        },
+    );
+    let list = active_clip_sync_endpoints(&state);
+    let _ = app.emit("clip-sync-changed", &list);
+    Ok(list)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn clip_sync_start() -> Result<Vec<String>, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn clip_sync_stop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> Result<Vec<String>, String> {
+    let removed = state.clip_syncs.lock().unwrap().remove(endpoint_id.trim());
+    if let Some(entry) = removed {
+        entry.client.stop();
+        let conn_id = entry.conn_id;
+        drop(entry);
+        release_if_unused(&state, conn_id);
+    }
+    let list = active_clip_sync_endpoints(&state);
+    let _ = app.emit("clip-sync-changed", &list);
+    Ok(list)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+fn clip_sync_stop() -> Result<Vec<String>, String> {
+    Err(MOBILE_UNSUPPORTED.into())
+}
+
 /// Prepare a new runtime, persist, then atomically swap the active configuration.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn save_settings(
     state: State<'_, AppState>,
     server: Option<String>,
     device_name: Option<String>,
     relay: Option<String>,
+    relay_pool: Option<p2pcli_core::relay::RelayPoolConfig>,
     proxy: Option<String>,
+    proxy_mode: Option<ProxyMode>,
     lan_visible: Option<bool>,
     agent_commands: Option<BTreeMap<String, String>>,
+    dual_rendezvous: Option<bool>,
 ) -> Result<(), String> {
-    let _gate = state.config_gate.lock().await;
+    let gate = state.config_gate.lock().await;
     let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let agent_commands = p2pcli_core::launchers::normalize_commands(agent_commands.unwrap_or_default()).map_err(|e| format!("{e:#}"))?;
     // 先拷一份再放锁：同一条语句里连着 lock() 会等自己手里的锁，卡死
     let cur = state.settings.lock().unwrap().clone();
+    let cleaned_legacy = clean(relay);
+    let next_proxy = clean(proxy);
+    let next_proxy_mode = match proxy_mode {
+        Some(m) => Some(m),
+        None => {
+            if next_proxy.is_some() {
+                Some(ProxyMode::Manual)
+            } else if matches!(cur.proxy_mode, Some(ProxyMode::System)) {
+                Some(ProxyMode::System)
+            } else {
+                Some(ProxyMode::Off)
+            }
+        }
+    };
+    let (next_relay, next_pool) = match relay_pool {
+        Some(mut pool) => {
+            pool.validate().map_err(|e| format!("{e:#}"))?;
+            pool.normalize();
+            let urls: Vec<&str> = pool
+                .entries
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| e.url.trim())
+                .filter(|u| !u.is_empty())
+                .collect();
+            let synced_legacy = (!urls.is_empty()).then(|| urls.join(", "));
+            (synced_legacy, Some(pool))
+        }
+        None => {
+            let pool = if cleaned_legacy == cur.relay && cur.relay_pool.is_some() {
+                cur.relay_pool.clone()
+            } else if let Some(ref raw) = cleaned_legacy {
+                let mut migrated = p2pcli_core::relay::RelayPoolConfig::from_legacy_str(raw)
+                    .map_err(|e| format!("{e:#}"))?;
+                migrated.normalize();
+                Some(migrated)
+            } else {
+                None
+            };
+            (cleaned_legacy, pool)
+        }
+    };
     let s = Settings {
-        proxy: clean(proxy),
+        proxy: next_proxy,
+        proxy_mode: next_proxy_mode,
+        autostart_off: cur.autostart_off,
+        autostart_show_window: cur.autostart_show_window,
+        screen_single_window_off: cur.screen_single_window_off,
         server: clean(server),
         device_name: clean(device_name),
-        relay: clean(relay),
+        relay: next_relay,
+        relay_pool: next_pool,
         lan_hidden: !lan_visible.unwrap_or(true),
         agent_commands,
         ai_hint_off: cur.ai_hint_off,
@@ -1540,53 +2710,43 @@ async fn save_settings(
         screen_view_only: cur.screen_view_only,
         inbox_dir: cur.inbox_dir,
         screen_guide_done: cur.screen_guide_done,
+        screen_privacy: cur.screen_privacy,
+        screen_disconnect_lock: cur.screen_disconnect_lock,
+        web_ide_license_accepted: cur.web_ide_license_accepted,
+        dual_rendezvous_off: !dual_rendezvous.unwrap_or(!cur.dual_rendezvous_off),
+        screen_clip_hdrop_off: cur.screen_clip_hdrop_off,
+        screen_clip_hdrop_max_mb: cur.screen_clip_hdrop_max_mb,
+        bind_physical_nic: cur.bind_physical_nic,
+        trust_overlay_nics: cur.trust_overlay_nics,
+        screen_mic_device: cur.screen_mic_device,
+        #[cfg(desktop)]
+        friend_relay: cur.friend_relay,
+        rescue_server: cur.rescue_server,
     };
-    if let Some(proxy) = &s.proxy {
+    if matches!(effective_proxy_mode(&s), ProxyMode::Manual)
+        && let Some(proxy) = &s.proxy
+    {
         p2pcli_core::proxy::parse_proxy(proxy).map_err(|e| format!("{e:#}"))?;
     }
     if let Some(srv) = &s.server {
         p2pcli_core::rendezvous::parse_rdv_server(srv).map_err(|e| format!("{e:#}"))?;
     }
-    if let Some(r) = &s.relay {
-        for u in r.split(',') {
-            u.trim()
-                .parse::<iroh::RelayUrl>()
-                .map_err(|e| format!("中继地址格式不对：{u}（{e}）"))?;
-        }
-    }
-    let cfg = NodeConfig {
-        data_dir: state.data_dir.clone(),
-        session_program: bundled_session_program().map_err(|e| e.to_string())?,
-        device_name: s.device_name.clone(),
-        server: effective_server(&s),
-        proxy: s.proxy.clone(),
-        relays: effective_relay(&s).map(|r| r.split(',').map(|u| u.trim().to_string()).collect()).unwrap_or_default(),
-        lan: true,
-        lan_visible: cfg!(desktop) && !s.lan_hidden,
-        agent_commands: s.agent_commands.clone(),
-        app_version: APP_VERSION.get().cloned(),
-        inbox_dir: s.inbox_dir.as_ref().map(PathBuf::from),
-        ..Default::default()
-    };
-    let old = state.node();
-    let transport_changed = old.transport_changed(&cfg);
-    let next = old.prepare_update(cfg, state.delegate.clone()).await.map_err(|e| format!("应用网络配置失败：{e:#}"))?;
-    let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
-    if let Err(e) = p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes) {
-        if transport_changed { next.endpoint.close().await; }
-        return Err(format!("保存设置失败，当前配置未更改：{e:#}"));
-    }
-    old.stop_rendezvous().await;
-    next.activate();
-    *state.node.write().unwrap() = next;
-    *state.settings.lock().unwrap() = s;
-    if transport_changed { old.endpoint.close().await; }
+    persist_and_apply_settings(&state, &gate, s, "应用网络配置失败").await?;
 
     Ok(())
 }
 
+#[cfg(desktop)]
+pub(crate) fn restart_show_window(app: &AppHandle) -> ! {
+    autostart::mark_restart_show_window(&app.state::<AppState>().data_dir);
+    app.restart();
+}
+
 #[tauri::command]
 fn restart(app: AppHandle) {
+    #[cfg(desktop)]
+    restart_show_window(&app);
+    #[cfg(not(desktop))]
     app.restart();
 }
 
@@ -1618,6 +2778,26 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// 便携版的单实例：锁住数据目录里的 instance.lock，锁到程序退出（文件留着不删，下次照样锁）。
+/// 锁不上说明这个便携文件夹已经有一份在跑
+#[cfg(desktop)]
+fn lock_portable(dir: &Path) -> bool {
+    static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    if std::fs::create_dir_all(dir).is_err() {
+        return true;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("instance.lock")) else { return true };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = LOCK.set(file);
+            true
+        }
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        // 文件系统不支持锁（比如某些网络盘）：不拦
+        Err(_) => true,
+    }
+}
+
 fn init_logging(dir: &Path) {
     let file = logging::LogWriter::open(dir).ok();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1641,12 +2821,26 @@ pub fn run() {
 
     // 单实例和自动更新只有桌面端有：手机系统自己保证只开一份，更新走应用商店
     #[cfg(desktop)]
-    let builder = builder
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main(app);
-        }))
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(update::PendingUpdate::default());
+    let builder = {
+        // 便携版不用单实例插件：它按软件标识认，装着安装版、安装版开着时，便携版一启动就被当成第二份退出了。
+        // 便携版改成锁住自己数据目录里的一个文件：同一个便携文件夹开两份时后开的退出，和安装版能同时开
+        let portable = std::env::var_os("P2PCLI_DATA_DIR").is_none().then(p2pcli_core::control::portable_data_dir).flatten();
+        let builder = match portable {
+            Some(dir) => {
+                if !lock_portable(&dir) {
+                    eprintln!("这个便携版已经开着了（{}）", dir.display());
+                    std::process::exit(0);
+                }
+                builder
+            }
+            None => builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                if !autostart::is_autostart_arg_present(&args) {
+                    show_main(app);
+                }
+            })),
+        };
+        builder.plugin(tauri_plugin_updater::Builder::new().build()).manage(update::PendingUpdate::default())
+    };
 
     // 手机：链接交给系统浏览器打开；扫桌面端显示的二维码连接
     #[cfg(mobile)]
@@ -1659,10 +2853,16 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            // 数据目录可以用环境变量指定，方便一台机器上开两份做测试
-            let data_dir = match std::env::var_os("P2PCLI_DATA_DIR") {
-                Some(d) => PathBuf::from(d),
-                None => app.path().app_data_dir()?,
+            // 数据目录可以用环境变量指定，方便一台机器上开两份做测试；便携版放在程序旁边
+            #[cfg(desktop)]
+            let portable_dir = if std::env::var_os("P2PCLI_DATA_DIR").is_none() { p2pcli_core::control::portable_data_dir() } else { None };
+            #[cfg(mobile)]
+            let portable_dir: Option<PathBuf> = None;
+            let _ = PORTABLE_DIR.set(portable_dir.clone());
+            let data_dir = match (std::env::var_os("P2PCLI_DATA_DIR"), portable_dir) {
+                (Some(d), _) => PathBuf::from(d),
+                (None, Some(d)) => d,
+                (None, None) => app.path().app_data_dir()?,
             };
             std::fs::create_dir_all(&data_dir)?;
             init_logging(&data_dir);
@@ -1676,21 +2876,52 @@ pub fn run() {
             info!(pid = std::process::id(), version = env!("CARGO_PKG_VERSION"),
                 development = cfg!(debug_assertions), executable = ?std::env::current_exe(), "应用进程启动（新一次运行）");
             let settings = load_settings(&data_dir);
+            #[cfg(desktop)]
+            {
+                // tauri.windows.conf.json 禁用了自动建窗，main 窗稍后才通过 OleInitialize 初始化 STA COM；
+                // 此处绝不能提前触发 CoInitializeEx(COINIT_MULTITHREADED)，否则 builder.build() 会因 RPC_E_CHANGED_MODE 崩溃。
+                p2pcli_screen::set_win_mic_device(settings.screen_mic_device.clone());
+                p2pcli_screen::set_win_service_data_dir(data_dir.clone());
+                // 若启用了 Windows 系统服务，先通知其停止无人值守待命 Node，确保单一 Node 互不冲突
+                win_service::notify_gui_started(&data_dir);
+            }
+            #[cfg(desktop)]
+            let (autostart_enabled, autostart_silent, silent_launch) = {
+                let args: Vec<String> = std::env::args().collect();
+                let enabled = !settings.autostart_off;
+                let silent_pref = !settings.autostart_show_window;
+                let force_show = autostart::consume_restart_show_window(&data_dir);
+                (
+                    enabled,
+                    silent_pref,
+                    !force_show && autostart::should_launch_silent(&args, silent_pref),
+                )
+            };
+            let initial_proxy = match resolve_proxy_settings(&settings) {
+                Ok((p, _)) => p,
+                Err(e) => {
+                    warn!("忽略无效代理配置，回退直连：{e}");
+                    None
+                }
+            };
             let delegate = Arc::new(UiDelegate {
                 app: app.handle().clone(),
                 pending: Mutex::new(HashMap::new()),
                 pending_files: Mutex::new(HashMap::new()),
                 pending_screens: Mutex::new(HashMap::new()),
+                pending_relay_offers: Mutex::new(HashMap::new()),
+                pending_hops: Mutex::new(HashMap::new()),
             });
             let cfg = NodeConfig {
                 data_dir: data_dir.clone(),
                 session_program: bundled_session_program()?,
                 device_name: settings.device_name.clone(),
                 server: effective_server(&settings),
-                proxy: settings.proxy.clone(),
-                relays: effective_relay(&settings)
-                    .map(|r| r.split(',').map(|u| u.trim().to_string()).collect())
-                    .unwrap_or_default(),
+                extra_servers: effective_extra_servers(&settings),
+                proxy: initial_proxy,
+                bind_physical_nic: settings.bind_physical_nic,
+                trust_overlay_nics: settings.trust_overlay_nics,
+                relay_pool: Some(effective_relay_pool(&settings)),
                 lan: true,
                 // 手机不在局域网里显示自己：它不能被连，显示出来别人点了也连不上
                 lan_visible: cfg!(desktop) && !settings.lan_hidden,
@@ -1703,7 +2934,11 @@ pub fn run() {
             info!(id = %node.id(), "P2PCLI 已启动");
             // 远程画面的硬件实现挂到被连方上；换网络配置时 Host 沿用同一个，挂一次就够
             #[cfg(desktop)]
-            screen::attach_backend(&node);
+            {
+                screen::attach_backend(&node);
+                screen::apply_win_clip_config(&settings);
+                node.host.set_disconnect_lock(settings.screen_disconnect_lock);
+            }
 
             app.manage(AppState {
                 node: RwLock::new(node),
@@ -1715,13 +2950,25 @@ pub fn run() {
                 terms: Mutex::new(HashMap::new()),
                 lsps: Mutex::new(HashMap::new()),
                 forwards: Mutex::new(HashMap::new()),
+                reverses: Mutex::new(HashMap::new()),
                 editor_windows: Mutex::new(HashMap::new()),
                 screens: Mutex::new(HashMap::new()),
                 screen_windows: Mutex::new(HashMap::new()),
-                screen_held: Mutex::new(Default::default()),
+                #[cfg(desktop)]
+                screen_bounds: Arc::new(screen::ScreenBoundsStore::load(&data_dir)),
+                #[cfg(desktop)]
+                key_grab: screen::KeyGrabManager::default(),
+                #[cfg(desktop)]
+                clip_syncs: Mutex::new(HashMap::new()),
+                #[cfg(desktop)]
+                rescue: rescue::create_manager(app.handle().clone()),
+                held: Mutex::new(Default::default()),
                 next: AtomicU64::new(1),
                 local_conn: AtomicU64::new(0),
             });
+
+            #[cfg(desktop)]
+            friend_relay::auto_start(app.handle());
 
             // 本机自己也是一台能开终端的设备：建一条常驻连接，不走网络。手机上没有本机终端，local_conn 留 0
             #[cfg(desktop)]
@@ -1732,6 +2979,11 @@ pub fn run() {
                 state.remotes.lock().unwrap().insert(conn_id, Arc::new(local));
                 state.local_conn.store(conn_id, Ordering::Relaxed);
             }
+
+            // 记住的端口转发：本机端口先听起来，有连接进来再连对方
+            forwards::restore(app.handle());
+
+            watch_physical_nic(app.handle().clone());
 
             #[cfg(desktop)]
             update::auto_install_for_test(app.handle());
@@ -1746,9 +2998,31 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 let dir = data_dir.clone();
-                std::thread::spawn(move || cli::auto_install(&dir));
-                let hint_on = !app.state::<AppState>().settings.lock().unwrap().ai_hint_off;
+                // 便携版与 Canary 不在启动时自动覆写全局命令行、SSH 配置与 AI 使用说明
+                let portable = portable();
+                let canary = p2pcli_core::channel::is_canary();
+                let auto_global = p2pcli_core::channel::should_auto_install_global_entries(
+                    p2pcli_core::channel::current(),
+                    portable,
+                );
+                if portable {
+                    info!(dir = %data_dir.display(), "便携版：数据放在程序旁边");
+                }
+                if canary {
+                    info!("Canary 通道：跳过启动时自动覆写全局命令行、SSH 配置与 AI 使用说明");
+                }
+                std::thread::spawn(move || {
+                    if auto_global {
+                        cli::auto_install(&dir);
+                    }
+                    // 命令行装好以后：已经生成过的 SSH 配置按现在的格式重写一遍（Canary 不碰全局 ~/.ssh/p2pcli_hosts）
+                    if !canary {
+                        ssh::refresh(&dir);
+                    }
+                });
+                let hint_on = auto_global && !app.state::<AppState>().settings.lock().unwrap().ai_hint_off;
                 std::thread::spawn(move || ai_hint::auto_install(hint_on));
+                autostart::auto_sync_on_startup(autostart_enabled, autostart_silent, portable);
             }
 
             // 传输进度：有变化就推给界面
@@ -1790,10 +3064,18 @@ pub fn run() {
                 loop {
                     tick.tick().await;
                     let node = handle.state::<AppState>().node();
-                    let current = serde_json::json!({ "status": node.rdv.as_ref().map(|r| r.status()), "code": node.rdv.as_ref().and_then(|r| r.code()), "name": node.me.name, "lan": node.nearby(), "devices": node.devices() });
+                    let current = serde_json::json!({ "status": node.rdv.as_ref().map(|r| r.status()), "servers": node.rdv.as_ref().map(|r| r.servers()).unwrap_or_default(), "code": node.rdv.as_ref().and_then(|r| r.code()), "name": node.me.name, "lan": node.nearby(), "devices": node.devices() });
                     if current != previous { let _ = handle.emit("server-status", &current); previous = current; }
                 }
             });
+
+            // macOS / Linux Canary 更新主窗口标题以便与正式版区分
+            #[cfg(all(desktop, not(windows)))]
+            if p2pcli_core::channel::is_canary()
+                && let Some(win) = app.get_webview_window("main")
+            {
+                let _ = win.set_title(p2pcli_core::channel::APP_NAME);
+            }
 
             // macOS 主窗口一创建先隐藏红绿灯，等前端启动屏淡出后再恢复显示
             #[cfg(target_os = "macos")]
@@ -1815,26 +3097,35 @@ pub fn run() {
                     .iter()
                     .find(|window| window.label == "main")
                     .ok_or_else(|| anyhow::anyhow!("缺少主窗口配置"))?;
-                tauri::WebviewWindowBuilder::from_config(app, config)?
+                let mut builder = tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .title(p2pcli_core::channel::APP_NAME)
+                    .visible(false)
                     // 与 styles.css 的标题栏高度一致，控件由 Win32 层承载。
-                    .window_controls_height(44)
-                    .build()?;
+                    .window_controls_height(44);
+                if let Some(dir) = portable_webview_dir() {
+                    builder = builder.data_directory(dir);
+                }
+                builder.build()?;
             }
 
             // 托盘图标：只有桌面端有
             #[cfg(desktop)]
             {
-            let show = MenuItem::with_id(app, "show", "显示 P2PCLI", true, None::<&str>)?;
+            let show_label = format!("显示 {}", p2pcli_core::channel::APP_NAME);
+            let show = MenuItem::with_id(app, "show", &show_label, true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
             let mut tray = TrayIconBuilder::with_id("main")
-                .tooltip("P2PCLI")
+                .tooltip(p2pcli_core::channel::APP_NAME)
                 .menu(&menu)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "show" => show_main(app),
                     "quit" => {
                         let state = app.state::<AppState>();
+                        #[cfg(desktop)]
+                        state.rescue.revoke();
                         tauri::async_runtime::block_on(state.node().shutdown());
+                        win_service::notify_gui_exiting();
                         app.exit(0);
                     }
                     _ => {}
@@ -1842,14 +3133,42 @@ pub fn run() {
             // Mac 菜单栏按苹果的规矩用单色模板图，系统按菜单栏深浅自动染色；Windows 托盘用彩色图标
             #[cfg(target_os = "macos")]
             {
-                tray = tray.icon(tauri::include_image!("icons/tray-template.png")).icon_as_template(true);
+                let tray_icon = if p2pcli_core::channel::is_canary() {
+                    tauri::include_image!("icons/canary/tray-template.png")
+                } else {
+                    tauri::include_image!("icons/tray-template.png")
+                };
+                tray = tray.icon(tray_icon).icon_as_template(true);
             }
             #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
-            if let Err(e) = tray.build(app) {
-                warn!("托盘图标创建失败：{e}");
+            // Windows 的习惯：左键点托盘直接打开主窗口，右键才出菜单（Mac 菜单栏左键就该弹菜单，不动）
+            #[cfg(target_os = "windows")]
+            {
+                tray = tray.show_menu_on_left_click(false).on_tray_icon_event(|tray, ev| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = ev
+                    {
+                        show_main(tray.app_handle());
+                    }
+                });
+            }
+            let tray_ok = match tray.build(app) {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!("托盘图标创建失败：{e}");
+                    false
+                }
+            };
+            if silent_launch && tray_ok {
+                info!("检测到 --autostart 且已启用静默启动，主窗口收敛至系统托盘");
+            } else {
+                show_main(app.handle());
             }
             }
             Ok(())
@@ -1857,9 +3176,24 @@ pub fn run() {
         .on_window_event(|window, event| {
             // 编辑器窗口照常关；关掉以后它排队的请求也不要了
             if window.label() != "main" {
-                if let WindowEvent::Destroyed = event {
-                    window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
-                    screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
+                match event {
+                    #[cfg(desktop)]
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        screen::window_bounds_changed(&window.app_handle().state::<AppState>(), window, false);
+                    }
+                    #[cfg(desktop)]
+                    WindowEvent::CloseRequested { .. } => {
+                        screen::window_bounds_changed(&window.app_handle().state::<AppState>(), window, true);
+                    }
+                    WindowEvent::Destroyed => {
+                        window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
+                        screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
+                    }
+                    #[cfg(desktop)]
+                    WindowEvent::Focused(focused) => {
+                        screen::window_focused(&window.app_handle().state::<AppState>(), window.label(), *focused);
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -1881,18 +3215,48 @@ pub fn run() {
             screen::stop_screen_share,
             screen::screen_settings,
             screen::set_screen_settings,
+            screen::set_screen_clip_settings,
+            screen::set_screen_disconnect_lock,
+            screen::set_screen_privacy,
+            screen::screen_privacy_pick_image,
+            screen::screen_privacy_preview,
+            screen::screen_privacy_thumbnails,
             screen::screen_request_permission,
             screen::screen_open_permission_settings,
             screen::screen_guide_done,
             screen::remote_supports_screen,
             screen::open_screen_window,
             screen::screen_window_info,
+            screen::screen_reconnect,
+            screen::screen_set_key_grab,
+            screen::screen_local_lock_keys,
             screen::screen_set_fullscreen,
+            screen::screen_get_window_tabs,
+            screen::screen_set_active_tab,
+            screen::screen_reorder_tabs,
+            screen::screen_close_tab,
+            screen::screen_detach_tab,
+            screen::screen_merge_to_hub,
+            screen::screen_set_tabbed_mode,
+            screen::screen_set_pip,
+            screen::screen_set_pip_opacity,
             screen::screen_open,
             screen::screen_send,
+            screen::screen_set_clipboard,
+            screen::screen_set_audio,
+            screen::screen_set_mic,
+            screen::screen_push_mic_pcm,
+            screen::win_vdd_status,
+            screen::win_vdd_install,
+            screen::win_vdd_set_enabled,
+            screen::win_mic_status,
+            screen::win_mic_select,
             screen::screen_close,
             screen::screen_connection,
             screen::screen_report,
+            clip_sync_list,
+            clip_sync_start,
+            clip_sync_stop,
             remote_info,
             overview,
             collab_request,
@@ -1903,6 +3267,10 @@ pub fn run() {
             notify,
             scan_nearby,
             diagnose,
+            repair_os_ipv6,
+            open_router_admin,
+            get_network_boost,
+            set_network_boost,
             show_logs,
             refresh_password,
             remove_paired,
@@ -1914,6 +3282,11 @@ pub fn run() {
             respond_files,
             send_files,
             transfers,
+            connect_ticket,
+            pick_local_dir,
+            pull_files,
+            put_files,
+            screen_drop_files,
             pick_paths,
             set_inbox_dir,
             stage_file,
@@ -1925,6 +3298,14 @@ pub fn run() {
             set_ai_hint_auto,
             ai_hint_apply,
             install_cli,
+            ssh::ssh_status,
+            ssh::ssh_add_include,
+            ssh::open_in_editor,
+            web_ide::web_ide_status,
+            web_ide::web_ide_start,
+            web_ide::web_ide_set_proxy,
+            web_ide::web_ide_stop,
+            web_ide::web_ide_open_license,
             kick,
             remove_trusted,
             forget_recent,
@@ -1941,6 +3322,9 @@ pub fn run() {
             launch_agent,
             choose_agent_option,
             send_agent_message,
+            collab_bind_terminal,
+            collab_wake_terminal,
+            collab_reconcile_artifacts,
             end_terminal,
             list_dir,
             change_dir,
@@ -1955,16 +3339,53 @@ pub fn run() {
             editor_take_requests,
             editor_connection,
             list_ports,
-            forward_port,
-            stop_forward,
-            port_forwards,
-            open_forward,
+            forwards::forward_port,
+            forwards::keep_forward,
+            forwards::stop_forward,
+            forwards::port_forwards,
+            forwards::open_forward,
+            reverse_info,
+            reverse_forward,
+            stop_reverse,
+            reverse_forwards,
             open_localhost,
             term_input,
             term_resize,
             term_close,
             get_settings,
             save_settings,
+            detect_system_proxy,
+            set_autostart,
+            win_service_status,
+            win_service_install,
+            win_service_uninstall,
+            win_service_start,
+            win_service_stop,
+            relay::relay_probe_pool,
+            relay::relay_parse_link,
+            relay::relay_build_link,
+            relay::relay_pick_qr_image,
+            relay::relay_decode_qr_bytes,
+            relay::relay_ssh_deploy,
+            friend_relay::friend_relay_status,
+            friend_relay::friend_relay_set_enabled,
+            friend_relay::friend_relay_update_config,
+            friend_relay::friend_relay_create_token,
+            friend_relay::friend_relay_revoke_token,
+            friend_relay::friend_relay_kick_peer,
+            friend_relay::friend_relay_unblock_peer,
+            friend_relay::friend_relay_reset_quota,
+            friend_relay::friend_relay_lend_to_peer,
+            friend_relay::respond_relay_offer,
+            friend_relay::respond_hop_request,
+            friend_relay::friend_hop_stop_session,
+            friend_relay::friend_hop_register_standby,
+            friend_relay::connect_via_hop,
+            rescue::rescue_status,
+            rescue::rescue_start,
+            rescue::rescue_respond,
+            rescue::rescue_kick_viewer,
+            rescue::rescue_revoke,
             restart,
             selftest_config,
             selftest_report,
@@ -1974,6 +3395,9 @@ pub fn run() {
 
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = &event {
+            #[cfg(desktop)]
+            app.state::<AppState>().rescue.revoke();
+            win_service::notify_gui_exiting();
             info!(pid = std::process::id(), "应用进程正常退出；保留后台会话");
         }
         #[cfg(target_os = "macos")]
@@ -1983,4 +3407,20 @@ pub fn run() {
         #[cfg(not(target_os = "macos"))]
         let _ = (app, event);
     });
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_follow_release_channel() {
+        let s = Settings::default();
+        let parsed: Settings = serde_json::from_str("{}").unwrap();
+        let expect_canary = p2pcli_core::channel::is_canary();
+        assert_eq!(s.autostart_off, expect_canary);
+        assert_eq!(s.ai_hint_off, expect_canary);
+        assert_eq!(parsed.autostart_off, expect_canary);
+        assert_eq!(parsed.ai_hint_off, expect_canary);
+    }
 }

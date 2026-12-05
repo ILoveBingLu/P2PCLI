@@ -7,9 +7,12 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { api, type Overview, type SessionSummary } from "../api";
 import { InUseIndicator } from "./InUseIndicator";
+import { FriendRelayIndicator } from "./FriendRelayIndicator";
 import { LocalDevicePopover } from "./LocalDevicePopover";
 import { PhonePairPopover } from "./PhonePairPopover";
+import { RescueHostPopover } from "./RescueHostPopover";
 import { sidebarShortcut } from "./useSidebar";
+import { isCanaryVersion, useAppVersion } from "./useAppVersion";
 import { t } from "@/i18n";
 
 export function Titlebar({
@@ -42,6 +45,8 @@ export function Titlebar({
   /** 断开一个正连着本机的设备 */
   onKick: (session: SessionSummary) => void;
 }) {
+  const version = useAppVersion();
+  const canary = isCanaryVersion(version);
   const nativeMac = isTauri() && /Macintosh/.test(navigator.userAgent);
   const nativeWindows = isTauri() && /Windows/.test(navigator.userAgent);
 
@@ -54,7 +59,8 @@ export function Titlebar({
         <img className="brand-symbol" src={logo} alt="" draggable={false} />
         <div className="flex items-center gap-1.5">
           <strong>P2PCLI</strong>
-          <Badge className="border border-[#b78c3f]/50 bg-[#17130c] text-[#e7c477]">Beta</Badge>
+          {canary && <Badge className="border border-amber-400/60 bg-amber-500/15 text-amber-300">Canary</Badge>}
+          {version && <Badge className="border border-[#b78c3f]/50 bg-[#17130c] tabular-nums text-[#e7c477]">v{version}</Badge>}
         </div>
       </div>
       <Button
@@ -82,10 +88,12 @@ export function Titlebar({
       </Button>
       <div className="titlebar-spacer titlebar-drag" data-tauri-drag-region />
       <div className="titlebar-actions">
+        <FriendRelayIndicator onOpenSettings={onSettings} />
         <InUseIndicator sessions={ov?.sessions ?? []} screens={ov?.screen_viewers ?? []} onKick={onKick}
           onStopScreen={(v) => void api.stopScreenShare(v.id).then(onRefresh)} />
         <Badge variant="outline">{terminalCount} {t("个终端")}</Badge>
         {connectionAction}
+        <RescueHostPopover />
         <PhonePairPopover ov={ov} />
         <LocalDevicePopover ov={ov} onRefresh={onRefresh} open={localDeviceOpen} onOpenChange={onLocalDeviceOpenChange} />
         <Button

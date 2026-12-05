@@ -95,7 +95,7 @@ pub struct AgentSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// 权限模式，用各家自己的叫法。Claude Code：default、acceptEdits、plan、auto、bypassPermissions、dontAsk；
-    /// ZCode：build、edit、yolo、plan
+    /// ZCode：build、edit、yolo、plan；Antigravity：default、accept-edits、auto、plan
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// 能切到的模型。Claude Code 的别名是固定的，写在界面里；ZCode 按那台电脑上的配置来
@@ -145,6 +145,8 @@ struct Known {
 const KNOWN: &[Known] = &[
     Known { kind: "claude", name: "Claude Code", names: &["claude"], markers: &["@anthropic-ai/claude-code", "/claude/versions/"] },
     Known { kind: "codex", name: "Codex", names: &["codex"], markers: &["@openai/codex"] },
+    // Antigravity CLI 是谷歌接替 Gemini CLI 的新命令行，命令叫 agy；老的 Gemini CLI 还有人在用，照样认
+    Known { kind: "antigravity", name: "Antigravity CLI", names: &["agy"], markers: &[] },
     Known { kind: "gemini", name: "Gemini CLI", names: &["gemini"], markers: &["@google/gemini-cli"] },
     Known { kind: "opencode", name: "OpenCode", names: &["opencode"], markers: &["opencode-ai"] },
     Known { kind: "cursor", name: "Cursor Agent", names: &["cursor-agent"], markers: &["cursor-agent"] },
@@ -190,6 +192,16 @@ impl Default for Processes {
     }
 }
 
+fn is_ignorable_shell_helper(name: &str) -> bool {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let base = base.trim_end_matches(".exe");
+    base.starts_with("gitstatusd") || matches!(base, "conhost" | "openconsole")
+}
+
 impl Processes {
     pub fn fresh_agent_under(&mut self, root: u32) -> Option<(u32, &'static str, &'static str)> {
         self.at = None;
@@ -202,7 +214,13 @@ impl Processes {
         let Some(process) = self.sys.process(pid) else { return false };
         crate::launchers::is_shell(command)
             && crate::launchers::is_shell(&process.name().to_string_lossy())
-            && self.children.get(&pid).is_none_or(|children| children.is_empty())
+            && self.children.get(&pid).is_none_or(|children| {
+                children.iter().all(|child| {
+                    self.sys
+                        .process(*child)
+                        .is_some_and(|p| is_ignorable_shell_helper(&p.name().to_string_lossy()))
+                })
+            })
     }
 
     fn refresh(&mut self) {
@@ -346,9 +364,14 @@ fn waiting(lines: &[String]) -> bool {
     if bottom.iter().any(|l| CONFIRM_HINTS.iter().any(|h| l.contains(h))) {
         return true;
     }
-    // 编号选项 1. 2. …：带选中标记，或者底下有取消提示
-    let options: Vec<(bool, u32)> = tail.iter().filter_map(|l| option(l)).collect();
-    let numbered = options.iter().any(|o| o.1 == 1) && options.iter().any(|o| o.1 == 2);
+    // 编号选项 1. 2. …：带选中标记，或者底下有取消提示。选项得是屏幕最底下那一块（下面最多几行提示），
+    // 不然 AI 回复里的“● 1. …”列表也会被当成在等你选，输入框就被锁住了
+    let rows: Vec<(usize, (bool, u32))> = tail.iter().enumerate().filter_map(|(i, l)| option(l).map(|o| (i, o))).collect();
+    // 选项下面出现了输入框的提示符（“>”“❯”开头的一行）：AI 停在输入框等你打字，上面那串编号是它的回复
+    let prompt_below = |i: usize| tail[i + 1..].iter().any(|l| ["❯", "›", ">"].iter().any(|p| l == p || l.starts_with(&format!("{p} "))));
+    let near_bottom = rows.last().is_some_and(|(i, _)| tail.len() - i <= 6 && !prompt_below(*i));
+    let options: Vec<(bool, u32)> = rows.into_iter().map(|(_, o)| o).collect();
+    let numbered = near_bottom && options.iter().any(|o| o.1 == 1) && options.iter().any(|o| o.1 == 2);
     if numbered && (options.iter().any(|o| o.0) || bottom.iter().any(|l| l.contains("esc to cancel"))) {
         return true;
     }
@@ -561,6 +584,7 @@ impl Settings {
         let settings = match kind {
             "claude" => self.claude(pid, screen),
             "zcode" => self.zcode(screen),
+            "antigravity" => antigravity_footer(screen),
             _ => return None,
         };
         (settings != AgentSettings::default()).then_some(settings)
@@ -783,6 +807,38 @@ fn zcode_catalog(config: &serde_json::Value) -> ZcodeCatalog {
     catalog
 }
 
+/// Antigravity 的执行模式（默认模式时状态栏不写）
+const ANTIGRAVITY_MODES: &[&str] = &["accept-edits", "auto", "plan"];
+const ANTIGRAVITY_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Antigravity 最底下一行右边是“模式 · 模型 · 思考强度”，比如“auto · Gemini 4 Neon · xhigh”；
+/// 默认模式时没有模式那一段，只有“Gemini 4 Neon · xhigh”
+fn antigravity_footer(screen: &str) -> AgentSettings {
+    for line in screen.lines().rev().map(str::trim_end).filter(|l| !l.trim().is_empty()).take(3) {
+        // 左边是“? for shortcuts”“esc to cancel”这些提示，和右边隔着一大段空格
+        let Some(right) = line.rsplit("   ").map(str::trim).find(|p| !p.is_empty()) else { continue };
+        let parts: Vec<&str> = right.split(" · ").map(str::trim).collect();
+        if parts.len() < 2 || parts.iter().any(|p| p.is_empty() || p.chars().count() > 60) {
+            continue;
+        }
+        let (mode, rest) = match ANTIGRAVITY_MODES.contains(&parts[0]) {
+            true => (parts[0], &parts[1..]),
+            false => ("default", &parts[..]),
+        };
+        let effort = rest.get(1).filter(|e| ANTIGRAVITY_EFFORTS.contains(&e.to_lowercase().as_str()));
+        if rest.len() > 2 || (rest.len() == 2 && effort.is_none()) {
+            continue;
+        }
+        return AgentSettings {
+            model: Some(rest[0].to_string()),
+            effort: effort.map(|e| e.to_lowercase()),
+            mode: Some(mode.to_string()),
+            ..Default::default()
+        };
+    }
+    AgentSettings::default()
+}
+
 /// ZCode 最底下的状态栏：“◈ bigmodel/GLM-5.3-Flash ─ ◉ build ─ ⚡ high ─ ctx 99% left”；
 /// 窗口窄的时候后面几项会被挤掉，等你确认时整行被确认框盖住
 fn zcode_footer(screen: &str) -> AgentSettings {
@@ -838,6 +894,28 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
+    /// 照 Antigravity CLI 1.5.19 真实的屏幕：底下一行右边是模式、模型、强度；确认命令时是编号选项；干活时转圈
+    #[test]
+    fn antigravity_footer_and_states() {
+        let bar = "─".repeat(60);
+        let idle = format!("> /effort\n  ⎿  Exited /effort command\n{bar}\n>\n{bar}\n? for shortcuts                                                    auto · Gemini 4 Neon · xhigh\n");
+        let s = antigravity_footer(&idle);
+        assert_eq!((s.mode.as_deref(), s.model.as_deref(), s.effort.as_deref()), (Some("auto"), Some("Gemini 4 Neon"), Some("xhigh")));
+        assert_eq!(state("", &idle), AgentState::Idle);
+        // 默认模式：没有模式那一段
+        let s = antigravity_footer("? for shortcuts                                                           Gemini 4 Neon · xhigh");
+        assert_eq!((s.mode.as_deref(), s.model.as_deref(), s.effort.as_deref()), (Some("default"), Some("Gemini 4 Neon"), Some("xhigh")));
+        let s = antigravity_footer("? for shortcuts                                               accept-edits · Claude Opus 5.5 · high");
+        assert_eq!((s.mode.as_deref(), s.model.as_deref()), (Some("accept-edits"), Some("Claude Opus 5.5")));
+        // 状态栏没出来（刚启动、被盖住）：什么都不给，不能当成默认模式
+        assert_eq!(antigravity_footer("Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit"), AgentSettings::default());
+        let working = format!("> Run the shell command: echo hi\n⣾  Generating...\n{bar}\n>\n{bar}\nesc to cancel                                                  Gemini 4 Neon · xhigh\n");
+        assert_eq!(state("", &working), AgentState::Working);
+        let asking = "Requesting permission for:\n   echo hi\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with 'echo'\n  3. Yes, and always allow for commands that start with 'echo' (Persist to settings.json)\n  4. No, cancel\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel                                                  Gemini 4 Neon · xhigh\n";
+        assert_eq!(state("", asking), AgentState::Waiting);
+        assert_eq!(antigravity_footer(asking).mode.as_deref(), Some("default"));
+    }
+
     fn cmd(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
     }
@@ -856,6 +934,8 @@ mod tests {
         assert_eq!(kind("node.exe", &[r"C:\Program Files\nodejs\node.exe", r"C:\Users\a\AppData\Roaming\npm\node_modules\@google\gemini-cli\dist\index.js"]), Some("gemini"));
         // 改过进程标题的 Node 程序，命令行第一个参数就是名字
         assert_eq!(kind("node", &["gemini"]), Some("gemini"));
+        assert_eq!(kind("agy", &["/Users/a/.local/bin/agy"]), Some("antigravity"));
+        assert_eq!(kind("agy.exe", &[r"C:\Users\a\AppData\Local\agy\bin\agy.exe", "-c"]), Some("antigravity"));
         // Python 写的
         assert_eq!(kind("python3.12", &["/usr/bin/python3.12", "/Users/a/.local/bin/aider", "--model", "x"]), Some("aider"));
         // Windows 的 exe
@@ -1261,5 +1341,15 @@ Type to filter · number selects · Up/Down choose · Ctrl+O details · ←/→ 
         // 关掉了推理的、没写强度的都没有
         assert_eq!(catalog.levels.len(), 1);
         assert!(!format!("{catalog:?}").contains("not-a-real-key"), "配置里的 key 不能带出来");
+    }
+
+    #[test]
+    fn ignorable_shell_helpers_exclude_interactive_programs() {
+        for helper in ["gitstatusd", "gitstatusd-darwin-arm64", "conhost.exe", "OpenConsole.exe"] {
+            assert!(is_ignorable_shell_helper(helper), "{helper}");
+        }
+        for app in ["claude", "codex", "vim", "python3", "bash", "powershell.exe"] {
+            assert!(!is_ignorable_shell_helper(app), "{app}");
+        }
     }
 }

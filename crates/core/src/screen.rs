@@ -16,19 +16,34 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
-use crate::path::{self, PathKind};
+#[cfg(test)]
+use crate::path::PathKind;
+use crate::path;
+use crate::relay::{ScreenPathAllowance, ScreenRelayPolicy};
+pub use crate::screen_keys::LockKeys;
 
 /// 能力名：两边都有才显示远程画面的按钮
 pub const SCREEN_V1: &str = "screen_v1";
+/// 单帧截屏（给 AI 看对方屏幕）：被连方有远程画面实现时才报
+pub const SCREENSHOT_V1: &str = "screenshot_v1";
+
+/// 截的一张图
+#[derive(Debug, Clone)]
+pub struct Screenshot {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
 
 const KIND_MSG: u8 = 1;
 const KIND_VIDEO: u8 = 2;
@@ -38,10 +53,14 @@ const MAX_SCREEN_FRAME: usize = 16 << 20;
 pub const VIDEO_PRIORITY: i32 = -10;
 
 /// 最早没确认的帧排队超过这么久就不再要新帧（在最小延迟之上）。
-/// 笔记本 Wi-Fi 省电时确认会周期性晚到 100 多毫秒，上限要比这个抖动宽
+/// 笔记本 Wi-Fi 省电时确认会周期性晚到 100 多毫秒，上限要比这个抖动宽；
+/// 高往返跨境链路上还会按 1.5 倍最小延迟放宽到上限 `MAX_QUEUE_CAP`，容忍单次 QUIC 快速重传
 const MAX_QUEUE: Duration = Duration::from_millis(200);
+const MAX_QUEUE_CAP: Duration = Duration::from_millis(600);
 /// 一段时间里连最快的确认都排队超过这么久，才算真的堵了
 const CONGESTED_QUEUE: Duration = Duration::from_millis(60);
+/// 单流丢包重传容忍上限：仅当 QUIC 自身未见排队膨胀且带宽裕量充足时生效
+const RETRANSMIT_QUEUE_CAP: Duration = Duration::from_millis(300);
 /// 一段时间里至少有这么多次确认，才按最快的那次判断
 const MIN_SAMPLES: usize = 3;
 /// 多久读一次指针：60 帧每秒
@@ -56,7 +75,8 @@ const MIN_BITRATE: u32 = 300_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Quality {
-    /// 清晰：原始分辨率（长边最多 3840，H.264 的上限附近），适合看小字
+    /// 清晰：原生分辨率（Retina、4K、5K 屏都按实际像素传，不缩小），适合看小字。
+    /// H.264 最多到 3840（再大很多解码器解不了），H.265 到 8192
     Sharp,
     /// 均衡：长边最多 1920
     #[default]
@@ -65,20 +85,38 @@ pub enum Quality {
     Smooth,
 }
 
+/// 屏幕报不出刷新率（老版本、系统读不到）时按这个算
+pub const DEFAULT_REFRESH_HZ: u32 = 60;
+/// 流畅档固定的帧率
+const SMOOTH_FPS: u32 = 30;
+
 impl Quality {
-    pub fn max_long_edge(self) -> u32 {
+    /// 长边上限。清晰档不缩小，只受编码格式限制
+    pub fn max_long_edge(self, codec: VideoCodec) -> u32 {
         match self {
-            Quality::Sharp => 3840,
+            Quality::Sharp => match codec {
+                VideoCodec::H265 => 8192,
+                VideoCodec::H264 => 3840,
+            },
             Quality::Balanced => 1920,
             Quality::Smooth => 1280,
         }
     }
-    pub fn fps(self) -> u32 {
-        match self {
-            Quality::Sharp | Quality::Balanced => 60,
-            Quality::Smooth => 30,
+    /// 帧率跟着两边的屏幕走：取被连方屏幕和观看方屏幕刷新率里小的那个，不另外封顶
+    /// （两边都是 144 Hz 就按 144 帧抓）。哪边报不出来就只看另一边，都报不出来按 60。
+    /// 编码、网络跟不上时由确认的节奏自然少发，不用在这里压。流畅档是给网差时用的，固定 30 帧
+    pub fn fps(self, host_hz: u32, viewer_hz: u32) -> u32 {
+        if self == Quality::Smooth {
+            return SMOOTH_FPS;
+        }
+        match (host_hz, viewer_hz) {
+            (0, 0) => DEFAULT_REFRESH_HZ,
+            (h, 0) => h,
+            (0, v) => v,
+            (h, v) => h.min(v),
         }
     }
+    /// 60 帧时的码率上限；帧率更高时按 [`scaled_bitrate`] 同比放大
     pub fn max_bitrate(self) -> u32 {
         match self {
             Quality::Sharp => 60_000_000,
@@ -96,8 +134,22 @@ impl Quality {
     }
 }
 
+/// 帧率高于 60 时码率上限同比放大：每帧分到的码率不变，高刷不会更糊
+pub fn scaled_bitrate(bps: u32, fps: u32) -> u32 {
+    (bps as u64 * fps.max(DEFAULT_REFRESH_HZ) as u64 / DEFAULT_REFRESH_HZ as u64).min(u32::MAX as u64) as u32
+}
+
+/// 屏幕的一种分辨率，按系统界面的大小算：macOS 的 HiDPI 档字和界面一样大，实际像素是两倍，更细
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidpi: bool,
+}
+
 /// 被连方的一块屏幕
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DisplayInfo {
     /// 系统里的编号，转成字符串
     pub id: String,
@@ -106,6 +158,22 @@ pub struct DisplayInfo {
     pub width: u32,
     pub height: u32,
     pub primary: bool,
+    /// 刷新率（Hz），读不到是 0。老版本不带
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub refresh_hz: u32,
+    /// 能换成的分辨率：只在观看方能操作、被连方能换时带
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<DisplayMode>,
+    /// 现在的分辨率（带了 modes 时才有）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DisplayMode>,
+    /// P2PCLI 建的虚拟屏（本机看不见，远程用）
+    #[serde(default, rename = "virtual", skip_serializing_if = "std::ops::Not::not")]
+    pub is_virtual: bool,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// 解码器配置：WebCodecs 的 VideoDecoderConfig 直接能用
@@ -123,28 +191,10 @@ pub struct VideoConfig {
     /// 色域；老版本不带，就是 sRGB（BT.709 原色）
     #[serde(default, skip_serializing_if = "Primaries::is_default")]
     pub primaries: Primaries,
-    /// 画面怎么排的；老版本不带，就是普通的 4:2:0
-    #[serde(default, skip_serializing_if = "Layout::is_default")]
-    pub layout: Layout,
-}
-
-/// 一帧画面里像素怎么排
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Layout {
-    /// 普通的 4:2:0：四个像素共用一份颜色，彩色小字、细线会发虚
-    #[default]
-    Yuv420,
-    /// 4:4:4 叠成一张灰度图：编码的画面宽 W、高 3H，亮度平面从上到下依次是全分辨率的 Y、Cb、Cr
-    /// （BT.709 矩阵、全范围），色度平面全是 128。解码后按 [`unpack_yuv444_stacked`] 合成彩色，
-    /// 每个像素都有自己的颜色。解码配置里的宽高是编码画面的（高是原画面的三倍）
-    Yuv444Stacked,
-}
-
-impl Layout {
-    fn is_default(&self) -> bool {
-        *self == Layout::Yuv420
-    }
+    /// 码流本身就是 4:4:4（H.265 的 4:4:4 档次）：每个像素都有自己的颜色。假是普通的 4:2:0
+    /// （四个像素共用一份颜色，彩色小字、细线会发虚）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chroma444: bool,
 }
 
 /// 画面的色域
@@ -164,15 +214,13 @@ impl Primaries {
     }
 }
 
-/// 4:4:4 时画面长边最多这么大
-const YUV444_MAX_LONG_EDGE: u32 = 2560;
-
 /// 编码器实际出的颜色格式，被连方按它给解码配置打标记
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ColorFormat {
     pub full_range: bool,
     pub primaries: Primaries,
-    pub layout: Layout,
+    /// 编出来的是真正的 4:4:4
+    pub chroma444: bool,
 }
 
 /// BT.709 的亮度系数
@@ -181,7 +229,7 @@ const KB: f64 = 0.0722;
 const KG: f64 = 1.0 - KR - KB;
 
 /// 一个 RGB 像素（0~255）转成全范围 BT.709 的 Y、Cb、Cr（0~255，Cb、Cr 以 128 为零）。
-/// 两边抓屏的着色器要和这里一模一样，测试拿它当标准答案
+/// Windows 上 4:4:4 时着色器把画面转成 AYUV，要和这里一模一样，测试拿它当标准答案
 pub fn rgb_to_yuv444(r: u8, g: u8, b: u8) -> [u8; 3] {
     let (r, g, b) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
     let y = KR * r + KG * g + KB * b;
@@ -191,38 +239,55 @@ pub fn rgb_to_yuv444(r: u8, g: u8, b: u8) -> [u8; 3] {
     [q(y), q(cb), q(cr)]
 }
 
-/// [`rgb_to_yuv444`] 反过来：观看方的 WebGL 着色器用同样的公式
-pub fn yuv444_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
-    let (y, cb, cr) = (y as f64 / 255.0, cb as f64 / 255.0 - 0.5, cr as f64 / 255.0 - 0.5);
-    let r = y + 2.0 * (1.0 - KR) * cr;
-    let b = y + 2.0 * (1.0 - KB) * cb;
-    let g = (y - KR * r - KB * b) / KG;
-    let q = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-    [q(r), q(g), q(b)]
-}
+/// Windows HDR 桌面默认 SDR 白电平（nit）：读不到系统滑块值时的兜底（200 nit，对应内容缩放 2.5）
+pub const DEFAULT_HDR_SDR_WHITE_NITS: f32 = 200.0;
+/// Windows HDR 屏幕默认峰值亮度（nit）
+pub const DEFAULT_HDR_MAX_LUMINANCE_NITS: f32 = 1000.0;
+/// 色调映射膝点（低于此亮度严格保真线性，高于此亮度平滑压缩高光防发白）
+pub const HDR_TONEMAP_KNEE: f32 = 0.85;
 
-/// 参考实现：RGBA（w×h）排成 [`Layout::Yuv444Stacked`] 的亮度平面（w×3h）。平台实现在 GPU 上做同样的事
-pub fn pack_yuv444_stacked(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let n = width * height;
-    let mut out = vec![0u8; n * 3];
-    for i in 0..n {
-        let [y, cb, cr] = rgb_to_yuv444(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]);
-        out[i] = y;
-        out[n + i] = cb;
-        out[2 * n + i] = cr;
+/// 将 Windows HDR 桌面（scRGB 线性 FP16，1.0 = 80 nit）色调映射为标准 sRGB（BT.709，0~255）。
+/// Windows 捕获端着色器（`win/hdr.rs`）采用与本函数完全一致的公式，测试拿它做数学校验。
+pub fn tonemap_scrgb_to_srgb(rgb: [f32; 3], sdr_white_nits: f32, max_luminance_nits: f32) -> [u8; 3] {
+    let sdr_nits = if sdr_white_nits.is_finite() {
+        sdr_white_nits.clamp(80.0, 1000.0)
+    } else {
+        DEFAULT_HDR_SDR_WHITE_NITS
+    };
+    let max_nits = if max_luminance_nits.is_finite() {
+        max_luminance_nits
+    } else {
+        DEFAULT_HDR_MAX_LUMINANCE_NITS
+    };
+    let sdr_scale = sdr_nits / 80.0;
+    let peak_ratio = (max_nits.max(sdr_nits * 1.5) / sdr_nits).clamp(1.5, 16.0);
+    let mut lin = [0.0f32; 3];
+    for (dst, src) in lin.iter_mut().zip(rgb) {
+        let v = if src.is_finite() && src > 0.0 { src } else { 0.0 };
+        *dst = v / sdr_scale;
     }
-    out
-}
-
-/// 参考实现：[`Layout::Yuv444Stacked`] 的亮度平面（w×3h）还原成 RGBA（w×h）
-pub fn unpack_yuv444_stacked(luma: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let n = width * height;
-    let mut out = vec![255u8; n * 4];
-    for i in 0..n {
-        let [r, g, b] = yuv444_to_rgb(luma[i], luma[n + i], luma[2 * n + i]);
-        out[i * 4..i * 4 + 3].copy_from_slice(&[r, g, b]);
+    let l = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    if l > HDR_TONEMAP_KNEE {
+        let h = 1.0 - HDR_TONEMAP_KNEE;
+        let w = (peak_ratio - HDR_TONEMAP_KNEE).max(0.5);
+        let x = l - HDR_TONEMAP_KNEE;
+        let f = (x * (1.0 + x * (h / (w * w)))) / (h + x);
+        let l_out = (HDR_TONEMAP_KNEE + h * f).min(1.0);
+        let ratio = l_out / l;
+        lin[0] *= ratio;
+        lin[1] *= ratio;
+        lin[2] *= ratio;
     }
-    out
+    let encode = |c: f32| -> u8 {
+        let c = c.clamp(0.0, 1.0);
+        let v = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (v * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    [encode(lin[0]), encode(lin[1]), encode(lin[2])]
 }
 
 /// 编码好的一帧
@@ -241,7 +306,9 @@ pub struct EncodedFrame {
 #[derive(Debug, Clone)]
 pub struct CaptureOptions {
     pub display: String,
+    /// 画面长边最多多大，屏幕比它大就等比缩小
     pub max_long_edge: u32,
+    /// 目标帧率：两边屏幕刷新率里小的那个（流畅档 30）。系统按它限抓屏的间隔，编码器按它分码率
     pub fps: u32,
     pub bitrate: u32,
     /// 把鼠标指针画进画面。能单独读指针时为假：指针由观看方用本机的系统指针画，零延迟、跟手
@@ -252,8 +319,9 @@ pub struct CaptureOptions {
     pub full_range: bool,
     /// 观看方的屏幕是广色域：本机屏幕也是的话按 Display P3 传，不压成 sRGB
     pub wide_gamut: bool,
-    /// 想用 4:4:4（[`Layout::Yuv444Stacked`]）：实现做得到就用，做不到（编码器开不了这么大的画面之类）
-    /// 自己退回 4:2:0，通过 [`ScreenCapture::color`] 报实际用的。用的时候一定是全范围
+    /// 想用真正的 4:4:4（H.265 的 4:4:4 档次，码流里每个像素都有自己的颜色）：只在观看方能硬件解这种码流时才为真。
+    /// 本机硬件编码器编得了就用，编不了就是普通的 4:2:0，不拿别的办法凑；通过 [`ScreenCapture::color`] 报实际用的。
+    /// 用的时候一定是全范围
     pub yuv444: bool,
 }
 
@@ -298,7 +366,274 @@ pub trait ScreenBackend: Send + Sync + 'static {
     fn cursor(&self, _display: &str) -> Option<CursorInfo> {
         None
     }
+    /// 本机剪贴板：远程控制时和观看方互通。不支持就是空
+    fn clipboard(&self) -> Option<Arc<dyn crate::screen_clip::ClipPlatform>> {
+        None
+    }
+    /// 能抓本机正在放的声音
+    fn audio_supported(&self) -> bool {
+        false
+    }
+    /// 开始抓本机正在放的声音，一段段送进 sink（48 kHz、立体声、交错的 f32，见 [`crate::screen_audio::AudioSink`]）。
+    /// 返回的东西丢掉就停。会阻塞，别在异步任务里直接调
+    fn start_audio(&self, _sink: crate::screen_audio::AudioSink) -> Result<Box<dyn std::any::Any + Send>> {
+        bail!("这台电脑还不能传声音")
+    }
+    /// 前台程序是不是终端：Windows 的人在 Mac 的终端里按 Ctrl+C 是想中断，不是复制。读不了就是假
+    fn frontmost_terminal(&self) -> bool {
+        false
+    }
+    /// 前台程序属于哪种交互场景（一般 / 终端 / IDE）。默认沿用 frontmost_terminal()
+    fn frontmost_scene(&self) -> crate::screen_keys::FrontmostScene {
+        if self.frontmost_terminal() {
+            crate::screen_keys::FrontmostScene::Terminal
+        } else {
+            crate::screen_keys::FrontmostScene::General
+        }
+    }
+    /// 读取本机锁定键（CapsLock / NumLock / ScrollLock）当前状态；不支持就是空
+    fn lock_keys(&self) -> Option<LockKeys> {
+        None
+    }
+    /// 把本机锁定键对齐到 want，返回调整后的实际状态
+    fn sync_lock_keys(&self, _want: LockKeys) -> Result<LockKeys> {
+        Ok(LockKeys::default())
+    }
+    /// 认得 [`InputEvent`] 里后加的几种：送文字、相对移动、原地按键和滚轮。认得才告诉观看方，观看方才发
+    /// （老版本的被连方读到认不得的事件会断开画面）
+    fn input_v2(&self) -> bool {
+        false
+    }
+    /// 截一张屏幕，宽度不超过 max_width（等比缩小），编成 PNG。会阻塞，别在异步任务里直接调
+    fn screenshot(&self, _display: &str, _max_width: u32) -> Result<Screenshot> {
+        bail!("这台电脑还不支持截屏")
+    }
+    /// 能开隐私屏
+    fn privacy_supported(&self) -> bool {
+        false
+    }
+    /// 这块屏幕能换成的分辨率和现在用的；不能换时是空的
+    fn display_modes(&self, _display: &str) -> (Vec<DisplayMode>, Option<DisplayMode>) {
+        (Vec::new(), None)
+    }
+    /// 把这块屏幕换成这个分辨率，换好（系统认了新尺寸）才返回。会阻塞
+    fn set_display_mode(&self, _display: &str, _mode: &DisplayMode) -> Result<()> {
+        bail!("这台电脑不支持远程换分辨率")
+    }
+    /// 能建虚拟屏
+    fn virtual_displays_supported(&self) -> bool {
+        false
+    }
+    /// 建一块这个分辨率的虚拟屏，返回它的编号。没人看一阵子以后自己收掉。会阻塞
+    fn add_virtual_display(&self, _mode: &DisplayMode) -> Result<String> {
+        bail!("这台电脑不支持虚拟屏")
+    }
+    /// 删掉一块虚拟屏。会阻塞
+    fn remove_virtual_display(&self, _display: &str) -> Result<()> {
+        bail!("这台电脑不支持虚拟屏")
+    }
+    /// 隐私屏能开增强模式（本机屏幕整个变黑）
+    fn privacy_blackout_supported(&self) -> bool {
+        false
+    }
+    /// 盖上隐私屏：本机每块屏幕盖上 style 的画面，远程画面和截图里没有它（看到的是底下的桌面）；
+    /// block_input 时拦住本机的键盘鼠标，只有远程注入的能用。返回的东西丢掉就撤掉，丢的时候不阻塞。
+    /// 开的时候会阻塞，别在异步任务里直接调
+    fn start_privacy(&self, _style: &PrivacyStyle, _block_input: bool) -> Result<Box<dyn std::any::Any + Send>> {
+        bail!("这台电脑还不支持隐私屏")
+    }
+    /// 若当前前台窗口是系统文件管理器（Finder / Windows 资源管理器），返回它正在浏览的目录。会阻塞，别在异步任务里直接调
+    fn focused_explorer_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// 将本机已保存的文件路径列表直接写入系统剪贴板，方便远程用户在目标窗口直接 Ctrl+V / Cmd+V
+    fn set_clipboard_files(&self, _paths: &[std::path::PathBuf]) -> Result<()> {
+        bail!("这台电脑暂不支持把文件路径写入系统剪贴板")
+    }
+    /// 是否支持在远控断开超时后自动锁定本机屏幕
+    fn lock_screen_supported(&self) -> bool {
+        false
+    }
+    /// 锁定本机屏幕（Windows `LockWorkStation` / macOS 锁屏）。会阻塞，别在异步任务里直接调
+    fn lock_screen(&self) -> Result<()> {
+        bail!("这台电脑暂不支持自动锁屏")
+    }
+    /// 是否支持依观看端视窗比例动态创建与回收专属虚拟显示器（Windows VDD）
+    fn dynamic_virtual_display_supported(&self) -> bool {
+        false
+    }
+    /// 建立并套用匹配观看端视窗比例的专属虚拟屏，返回 `(display_id, guard)`；丢掉 `guard` 时自动恢复原桌面布局并移除虚拟屏
+    fn open_matched_virtual_display(&self, _req: &crate::vdd::VddMatchRequest) -> Result<(String, Box<dyn std::any::Any + Send + Sync>)> {
+        bail!("这台电脑不支持动态匹配虚拟屏")
+    }
+    /// 动态调整既有所匹配虚拟屏的解析度、DPI 缩放与实体屏暂停状态
+    fn resize_matched_virtual_display(&self, _display: &str, _req: &crate::vdd::VddMatchRequest) -> Result<()> {
+        bail!("这台电脑不支持动态调整虚拟屏分辨率")
+    }
+    /// 本机是否已就绪可将观看端麦克风注入的系统虚拟麦克风驱动
+    fn mic_playback_supported(&self) -> bool {
+        false
+    }
+    /// 当前选中的虚拟麦克风输出设备名称
+    fn mic_device_name(&self) -> Option<String> {
+        None
+    }
+    /// 打开虚拟麦克风播放通道（接收 48kHz 立体声交错 f32 PCM）
+    fn start_mic_playback(&self) -> Result<crate::screen_audio::MicPlaybackHandle> {
+        bail!("这台电脑未就绪虚拟麦克风驱动")
+    }
+    /// 探测当前被控端权限、系统服务运行态与 UIPI / 安全桌面阻塞状态
+    fn privilege_status(&self) -> Option<crate::vdd::HostPrivilegeStatus> {
+        None
+    }
+    /// 弹出被控端本机提权窗口引导安装系统服务
+    fn prompt_service_install(&self) -> Result<()> {
+        bail!("这台电脑不支持一键安装系统服务")
+    }
 }
+
+/// 远控结束或断线超时自动锁屏默认延迟（秒）
+pub const DEFAULT_DISCONNECT_LOCK_SECS: u32 = 30;
+/// 自动锁屏延迟上限（秒）
+pub const MAX_DISCONNECT_LOCK_SECS: u32 = 3600;
+
+fn default_disconnect_lock_secs() -> u32 {
+    DEFAULT_DISCONNECT_LOCK_SECS
+}
+
+/// 被控端配置：远控结束或断线超时后自动锁定本机桌面
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisconnectLockConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_disconnect_lock_secs")]
+    pub delay_secs: u32,
+}
+
+impl Default for DisconnectLockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            delay_secs: DEFAULT_DISCONNECT_LOCK_SECS,
+        }
+    }
+}
+
+impl DisconnectLockConfig {
+    pub fn normalized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            delay_secs: self.delay_secs.min(MAX_DISCONNECT_LOCK_SECS),
+        }
+    }
+}
+
+/// 远控断开自动锁屏状态机：跟踪当前观看会话数与待触发代次，重连或关闭开关时自动取消
+#[derive(Debug, Default)]
+pub struct DisconnectLockState {
+    config: DisconnectLockConfig,
+    active_viewers: usize,
+    pending_generation: Option<u64>,
+    next_gen: u64,
+}
+
+impl DisconnectLockState {
+    pub fn new(config: DisconnectLockConfig) -> Self {
+        Self {
+            config: config.normalized(),
+            active_viewers: 0,
+            pending_generation: None,
+            next_gen: 0,
+        }
+    }
+
+    pub fn config(&self) -> DisconnectLockConfig {
+        self.config
+    }
+
+    /// 更新配置；若关闭开关且已有待触发倒计时，返回 true 表示需取消既有任务
+    pub fn set_config(&mut self, config: DisconnectLockConfig) -> bool {
+        self.config = config.normalized();
+        if !self.config.enabled {
+            self.pending_generation.take().is_some()
+        } else {
+            false
+        }
+    }
+
+    /// 有新观看方连入：若存在待锁屏倒计时则撤销，返回是否撤销了倒计时
+    pub fn on_viewer_started(&mut self) -> bool {
+        self.active_viewers += 1;
+        self.pending_generation.take().is_some()
+    }
+
+    /// 有观看方断开：仅当最后一个观看方退出、功能已启用且平台支持时返回 `(代次, 延迟)`
+    pub fn on_viewer_stopped(&mut self, supported: bool) -> Option<(u64, Duration)> {
+        self.active_viewers = self.active_viewers.saturating_sub(1);
+        if self.active_viewers == 0 && self.config.enabled && supported {
+            self.next_gen = self.next_gen.wrapping_add(1).max(1);
+            let gen_id = self.next_gen;
+            self.pending_generation = Some(gen_id);
+            Some((gen_id, Duration::from_secs(u64::from(self.config.delay_secs))))
+        } else {
+            None
+        }
+    }
+
+    /// 倒计时到期时核验代次、当前观看方数量与开关状态；仅全部满足才返回 true
+    pub fn should_fire(&mut self, gen_id: u64) -> bool {
+        if self.pending_generation == Some(gen_id) && self.active_viewers == 0 && self.config.enabled {
+            self.pending_generation = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 隐私屏盖上时被连方屏幕上显示什么（被连方的主人在设置里选）
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrivacyStyle {
+    #[serde(default)]
+    pub background: PrivacyBackground,
+    /// 中间显示一个大时钟
+    #[serde(default)]
+    pub clock: bool,
+    /// 屏幕中间的一行字，空就不写
+    #[serde(default)]
+    pub message: String,
+    /// 增强：本机屏幕整个变黑（指针、通知、锁屏都看不见），上面的画面也不显示。
+    /// 只在 [`ScreenBackend::privacy_blackout_supported`] 的系统上管用，别的系统照普通的盖
+    #[serde(default)]
+    pub blackout: bool,
+}
+
+impl PrivacyStyle {
+    /// 默认样式：黑底，写着谁在操作
+    pub fn new(viewer: &str) -> Self {
+        PrivacyStyle { message: privacy_message(viewer), ..Default::default() }
+    }
+}
+
+/// 默认的那行字
+pub fn privacy_message(viewer: &str) -> String {
+    format!("这台电脑正在被「{viewer}」远程操作，屏幕已隐藏")
+}
+
+/// 隐私屏的背景
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PrivacyBackground {
+    #[default]
+    Black,
+    /// 内置的背景主题，0 到 [`PRIVACY_PRESETS`] - 1
+    Preset { index: u8 },
+    /// 主人自己选的图片，铺满屏幕
+    Image { path: std::path::PathBuf },
+}
+
+/// 内置背景主题有几种（深海、暮色、森林、极光、星空、日落、晨雾、石墨、樱花、海湾）
+pub const PRIVACY_PRESETS: u8 = 10;
 
 /// 一路正在抓的画面。丢掉就停止
 pub trait ScreenCapture: Send + Sync {
@@ -306,6 +641,14 @@ pub trait ScreenCapture: Send + Sync {
     fn next_frame(&self) -> crate::host::BoxFuture<Result<EncodedFrame>>;
     fn request_keyframe(&self);
     fn set_bitrate(&self, bps: u32);
+    /// 画面静止后请求补编一帧高画质关键帧（默认退化为普通关键帧请求）
+    fn request_crisp_frame(&self, _boost_bitrate: u32) {
+        self.request_keyframe();
+    }
+    /// 弱网时动态调整抓屏/缩放长边上限；不支持热调整时返回 false，由主循环重启抓屏
+    fn set_max_long_edge(&self, _max_long_edge: u32) -> bool {
+        false
+    }
     /// 实际出的颜色格式（范围、色域）；老实现不管这个，就是视频范围、sRGB
     fn color(&self) -> ColorFormat {
         ColorFormat::default()
@@ -315,6 +658,19 @@ pub trait ScreenCapture: Send + Sync {
     fn stats(&self) -> Option<CaptureStats> {
         None
     }
+    /// 现在在用的编码器。还没开起来、或者老实现不报就是空
+    fn encoder(&self) -> Option<EncoderInfo> {
+        None
+    }
+}
+
+/// 在用的编码器：观看方的诊断面板里显示，看得出对方是不是退回了软件编码
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderInfo {
+    /// 编码器的名字，比如“NVIDIA HEVC Encoder MFT”、“VideoToolbox H.265”
+    pub name: String,
+    /// 显卡硬件编码；假是软件编码（会卡、费 CPU）
+    pub hardware: bool,
 }
 
 /// 抓屏和编码的累计计数（从开始抓起算）
@@ -351,12 +707,21 @@ pub enum InputEvent {
     /// 滚轮，像素；dy 正数往下
     Wheel { dx: f64, dy: f64, x: f64, y: f64 },
     Key { code: String, down: bool },
-    /// 直接输入一段文字（手机输入法打的中文、表情这些），不经过对方的键盘布局和输入法。
-    /// 被连方在 [`ScreenStarted::text_input`] 里说能收才发：老版本认不得会把整条输入流断掉
-    Text { text: String },
     /// 窗口失焦时把按着的键和鼠标都松开，免得对面一直按着 Shift
     ReleaseAll,
+    // 下面几种只在 [`ScreenStarted::input_v2`] 为真时发
+    /// 直接把一段文字打进去，不经过对方的输入法（本机用中文输入法打好，对方没装也行）。换行按回车键发
+    Text { text: String },
+    /// 相对移动（像素，按对方屏幕算）：锁定鼠标玩游戏时用，游戏要的是移动量，不是位置
+    RelativeMove { dx: f64, dy: f64 },
+    /// 在指针现在的位置按下或松开，不先移过去（锁定鼠标时用）
+    ButtonHere { button: MouseButton, down: bool },
+    /// 在指针现在的位置滚动（锁定鼠标时用）
+    WheelHere { dx: f64, dy: f64 },
 }
+
+/// 一次送的文字最多这么多个字符，多了截掉
+pub const MAX_TEXT_INPUT: usize = 10_000;
 
 /// 开始看画面的请求
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -379,9 +744,60 @@ pub struct ScreenOpen {
     /// 观看方的屏幕是广色域（Display P3），画布也能画出来
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wide_gamut: bool,
-    /// 观看方能还原 [`Layout::Yuv444Stacked`]（有 WebGL2）：被连方能做到就用 4:4:4
+    /// 观看方能用显卡解 H.265 的 4:4:4 档次：被连方的硬件编码器也编得了时用真正的 4:4:4。
+    /// （老版本的 `yuv444` 是另一种“叠成灰度图”的做法，已经不用了，收到也不理）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub yuv444: bool,
+    pub chroma444: bool,
+    /// 观看方想和被连方互通剪贴板。老版本不带这项，就不互通
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard: bool,
+    /// 观看方屏幕的刷新率（Hz）：帧率不超过它，多了也显示不出来。0 是不知道（老版本不带），只看被连方的屏幕
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub refresh_hz: u32,
+    /// 观看方的键盘习惯（⌘ 还是 Ctrl 当命令键）。带了就由被连方按 [`crate::screen_keys`] 转换快捷键，
+    /// 观看方发原样的键；老版本不带，自己在观看方对调 ⌘ 和 Ctrl
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<crate::screen_keys::KeyboardKind>,
+    /// 一开始要不要转换快捷键（画面窗口里的开关）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub translate_keys: bool,
+    /// 快捷键场景档位（Auto / General / Terminal / Ide / Raw）；不带时按 translate_keys 决定
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_profile: Option<crate::screen_keys::KeyProfile>,
+    /// 启用防系统抢键替代映射（Win/⌘+CapsLock、Ctrl+\ 等）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alt_shortcuts: bool,
+    /// 会话开始与失焦恢复时双向同步 CapsLock / NumLock / ScrollLock
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_sync: bool,
+    /// 观看方能放声音（认得 [`crate::screen_audio`] 的 Opus 流）。老版本不带，就不传声音
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio: bool,
+    /// 静止画面自动无损补清晰（None 时默认开启；显式传 Some(false) 时关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_crisp: Option<bool>,
+    /// 弱网拥堵时自动暂降分辨率保流畅（None 时默认开启；显式传 Some(false) 时关闭）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_resolution: Option<bool>,
+    /// 观看方支持双向麦克风穿透（认得 `ScreenStarted.mic_token` 与 `Msg::ScreenMicAudio`）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic_audio: bool,
+    /// 观看方认得 `HostMsg::PrivilegeBlocked` 与系统服务安装引导（老版本不带时不发送新 HostMsg）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privilege_hints: bool,
+    /// 可选：会话启动即创建匹配观看端比例与 DPI 的专属虚拟显示器
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vdd_match: Option<crate::vdd::VddMatchRequest>,
+}
+
+impl ScreenOpen {
+    pub fn still_crisp_enabled(&self) -> bool {
+        self.still_crisp.unwrap_or(true)
+    }
+
+    pub fn adaptive_resolution_enabled(&self) -> bool {
+        self.adaptive_resolution.unwrap_or(true)
+    }
 }
 
 /// 视频编码格式。H.265 同样画质码率省三到五成，同样码率更清楚；H.264 哪儿都能用，兜底
@@ -403,9 +819,77 @@ pub struct ScreenStarted {
     /// 不能操作的原因
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_note: Option<String>,
-    /// 能收 [`InputEvent::Text`]（直接输入文字）。老版本不带，就是不能
+    /// 剪贴板互通：观看方要了、能操作、被连方也读写得了剪贴板时为真。
+    /// 为假时观看方不发剪贴板消息（老版本的被连方认不得，会断开）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub text_input: bool,
+    pub clipboard: bool,
+    /// 剪贴板内容流（[`crate::screen_clip::ClipStreamReq`]）里带上，被连方按它找到这一路画面
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub clip_token: u64,
+    /// 能操作、被连方也认得 [`InputEvent`] 里后加的几种（送文字、锁定鼠标）。为假时观看方不发这几种
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_v2: bool,
+    /// 被连方在转换快捷键（观看方带了键盘习惯、能操作）：观看方发原样的键，开关用 [`ViewerMsg::TranslateKeys`]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub translate_keys: bool,
+    /// 被连方支持动态切换快捷键场景（KeyConfig）和直发系统组合键（SendChord）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_config: bool,
+    /// 会话开始时被连方的锁定键状态；支持且请求了 lock_sync 时带上
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_keys: Option<LockKeys>,
+    /// 被连方能传声音：观看方开一条 [`crate::proto::Msg::ScreenAudio`] 流带上这个号来收。0 是没有声音
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub audio_token: u64,
+    /// 观看方可以开隐私屏（被连方主人允许、能操作、本机做得到）。为假时观看方不发 [`ViewerMsg::Privacy`]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privacy: bool,
+    /// 观看方可以换屏幕的分辨率（能操作、被连方做得到）：displays 里带着能选的分辨率。为假时不发 [`ViewerMsg::SetMode`]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub display_modes: bool,
+    /// 观看方可以建、删虚拟屏（能操作、被连方做得到）。为假时不发 [`ViewerMsg::AddVirtual`]、[`ViewerMsg::RemoveVirtual`]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_displays: bool,
+    /// 被连方认得动态画质开关 [`ViewerMsg::AdaptiveConfig`]（老版本不认得，观看方不得发送）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_quality: bool,
+    /// 观看方手动开麦时携带的反向麦克风流令牌；0 表示不可用（无控制权或未安装虚拟麦克风驱动）
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mic_token: u64,
+    /// 被连方是否已检测到可用的虚拟麦克风驱动（即使暂时只看也可告知状态）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic_driver_ready: bool,
+    /// 被连方选定的虚拟麦克风输出设备名
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device_name: Option<String>,
+    /// 被连方支持依观看端视窗比例动态建立/调整专属虚拟屏
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vdd_dynamic_match: bool,
+    /// 若本次会话开屏时已建立专属虚拟屏，返回其显示编号
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vdd_matched_display: Option<String>,
+    /// 被连方支持远程触发系统服务安装提示
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub service_control: bool,
+    /// 初始被控端权限与服务状态
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_privilege: Option<crate::vdd::HostPrivilegeStatus>,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_scale_percent() -> u8 {
+    100
+}
+
+fn is_full_scale(v: &u8) -> bool {
+    *v == 0 || *v >= 100
 }
 
 /// 观看方发给被连方
@@ -419,6 +903,42 @@ pub enum ViewerMsg {
     Switch { display: String },
     SetQuality { quality: Quality },
     Input { ev: InputEvent },
+    /// 观看方的剪贴板变了：被连方放进自己的剪贴板，排在后面的粘贴键读到的就是它。
+    /// 只在 [`ScreenStarted::clipboard`] 为真时发
+    ClipOffer { offer: crate::screen_clip::ClipOffer },
+    /// 打开、关掉快捷键转换。只在 [`ScreenStarted::translate_keys`] 为真时发
+    TranslateKeys { on: bool },
+    /// 动态切换快捷键场景档位和防抢键替代映射
+    KeyConfig {
+        profile: crate::screen_keys::KeyProfile,
+        #[serde(default)]
+        alt_shortcuts: bool,
+    },
+    /// 原样按下再松开一组物理按键（菜单里的系统组合键，绕过 KeyTranslator 直接注入）
+    SendChord { codes: Vec<String> },
+    /// 请求把被连方的锁定键（CapsLock / NumLock / ScrollLock）对齐到 state
+    SyncLockKeys { state: LockKeys },
+    /// 打开、关掉隐私屏。只在 [`ScreenStarted::privacy`] 为真时发；被连方回 [`HostMsg::Privacy`]
+    Privacy { on: bool },
+    /// 把一块屏幕换成这个分辨率。只在 [`ScreenStarted::display_modes`] 为真时发；被连方回 [`HostMsg::Displays`]
+    SetMode { display: String, mode: DisplayMode },
+    /// 建一块虚拟屏并切过去看。只在 [`ScreenStarted::virtual_displays`] 为真时发；被连方回 [`HostMsg::Displays`]、[`HostMsg::Switched`]
+    AddVirtual { mode: DisplayMode },
+    /// 删掉一块虚拟屏（正在看它就先切回主屏）。被连方回 [`HostMsg::Displays`]
+    RemoveVirtual { display: String },
+    /// 动态切换静止补清晰与弱网降分辨率策略；仅在 [`ScreenStarted::adaptive_quality`] 为真时发
+    AdaptiveConfig {
+        #[serde(default = "default_true")]
+        still_crisp: bool,
+        #[serde(default = "default_true")]
+        adaptive_resolution: bool,
+    },
+    /// 按观看端视窗几何与 HiDPI 比例动态建立或调整专属虚拟屏；仅在 [`ScreenStarted::vdd_dynamic_match`] 为真时发
+    MatchVirtualDisplay { req: crate::vdd::VddMatchRequest },
+    /// 关闭动态匹配虚拟屏，优先恢复实体显示器布局并切回主实体屏
+    DisableMatchedVirtualDisplay,
+    /// 在被控端拉起系统服务一键安装提权引导；仅在 [`ScreenStarted::service_control`] 为真时发
+    PromptServiceInstall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,12 +958,47 @@ pub enum HostMsg {
     Resumed,
     /// 换了屏幕
     Switched { display: String },
-    /// 每秒一次：当前码率、实际帧率
-    Stats { bitrate: u32, fps: u32 },
+    /// 屏幕列表变了（换了分辨率、建了或删了虚拟屏）。note 是没办成的原因
+    Displays {
+        displays: Vec<DisplayInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// 每秒一次：当前码率、实际帧率，和按两边屏幕定的目标帧率（老版本不带）
+    Stats {
+        bitrate: u32,
+        fps: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        target_fps: u32,
+        /// 在用的编码器
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoder: Option<EncoderInfo>,
+        /// 这一秒里每帧从画面到手到编好平均多少微秒，观看方拿它估延迟
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        encode_us: u32,
+        /// 弱网动态分辨率缩放比例（100 = 原比例，75 / 55 = 降采样；100 时省略以兼容旧协议）
+        #[serde(default = "default_scale_percent", skip_serializing_if = "is_full_scale")]
+        scale_percent: u8,
+    },
     /// 指针挪了：相对当前屏幕的 0~1
     Cursor { x: f64, y: f64, visible: bool },
     /// 指针换样子了（箭头、文本光标、手形……）
     CursorShape { shape: CursorShape },
+    /// 被连方的剪贴板变了（在画面里复制了东西）
+    ClipOffer { offer: crate::screen_clip::ClipOffer },
+    /// 被连方这边有程序要粘贴观看方剪贴板里的内容：观看方开一条 Put 流送来
+    ClipWant { req: u64, offer: u64, what: crate::screen_clip::ClipWhat },
+    /// 被连方的锁定键状态（对齐后或本机按键变化时推回观看方）
+    LockKeys { state: LockKeys },
+    /// 隐私屏现在盖没盖着。观看方开关以后回，画面暂停时被连方自己撤掉、恢复后盖回去时也发。
+    /// note 是没开成或者被撤掉的原因
+    Privacy {
+        on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// 被连方出现 UIPI 管理员窗口 / UAC / 安全桌面输入拦截变化时推给支持 `privilege_hints` 的观看方
+    PrivilegeBlocked { status: crate::vdd::HostPrivilegeStatus },
     /// 出错了，画面结束
     Error { message: String },
 }
@@ -498,29 +1053,49 @@ async fn read_raw<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<(u8, Vec<u8>
     Ok(Some((head[0], body)))
 }
 
-async fn read_json<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> Result<Option<T>> {
-    match read_raw(r).await? {
-        Some((KIND_MSG, body)) => Ok(Some(serde_json::from_slice(&body)?)),
-        Some((k, _)) => bail!("这里应该是控制消息，收到类型 {k}"),
-        None => Ok(None),
+async fn read_viewer_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<ViewerMsg>> {
+    loop {
+        match read_raw(r).await? {
+            Some((KIND_MSG, body)) => match serde_json::from_slice(&body) {
+                Ok(msg) => return Ok(Some(msg)),
+                // 一帧是完整读完才解析的，解析不了流也还是对齐的：多半是新版观看方发了本机不认识的消息，跳过这条接着看
+                Err(e) => {
+                    debug!("观看方发来不认识的消息，跳过：{e:#}");
+                    continue;
+                }
+            },
+            Some((k, _)) => {
+                debug!("观看方发来不认识的控制帧类型 {k}，跳过");
+                continue;
+            }
+            None => return Ok(None),
+        }
     }
 }
 
-/// 画面能不能走这条路：只认直连
+/// 画面能不能走这条路：直连总是放行；中继仅按策略在非官服/授权节点上放行
+#[cfg(test)]
 fn direct(kind: PathKind) -> Result<(), PauseReason> {
     match kind {
         PathKind::Ipv4 | PathKind::Ipv6 => Ok(()),
-        PathKind::Relay => Err(PauseReason::Relay),
+        PathKind::Relay | PathKind::Hop => Err(PauseReason::Relay),
         PathKind::Local | PathKind::Unknown => Err(PauseReason::Connecting),
     }
 }
 
-/// 观看方先查一下：走中继就不开
-pub fn check_path(info: &path::PathInfo) -> Result<()> {
-    match direct(info.kind) {
-        Err(PauseReason::Relay) => bail!("relay: 现在这条连接走的是中继，远程画面只走直连。终端照常能用；直连接通后再打开画面"),
+/// 观看方先查一下：官方公共中继或已关闭画面权限的中继就不开；自建/授权中继放行
+pub fn check_path_with_policy(info: &path::PathInfo, policy: &ScreenRelayPolicy) -> Result<()> {
+    match policy.check(info) {
+        Err(PauseReason::Relay) => bail!(
+            "relay: 当前连接走的是官方公共中继（或未允许画面的中继），为保护公共带宽远程画面已暂停。可等待直连接通，或在 设置 → 连接设置 中添加自建/分享中继并开启「允许画面」"
+        ),
         _ => Ok(()),
     }
+}
+
+/// 兼容旧调用的默认检查（无自定义节点池上下文时）
+pub fn check_path(info: &path::PathInfo) -> Result<()> {
+    check_path_with_policy(info, &ScreenRelayPolicy::default())
 }
 
 // ---------------------------------------------------------------- 被连方
@@ -548,17 +1123,24 @@ pub struct ScreenViewerSummary {
 struct RateControl {
     bitrate: u32,
     max: u32,
+    relay_cap: Option<u32>,
     min_delay: Duration,
     /// QUIC 量到的最小往返：一帧的确认不可能比这还快
     floor: Duration,
+    /// QUIC 当前平滑往返：与 floor 对比可区分「路由器真排队」和「单流丢包重传」
+    srtt: Duration,
     /// 链路大概能跑多快（拥塞窗口 / 往返），比特每秒；还不知道时为 0
     link_bps: u64,
     min_delay_at: Instant,
     last_decrease: Instant,
     last_congested: Instant,
+    /// 最近一次真实发生排队拥塞/卡顿的时刻（区别于新建或爬坡期重置的 last_congested）
+    last_real_congested: Option<Instant>,
     /// 这一段里排队最少的一次，和确认了几次
     best_queue: Option<Duration>,
     samples: usize,
+    /// 现在的帧率：高于 60 时码率上限同比放大
+    fps: u32,
 }
 
 impl RateControl {
@@ -567,34 +1149,88 @@ impl RateControl {
         RateControl {
             bitrate: quality.start_bitrate(),
             max: quality.max_bitrate(),
+            relay_cap: None,
             min_delay: rtt,
             floor: Duration::ZERO,
+            srtt: Duration::ZERO,
             link_bps: 0,
             min_delay_at: now,
             last_decrease: now - DECREASE_GAP,
             last_congested: now,
+            last_real_congested: None,
             best_queue: None,
             samples: 0,
+            fps: DEFAULT_REFRESH_HZ,
         }
     }
 
-    /// 码率上限：4:4:4 放宽一半，但不超过 80 Mbps（家用宽带的直连一般就这么多）
+    fn is_congested_recently(&self, now: Instant) -> bool {
+        self.last_real_congested.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3))
+    }
+
+    fn effective_max(&self) -> u32 {
+        self.relay_cap.map_or(self.max, |cap| self.max.min(cap))
+    }
+
+    fn set_relay_cap(&mut self, cap: Option<u32>) -> Option<u32> {
+        self.relay_cap = cap;
+        let clamped = self.bitrate.min(self.effective_max());
+        if clamped != self.bitrate {
+            self.bitrate = clamped;
+            Some(clamped)
+        } else {
+            None
+        }
+    }
+
+    /// 码率上限：4:4:4 的颜色多一倍数据，放宽一半，但不超过 80 Mbps（家用宽带的直连一般就这么多）；帧率高于 60 再同比放大
     fn set_max(&mut self, quality: Quality, yuv444: bool) {
-        self.max = if yuv444 { (quality.max_bitrate() / 2 * 3).min(80_000_000).max(quality.max_bitrate()) } else { quality.max_bitrate() };
-        self.bitrate = self.bitrate.min(self.max);
+        let base = if yuv444 { (quality.max_bitrate() / 2 * 3).min(80_000_000).max(quality.max_bitrate()) } else { quality.max_bitrate() };
+        self.max = scaled_bitrate(base, self.fps);
+        self.bitrate = self.bitrate.min(self.effective_max());
+    }
+
+    /// 换了帧率（开始抓、换屏、换档以后按新的屏幕算）：码率上限跟着按新帧率放大或缩回
+    fn set_fps(&mut self, fps: u32) {
+        let base = self.max as u64 * DEFAULT_REFRESH_HZ as u64 / self.fps.max(DEFAULT_REFRESH_HZ) as u64;
+        self.fps = fps;
+        self.max = scaled_bitrate(base as u32, fps);
+        self.bitrate = self.bitrate.min(self.effective_max());
     }
 
     fn set_quality(&mut self, quality: Quality) {
-        self.max = quality.max_bitrate();
-        // 切到清晰档马上拉满；切到别的档不超过它的上限
-        self.bitrate = if quality == Quality::Sharp { quality.start_bitrate() } else { self.bitrate.min(self.max) };
+        self.max = scaled_bitrate(quality.max_bitrate(), self.fps);
+        // 切到清晰档马上拉满（仍受中继上限约束）；切到别的档不超过它的上限
+        let cap = self.effective_max();
+        self.bitrate = if quality == Quality::Sharp { quality.start_bitrate().min(cap) } else { self.bitrate.min(cap) };
     }
 
-    /// QUIC 那边的链路情况：最小往返、拥塞窗口能撑起的速度
-    fn set_link(&mut self, min_rtt: Duration, link_bps: u64) {
+    /// QUIC 那边的链路情况：最小往返、当前平滑往返、拥塞窗口能撑起的速度
+    fn set_link(&mut self, min_rtt: Duration, srtt: Duration, link_bps: u64) {
         self.floor = min_rtt;
+        self.srtt = srtt;
         self.link_bps = link_bps;
         self.min_delay = self.min_delay.max(min_rtt);
+    }
+
+    /// 随 RTT 缩放的排队窗口上限：近距离维持 200 ms，高往返跨境链路至少容忍约 1.5 倍 min_delay（封顶 600 ms），
+    /// 避免丢一个包走 1 RTT 快速重传就把抓屏流水线卡停
+    fn max_queue(&self) -> Duration {
+        self.min_delay.mul_f64(1.5).clamp(MAX_QUEUE, MAX_QUEUE_CAP)
+    }
+
+    /// 本周期的拥堵排队阈值：若 QUIC 自身 srtt 没有明显膨胀且链路带宽裕量充足（>= 2 倍当前码率），
+    /// 视频流上大约 1 个 RTT 的确认晚到通常是单流丢包重传而非带宽耗尽，放宽阈值避免把码率误杀到下限
+    fn congested_threshold(&self) -> Duration {
+        if !self.floor.is_zero()
+            && !self.srtt.is_zero()
+            && self.srtt.saturating_sub(self.floor) <= CONGESTED_QUEUE
+            && self.link_bps >= (self.bitrate as u64).saturating_mul(2)
+        {
+            (self.floor + CONGESTED_QUEUE).clamp(CONGESTED_QUEUE, RETRANSMIT_QUEUE_CAP)
+        } else {
+            CONGESTED_QUEUE
+        }
     }
 
     /// 一帧被确认了：从发出到确认用了 delay，帧有 bytes 大
@@ -616,20 +1252,23 @@ impl RateControl {
 
     /// 最早没确认的帧发出去这么久了：已经超过最小延迟加上排队上限就别再要新帧
     fn may_send(&self, oldest_age: Option<Duration>) -> bool {
-        oldest_age.is_none_or(|age| age < self.min_delay + MAX_QUEUE)
+        oldest_age.is_none_or(|age| age < self.min_delay + self.max_queue())
     }
 
     /// 定时调；返回新码率（有变化时）
     fn tick(&mut self, oldest_age: Option<Duration>) -> Option<u32> {
-        let stalled = oldest_age.is_some_and(|age| age > self.min_delay + MAX_QUEUE * 2);
+        let max_q = self.max_queue();
+        let stalled = oldest_age.is_some_and(|age| age > self.min_delay + max_q * 2);
         let queue = self.best_queue.take().unwrap_or_default();
         let samples = std::mem::take(&mut self.samples);
+        let threshold = self.congested_threshold();
         // 确认太少（屏幕几乎不动）时，要排得更久才算堵
-        let congested = if samples >= MIN_SAMPLES { queue > CONGESTED_QUEUE } else { queue > CONGESTED_QUEUE * 3 };
+        let congested = if samples >= MIN_SAMPLES { queue > threshold } else { queue > threshold * 3 };
         tracing::trace!(?queue, samples, stalled, ?oldest_age, min_delay = ?self.min_delay, bitrate = self.bitrate, "码率控制");
         let now = Instant::now();
         if congested || stalled {
             self.last_congested = now;
+            self.last_real_congested = Some(now);
             if now - self.last_decrease >= DECREASE_GAP {
                 self.last_decrease = now;
                 let next = ((self.bitrate as f64) * 0.75) as u32;
@@ -641,9 +1280,10 @@ impl RateControl {
             }
             return None;
         }
-        if now - self.last_congested >= INCREASE_AFTER && self.bitrate < self.max {
+        let cap = self.effective_max();
+        if now - self.last_congested >= INCREASE_AFTER && self.bitrate < cap {
             // 每个周期加 15%，从最低涨到均衡档的最高大概十几秒
-            self.bitrate = (((self.bitrate as f64) * 1.15) as u32).min(self.max);
+            self.bitrate = (((self.bitrate as f64) * 1.15) as u32).min(cap);
             self.last_congested = now - INCREASE_AFTER + Duration::from_millis(500);
             return Some(self.bitrate);
         }
@@ -651,10 +1291,255 @@ impl RateControl {
     }
 }
 
-/// 选中那条路的最小往返，和拥塞窗口按平滑往返折算的速度
-fn link_info(conn: &iroh::endpoint::Connection) -> Option<(Duration, u64)> {
+/// 静止补清晰：画面与键鼠输入静止 400ms 后触发一次高画质关键帧
+const STILL_CRISP_IDLE: Duration = Duration::from_millis(400);
+/// 两次补清晰之间至少隔 2 秒，避免高画质帧频繁冲击带宽
+const STILL_CRISP_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// 控制画面静止后的高画质关键帧补刷（默认开启，可热开关）
+#[derive(Debug, Clone)]
+struct StillCrispController {
+    enabled: bool,
+    idle_since: Option<Instant>,
+    needs_crisp: bool,
+    last_triggered: Option<Instant>,
+    crisp_in_flight: bool,
+}
+
+impl StillCrispController {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            idle_since: None,
+            needs_crisp: false,
+            last_triggered: None,
+            crisp_in_flight: false,
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.idle_since = None;
+        self.needs_crisp = false;
+        self.crisp_in_flight = false;
+    }
+
+    /// 收到新的远控键鼠输入时推迟静止补刷新计时，防止边操作边刷大帧
+    fn on_input(&mut self, now: Instant) {
+        if self.enabled && self.needs_crisp && !self.crisp_in_flight {
+            self.idle_since = Some(now);
+        }
+    }
+
+    /// 每发出一帧后更新静止等待状态：只有非高码率帧/降分辨率帧才需要静止补清晰，且收到目标关键帧后立即收手
+    fn on_frame_sent(&mut self, now: Instant, key: bool, bitrate: u32, quality: Quality, scale_percent: u8) {
+        if !self.enabled {
+            return;
+        }
+        if key && self.crisp_in_flight {
+            self.crisp_in_flight = false;
+            self.needs_crisp = false;
+            self.idle_since = None;
+            return;
+        }
+        let compressed = !key || scale_percent < 100 || bitrate < quality.max_bitrate() / 2;
+        if key && !compressed {
+            self.needs_crisp = false;
+            self.idle_since = None;
+            return;
+        }
+        if scale_percent < 100 || bitrate <= 20_000_000 {
+            self.needs_crisp = true;
+            if !self.crisp_in_flight {
+                self.idle_since = Some(now);
+            }
+        } else if self.needs_crisp && !self.crisp_in_flight {
+            self.idle_since = Some(now);
+        }
+    }
+
+    fn next_deadline(&self, paused: bool) -> Option<Instant> {
+        if paused || !self.enabled || !self.needs_crisp || self.crisp_in_flight {
+            return None;
+        }
+        let idle_at = self.idle_since? + STILL_CRISP_IDLE;
+        Some(self.last_triggered.map_or(idle_at, |t| idle_at.max(t + STILL_CRISP_COOLDOWN)))
+    }
+
+    fn poll(&mut self, now: Instant, paused: bool, bitrate: u32, effective_max: u32) -> Option<u32> {
+        let deadline = self.next_deadline(paused)?;
+        if now < deadline {
+            return None;
+        }
+        self.crisp_in_flight = true;
+        self.needs_crisp = false;
+        self.idle_since = None;
+        self.last_triggered = Some(now);
+        Some(bitrate.max(effective_max))
+    }
+}
+
+/// 弱网动态分辨率档位（按原目标长边百分比缩放）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ScaleTier {
+    Half55 = 55,
+    Reduced75 = 75,
+    Full = 100,
+}
+
+impl ScaleTier {
+    fn percent(self) -> u8 {
+        self as u8
+    }
+
+    fn step_down(self) -> Option<Self> {
+        match self {
+            ScaleTier::Full => Some(ScaleTier::Reduced75),
+            ScaleTier::Reduced75 => Some(ScaleTier::Half55),
+            ScaleTier::Half55 => None,
+        }
+    }
+
+    fn step_up(self) -> Option<Self> {
+        match self {
+            ScaleTier::Full => None,
+            ScaleTier::Reduced75 => Some(ScaleTier::Full),
+            ScaleTier::Half55 => Some(ScaleTier::Reduced75),
+        }
+    }
+}
+
+const ADAPTIVE_MIN_LONG_EDGE: u32 = 640;
+const ADAPTIVE_DOWN_CONGESTED_FOR: Duration = Duration::from_secs(4);
+const ADAPTIVE_UP_HEALTHY_FOR: Duration = Duration::from_secs(10);
+const ADAPTIVE_STEP_COOLDOWN: Duration = Duration::from_secs(6);
+
+/// 弱网自适应分辨率控制器：持续低码率拥塞时按 100% -> 75% -> 55% 阶梯降长边，带宽稳定恢复后按滞回窗口自动回升
+#[derive(Debug, Clone)]
+struct AdaptiveScaleController {
+    enabled: bool,
+    tier: ScaleTier,
+    congested_since: Option<Instant>,
+    healthy_since: Option<Instant>,
+    last_transition: Option<Instant>,
+}
+
+impl AdaptiveScaleController {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            tier: ScaleTier::Full,
+            congested_since: None,
+            healthy_since: None,
+            last_transition: None,
+        }
+    }
+
+    fn tier(&self) -> ScaleTier {
+        self.tier
+    }
+
+    fn set_enabled(&mut self, enabled: bool, now: Instant) -> Option<ScaleTier> {
+        self.enabled = enabled;
+        self.congested_since = None;
+        self.healthy_since = None;
+        if !enabled && self.tier != ScaleTier::Full {
+            self.tier = ScaleTier::Full;
+            self.last_transition = Some(now);
+            return Some(ScaleTier::Full);
+        }
+        None
+    }
+
+    fn reset_to_full(&mut self, now: Instant) {
+        self.tier = ScaleTier::Full;
+        self.congested_since = None;
+        self.healthy_since = None;
+        self.last_transition = Some(now);
+    }
+
+    /// 计算当前质量档位和分辨率档位下应该传给后端的最大长边（降档时不低于 640px）
+    fn effective_long_edge(&self, quality: Quality, codec: VideoCodec, host_long_edge: u32) -> u32 {
+        let quality_cap = quality.max_long_edge(codec);
+        if self.tier == ScaleTier::Full {
+            return quality_cap;
+        }
+        let base = if host_long_edge > 0 { host_long_edge.min(quality_cap) } else { quality_cap };
+        let scaled = ((base as u64 * self.tier.percent() as u64) / 100) as u32;
+        let aligned = scaled & !1;
+        aligned.clamp(ADAPTIVE_MIN_LONG_EDGE.min(base), quality_cap)
+    }
+
+    fn tick(
+        &mut self,
+        now: Instant,
+        bitrate: u32,
+        effective_max: u32,
+        congested_recently: bool,
+        paused: bool,
+    ) -> Option<ScaleTier> {
+        if !self.enabled || paused {
+            self.congested_since = None;
+            self.healthy_since = None;
+            return None;
+        }
+        if let Some(last) = self.last_transition
+            && now.saturating_duration_since(last) < ADAPTIVE_STEP_COOLDOWN
+        {
+            return None;
+        }
+        let low_threshold = (effective_max / 4)
+            .min(3_000_000)
+            .max(MIN_BITRATE * 2)
+            .min(effective_max.saturating_mul(3) / 4)
+            .max(MIN_BITRATE);
+        let recover_threshold = (low_threshold.saturating_mul(3) / 2)
+            .min(effective_max.saturating_mul(4) / 5)
+            .max(low_threshold.saturating_add(100_000))
+            .min(effective_max);
+
+        if congested_recently && bitrate <= low_threshold {
+            self.healthy_since = None;
+            let since = *self.congested_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= ADAPTIVE_DOWN_CONGESTED_FOR
+                && let Some(next) = self.tier.step_down()
+            {
+                self.tier = next;
+                self.congested_since = None;
+                self.last_transition = Some(now);
+                return Some(next);
+            }
+            return None;
+        }
+        self.congested_since = None;
+
+        if self.tier != ScaleTier::Full && !congested_recently && bitrate >= recover_threshold {
+            let since = *self.healthy_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= ADAPTIVE_UP_HEALTHY_FOR
+                && let Some(next) = self.tier.step_up()
+            {
+                self.tier = next;
+                self.healthy_since = None;
+                self.last_transition = Some(now);
+                return Some(next);
+            }
+        } else {
+            self.healthy_since = None;
+        }
+        None
+    }
+}
+
+/// 选中那条路的最小往返、当前平滑往返，和拥塞窗口按平滑往返折算的速度
+fn link_info(conn: &iroh::endpoint::Connection) -> Option<(Duration, Duration, u64)> {
     let paths = conn.paths();
-    let p = paths.iter().find(|p| p.is_selected())?;
+    let p = path::active(paths.iter())?;
     let srtt = p.rtt();
     let controller = conn.congestion_state(p.id())?;
     let window = controller.window();
@@ -662,7 +1547,7 @@ fn link_info(conn: &iroh::endpoint::Connection) -> Option<(Duration, u64)> {
     if srtt.is_zero() {
         return None;
     }
-    Some((min_rtt, (window as f64 * 8.0 / srtt.as_secs_f64()) as u64))
+    Some((min_rtt, srtt, (window as f64 * 8.0 / srtt.as_secs_f64()) as u64))
 }
 
 struct Inflight {
@@ -714,7 +1599,7 @@ impl HostDiag {
             blocked: 0,
             capture: None,
         };
-        if let Some(p) = conn.paths().iter().find(|p| p.is_selected()) {
+        if let Some(p) = path::active(conn.paths().iter()) {
             let s = p.stats();
             (d.sent, d.lost, d.lost_bytes, d.congestion) = (s.sent_packets, s.lost_packets, s.lost_bytes, s.congestion_events);
         }
@@ -746,7 +1631,7 @@ impl HostDiag {
         self.capture = capture;
         let secs = self.since.elapsed().as_secs_f64().max(0.001);
         let info = path::current(conn);
-        let selected = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.stats());
+        let selected = path::active(conn.paths().iter()).map(|p| p.stats());
         let (sent, lost, lost_bytes, congestion, cwnd, mtu, bw) = selected
             .as_ref()
             .map(|s| (s.sent_packets, s.lost_packets, s.lost_bytes, s.congestion_events, s.cwnd, s.current_mtu, s.bandwidth_estimate))
@@ -817,6 +1702,8 @@ struct Format {
     full_range: bool,
     wide_gamut: bool,
     yuv444: bool,
+    /// 观看方屏幕的刷新率，0 是不知道
+    viewer_hz: u32,
 }
 
 struct Running {
@@ -826,31 +1713,55 @@ struct Running {
     frames: mpsc::Receiver<Result<EncodedFrame>>,
     /// 已经要了一帧，还没拿到
     waiting: bool,
+    /// 按多少帧抓
+    fps: u32,
 }
 
 impl Running {
     /// 开抓屏要等系统回应（最多几秒），放到阻塞线程上，不占异步运行时
-    async fn start(backend: &Arc<dyn ScreenBackend>, display: &str, quality: Quality, bitrate: u32, show_cursor: bool, format: Format) -> Result<Self> {
-        // 流畅档是给网差的时候用的，4:4:4 要多花码率，不用
-        let yuv444 = format.yuv444 && quality != Quality::Smooth;
-        let opts = CaptureOptions {
-            display: display.to_string(),
-            // 4:4:4 要编三倍高的画面：长边最多 2560，4K 屏整屏在变时也能稳在 60 帧上下
-            // （3840×6480 每帧要编 27 ms 左右，只有三十多帧）
-            max_long_edge: if yuv444 { quality.max_long_edge().min(YUV444_MAX_LONG_EDGE) } else { quality.max_long_edge() },
-            fps: quality.fps(),
-            bitrate,
-            show_cursor,
-            codec: format.codec,
-            full_range: format.full_range,
-            wide_gamut: format.wide_gamut,
-            yuv444,
-        };
+    async fn start(backend: &Arc<dyn ScreenBackend>, display: &str, quality: Quality, max_long_edge: u32, bitrate: u32, show_cursor: bool, format: Format) -> Result<Self> {
         let backend = backend.clone();
-        let capture = tokio::task::spawn_blocking(move || backend.start(opts)).await.map_err(|e| anyhow!("抓屏线程出错：{e}"))??;
+        let display = display.to_string();
+        let (capture, fps) = tokio::task::spawn_blocking(move || {
+            // 帧率按这块屏幕现在的刷新率和观看方屏幕的算（换屏、换分辨率后刷新率可能不一样，每次开抓都重新读）
+            let host_hz = backend.displays().ok().and_then(|ds| ds.into_iter().find(|d| d.id == display)).map_or(0, |d| d.refresh_hz);
+            let fps = quality.fps(host_hz, format.viewer_hz);
+            info!(host_hz, viewer_hz = format.viewer_hz, fps, ?quality, max_long_edge, "远程画面帧率");
+            let opts = CaptureOptions {
+                display,
+                max_long_edge,
+                fps,
+                bitrate,
+                show_cursor,
+                codec: format.codec,
+                full_range: format.full_range,
+                wide_gamut: format.wide_gamut,
+                // 流畅档是给网差的时候用的，4:4:4 要多花码率，不用
+                yuv444: format.yuv444 && quality != Quality::Smooth,
+            };
+            backend.start(opts).map(|c| (c, fps))
+        })
+        .await
+        .map_err(|e| anyhow!("抓屏线程出错：{e}"))??;
         let (tx, frames) = mpsc::channel(1);
         let (demand, task) = spawn_capture(capture.clone(), tx);
-        Ok(Running { capture, demand, task, frames, waiting: false })
+        Ok(Running { capture, demand, task, frames, waiting: false, fps })
+    }
+
+    async fn restart(
+        &mut self,
+        backend: &Arc<dyn ScreenBackend>,
+        display: &str,
+        quality: Quality,
+        max_long_edge: u32,
+        rate: &mut RateControl,
+        show_cursor: bool,
+        format: Format,
+    ) -> Result<()> {
+        let next = Self::start(backend, display, quality, max_long_edge, rate.bitrate, show_cursor, format).await?;
+        drop(std::mem::replace(self, next));
+        rate.set_fps(self.fps);
+        Ok(())
     }
 }
 
@@ -860,37 +1771,153 @@ impl Drop for Running {
     }
 }
 
+/// 盖上或撤掉隐私屏；没盖成返回原因
+async fn set_privacy(backend: &Arc<dyn ScreenBackend>, style: &PrivacyStyle, on: bool, guard: &mut Option<Box<dyn std::any::Any + Send>>) -> Option<String> {
+    if !on {
+        if guard.take().is_some() {
+            info!("撤掉隐私屏");
+        }
+        return None;
+    }
+    if guard.is_some() {
+        return None;
+    }
+    let (backend, style) = (backend.clone(), style.clone());
+    match tokio::task::spawn_blocking(move || backend.start_privacy(&style, true)).await {
+        Ok(Ok(g)) => {
+            info!("盖上隐私屏");
+            *guard = Some(g);
+            None
+        }
+        Ok(Err(e)) => {
+            warn!("隐私屏没盖上：{e:#}");
+            Some(format!("{e:#}"))
+        }
+        Err(e) => Some(format!("{e}")),
+    }
+}
+
 /// 被连方：把画面发给观看方，收它的确认和键鼠事件。返回时画面结束。
 /// `control` 为假时键鼠事件一律丢掉。`stop` 被通知就结束（本机的人点了断开）
 #[allow(clippy::too_many_arguments)]
+/// 发给观看方的屏幕列表：with_modes 时带上每块屏幕能选的分辨率。会阻塞
+fn describe(backend: &dyn ScreenBackend, with_modes: bool) -> Result<Vec<DisplayInfo>> {
+    let mut list = backend.displays()?;
+    if with_modes {
+        for d in &mut list {
+            (d.modes, d.mode) = backend.display_modes(&d.id);
+        }
+    }
+    Ok(list)
+}
+
+/// 在阻塞线程上调后端（换分辨率、建虚拟屏这些要等系统）
+async fn blocking<T: Send + 'static>(backend: &Arc<dyn ScreenBackend>, f: impl FnOnce(&dyn ScreenBackend) -> Result<T> + Send + 'static) -> Result<T> {
+    let backend = backend.clone();
+    tokio::task::spawn_blocking(move || f(backend.as_ref())).await.map_err(|e| anyhow!("{e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_adaptive_scale(
+    running: &mut Running,
+    backend: &Arc<dyn ScreenBackend>,
+    display: &str,
+    quality: Quality,
+    adaptive_scale: &AdaptiveScaleController,
+    host_long_edge: u32,
+    current_max_long_edge: &mut u32,
+    rate: &mut RateControl,
+    show_cursor: bool,
+    format: Format,
+    last_capture: &mut Option<CaptureStats>,
+    inflight: &mut VecDeque<Inflight>,
+    still_crisp: &mut StillCrispController,
+    need_key: &mut bool,
+    last_config: &mut Option<VideoConfig>,
+) -> Result<()> {
+    let next_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
+    if next_edge == *current_max_long_edge {
+        return Ok(());
+    }
+    *current_max_long_edge = next_edge;
+    if !running.capture.set_max_long_edge(next_edge) {
+        running.restart(backend, display, quality, next_edge, rate, show_cursor, format).await?;
+        *last_capture = None;
+        inflight.clear();
+        still_crisp.reset();
+    }
+    *need_key = true;
+    *last_config = None;
+    Ok(())
+}
+
 pub async fn serve<S, R>(
     conn: iroh::endpoint::Connection,
     backend: Arc<dyn ScreenBackend>,
     open: ScreenOpen,
     control: bool,
     control_note: Option<String>,
+    privacy: Option<PrivacyStyle>,
     mut send: S,
     mut recv: R,
     stop: Arc<Notify>,
+    policy: Arc<std::sync::RwLock<ScreenRelayPolicy>>,
 ) -> Result<()>
 where
     S: AsyncWrite + Unpin + Send + 'static,
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let displays = backend.displays()?;
-    let mut display = open
-        .display
+    let mut matched_vdd_guard: Option<Box<dyn std::any::Any + Send + Sync>> = None;
+    let mut matched_vdd_display: Option<String> = None;
+    let mut startup_vdd_note: Option<String> = None;
+    if control && let Some(req) = open.vdd_match && backend.dynamic_virtual_display_supported() {
+        match blocking(&backend, move |b| b.open_matched_virtual_display(&req)).await {
+            Ok((id, guard)) => {
+                matched_vdd_display = Some(id);
+                matched_vdd_guard = Some(guard);
+            }
+            Err(e) => {
+                warn!("启动时动态匹配虚拟屏失败，回退默认屏幕：{e:#}");
+                startup_vdd_note = Some(format!("动态虚拟屏未启用，已使用默认屏幕：{e:#}"));
+            }
+        }
+    }
+
+    let displays = blocking(&backend, |b| b.displays()).await?;
+    let mut display = matched_vdd_display
         .as_ref()
         .and_then(|want| displays.iter().find(|d| &d.id == want))
+        .or_else(|| open.display.as_ref().and_then(|want| displays.iter().find(|d| &d.id == want)))
         .or_else(|| displays.iter().find(|d| d.primary))
         .or(displays.first())
         .map(|d| d.id.clone())
-        .ok_or_else(|| anyhow!("本机没有可以抓的屏幕"))?;
-    let mut quality = open.quality;
+        .ok_or_else(|| anyhow!("对方电脑现在没有可用的显示器（没接显示器，或者显示器都关了），看不了画面"))?;
+    let mut host_long_edge = displays
+        .iter()
+        .find(|d| d.id == display)
+        .map_or(0, |d| d.width.max(d.height));
+
+    let initial_eval = policy.read().unwrap().check(&path::current(&conn));
+    let mut current_relay_cap = match initial_eval {
+        Ok(ScreenPathAllowance::Relay { max_bitrate_bps }) => Some(max_bitrate_bps),
+        _ => None,
+    };
+    let mut quality = match (open.quality, current_relay_cap) {
+        (Quality::Sharp, Some(cap)) if cap <= 4_000_000 => Quality::Smooth,
+        (Quality::Sharp, Some(_)) => Quality::Balanced,
+        (q, _) => q,
+    };
 
     // 先把抓屏开起来，开不起来就按普通错误回给观看方，让它看到原因
     let rtt = Duration::from_millis(path::current(&conn).rtt_ms.unwrap_or(50));
     let mut rate = RateControl::new(quality, rtt);
+    if let Some(cap) = current_relay_cap {
+        rate.set_relay_cap(Some(cap));
+        let initial_bps = (cap / 2).clamp(MIN_BITRATE, rate.effective_max());
+        if rate.bitrate > initial_bps {
+            rate.bitrate = initial_bps;
+        }
+    }
     // 观看方能硬件解码 H.265 就请编码器用 H.265（这台编不了时实现自己退回 H.264）
     let codec = if open.codecs.contains(&VideoCodec::H265) { VideoCodec::H265 } else { VideoCodec::H264 };
     // 观看方认得颜色标记才用全范围、广色域；老观看方一律按视频范围、sRGB 解
@@ -898,47 +1925,207 @@ where
         codec,
         full_range: open.color_tags,
         wide_gamut: open.color_tags && open.wide_gamut,
-        yuv444: open.color_tags && open.yuv444,
+        // 4:4:4 只有 H.265 有能用的硬件编码器
+        yuv444: open.color_tags && open.chroma444 && codec == VideoCodec::H265,
+        viewer_hz: open.refresh_hz,
     };
     // 能单独读指针就不把指针画进画面：观看方用本机的系统指针画，跟手
     let separate_cursor = {
         let (backend, display) = (backend.clone(), display.clone());
         tokio::task::spawn_blocking(move || backend.cursor(&display).is_some()).await.unwrap_or(false)
     };
-    let mut running = match Running::start(&backend, &display, quality, rate.bitrate, !separate_cursor, format).await {
-        Ok(r) => r,
+    // 剪贴板互通只在能操作时开：只给看的人拿不到这边复制的东西。只发会话里新复制的，不把原有的塞给观看方
+    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<crate::screen_clip::ClipSyncMsg>();
+    let clip = match backend.clipboard() {
+        Some(platform) if open.clipboard && control => {
+            let sync = tokio::task::spawn_blocking(move || crate::screen_clip::ClipSync::new(platform, tokio::runtime::Handle::current(), false)).await?;
+            let clip = crate::screen_clip::HostClip::register(conn.clone(), sync, clip_tx.clone());
+            clip.spawn_poll();
+            Some(clip)
+        }
+        _ => None,
+    };
+    drop(clip_tx);
+    // 声音：观看方能放、本机能抓才有。观看方另开一条流来收
+    let host_audio = (open.audio && backend.audio_supported()).then(|| crate::screen_audio::HostAudio::register(conn.remote_id(), backend.clone()));
+    // 双向麦克风：允许操作、观看方支持、被控端已就绪虚拟麦克风驱动才发放令牌
+    let mic_driver_ready = blocking(&backend, |b| Ok(b.mic_playback_supported())).await.unwrap_or(false);
+    let mic_device_name = if mic_driver_ready {
+        blocking(&backend, |b| Ok(b.mic_device_name())).await.ok().flatten()
+    } else {
+        None
+    };
+    let host_mic = (control && open.mic_audio && mic_driver_ready)
+        .then(|| crate::screen_audio::HostMic::register(conn.remote_id(), backend.clone()));
+    let mut still_crisp = StillCrispController::new(open.still_crisp_enabled());
+    let mut adaptive_scale = AdaptiveScaleController::new(open.adaptive_resolution_enabled());
+    let mut current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
+    let mut running = match Running::start(&backend, &display, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
+        Ok(r) => Some(r),
         Err(e) => {
+            if let Some(guard) = matched_vdd_guard.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            }
             let _ = crate::proto::write_msg(&mut send, &crate::proto::Msg::Error { message: format!("{e:#}") }).await;
             let _ = send.shutdown().await;
             return Err(e);
         }
     };
+    rate.set_fps(running.as_ref().unwrap().fps);
 
+    // 能操作时带上能选的分辨率、锁定键、VDD 与权限状态
+    let shown = blocking(&backend, move |b| describe(b, control)).await.unwrap_or_else(|_| displays.clone());
+    let vdd_dynamic_match = control && blocking(&backend, |b| Ok(b.dynamic_virtual_display_supported())).await.unwrap_or(false);
+    let vdd_supported = control && blocking(&backend, |b| Ok(b.virtual_displays_supported())).await.unwrap_or(false);
+    let display_modes = control && (shown.iter().any(|d| !d.modes.is_empty()) || vdd_supported || vdd_dynamic_match);
+    let initial_locks = if control && open.lock_sync { blocking(&backend, |b| Ok(b.lock_keys())).await.ok().flatten() } else { None };
+    let host_privilege = if control && open.privilege_hints {
+        blocking(&backend, |b| Ok(b.privilege_status())).await.ok().flatten()
+    } else {
+        None
+    };
+    let service_control = control && open.privilege_hints && host_privilege.as_ref().is_some_and(|p| p.can_install_service);
+    let initial_profile = open.key_profile.unwrap_or(if open.translate_keys {
+        crate::screen_keys::KeyProfile::Auto
+    } else {
+        crate::screen_keys::KeyProfile::Raw
+    });
     // 第一条用普通的控制消息格式回，观看方的 open_stream 按普通消息读
     crate::proto::write_msg(
         &mut send,
         &crate::proto::Msg::ScreenStarted {
-            started: ScreenStarted { displays: displays.clone(), display: display.clone(), control, control_note, text_input: control },
+            started: ScreenStarted {
+                displays: shown.clone(),
+                display: display.clone(),
+                control,
+                control_note,
+                clipboard: clip.is_some(),
+                clip_token: clip.as_ref().map_or(0, |c| c.token()),
+                input_v2: control && backend.input_v2(),
+                translate_keys: control && open.keyboard.is_some(),
+                key_config: control && open.keyboard.is_some(),
+                lock_keys: initial_locks,
+                audio_token: host_audio.as_ref().map_or(0, |a| a.token()),
+                privacy: privacy.is_some(),
+                display_modes,
+                virtual_displays: vdd_supported,
+                adaptive_quality: true,
+                mic_token: host_mic.as_ref().map_or(0, |m| m.token()),
+                mic_driver_ready,
+                mic_device_name,
+                vdd_dynamic_match,
+                vdd_matched_display: matched_vdd_display.clone(),
+                service_control,
+                host_privilege: host_privilege.clone(),
+            },
         },
     )
     .await?;
+    // 隐私屏：观看方想不想盖、现在盖没盖着。画面暂停（走了中继）时撤掉，免得本机的人被锁在黑屏外面，对面又看不到
+    let privacy = privacy.filter(|_| control);
+    let mut privacy_want = false;
+    let mut privacy_guard: Option<Box<dyn std::any::Any + Send>> = None;
 
     // 收：确认和换屏、换画质交给主循环；键鼠事件直接注入，不排在编码后面
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<ViewerMsg>();
     let current_display = Arc::new(std::sync::Mutex::new(display.clone()));
+    let served_at = Instant::now();
+    let last_input_us = Arc::new(AtomicU64::new(0));
+    let mut last_seen_input_us = 0u64;
+    let inject_failed = Arc::new(AtomicBool::new(false));
     let reader = {
         let backend = backend.clone();
         let current_display = current_display.clone();
+        let clip = clip.clone();
+        let last_input_us = last_input_us.clone();
+        let inject_failed = inject_failed.clone();
+        // 快捷键转换：观看方报了键盘习惯才做，同系统开了替代映射也会处理
+        let mut keys = open.keyboard.filter(|_| control).map(|kind| {
+            crate::screen_keys::KeyTranslator::with_options(
+                kind,
+                crate::screen_keys::KeyboardKind::local(),
+                initial_profile,
+                open.alt_shortcuts,
+            )
+        });
         tokio::spawn(async move {
             loop {
-                match read_json::<_, ViewerMsg>(&mut recv).await {
-                    Ok(Some(ViewerMsg::Input { ev })) => {
+                match read_viewer_msg(&mut recv).await {
+                    // 放进剪贴板以后才读下一条：紧跟着的粘贴键读到的就是新的
+                    Ok(Some(ViewerMsg::ClipOffer { offer })) => {
+                        let Some(clip) = &clip else { continue };
+                        let (sync, fetch) = (clip.sync.clone(), clip.fetcher());
+                        match tokio::task::spawn_blocking(move || sync.apply(offer, fetch)).await {
+                            Ok(Err(e)) => debug!("放进观看方的剪贴板内容失败：{e:#}"),
+                            Err(e) => debug!("放进观看方的剪贴板内容失败：{e}"),
+                            Ok(Ok(())) => {}
+                        }
+                    }
+                    Ok(Some(ViewerMsg::Input { mut ev })) => {
                         if !control {
                             continue;
                         }
+                        if !matches!(ev, InputEvent::ReleaseAll) {
+                            last_input_us.store((served_at.elapsed().as_micros() as u64).saturating_add(1), Ordering::Relaxed);
+                        }
+                        if let InputEvent::Text { text } = &mut ev
+                            && let Some((cut, _)) = text.char_indices().nth(MAX_TEXT_INPUT)
+                        {
+                            text.truncate(cut);
+                        }
                         let display = current_display.lock().unwrap().clone();
-                        if let Err(e) = backend.inject(&display, &ev) {
-                            debug!("注入键鼠事件失败：{e:#}");
+                        let events = match keys.as_mut() {
+                            Some(keys) => keys.feed_scene(ev, || backend.frontmost_scene()),
+                            None => vec![ev],
+                        };
+                        for ev in &events {
+                            if let Err(e) = backend.inject(&display, ev) {
+                                inject_failed.store(true, Ordering::Relaxed);
+                                debug!("注入键鼠事件失败：{e:#}");
+                            }
+                        }
+                    }
+                    Ok(Some(ViewerMsg::TranslateKeys { on })) => {
+                        let Some(keys) = keys.as_mut() else { continue };
+                        let display = current_display.lock().unwrap().clone();
+                        for ev in keys.set_enabled(on) {
+                            let _ = backend.inject(&display, &ev);
+                        }
+                    }
+                    Ok(Some(ViewerMsg::KeyConfig { profile, alt_shortcuts })) => {
+                        let Some(keys) = keys.as_mut() else { continue };
+                        let display = current_display.lock().unwrap().clone();
+                        for ev in keys.set_config(profile, alt_shortcuts) {
+                            let _ = backend.inject(&display, &ev);
+                        }
+                    }
+                    Ok(Some(ViewerMsg::SendChord { codes })) => {
+                        if !control {
+                            continue;
+                        }
+                        if !codes.is_empty() {
+                            last_input_us.store((served_at.elapsed().as_micros() as u64).saturating_add(1), Ordering::Relaxed);
+                        }
+                        let display = current_display.lock().unwrap().clone();
+                        if let Some(keys) = keys.as_mut() {
+                            for ev in keys.release_pending() {
+                                if let Err(e) = backend.inject(&display, &ev) {
+                                    debug!("注入键鼠事件失败：{e:#}");
+                                }
+                            }
+                        }
+                        let limited: Vec<&str> = codes.iter().take(8).map(|s| s.as_str()).collect();
+                        for code in &limited {
+                            if let Err(e) = backend.inject(&display, &InputEvent::Key { code: (*code).to_string(), down: true }) {
+                                inject_failed.store(true, Ordering::Relaxed);
+                                debug!("注入组合键按下失败：{e:#}");
+                            }
+                        }
+                        for code in limited.iter().rev() {
+                            if let Err(e) = backend.inject(&display, &InputEvent::Key { code: (*code).to_string(), down: false }) {
+                                inject_failed.store(true, Ordering::Relaxed);
+                                debug!("注入组合键松开失败：{e:#}");
+                            }
                         }
                     }
                     Ok(Some(msg)) => {
@@ -947,6 +2134,10 @@ where
                         }
                     }
                     Ok(None) => break,
+                    // 一帧是完整读完才解析的，解析不了流也还是对齐的：多半是新版观看方发了本机不认识的消息，跳过这条接着看
+                    Err(e) if e.downcast_ref::<serde_json::Error>().is_some() => {
+                        debug!("观看方发来不认识的消息，跳过：{e:#}");
+                    }
                     Err(e) => {
                         debug!("读观看方消息失败：{e:#}");
                         break;
@@ -962,12 +2153,15 @@ where
     };
 
     // 发：单独的任务，写满时只卡它自己
-    // 写之前再看一眼线路：已经排着的画面在切到中继以后也不发（恢复直连时主循环会从关键帧重新开始）
+    // 写之前再看一眼线路：已经排着的画面在切到受限中继以后也不发（恢复可用线路时主循环会从关键帧重新开始）
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4);
     let writer_conn = conn.clone();
+    let writer_policy = policy.clone();
     let writer = tokio::spawn(async move {
         while let Some(buf) = out_rx.recv().await {
-            if buf.first() == Some(&KIND_VIDEO) && direct(path::current(&writer_conn).kind).is_err() {
+            if buf.first() == Some(&KIND_VIDEO)
+                && writer_policy.read().unwrap().check(&path::current(&writer_conn)).is_err()
+            {
                 continue;
             }
             if send.write_all(&buf).await.is_err() {
@@ -1011,7 +2205,12 @@ where
     let mut last_config: Option<VideoConfig> = None;
     let mut frames_this_second = 0u32;
     let mut last_stats = Instant::now();
+    // 上一秒读到的抓屏计数，和两次诊断日志之间最慢的一帧
+    let mut last_capture: Option<CaptureStats> = None;
+    let mut slowest_us = 0u64;
     let mut diag = HostDiag::new(&conn);
+    let mut last_locks: Option<LockKeys> = initial_locks;
+    let mut lock_ticks: u32 = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -1028,26 +2227,80 @@ where
     let json = |w: &Wire| encode(KIND_MSG, &[&serde_json::to_vec(w).unwrap_or_default()]);
 
     // 一开始就看一眼路
-    if let Err(reason) = direct(path::current(&conn).kind) {
+    if let Err(reason) = initial_eval {
         paused = Some(reason);
         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Paused { reason } })).await;
     }
+    if let Some(note) = startup_vdd_note {
+        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays: shown, note: Some(note) } })).await;
+    }
+    // 声音（上下行）跟着画面暂停、恢复
+    let set_audio_paused = |p: bool| {
+        if let Some(a) = &host_audio {
+            a.set_paused(p);
+        }
+        if let Some(m) = &host_mic {
+            m.set_paused(p);
+        }
+    };
+    set_audio_paused(paused.is_some());
+    let mut last_priv_alert: Option<(bool, bool, Option<String>)> = host_privilege
+        .as_ref()
+        .filter(|p| p.uipi_blocked || p.secure_desktop)
+        .map(|p| (p.uipi_blocked, p.secure_desktop, p.blocked_process.clone()));
+    let mut last_priv_check = Instant::now();
 
     let result: Result<()> = loop {
         // 能发就要下一帧
         let oldest = inflight.front().map(|f| f.sent.elapsed());
-        if paused.is_none() && !running.waiting && rate.may_send(oldest) {
+        if let Some(r) = running.as_mut()
+            && paused.is_none()
+            && !r.waiting
+            && rate.may_send(oldest)
+        {
             if need_key {
-                running.capture.request_keyframe();
+                r.capture.request_keyframe();
                 need_key = false;
             }
-            if running.demand.try_send(()).is_ok() {
-                running.waiting = true;
+            if r.demand.try_send(()).is_ok() {
+                r.waiting = true;
             }
         }
+        let cur_input = last_input_us.load(Ordering::Relaxed);
+        if cur_input != last_seen_input_us {
+            last_seen_input_us = cur_input;
+            still_crisp.on_input(Instant::now());
+        }
+        let crisp_sleep = async {
+            match still_crisp.next_deadline(paused.is_some()) {
+                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let next_frame = async {
+            match running.as_mut() {
+                Some(r) => r.frames.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            frame = running.frames.recv() => {
-                running.waiting = false;
+            _ = crisp_sleep => {
+                let now = Instant::now();
+                let cur_input = last_input_us.load(Ordering::Relaxed);
+                if cur_input != last_seen_input_us {
+                    last_seen_input_us = cur_input;
+                    still_crisp.on_input(now);
+                }
+                if let Some(boost) = still_crisp.poll(now, paused.is_some(), rate.bitrate, rate.effective_max())
+                    && let Some(r) = running.as_ref()
+                {
+                    debug!(boost, "画面静止补清晰关键帧");
+                    r.capture.request_crisp_frame(boost);
+                }
+            }
+            frame = next_frame => {
+                let Some(r) = running.as_mut() else { continue };
+                r.waiting = false;
                 let frame = match frame {
                     Some(Ok(f)) => f,
                     Some(Err(e)) => break Err(e.context("抓屏或编码失败")),
@@ -1059,15 +2312,15 @@ where
                     continue;
                 }
                 let config = frame.config.map(|mut c| {
-                    let color = running.capture.color();
+                    let color = r.capture.color();
                     c.full_range = color.full_range;
                     c.primaries = color.primaries;
-                    c.layout = color.layout;
+                    c.chroma444 = color.chroma444;
                     c
                 });
                 if let Some(config) = &config {
                     // 4:4:4 要编三倍的像素（Cb、Cr 平面很平滑，好压），码率上限放宽一半
-                    rate.set_max(quality, config.layout == Layout::Yuv444Stacked);
+                    rate.set_max(quality, config.chroma444);
                 }
                 if let Some(config) = &config
                     && last_config.as_ref() != Some(config)
@@ -1090,6 +2343,11 @@ where
                 diag.frame(frame.key, bytes);
                 inflight.push_back(Inflight { seq, sent: Instant::now(), bytes });
                 frames_this_second += 1;
+                let cur_input = last_input_us.load(Ordering::Relaxed);
+                if cur_input != last_seen_input_us {
+                    last_seen_input_us = cur_input;
+                }
+                still_crisp.on_frame_sent(Instant::now(), frame.key, rate.bitrate, quality, adaptive_scale.tier().percent());
             }
             msg = msg_rx.recv() => match msg {
                 Some(ViewerMsg::Ack { seq: acked }) => {
@@ -1108,57 +2366,465 @@ where
                 }
                 Some(ViewerMsg::Switch { display: want }) => {
                     if want == display { continue; }
-                    if !backend.displays().map(|ds| ds.iter().any(|d| d.id == want)).unwrap_or(false) {
+                    let Some(target) = blocking(&backend, |b| b.displays()).await.ok().and_then(|ds| ds.into_iter().find(|d| d.id == want)) else {
                         // 没有这块屏幕（可能刚拔掉）：告诉观看方还在看原来那块
                         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
                         continue;
+                    };
+                    let mut released_matched = false;
+                    if matched_vdd_display.as_deref() != Some(want.as_str()) && matched_vdd_guard.is_some() {
+                        let _ = running.take();
+                        matched_vdd_display = None;
+                        if let Some(guard) = matched_vdd_guard.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                        }
+                        released_matched = true;
                     }
-                    drop(std::mem::replace(&mut running, match Running::start(&backend, &want, quality, rate.bitrate, !separate_cursor, format).await {
-                        Ok(r) => r,
-                        Err(e) => break Err(e),
-                    }));
+                    host_long_edge = target.width.max(target.height);
+                    adaptive_scale.reset_to_full(Instant::now());
+                    current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
+                    if let Some(r) = running.as_mut() {
+                        if let Err(e) = r.restart(&backend, &want, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await {
+                            break Err(e);
+                        }
+                    } else {
+                        let next = match Running::start(&backend, &want, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
+                            Ok(r) => r,
+                            Err(e) => break Err(e),
+                        };
+                        rate.set_fps(next.fps);
+                        running = Some(next);
+                    }
+                    last_capture = None;
                     display = want;
                     *current_display.lock().unwrap() = display.clone();
                     inflight.clear();
+                    still_crisp.reset();
                     need_key = true;
                     last_config = None;
+                    if released_matched {
+                        let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note: None } })).await;
+                    }
                     let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
                 }
                 Some(ViewerMsg::SetQuality { quality: q }) => {
                     if q == quality { continue; }
                     quality = q;
                     rate.set_quality(q);
-                    drop(std::mem::replace(&mut running, match Running::start(&backend, &display, quality, rate.bitrate, !separate_cursor, format).await {
-                        Ok(r) => r,
-                        Err(e) => break Err(e),
-                    }));
+                    adaptive_scale.reset_to_full(Instant::now());
+                    current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
+                    if let Some(r) = running.as_mut()
+                        && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
+                    {
+                        break Err(e);
+                    }
+                    last_capture = None;
                     inflight.clear();
+                    still_crisp.reset();
                     need_key = true;
                     last_config = None;
                 }
-                Some(ViewerMsg::Input { .. }) => {}
+                Some(ViewerMsg::Privacy { on }) => {
+                    let Some(style) = &privacy else { continue };
+                    privacy_want = on;
+                    let note = if on && paused.is_some() {
+                        Some("画面暂停着，恢复后再盖上隐私屏".to_string())
+                    } else {
+                        set_privacy(&backend, style, on, &mut privacy_guard).await
+                    };
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Privacy { on: privacy_guard.is_some(), note } })).await;
+                }
+                Some(ViewerMsg::SetMode { display: which, mode }) => {
+                    if !control { continue; }
+                    let target = which.clone();
+                    let note = blocking(&backend, move |b| b.set_display_mode(&target, &mode)).await.err().map(|e| format!("{e:#}"));
+                    let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                    if note.is_none() && which == display {
+                        host_long_edge = displays.iter().find(|d| d.id == display).map_or(host_long_edge, |d| d.width.max(d.height));
+                        current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
+                        // 尺寸变了：重新开抓屏，观看方按新的解码配置解
+                        if let Some(r) = running.as_mut()
+                            && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
+                        {
+                            break Err(e);
+                        }
+                        last_capture = None;
+                        inflight.clear();
+                        still_crisp.reset();
+                        need_key = true;
+                        last_config = None;
+                    }
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
+                }
+                Some(ViewerMsg::AddVirtual { mode }) => {
+                    if !control { continue; }
+                    let mut switched = false;
+                    let next_host_edge = mode.width.max(mode.height);
+                    let mut next_adaptive = adaptive_scale.clone();
+                    next_adaptive.reset_to_full(Instant::now());
+                    let next_edge = next_adaptive.effective_long_edge(quality, format.codec, next_host_edge);
+                    let note = match blocking(&backend, move |b| b.add_virtual_display(&mode)).await {
+                        Err(e) => Some(format!("{e:#}")),
+                        // 建好就切过去看；抓不了它就还看原来的
+                        Ok(id) => {
+                            let res = match running.as_mut() {
+                                Some(r) => r.restart(&backend, &id, quality, next_edge, &mut rate, !separate_cursor, format).await,
+                                None => match Running::start(&backend, &id, quality, next_edge, rate.bitrate, !separate_cursor, format).await {
+                                    Ok(r) => {
+                                        rate.set_fps(r.fps);
+                                        running = Some(r);
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                            };
+                            match res {
+                                Err(e) => Some(format!("虚拟屏建好了，但抓不了它的画面：{e:#}")),
+                                Ok(()) => {
+                                    host_long_edge = next_host_edge;
+                                    adaptive_scale = next_adaptive;
+                                    current_max_long_edge = next_edge;
+                                    last_capture = None;
+                                    inflight.clear();
+                                    still_crisp.reset();
+                                    need_key = true;
+                                    last_config = None;
+                                    display = id;
+                                    *current_display.lock().unwrap() = display.clone();
+                                    switched = true;
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
+                    if switched {
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
+                    }
+                }
+                Some(ViewerMsg::RemoveVirtual { display: which }) => {
+                    if !control { continue; }
+                    let mut switched = false;
+                    let mut note = None;
+                    if which == display {
+                        // 正在看它：先切到主屏（没有就随便一块真屏幕）
+                        let all = blocking(&backend, |b| b.displays()).await.unwrap_or_default();
+                        let others: Vec<&DisplayInfo> = all.iter().filter(|d| d.id != which).collect();
+                        let fallback = others
+                            .iter()
+                            .find(|d| d.primary && !d.is_virtual)
+                            .or_else(|| others.iter().find(|d| !d.is_virtual))
+                            .or_else(|| others.first())
+                            .cloned();
+                        match fallback {
+                            None => note = Some("这是现在唯一的屏幕，删掉就没有画面了".to_string()),
+                            Some(to) => {
+                                let to_edge = to.width.max(to.height);
+                                let mut next_adaptive = adaptive_scale.clone();
+                                next_adaptive.reset_to_full(Instant::now());
+                                let next_max_edge = next_adaptive.effective_long_edge(quality, format.codec, to_edge);
+                                let res = match running.as_mut() {
+                                    Some(r) => r.restart(&backend, &to.id, quality, next_max_edge, &mut rate, !separate_cursor, format).await,
+                                    None => match Running::start(&backend, &to.id, quality, next_max_edge, rate.bitrate, !separate_cursor, format).await {
+                                        Ok(r) => {
+                                            rate.set_fps(r.fps);
+                                            running = Some(r);
+                                            Ok(())
+                                        }
+                                        Err(e) => Err(e),
+                                    },
+                                };
+                                match res {
+                                    Err(e) => note = Some(format!("切不到别的屏幕，先不删：{e:#}")),
+                                    Ok(()) => {
+                                        host_long_edge = to_edge;
+                                        adaptive_scale = next_adaptive;
+                                        current_max_long_edge = next_max_edge;
+                                        last_capture = None;
+                                        inflight.clear();
+                                        still_crisp.reset();
+                                        need_key = true;
+                                        last_config = None;
+                                        display = to.id.clone();
+                                        *current_display.lock().unwrap() = display.clone();
+                                        switched = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if note.is_none() {
+                        if matched_vdd_display.as_deref() == Some(which.as_str()) && matched_vdd_guard.is_some() {
+                            matched_vdd_display = None;
+                            if let Some(guard) = matched_vdd_guard.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                            }
+                        } else {
+                            note = blocking(&backend, move |b| b.remove_virtual_display(&which)).await.err().map(|e| format!("{e:#}"));
+                        }
+                    }
+                    let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
+                    if switched {
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
+                    }
+                }
+                Some(ViewerMsg::MatchVirtualDisplay { req }) => {
+                    if !control || !vdd_dynamic_match { continue; }
+                    let planned = crate::vdd::plan_vdd_mode(&req);
+                    let mut switched = false;
+                    let note = if matched_vdd_guard.is_some() && matched_vdd_display.as_deref() == Some(display.as_str()) {
+                        let target = display.clone();
+                        match blocking(&backend, move |b| b.resize_matched_virtual_display(&target, &req)).await {
+                            Err(e) => Some(format!("{e:#}")),
+                            Ok(()) => {
+                                let next_edge = planned.width.max(planned.height);
+                                adaptive_scale.reset_to_full(Instant::now());
+                                host_long_edge = next_edge;
+                                current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
+                                if let Some(r) = running.as_mut()
+                                    && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
+                                {
+                                    break Err(e);
+                                }
+                                last_capture = None;
+                                inflight.clear();
+                                still_crisp.reset();
+                                need_key = true;
+                                last_config = None;
+                                None
+                            }
+                        }
+                    } else {
+                        let _ = running.take();
+                        matched_vdd_display = None;
+                        if let Some(guard) = matched_vdd_guard.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                        }
+                        match blocking(&backend, move |b| b.open_matched_virtual_display(&req)).await {
+                            Err(e) => {
+                                if let Ok(r) = Running::start(&backend, &display, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
+                                    rate.set_fps(r.fps);
+                                    running = Some(r);
+                                }
+                                Some(format!("{e:#}"))
+                            }
+                            Ok((id, guard)) => {
+                                matched_vdd_guard = Some(guard);
+                                matched_vdd_display = Some(id.clone());
+                                let next_edge = planned.width.max(planned.height);
+                                let mut next_adaptive = adaptive_scale.clone();
+                                next_adaptive.reset_to_full(Instant::now());
+                                let next_max_edge = next_adaptive.effective_long_edge(quality, format.codec, next_edge);
+                                match Running::start(&backend, &id, quality, next_max_edge, rate.bitrate, !separate_cursor, format).await {
+                                    Err(e) => {
+                                        if let Some(guard) = matched_vdd_guard.take() {
+                                            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                                        }
+                                        matched_vdd_display = None;
+                                        if let Ok(r) = Running::start(&backend, &display, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
+                                            rate.set_fps(r.fps);
+                                            running = Some(r);
+                                        }
+                                        Some(format!("动态虚拟屏已建立但无法抓屏：{e:#}"))
+                                    }
+                                    Ok(r) => {
+                                        rate.set_fps(r.fps);
+                                        running = Some(r);
+                                        host_long_edge = next_edge;
+                                        adaptive_scale = next_adaptive;
+                                        current_max_long_edge = next_max_edge;
+                                        last_capture = None;
+                                        inflight.clear();
+                                        still_crisp.reset();
+                                        need_key = true;
+                                        last_config = None;
+                                        display = id;
+                                        *current_display.lock().unwrap() = display.clone();
+                                        switched = true;
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
+                    if switched {
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
+                    }
+                }
+                Some(ViewerMsg::DisableMatchedVirtualDisplay) => {
+                    if !control || matched_vdd_guard.is_none() { continue; }
+                    let prev_vdd = matched_vdd_display.take();
+                    let _ = running.take();
+                    if let Some(guard) = matched_vdd_guard.take() {
+                        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                    }
+                    let displays = blocking(&backend, |b| describe(b, true)).await.unwrap_or_default();
+                    let fallback = displays
+                        .iter()
+                        .find(|d| d.primary && !d.is_virtual && Some(&d.id) != prev_vdd.as_ref())
+                        .or_else(|| displays.iter().find(|d| !d.is_virtual && Some(&d.id) != prev_vdd.as_ref()))
+                        .or_else(|| displays.first());
+                    let mut switched = false;
+                    let note = match fallback {
+                        None => Some("已移除动态虚拟屏，但未检测到可切换的实体显示器".to_string()),
+                        Some(to) => {
+                            let to_edge = to.width.max(to.height);
+                            let mut next_adaptive = adaptive_scale.clone();
+                            next_adaptive.reset_to_full(Instant::now());
+                            let next_max_edge = next_adaptive.effective_long_edge(quality, format.codec, to_edge);
+                            match Running::start(&backend, &to.id, quality, next_max_edge, rate.bitrate, !separate_cursor, format).await {
+                                Err(e) => Some(format!("已恢复实体桌面但抓屏失败：{e:#}")),
+                                Ok(r) => {
+                                    rate.set_fps(r.fps);
+                                    running = Some(r);
+                                    host_long_edge = to_edge;
+                                    adaptive_scale = next_adaptive;
+                                    current_max_long_edge = next_max_edge;
+                                    last_capture = None;
+                                    inflight.clear();
+                                    still_crisp.reset();
+                                    need_key = true;
+                                    last_config = None;
+                                    display = to.id.clone();
+                                    *current_display.lock().unwrap() = display.clone();
+                                    switched = true;
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Displays { displays, note } })).await;
+                    if switched {
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Switched { display: display.clone() } })).await;
+                    }
+                }
+                Some(ViewerMsg::PromptServiceInstall) => {
+                    if !control || !service_control { continue; }
+                    if let Err(e) = blocking(&backend, |b| b.prompt_service_install()).await {
+                        warn!("拉起系统服务安装引导失败：{e:#}");
+                    }
+                    if open.privilege_hints
+                        && let Ok(Some(status)) = blocking(&backend, |b| Ok(b.privilege_status())).await
+                    {
+                        last_priv_alert = (status.uipi_blocked || status.secure_desktop)
+                            .then(|| (status.uipi_blocked, status.secure_desktop, status.blocked_process.clone()));
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::PrivilegeBlocked { status } })).await;
+                    }
+                }
+                Some(ViewerMsg::SyncLockKeys { state: want }) => {
+                    if !control {
+                        continue;
+                    }
+                    if let Ok(actual) = blocking(&backend, move |b| b.sync_lock_keys(want)).await {
+                        last_locks = Some(actual);
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::LockKeys { state: actual } })).await;
+                    }
+                }
+                Some(ViewerMsg::AdaptiveConfig { still_crisp: sc, adaptive_resolution: ar }) => {
+                    still_crisp.set_enabled(sc);
+                    if let Some(r) = running.as_mut()
+                        && adaptive_scale.set_enabled(ar, Instant::now()).is_some()
+                        && let Err(e) = apply_adaptive_scale(
+                            r,
+                            &backend,
+                            &display,
+                            quality,
+                            &adaptive_scale,
+                            host_long_edge,
+                            &mut current_max_long_edge,
+                            &mut rate,
+                            !separate_cursor,
+                            format,
+                            &mut last_capture,
+                            &mut inflight,
+                            &mut still_crisp,
+                            &mut need_key,
+                            &mut last_config,
+                        )
+                        .await
+                    {
+                        break Err(e);
+                    }
+                }
+                Some(
+                    ViewerMsg::Input { .. }
+                    | ViewerMsg::ClipOffer { .. }
+                    | ViewerMsg::TranslateKeys { .. }
+                    | ViewerMsg::KeyConfig { .. }
+                    | ViewerMsg::SendChord { .. },
+                ) => {}
                 None => break Ok(()),
             },
             _ = tick.tick() => {
-                // 路：落到中继就暂停
-                let now_path = direct(path::current(&conn).kind).err();
+                lock_ticks = lock_ticks.wrapping_add(1);
+                if open.lock_sync
+                    && control
+                    && lock_ticks % 2 == 0
+                    && let Ok(Some(now_locks)) = blocking(&backend, |b| Ok(b.lock_keys())).await
+                    && last_locks != Some(now_locks)
+                {
+                    last_locks = Some(now_locks);
+                    let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::LockKeys { state: now_locks } })).await;
+                }
+                if open.privilege_hints
+                    && control
+                    && (inject_failed.swap(false, Ordering::Relaxed) || last_priv_check.elapsed() >= Duration::from_secs(1))
+                {
+                    last_priv_check = Instant::now();
+                    if let Ok(Some(status)) = blocking(&backend, |b| Ok(b.privilege_status())).await {
+                        let key = (status.uipi_blocked || status.secure_desktop)
+                            .then(|| (status.uipi_blocked, status.secure_desktop, status.blocked_process.clone()));
+                        if key != last_priv_alert {
+                            last_priv_alert = key;
+                            let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::PrivilegeBlocked { status } })).await;
+                        }
+                    }
+                }
+                // 路：官方公共中继或禁用画面的中继暂停；直连或自建/授权中继放行并按上限调整码率
+                let eval = policy.read().unwrap().check(&path::current(&conn));
+                let (now_path, next_relay_cap) = match eval {
+                    Ok(ScreenPathAllowance::Direct) => (None, None),
+                    Ok(ScreenPathAllowance::Relay { max_bitrate_bps }) => (None, Some(max_bitrate_bps)),
+                    Err(reason) => (Some(reason), None),
+                };
+                if next_relay_cap != current_relay_cap {
+                    current_relay_cap = next_relay_cap;
+                    if let Some(b) = rate.set_relay_cap(next_relay_cap)
+                        && let Some(r) = running.as_ref()
+                    {
+                        debug!(bitrate = b, ?next_relay_cap, "按中继上限调整画面码率");
+                        r.capture.set_bitrate(b);
+                    }
+                }
                 if now_path != paused {
                     match now_path {
                         Some(reason) => {
-                            info!(?reason, "远程画面暂停：现在不是直连");
+                            info!(?reason, "远程画面暂停：当前线路不允许画面串流");
                             let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Paused { reason } })).await;
                         }
                         None => {
-                            info!("远程画面恢复：直连已接通");
+                            info!("远程画面恢复：可用线路已接通");
                             need_key = true;
                             inflight.clear();
                             let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Resumed })).await;
                         }
                     }
                     paused = now_path;
+                    set_audio_paused(paused.is_some());
+                    if let Some(style) = privacy.as_ref().filter(|_| privacy_want) {
+                        let on = paused.is_none();
+                        let note = set_privacy(&backend, style, on, &mut privacy_guard).await;
+                        let note = note.or_else(|| (!on).then(|| "画面暂停了，先撤掉隐私屏，恢复后自动盖回".to_string()));
+                        let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Privacy { on: privacy_guard.is_some(), note } })).await;
+                    }
                 }
-                if let Some((min_rtt, link_bps)) = link_info(&conn) {
-                    rate.set_link(min_rtt, link_bps);
+                if let Some((min_rtt, srtt, link_bps)) = link_info(&conn) {
+                    rate.set_link(min_rtt, srtt, link_bps);
                 }
                 let oldest = inflight.front().map(|f| f.sent.elapsed());
                 if let Some(age) = oldest {
@@ -1168,19 +2834,77 @@ where
                     diag.blocked += 1;
                 }
                 if diag.since.elapsed() >= HOST_DIAG_EVERY {
-                    diag.log(&conn, rate.bitrate, inflight.len(), running.capture.stats());
+                    // 每秒读计数时已经把“最慢的一帧”读走了，这里补回这一段里最慢的
+                    let capture = running.as_ref().and_then(|r| r.capture.stats()).map(|mut s| {
+                        s.max_us = s.max_us.max(std::mem::take(&mut slowest_us));
+                        s
+                    });
+                    diag.log(&conn, rate.bitrate, inflight.len(), capture);
                 }
-                if let Some(b) = rate.tick(oldest) {
+                if let Some(b) = rate.tick(oldest)
+                    && let Some(r) = running.as_ref()
+                {
                     debug!(bitrate = b, "远程画面调码率");
-                    running.capture.set_bitrate(b);
+                    r.capture.set_bitrate(b);
+                }
+                let now = Instant::now();
+                if let Some(r) = running.as_mut()
+                    && let Some(new_tier) = adaptive_scale.tick(now, rate.bitrate, rate.effective_max(), rate.is_congested_recently(now), paused.is_some())
+                {
+                    info!(percent = new_tier.percent(), bitrate = rate.bitrate, "弱网自适应调整捕获分辨率");
+                    if let Err(e) = apply_adaptive_scale(
+                        r,
+                        &backend,
+                        &display,
+                        quality,
+                        &adaptive_scale,
+                        host_long_edge,
+                        &mut current_max_long_edge,
+                        &mut rate,
+                        !separate_cursor,
+                        format,
+                        &mut last_capture,
+                        &mut inflight,
+                        &mut still_crisp,
+                        &mut need_key,
+                        &mut last_config,
+                    )
+                    .await
+                    {
+                        break Err(e);
+                    }
                 }
                 if last_stats.elapsed() >= Duration::from_secs(1) {
                     let secs = last_stats.elapsed().as_secs_f64();
                     let fps = (frames_this_second as f64 / secs).round() as u32;
                     frames_this_second = 0;
                     last_stats = Instant::now();
-                    let _ = out_tx.try_send(json(&Wire::Host { msg: HostMsg::Stats { bitrate: rate.bitrate, fps } }));
+                    // 这一秒里平均每帧编了多久：累计数的差
+                    let mut encode_us = 0;
+                    if let Some(now) = running.as_ref().and_then(|r| r.capture.stats()) {
+                        slowest_us = slowest_us.max(now.max_us);
+                        if let Some(before) = last_capture
+                            && now.encoded_frames > before.encoded_frames
+                            && now.busy_us >= before.busy_us
+                        {
+                            encode_us = ((now.busy_us - before.busy_us) / (now.encoded_frames - before.encoded_frames)).min(u32::MAX as u64) as u32;
+                        }
+                        last_capture = Some(now);
+                    }
+                    let msg = HostMsg::Stats {
+                        bitrate: rate.bitrate,
+                        fps,
+                        target_fps: running.as_ref().map_or(DEFAULT_REFRESH_HZ, |r| r.fps),
+                        encoder: running.as_ref().and_then(|r| r.capture.encoder()),
+                        encode_us,
+                        scale_percent: adaptive_scale.tier().percent(),
+                    };
+                    let _ = out_tx.try_send(json(&Wire::Host { msg }));
                 }
+            }
+            // 剪贴板：本机新复制的清单、要观看方剪贴板里的内容
+            Some(msg) = clip_rx.recv() => {
+                if out_tx.send(json(&Wire::Host { msg: msg.into_screen_host_msg() })).await.is_err() { break Ok(()); }
             }
             Some(c) = cursor_rx.recv() => {
                 // 暂停时画面整个不发，指针也不发
@@ -1204,11 +2928,18 @@ where
         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Error { message: format!("{e:#}") } })).await;
     }
     drop(running);
+    drop(host_mic);
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     reader.abort();
     if control {
         let _ = backend.inject(&display, &InputEvent::ReleaseAll);
+    }
+    if let Some(guard) = privacy_guard.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+    }
+    if let Some(guard) = matched_vdd_guard.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
     }
     Ok(())
 }
@@ -1243,23 +2974,32 @@ impl<R: AsyncRead + Unpin> ScreenOutput<R> {
     }
 
     pub async fn next(&mut self) -> Result<Option<ScreenEvent>> {
-        let Some((kind, body)) = read_raw(&mut self.recv).await? else { return Ok(None) };
-        match kind {
-            KIND_MSG => Ok(Some(match serde_json::from_slice::<Wire>(&body)? {
-                Wire::Host { msg } => ScreenEvent::Host(msg),
-                Wire::Config { config } => ScreenEvent::Config(config),
-            })),
-            KIND_VIDEO => {
-                if body.len() < 17 {
-                    bail!("画面帧太短");
+        loop {
+            let Some((kind, body)) = read_raw(&mut self.recv).await? else { return Ok(None) };
+            match kind {
+                KIND_MSG => match serde_json::from_slice::<Wire>(&body) {
+                    Ok(Wire::Host { msg }) => return Ok(Some(ScreenEvent::Host(msg))),
+                    Ok(Wire::Config { config }) => return Ok(Some(ScreenEvent::Config(config))),
+                    Err(e) => {
+                        debug!("被连方发来不认识的控制消息，跳过：{e:#}");
+                        continue;
+                    }
+                },
+                KIND_VIDEO => {
+                    if body.len() < 17 {
+                        bail!("画面帧太短");
+                    }
+                    let seq = u64::from_be_bytes(body[0..8].try_into().unwrap());
+                    let ts_us = u64::from_be_bytes(body[8..16].try_into().unwrap());
+                    let key = body[16] & 1 == 1;
+                    let data = Bytes::from(body).slice(17..);
+                    return Ok(Some(ScreenEvent::Frame { seq, ts_us, key, data }));
                 }
-                let seq = u64::from_be_bytes(body[0..8].try_into().unwrap());
-                let ts_us = u64::from_be_bytes(body[8..16].try_into().unwrap());
-                let key = body[16] & 1 == 1;
-                let data = Bytes::from(body).slice(17..);
-                Ok(Some(ScreenEvent::Frame { seq, ts_us, key, data }))
+                k => {
+                    debug!("收到不认识的画面帧类型 {k}，跳过");
+                    continue;
+                }
             }
-            k => bail!("未知画面帧类型 {k}"),
         }
     }
 }
@@ -1290,7 +3030,7 @@ pub fn avcc_config(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Result<Vi
         description: base64::engine::general_purpose::STANDARD.encode(rec),
         full_range: false,
         primaries: Primaries::Bt709,
-        layout: Layout::Yuv420,
+        chroma444: false,
     })
 }
 
@@ -1401,7 +3141,7 @@ pub fn hevc_config(hvcc: &[u8], width: u32, height: u32) -> Result<VideoConfig> 
     for c in constraints {
         codec.push_str(&format!(".{c:X}"));
     }
-    Ok(VideoConfig { codec, width, height, description: base64::engine::general_purpose::STANDARD.encode(hvcc), full_range: false, primaries: Primaries::Bt709, layout: Layout::Yuv420 })
+    Ok(VideoConfig { codec, width, height, description: base64::engine::general_purpose::STANDARD.encode(hvcc), full_range: false, primaries: Primaries::Bt709, chroma444: false })
 }
 
 fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
@@ -1511,11 +3251,37 @@ mod tests {
     }
 
     #[test]
-    fn only_direct_paths_carry_video() {
+    fn only_direct_or_authorized_relays_carry_video() {
         assert!(direct(PathKind::Ipv4).is_ok());
         assert!(direct(PathKind::Ipv6).is_ok());
         assert_eq!(direct(PathKind::Relay), Err(PauseReason::Relay));
         assert!(check_path(&path::PathInfo { kind: PathKind::Relay, rtt_ms: None, remote: None }).is_err());
+
+        let policy = ScreenRelayPolicy::default();
+        assert!(check_path_with_policy(&path::PathInfo {
+            kind: PathKind::Relay,
+            rtt_ms: Some(40),
+            remote: Some("https://aps1-1.relay.n0.iroh.link.".into()),
+        }, &policy).is_err());
+        assert!(check_path_with_policy(&path::PathInfo {
+            kind: PathKind::Relay,
+            rtt_ms: Some(25),
+            remote: Some("https://self-relay.example.com".into()),
+        }, &policy).is_ok());
+        assert!(check_path_with_policy(&path::PathInfo {
+            kind: PathKind::Hop,
+            rtt_ms: Some(30),
+            remote: Some("hop:friend".into()),
+        }, &policy).is_ok());
+
+        let mut rate = RateControl::new(Quality::Sharp, Duration::from_millis(20));
+        assert!(rate.bitrate > 12_000_000);
+        assert_eq!(rate.set_relay_cap(Some(8_000_000)), Some(8_000_000));
+        assert_eq!(rate.bitrate, 8_000_000);
+        rate.last_congested = Instant::now() - INCREASE_AFTER;
+        assert!(rate.tick(None).is_none(), "中继码率不应突破中继上限");
+        assert_eq!(rate.set_relay_cap(None), None);
+        assert_eq!(rate.effective_max(), Quality::Sharp.max_bitrate());
     }
 
     #[test]
@@ -1557,6 +3323,47 @@ mod tests {
     }
 
     #[test]
+    fn fps_follows_both_screens() {
+        // 取两边小的，不封顶
+        assert_eq!(Quality::Sharp.fps(144, 144), 144);
+        assert_eq!(Quality::Balanced.fps(240, 165), 165);
+        assert_eq!(Quality::Balanced.fps(60, 144), 60);
+        // 哪边报不出来只看另一边，都报不出来按 60
+        assert_eq!(Quality::Sharp.fps(120, 0), 120);
+        assert_eq!(Quality::Sharp.fps(0, 144), 144);
+        assert_eq!(Quality::Sharp.fps(0, 0), 60);
+        // 流畅档固定 30
+        assert_eq!(Quality::Smooth.fps(144, 144), 30);
+    }
+
+    #[test]
+    fn sharp_keeps_native_resolution_with_h265() {
+        assert!(Quality::Sharp.max_long_edge(VideoCodec::H265) >= 6016);
+        assert_eq!(Quality::Sharp.max_long_edge(VideoCodec::H264), 3840);
+        assert_eq!(Quality::Balanced.max_long_edge(VideoCodec::H265), 1920);
+    }
+
+    #[test]
+    fn bitrate_cap_scales_with_fps() {
+        assert_eq!(scaled_bitrate(16_000_000, 30), 16_000_000);
+        assert_eq!(scaled_bitrate(16_000_000, 60), 16_000_000);
+        assert_eq!(scaled_bitrate(16_000_000, 144), 38_400_000);
+        let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(20));
+        rate.set_fps(120);
+        assert_eq!(rate.max, 32_000_000);
+        rate.set_max(Quality::Balanced, false);
+        assert_eq!(rate.max, 32_000_000);
+        // 换回 60 帧缩回去，码率跟着不超过上限
+        rate.bitrate = rate.max;
+        rate.set_fps(60);
+        assert_eq!(rate.max, 16_000_000);
+        assert_eq!(rate.bitrate, 16_000_000);
+        rate.set_fps(144);
+        rate.set_quality(Quality::Sharp);
+        assert_eq!(rate.max, 144_000_000);
+    }
+
+    #[test]
     fn jitter_is_not_congestion() {
         let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(70));
         let start = rate.bitrate;
@@ -1579,7 +3386,7 @@ mod tests {
     fn low_bitrate_does_not_spiral_down() {
         let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(80));
         rate.bitrate = MIN_BITRATE;
-        rate.set_link(Duration::from_millis(78), 50_000_000);
+        rate.set_link(Duration::from_millis(78), Duration::from_millis(82), 50_000_000);
         for round in 0..30 {
             for i in 0..14 {
                 // 偶尔有 30 KB 的大帧，链路 50 Mbps 只要 5 毫秒；小帧有 Wi-Fi 那种几十毫秒的抖动
@@ -1598,7 +3405,7 @@ mod tests {
     #[test]
     fn link_floor_still_detects_real_queue() {
         let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(80));
-        rate.set_link(Duration::from_millis(78), 50_000_000);
+        rate.set_link(Duration::from_millis(78), Duration::from_millis(200), 50_000_000);
         let start = rate.bitrate;
         for _ in 0..6 {
             rate.on_ack(Duration::from_millis(400), 2_000);
@@ -1606,30 +3413,213 @@ mod tests {
         assert!(rate.tick(None).unwrap() < start);
     }
 
-    /// 4:4:4 排法来回一趟：8 位量化的误差不超过 1 级，彩色细线的颜色不丢
+    /// 跨境 200 ms 链路：QUIC 自身延迟平稳、带宽裕量充足时，单次 QUIC 快速重传（+1 RTT ≈ 200 ms）
+    /// 不应立刻卡停抓屏，也不应把码率误杀到下限；一旦 srtt 真膨胀或排队越过容忍上限仍立刻降码率
     #[test]
-    fn yuv444_stacked_round_trip() {
-        let (w, h) = (4usize, 2usize);
-        // 红绿蓝白黑、饱和的品红、灰、橙：一个像素一个颜色，4:2:0 会把它们混在一起
-        let px: [[u8; 3]; 8] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [255, 0, 255], [128, 128, 128], [255, 128, 0]];
-        let rgba: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
-        let luma = pack_yuv444_stacked(&rgba, w, h);
-        assert_eq!(luma.len(), w * h * 3);
-        // 灰色的 Cb、Cr 是 128
-        assert_eq!(luma[6], 128);
-        assert_eq!((luma[w * h + 6], luma[2 * w * h + 6]), (128, 128));
-        let back = unpack_yuv444_stacked(&luma, w, h);
-        for (i, p) in px.iter().enumerate() {
-            for c in 0..3 {
-                let d = (back[i * 4 + c] as i32 - p[c] as i32).abs();
-                assert!(d <= 1, "第 {i} 个像素 {p:?} 还原成 {:?}", &back[i * 4..i * 4 + 3]);
-            }
+    fn high_rtt_single_retransmit_does_not_crush_bitrate() {
+        let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(190));
+        rate.set_link(Duration::from_millis(190), Duration::from_millis(205), 30_000_000);
+        let start = rate.bitrate;
+        // 190ms + 1.5*190ms = 475ms：单次重传导致的 420ms 在途年龄不卡停抓屏
+        assert!(rate.may_send(Some(Duration::from_millis(420))));
+        assert!(!rate.may_send(Some(Duration::from_millis(500))));
+        // 本周期 4 帧都在单次重传后面，确认耗时 390 ms（queue = 200 ms <= 190+60），不应触发降码率
+        for _ in 0..4 {
+            rate.on_ack(Duration::from_millis(390), 8_000);
         }
+        assert!(rate.tick(Some(Duration::from_millis(400))).is_none(), "单次重传不应误杀码率");
+        assert_eq!(rate.bitrate, start);
+
+        // 一旦 QUIC 自身 srtt 膨胀（真排队拥塞），即使同样 390 ms 确认也必须立刻降码率
+        rate.set_link(Duration::from_millis(190), Duration::from_millis(310), 30_000_000);
+        for _ in 0..4 {
+            rate.on_ack(Duration::from_millis(390), 8_000);
+        }
+        assert!(rate.tick(None).unwrap() < start, "真实排队拥塞必须降码率");
     }
 
     #[test]
     fn messages_are_tagged() {
         let json = serde_json::to_string(&ViewerMsg::Input { ev: InputEvent::Key { code: "KeyA".into(), down: true } }).unwrap();
         assert_eq!(json, r#"{"t":"input","ev":{"k":"key","code":"KeyA","down":true}}"#);
+    }
+
+    #[test]
+    fn still_crisp_waits_for_idle_and_input_debounce() {
+        let mut ctrl = StillCrispController::new(true);
+        let t0 = Instant::now();
+        ctrl.on_frame_sent(t0, false, 2_000_000, Quality::Balanced, 100);
+        // 200ms 时还没满 400ms
+        assert_eq!(ctrl.poll(t0 + Duration::from_millis(200), false, 2_000_000, 16_000_000), None);
+        // 键鼠操作重置静止计时
+        let t_input = t0 + Duration::from_millis(250);
+        ctrl.on_input(t_input);
+        assert_eq!(ctrl.poll(t0 + Duration::from_millis(450), false, 2_000_000, 16_000_000), None);
+        // 暂停期间不触发
+        assert_eq!(ctrl.poll(t_input + STILL_CRISP_IDLE + Duration::from_millis(10), true, 2_000_000, 16_000_000), None);
+        // 恢复后满静止窗口，触发一次且给出增强码率
+        let boost = ctrl.poll(t_input + STILL_CRISP_IDLE + Duration::from_millis(20), false, 2_000_000, 16_000_000);
+        assert_eq!(boost, Some(16_000_000));
+        // 在途未完成前、及补清晰关键帧发出后，不再重复触发
+        assert_eq!(ctrl.poll(t_input + Duration::from_secs(5), false, 2_000_000, 16_000_000), None);
+        ctrl.on_frame_sent(t_input + Duration::from_millis(450), true, 16_000_000, Quality::Balanced, 100);
+        assert_eq!(ctrl.poll(t_input + Duration::from_secs(6), false, 2_000_000, 16_000_000), None);
+    }
+
+    #[test]
+    fn still_crisp_skips_when_disabled() {
+        let mut ctrl = StillCrispController::new(false);
+        let t0 = Instant::now();
+        ctrl.on_frame_sent(t0, false, 1_000_000, Quality::Smooth, 100);
+        assert_eq!(ctrl.poll(t0 + Duration::from_secs(5), false, 1_000_000, 4_000_000), None);
+        ctrl.set_enabled(true);
+        ctrl.on_frame_sent(t0 + Duration::from_secs(6), false, 1_000_000, Quality::Smooth, 100);
+        assert!(ctrl.poll(t0 + Duration::from_secs(7), false, 1_000_000, 4_000_000).is_some());
+    }
+
+    #[test]
+    fn adaptive_scale_steps_down_and_recovers_with_hysteresis() {
+        let mut ctrl = AdaptiveScaleController::new(true);
+        assert_eq!(ctrl.tier(), ScaleTier::Full);
+        let mut now = Instant::now();
+        // 初态拥塞未满 4 秒不降
+        assert_eq!(ctrl.tick(now, 1_000_000, 16_000_000, true, false), None);
+        now += ADAPTIVE_DOWN_CONGESTED_FOR;
+        assert_eq!(ctrl.tick(now, 1_000_000, 16_000_000, true, false), Some(ScaleTier::Reduced75));
+        // 冷却期内即使持续拥塞也不连跳
+        now += Duration::from_secs(2);
+        assert_eq!(ctrl.tick(now, 800_000, 16_000_000, true, false), None);
+        // 冷却+持续窗口后降到 55%
+        now += ADAPTIVE_STEP_COOLDOWN;
+        assert_eq!(ctrl.tick(now, 800_000, 16_000_000, true, false), None);
+        now += ADAPTIVE_DOWN_CONGESTED_FOR;
+        assert_eq!(ctrl.tick(now, 800_000, 16_000_000, true, false), Some(ScaleTier::Half55));
+        // 带宽恢复不足 10 秒不回升
+        now += ADAPTIVE_STEP_COOLDOWN + Duration::from_secs(3);
+        assert_eq!(ctrl.tick(now, 12_000_000, 16_000_000, false, false), None);
+        // 满恢复窗口回升到 75%，再满窗口回到 100%
+        now += ADAPTIVE_UP_HEALTHY_FOR;
+        assert_eq!(ctrl.tick(now, 12_000_000, 16_000_000, false, false), Some(ScaleTier::Reduced75));
+        now += ADAPTIVE_STEP_COOLDOWN;
+        assert_eq!(ctrl.tick(now, 12_000_000, 16_000_000, false, false), None);
+        now += ADAPTIVE_UP_HEALTHY_FOR;
+        assert_eq!(ctrl.tick(now, 12_000_000, 16_000_000, false, false), Some(ScaleTier::Full));
+        // 关闭开关时立即重置回 Full
+        ctrl.tier = ScaleTier::Half55;
+        assert_eq!(ctrl.set_enabled(false, now), Some(ScaleTier::Full));
+        assert_eq!(ctrl.tier(), ScaleTier::Full);
+    }
+
+    #[test]
+    fn adaptive_scale_enforces_640px_floor() {
+        let mut ctrl = AdaptiveScaleController::new(true);
+        assert_eq!(ctrl.effective_long_edge(Quality::Balanced, VideoCodec::H265, 1920), 1920);
+        ctrl.tier = ScaleTier::Reduced75;
+        assert_eq!(ctrl.effective_long_edge(Quality::Balanced, VideoCodec::H265, 1920), 1440);
+        ctrl.tier = ScaleTier::Half55;
+        assert_eq!(ctrl.effective_long_edge(Quality::Balanced, VideoCodec::H265, 1920), 1056);
+        assert_eq!(ctrl.effective_long_edge(Quality::Smooth, VideoCodec::H264, 960), 640);
+    }
+
+    #[test]
+    fn rate_control_new_is_not_falsely_congested() {
+        let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(30));
+        assert!(!rate.is_congested_recently(Instant::now()));
+        for _ in 0..5 {
+            rate.on_ack(Duration::from_millis(400), 2_000);
+        }
+        rate.tick(None);
+        assert!(rate.is_congested_recently(Instant::now()));
+    }
+
+    #[test]
+    fn tonemap_scrgb_to_srgb_preserves_midtones_and_compresses_highlights() {
+        // 负数、NaN 与零统一钳位为黑
+        assert_eq!(tonemap_scrgb_to_srgb([0.0, -0.5, f32::NAN], 200.0, 1000.0), [0, 0, 0]);
+        // SDR 白电平 200 nit (2.5 scRGB) 以下线性区严格保真：0.8 * sdr_scale = 2.0 -> 0.8^(1/2.4) sRGB ≈ 231
+        let linear_80pct = tonemap_scrgb_to_srgb([2.0, 2.0, 2.0], 200.0, 1000.0);
+        assert_eq!(linear_80pct[0], linear_80pct[1]);
+        assert_eq!(linear_80pct[1], linear_80pct[2]);
+        assert!((229..=233).contains(&linear_80pct[0]), "got {:?}", linear_80pct);
+        // 超白高光（12.0 scRGB ≈ 960 nit）被柔和压缩而不直接死白削顶过饱和，且保持中性灰阶比例
+        let peak = tonemap_scrgb_to_srgb([12.0, 12.0, 12.0], 200.0, 1000.0);
+        assert_eq!(peak[0], peak[1]);
+        assert_eq!(peak[1], peak[2]);
+        assert!(peak[0] >= 245, "got {:?}", peak);
+        // 非中性高光保持色相比例 (R > G > B)
+        let sunset = tonemap_scrgb_to_srgb([10.0, 4.0, 1.0], 200.0, 1000.0);
+        assert!(sunset[0] > sunset[1] && sunset[1] > sunset[2]);
+    }
+
+    #[test]
+    fn disconnect_lock_state_lifecycle_and_generation_guard() {
+        let mut st = DisconnectLockState::default();
+        assert!(!st.config().enabled);
+        // 仅一个观看方断开且功能未开时不触发
+        st.on_viewer_started();
+        assert_eq!(st.on_viewer_stopped(true), None);
+
+        st.set_config(DisconnectLockConfig { enabled: true, delay_secs: 99_999 });
+        assert_eq!(st.config().delay_secs, MAX_DISCONNECT_LOCK_SECS);
+        st.set_config(DisconnectLockConfig { enabled: true, delay_secs: 15 });
+
+        // 两个观看方同时在线：第一个退出不触发，第二个退出才计时
+        assert!(!st.on_viewer_started());
+        assert!(!st.on_viewer_started());
+        assert_eq!(st.on_viewer_stopped(true), None);
+        let (gen1, delay) = st.on_viewer_stopped(true).expect("最后一个退出应安排锁屏");
+        assert_eq!(delay, Duration::from_secs(15));
+
+        // 期间重连：撤销倒计时，旧代次失效
+        assert!(st.on_viewer_started());
+        assert!(!st.should_fire(gen1));
+
+        // 再次断开后若手动关闭开关，同样撤销待触发任务
+        let (gen2, _) = st.on_viewer_stopped(true).unwrap();
+        assert!(st.set_config(DisconnectLockConfig { enabled: false, delay_secs: 15 }));
+        assert!(!st.should_fire(gen2));
+    }
+
+    #[test]
+    fn protocol_compat_defaults() {
+        let legacy_open: ScreenOpen = serde_json::from_str("{}").unwrap();
+        assert!(legacy_open.still_crisp_enabled());
+        assert!(legacy_open.adaptive_resolution_enabled());
+
+        let legacy_started: ScreenStarted = serde_json::from_str(r#"{"displays":[],"display":"1","control":true}"#).unwrap();
+        assert!(!legacy_started.adaptive_quality);
+
+        let full_stats = HostMsg::Stats { bitrate: 1_000_000, fps: 60, target_fps: 60, encoder: None, encode_us: 0, scale_percent: 100 };
+        let s = serde_json::to_string(&full_stats).unwrap();
+        assert!(!s.contains("scale_percent"));
+        let decoded: HostMsg = serde_json::from_str(r#"{"t":"stats","bitrate":1000000,"fps":60}"#).unwrap();
+        match decoded {
+            HostMsg::Stats { scale_percent, .. } => assert_eq!(scale_percent, 100),
+            _ => panic!("expected stats"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_viewer_msg_skips_unknown_json_and_unknown_frame_kind() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            // 1. 未來版本觀看方發出的未知 JSON ViewerMsg
+            write_raw(&mut tx, KIND_MSG, &[br#"{"t":"future_viewer_msg_v99","flag":true}"#])
+                .await
+                .unwrap();
+            // 2. 未來版本擴展的未知幀類型
+            write_raw(&mut tx, 99, &[b"\x01\x02\x03future-binary"])
+                .await
+                .unwrap();
+            // 3. 緊隨其後的合法訊息仍能對齊並被完整解析
+            write_json(&mut tx, &ViewerMsg::KeyFrame).await.unwrap();
+            tx.shutdown().await.unwrap();
+        });
+
+        let msg = read_viewer_msg(&mut rx).await.unwrap();
+        assert!(matches!(msg, Some(ViewerMsg::KeyFrame)));
+        assert!(read_viewer_msg(&mut rx).await.unwrap().is_none());
+        writer.await.unwrap();
     }
 }

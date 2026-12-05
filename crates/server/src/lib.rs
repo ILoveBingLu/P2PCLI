@@ -4,8 +4,10 @@
 //! 同时开两个入口：UDP（iroh）和 WebSocket（见 p2pcli_core::rdv_ws），
 //! 两边登记的设备在同一张表里，能互相查到。
 
+pub mod stun;
+
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +29,9 @@ use p2pcli_core::store::now_secs;
 use rusqlite::{Connection as Db, OptionalExtension, params};
 use tracing::{debug, info, warn};
 
+pub mod relay;
+pub mod rescue;
+
 /// 每台设备每分钟最多查几次设备码（含请求发包），防被人挨个试
 const LOOKUPS_PER_MINUTE: usize = 20;
 /// 转给被连方的地址最多几个
@@ -36,7 +41,11 @@ const MAX_PUNCH_ADDRS: usize = 6;
 #[derive(Clone)]
 enum Peer {
     Quic(Connection),
-    Ws { id: u64, tx: mpsc::UnboundedSender<String> },
+    Ws {
+        id: u64,
+        tx: mpsc::UnboundedSender<String>,
+        peer_addr: Option<SocketAddr>,
+    },
 }
 
 impl Peer {
@@ -188,30 +197,110 @@ fn gone(state: &State, remote: EndpointId, me: &Peer) {
     }
 }
 
-/// WebSocket 入口：明文 ws，对外的 TLS 交给前面的反向代理或 Cloudflare
+/// WebSocket 与浏览器临时救援入口：明文 ws/http，对外的 TLS 交给前面的反向代理或 Cloudflare
 pub async fn serve_ws(listener: TcpListener, state: Arc<State>) {
+    let hub = rescue::RescueHub::new(rescue::RescueServerConfig::default());
+    serve_ws_with_rescue(listener, state, hub).await;
+}
+
+/// 同端口托管牵线 WebSocket (`/v1/ws`)、浏览器救援隧道 (`/v1/rescue/{host,viewer}`) 与救援静态资源 (`/rescue/`)
+pub async fn serve_ws_with_rescue(listener: TcpListener, state: Arc<State>, hub: Arc<rescue::RescueHub>) {
     while let Ok((tcp, from)) = listener.accept().await {
         let state = state.clone();
+        let hub = hub.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_ws_device(state, tcp).await {
-                debug!(%from, "WebSocket 连接结束：{e:#}");
+            if let Err(e) = dispatch_stream(state, hub, tcp, Some(from)).await {
+                debug!(%from, "连接处理结束：{e:#}");
             }
         });
     }
 }
 
+/// 原生 HTTPS + WSS 入口（免额外反向代理直接为浏览器端提供安全上下文与 WebCrypto/WebCodecs 支持）
+pub async fn serve_tls_with_rescue(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    state: Arc<State>,
+    hub: Arc<rescue::RescueHub>,
+) {
+    while let Ok((tcp, from)) = listener.accept().await {
+        let state = state.clone();
+        let hub = hub.clone();
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let tls = match acceptor.accept(tcp).await {
+                Ok(t) => t,
+                Err(e) => {
+                    debug!(%from, "救援 TLS 握手失败：{e:#}");
+                    return;
+                }
+            };
+            if let Err(e) = dispatch_stream(state, hub, tls, Some(from)).await {
+                debug!(%from, "TLS 连接处理结束：{e:#}");
+            }
+        });
+    }
+}
+
+async fn dispatch_stream<S>(
+    state: Arc<State>,
+    hub: Arc<rescue::RescueHub>,
+    stream: S,
+    peer: Option<SocketAddr>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match rescue::route_connection(hub.clone(), stream, peer).await? {
+        rescue::IncomingRoute::WsRendezvous(prefixed, peer_addr) => {
+            serve_ws_device(state, prefixed, peer_addr).await
+        }
+        rescue::IncomingRoute::WsRescueHost(prefixed, peer_ip) => {
+            rescue::serve_host_ws(hub, prefixed, peer_ip).await
+        }
+        rescue::IncomingRoute::WsRescueViewer(prefixed, peer_ip) => {
+            rescue::serve_viewer_ws(hub, prefixed, peer_ip).await
+        }
+        rescue::IncomingRoute::Handled => Ok(()),
+    }
+}
+
+fn forwarded_client_ip(req: &Request) -> Option<IpAddr> {
+    if let Some(cf) = req.headers().get("cf-connecting-ip").and_then(|v| v.to_str().ok())
+        && let Ok(ip) = cf.trim().parse::<IpAddr>()
+    {
+        return Some(ip);
+    }
+    let xff = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok())?;
+    xff.split(',').next()?.trim().parse::<IpAddr>().ok()
+}
+
 // 握手回调的错误类型是 WebSocket 库定的，大小改不了
 #[allow(clippy::result_large_err)]
-async fn serve_ws_device(state: Arc<State>, tcp: tokio::net::TcpStream) -> Result<()> {
-    let authed: Arc<Mutex<Option<EndpointId>>> = Arc::default();
+async fn serve_ws_device<S>(
+    state: Arc<State>,
+    stream: S,
+    tcp_peer: Option<SocketAddr>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let authed: Arc<Mutex<Option<(EndpointId, Option<SocketAddr>)>>> = Arc::default();
     let slot = authed.clone();
     let check = move |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
         let header = req.headers().get(AUTH_HEADER).and_then(|v| v.to_str().ok());
         let host = req.headers().get("host").and_then(|v| v.to_str().ok());
+        let client_ip = forwarded_client_ip(req);
         match (header, host) {
             (Some(h), Some(host)) => match verify_auth(h, host, now_secs()) {
                 Ok(id) => {
-                    *slot.lock().unwrap() = Some(id);
+                    // 经反向代理时 TCP 对端是代理，它的端口不是客户端的端口：只取 IP，端口记 0（未知）。
+                    // 转发头客户端能自己填，但这个地址只回给客户端自己看诊断，填假的只骗得了自己
+                    let effective = match client_ip {
+                        Some(ip) => Some(SocketAddr::new(ip, 0)),
+                        None => tcp_peer,
+                    };
+                    *slot.lock().unwrap() = Some((id, effective));
                     Ok(resp)
                 }
                 Err(e) => Err(reject(&format!("{e}"))),
@@ -219,13 +308,17 @@ async fn serve_ws_device(state: Arc<State>, tcp: tokio::net::TcpStream) -> Resul
             _ => Err(reject("缺少鉴权信息")),
         }
     };
-    let ws = tokio_tungstenite::accept_hdr_async(tcp, check).await?;
-    let remote = authed.lock().unwrap().ok_or_else(|| anyhow::anyhow!("没通过鉴权"))?;
+    let ws = tokio_tungstenite::accept_hdr_async(stream, check).await?;
+    let (remote, peer_addr) = authed
+        .lock()
+        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("没通过鉴权"))?;
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let me = Peer::Ws {
         id: NEXT_WS_ID.fetch_add(1, Ordering::Relaxed),
         tx: tx.clone(),
+        peer_addr,
     };
     debug!(remote = %remote.fmt_short(), "设备连上（WebSocket）");
     let writer = tokio::spawn(async move {
@@ -357,6 +450,39 @@ async fn handle(state: &State, remote: EndpointId, me: &Peer, req: RdvRequest) -
             debug!(from = %remote.fmt_short(), to = %target.fmt_short(), ok = matches!(sent, Ok(Ok(()))), "转达发包请求");
             Ok(RdvResponse::Ok)
         }
+        RdvRequest::Reflect => match me {
+            Peer::Quic(conn) => {
+                let paths = conn.paths();
+                let addr = paths
+                    .iter()
+                    .filter(|p| p.is_selected())
+                    .find_map(|p| match p.remote_addr() {
+                        iroh::TransportAddr::Ip(a) => Some(SocketAddr::new(a.ip(), a.port())),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        paths.iter().find_map(|p| match p.remote_addr() {
+                            iroh::TransportAddr::Ip(a) => Some(SocketAddr::new(a.ip(), a.port())),
+                            _ => None,
+                        })
+                    });
+                match addr {
+                    Some(addr) => Ok(RdvResponse::Reflected { addr }),
+                    None => Ok(RdvResponse::Error {
+                        message: "当前通过中继连接服务器，无法直接观测直连外网地址".into(),
+                    }),
+                }
+            }
+            Peer::Ws {
+                peer_addr: Some(addr),
+                ..
+            } => Ok(RdvResponse::Reflected { addr: *addr }),
+            Peer::Ws {
+                peer_addr: None, ..
+            } => Ok(RdvResponse::Error {
+                message: "无法获取客户端外网地址".into(),
+            }),
+        },
     }
 }
 

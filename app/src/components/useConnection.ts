@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { api, type ConnectFail, type NearbyDevice, type PathInfo, type RemoteInfo } from "../api";
 import { toast } from "@/components/ui/toast";
 import { t } from "@/i18n";
+import { isConnectTicket } from "@/lib/connectTicket";
 import type { PairInfo } from "@/lib/pairLink";
 
 interface Options {
@@ -42,7 +43,7 @@ export function useConnection({ onConnected, onOpenChange }: Options) {
       setError(f.message ?? String(e));
       onOpenChange(true, f);
       if (f.reject === "need_password" || f.reject === "bad_password") {
-        if (!lan) setTarget(target.replace(/\D/g, ""));
+        if (!lan && !isConnectTicket(target)) setTarget(target.replace(/\D/g, ""));
         window.setTimeout(() => pwRef.current?.focus(), 0);
       }
     } finally {

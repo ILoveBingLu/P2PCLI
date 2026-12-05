@@ -87,7 +87,7 @@ pub fn verify_auth(header: &str, host: &str, now: u64) -> Result<EndpointId> {
 }
 
 /// 用 iroh 已经在用的 ring 做 TLS，根证书用内置的 webpki 列表
-fn tls_connector() -> Result<Connector> {
+pub(crate) fn tls_connector() -> Result<Connector> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))

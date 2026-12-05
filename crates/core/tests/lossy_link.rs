@@ -70,7 +70,7 @@ enum Cc {
     Cubic,
     /// noq 原版的 BBR3
     Bbr3,
-    /// 产品里实际用的默认做法（现在固定 Cubic，不看环境变量 P2PCLI_CC）
+    /// 产品里实际用的默认做法（Resilient：Cubic 起步，跨境非拥塞高丢包自动切 Brutal）
     Default,
     /// 以前的做法：按链路延迟选，往返 20 ms 以上用 BBR3，留着对比
     Auto,
@@ -343,8 +343,8 @@ fn mbps(b: f64) -> String {
     format!("{:.1} Mbps", b * 8.0 / 1e6)
 }
 
-/// 丢包率从 0 扫到 3%：同一条跨境链路上现在的默认（Cubic）、BBR3、以前按延迟选的做法各自的速度。
-/// 均匀随机丢包下 BBR3 远比 Cubic 快，但真实跨境链路上 noq 的 BBR3 会越跑越慢，所以默认没用它，
+/// 丢包率从 0 扫到 3%：同一条跨境链路上现在的默认（Resilient）、BBR3、以前按延迟选的做法各自的速度。
+/// 低丢包时默认保持 Cubic，高非拥塞丢包时自动切入带延迟护栏的 Brutal，避开 noq BBR3 越跑越慢的问题，
 /// 见 src/quic.rs 和下面的 bbr3_collapse_after_sparse_loss
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "几分钟的对比实验，手动跑，加 --test-threads=1"]
@@ -359,13 +359,15 @@ async fn congestion_control_on_a_lossy_long_link() {
         let (bbr, _) = measure(Cc::Bbr3, link).await;
         let (auto, before) = measure(Cc::Auto, link).await;
         println!("{:>7.1}%  {:>14}（{now}）  {:>14}  {:>14}（{before}）", loss * 100.0, mbps(default), mbps(bbr), mbps(auto));
-        assert_eq!(now, "cubic", "默认应该一直是 Cubic");
+        if loss <= 0.005 {
+            assert_eq!(now, "cubic", "低丢包时默认应保持 Cubic");
+        }
         assert_eq!(before, "bbr3", "以前的做法在往返 106 ms 的链路上会选 BBR3");
     }
 }
 
-/// 常见的几种链路：现在的默认（一直 Cubic）、BBR3、以前按延迟选的做法各自的速度；
-/// 默认不管什么链路都该是 Cubic，以前的做法在往返 20 ms 以上会换成 BBR3
+/// 常见的几种链路：现在的默认（Resilient）、BBR3、以前按延迟选的做法各自的速度；
+/// 干净或低丢包链路默认应保持 Cubic，以前的做法在往返 20 ms 以上会换成 BBR3
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "几分钟的对比实验，手动跑，加 --test-threads=1"]
 async fn congestion_control_on_typical_links() {
@@ -384,7 +386,9 @@ async fn congestion_control_on_typical_links() {
         let (b, _) = measure(Cc::Bbr3, link).await;
         let (c, before) = measure(Cc::Auto, link).await;
         println!("{name:<28}{:>14}（{now}）{:>14}{:>14}（{before}）", mbps(a), mbps(b), mbps(c));
-        assert_eq!(now, "cubic", "{name}：默认应该一直是 Cubic");
+        if link.loss <= 0.005 {
+            assert_eq!(now, "cubic", "{name}：干净或低丢包链路默认应保持 Cubic");
+        }
         assert_eq!(before, expect, "{name}：以前的做法选错了算法");
     }
 }
@@ -866,4 +870,55 @@ async fn bbr3_collapse_variations() {
     let frequent = Link { burst: Some(Burst { every_min: Duration::from_secs(2), every_max: Duration::from_secs(5), max_len: 6 }), ..base };
     let pattern = Pattern::ScreenThenFile { app: Duration::from_secs(60), frame_kb: (1, 50), bulk_mb: 20, rounds: 2, file_first: true };
     compare_timelines("先传文件，再发一分钟画面，丢得更勤", frequent, pattern).await;
+}
+
+/// 真实跨境晚高峰高丢包（如上海↔新加坡 190 ms、10%~25% 随机丢包）与浅队列安全回归对比：
+/// 验证默认 Resilient 在高丢包跨境链路上自动切入 Brutal 并把吞吐从 Cubic 的 <1 Mbps 拉回可用水平，
+/// 同时在干净局域网与 8 ms 浅队列链路上不回归、不触发丢包补偿风暴。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "手动对比高丢包跨境与浅队列：cargo test -p p2pcli-core --test lossy_link --release -- --ignored high_loss_cross_border_and_shallow_queue --nocapture --test-threads=1"]
+async fn high_loss_cross_border_and_shallow_queue() {
+    let cases = [
+        (
+            "局域网 2ms 300M 无丢包",
+            Link { one_way: Duration::from_millis(1), loss: 0.0, rate_bps: 300_000_000, queue_limit: Duration::from_millis(100), burst: None },
+            Some("cubic"),
+        ),
+        (
+            "国内浅队列 40ms 20M 队列8ms",
+            Link { one_way: Duration::from_millis(20), loss: 0.0, rate_bps: 20_000_000, queue_limit: Duration::from_millis(8), burst: None },
+            None,
+        ),
+        (
+            "跨境 106ms 100M 丢包3%",
+            Link { one_way: Duration::from_millis(53), loss: 0.03, rate_bps: 100_000_000, queue_limit: Duration::from_millis(100), burst: None },
+            Some("brutal"),
+        ),
+        (
+            "跨境晚高峰 190ms 50M 丢包15%",
+            Link { one_way: Duration::from_millis(95), loss: 0.15, rate_bps: 50_000_000, queue_limit: Duration::from_millis(100), burst: None },
+            Some("brutal"),
+        ),
+        (
+            "跨境晚高峰 190ms 50M 丢包25%",
+            Link { one_way: Duration::from_millis(95), loss: 0.25, rate_bps: 50_000_000, queue_limit: Duration::from_millis(100), burst: None },
+            Some("brutal"),
+        ),
+    ];
+    println!("\n{:<30}{:>12}{:>12}{:>22}", "链路", "Cubic", "BBR3", "默认 Resilient");
+    for (name, link, expect_algo) in cases {
+        let (c, _) = measure(Cc::Cubic, link).await;
+        let (b, _) = measure(Cc::Bbr3, link).await;
+        let (r, algo) = measure(Cc::Default, link).await;
+        println!("{name:<30}{:>12}{:>12}{:>14}（{algo}）", mbps(c), mbps(b), mbps(r));
+        if let Some(want) = expect_algo {
+            assert_eq!(algo, want, "{name} 预期算法 {want}，实际 {algo}");
+        }
+        if link.loss >= 0.15 {
+            assert!(r > c * 5.0, "{name}: Resilient ({}) 应显著快于 Cubic ({})", mbps(r), mbps(c));
+        }
+        if link.loss == 0.0 && link.rate_bps <= 20_000_000 {
+            assert!(r > 12_000_000.0 / 8.0, "{name}: 浅队列 20M 链路不应被压垮，实际 {}", mbps(r));
+        }
+    }
 }

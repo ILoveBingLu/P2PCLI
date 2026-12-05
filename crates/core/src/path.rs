@@ -1,12 +1,14 @@
 //! 线路：按延迟和丢包打分的选路规则，以及当前连接走的是哪条路。
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use iroh::{Endpoint, TransportAddr, Watcher};
-use iroh::endpoint::{Connection, LocalTransportAddr};
+use iroh::{Endpoint, EndpointId, TransportAddr, Watcher};
+use iroh::endpoint::{Connection, LocalTransportAddr, Path};
 use iroh::endpoint::transports::{
-    AddrKind, FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
+    FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,25 +20,162 @@ const MAX_LOSS: f64 = 0.8;
 const SWITCH_MIN: Duration = Duration::from_millis(10);
 /// 最多记这么多条路的计数，超了丢最久没见的
 const MAX_TRACKED: usize = 256;
+/// 覆盖组网/TUN 隧道直连（如 WireGuard、Tailscale）的轻度分数惩罚：
+/// 当同一对设备既能走物理公网 UDP 直连又能走 VPN 隧道直连且延迟相近时，优先选物理公网，
+/// 避免二次封装、降 MTU 以及 VPN 保活重启打断远程画面；若物理直连不通或 VPN 快 30 ms 以上仍照常走 VPN
+const OVERLAY_PENALTY: Duration = Duration::from_millis(30);
+/// 刷新本机 TUN/覆盖组网网卡快照的最短间隔，避免在高频选路回调里反复枚举系统网卡
+const OVERLAY_CACHE_TTL: Duration = Duration::from_secs(10);
 
-/// 选路：每条路算分数 = 延迟 / (1 - 最近丢包率)，选分数最低的。
-///
-/// IPv6、IPv4、自定义传输都算直连，用同一个分数比；有直连时中继不参与比较，
-/// 没有直连才在中继里按同一分数挑。当前路比最佳路高出 10 毫秒以上才换，
-/// 从中继换到直连则立刻换。
-///
-/// 最近丢包率取两次 select 之间的差值。整个 endpoint 共用这一个选择器，
-/// 所以按路记下上一次的发包数和丢包数。iroh 只在新连接、新路接通、旧路断开时调 select。
-///
-/// 名字是早先 IPv6 优先时留下的，现在已经不偏向 IPv6。
+/// 节点池选路偏好：按目标设备指定优先中继，并区分自建/分享中继与官方公共中继。
+#[derive(Debug, Default, Clone)]
+pub struct RelayPreferences {
+    pub device_preferred: HashMap<EndpointId, String>,
+    pub custom_relays: HashSet<String>,
+}
+
+impl RelayPreferences {
+    pub fn from_pool(pool: &crate::relay::RelayPoolConfig) -> Self {
+        Self {
+            device_preferred: pool.device_preferred_map(),
+            custom_relays: pool.custom_relay_keys(),
+        }
+    }
+
+    fn relay_tier(&self, url: &str, endpoint_id: &EndpointId) -> u8 {
+        let key = crate::relay::canonical_relay_key(url);
+        if let Some(pref) = self.device_preferred.get(endpoint_id)
+            && (key.as_deref() == Some(pref.as_str()) || url == pref.as_str())
+        {
+            return 1;
+        }
+        if key.as_ref().is_some_and(|k| self.custom_relays.contains(k))
+            || !crate::relay::is_official_relay(url)
+        {
+            return 2;
+        }
+        3
+    }
+}
+
+/// 本机隧道/覆盖组网网卡的本地 IP 与网段快照，用于判断某条 IP 直连是否套在 VPN 隧道里
+#[derive(Debug, Default, Clone)]
+struct OverlaySnapshot {
+    local_ips: HashSet<IpAddr>,
+    v4_nets: Vec<(u32, u32)>,
+    v6_nets: Vec<(u128, u128)>,
+}
+
+impl OverlaySnapshot {
+    fn capture() -> Self {
+        let mut snap = Self::default();
+        for iface in netdev::get_interfaces() {
+            if !iface.is_up() || iface.is_loopback() {
+                continue;
+            }
+            let is_tunnel = iface.is_tun()
+                || iface.if_type == netdev::interface::types::InterfaceType::Tunnel
+                || crate::net_env::classify_overlay_interface(&iface).is_some();
+            if !is_tunnel {
+                continue;
+            }
+            for net in &iface.ipv4 {
+                let ip = net.addr();
+                if ip.is_unspecified() || ip.is_loopback() {
+                    continue;
+                }
+                snap.local_ips.insert(IpAddr::V4(ip));
+                let prefix = net.prefix_len().min(32);
+                if prefix == 0 {
+                    continue;
+                }
+                let mask = u32::MAX << (32 - prefix);
+                snap.v4_nets.push((u32::from(ip) & mask, mask));
+            }
+            for net in &iface.ipv6 {
+                let ip = net.addr();
+                if ip.is_unspecified() || ip.is_loopback() || ip.is_unicast_link_local() {
+                    continue;
+                }
+                snap.local_ips.insert(IpAddr::V6(ip));
+                let prefix = net.prefix_len().min(128);
+                if prefix == 0 {
+                    continue;
+                }
+                let mask = u128::MAX << (128 - prefix);
+                snap.v6_nets.push((u128::from(ip) & mask, mask));
+            }
+        }
+        snap
+    }
+
+    fn matches_ip(&self, local: Option<IpAddr>, remote: IpAddr) -> bool {
+        if let Some(ip) = local
+            && self.local_ips.contains(&ip)
+        {
+            return true;
+        }
+        match remote {
+            IpAddr::V4(v4) => {
+                // 典型点对点 WireGuard 隧道（如 10.8.0.2/32 对 10.8.0.1）常配成 /32，
+                // 除子网包含外，对同一 /24 内的隧道本地地址也视为同隧道对端
+                let raw = u32::from(v4);
+                self.v4_nets.iter().any(|&(net, mask)| {
+                    if mask == u32::MAX {
+                        (raw & 0xFFFF_FF00) == (net & 0xFFFF_FF00)
+                    } else {
+                        (raw & mask) == net
+                    }
+                }) || crate::net_env::is_tailscale_v4(v4)
+            }
+            IpAddr::V6(v6) => {
+                let raw = u128::from(v6);
+                self.v6_nets.iter().any(|&(net, mask)| (raw & mask) == net)
+                    || crate::net_env::is_tailscale_v6(v6)
+            }
+        }
+    }
+}
+
+/// 选路：直连永远最高优先；无直连时优先走按设备指定的优先中继，其次走自建/分享中继，最后走官方公共中继保底；
+/// 同级内算分数 = 延迟 / (1 - 最近丢包率)（若路径落在本机 VPN/TUN 隧道上再加 30 毫秒惩罚，避免物理公网可直通时白绕隧道），
+/// 当前路高出 10 毫秒以上才换，升级层级则立刻切换。
 #[derive(Debug, Default)]
 pub struct Ipv6First {
     last: Mutex<Vec<Seen>>,
+    prefs: Option<Arc<RwLock<RelayPreferences>>>,
+    overlay_cache: Mutex<Option<(Instant, OverlaySnapshot)>>,
+}
+
+impl Ipv6First {
+    pub fn with_preferences(prefs: Arc<RwLock<RelayPreferences>>) -> Self {
+        Self {
+            last: Mutex::new(Vec::new()),
+            prefs: Some(prefs),
+            overlay_cache: Mutex::new(None),
+        }
+    }
+
+    fn overlay_snapshot(&self, now: Instant) -> OverlaySnapshot {
+        let mut cache = self.overlay_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, snap)) = cache.as_ref()
+            && now.saturating_duration_since(*at) < OVERLAY_CACHE_TTL
+        {
+            return snap.clone();
+        }
+        let snap = OverlaySnapshot::capture();
+        *cache = Some((now, snap.clone()));
+        snap
+    }
 }
 
 /// node.rs 里按单元结构体写的 `Ipv6First`，靠这个同名常量照样能用；每用一次都是一份空记录
 #[allow(non_upper_case_globals, clippy::declare_interior_mutable_const)]
-pub const Ipv6First: Ipv6First = Ipv6First { last: Mutex::new(Vec::new()) };
+pub const Ipv6First: Ipv6First = Ipv6First {
+    last: Mutex::new(Vec::new()),
+    prefs: None,
+    overlay_cache: Mutex::new(None),
+};
 
 /// 一条路上次选路时的累计计数
 #[derive(Debug)]
@@ -52,10 +191,10 @@ struct Counts {
     lost: u64,
 }
 
-/// 参与比较的一条路
+/// 参与比较的一条路（tier: 0 直连，1 设备指定优先中继，2 自建/分享中继，3 官方公共中继）
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
-    direct: bool,
+    tier: u8,
     score: Duration,
 }
 
@@ -78,19 +217,19 @@ fn score(rtt: Duration, loss: f64) -> Duration {
 
 /// 挑要换去的路，返回下标；`None` 表示保持现状。`current` 是当前路在 `cands` 里的位置。
 fn choose(cands: &[Candidate], current: Option<usize>) -> Option<usize> {
-    let has_direct = cands.iter().any(|c| c.direct);
+    let best_tier = cands.iter().map(|c| c.tier).min()?;
     let (best, best_cand) = cands
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.direct == has_direct)
+        .filter(|(_, c)| c.tier == best_tier)
         .min_by_key(|(_, c)| c.score)?;
     let Some(cur) = current else { return Some(best) };
     if cur == best {
         return None;
     }
     let cur_cand = cands[cur];
-    // 从中继换到直连：不等
-    if !cur_cand.direct && best_cand.direct {
+    // 升级到更高优先级层级（如官服中继→自建中继，或中继→直连）：立刻切
+    if best_cand.tier < cur_cand.tier {
         return Some(best);
     }
     (cur_cand.score >= best_cand.score + SWITCH_MIN).then_some(best)
@@ -115,7 +254,13 @@ impl PathSelector for Ipv6First {
             }
         }
 
+        let prefs = self
+            .prefs
+            .as_ref()
+            .map(|p| p.read().unwrap_or_else(PoisonError::into_inner).clone())
+            .unwrap_or_default();
         let now = Instant::now();
+        let overlay = self.overlay_snapshot(now);
         let cands: Vec<Candidate> = {
             let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
             let cands = paths
@@ -134,9 +279,18 @@ impl PathSelector for Ipv6First {
                             None
                         }
                     };
+                    let (tier, penalty) = match path {
+                        FourTuple::Ip { local, remote } => {
+                            let p = if overlay.matches_ip(*local, remote.ip()) { OVERLAY_PENALTY } else { Duration::ZERO };
+                            (0, p)
+                        }
+                        FourTuple::Custom { remote, .. } if remote.id() == crate::hop::HOP_TRANSPORT_ID => (1, Duration::ZERO),
+                        FourTuple::Relay { url, endpoint_id } => (prefs.relay_tier(url.as_str(), endpoint_id).saturating_add(1), Duration::ZERO),
+                        _ => (5, Duration::ZERO),
+                    };
                     Candidate {
-                        direct: !matches!(path.addr_kind(), AddrKind::Relay),
-                        score: score(*rtt, loss_rate(prev, *counts)),
+                        tier,
+                        score: score(*rtt, loss_rate(prev, *counts)) + penalty,
                     }
                 })
                 .collect();
@@ -163,6 +317,7 @@ pub enum PathKind {
     Ipv6,
     Ipv4,
     Relay,
+    Hop,
     /// 本机自己，不走网络
     Local,
     Unknown,
@@ -174,9 +329,31 @@ impl PathKind {
             PathKind::Ipv6 => "IPv6 直连",
             PathKind::Ipv4 => "IPv4 直连",
             PathKind::Relay => "中继",
+            PathKind::Hop => "好友跳转",
             PathKind::Local => "本机",
             PathKind::Unknown => "连接中",
         }
+    }
+
+    /// 直连（或本机自己），不是中继、也不是还没选好路
+    pub fn is_direct(self) -> bool {
+        matches!(self, PathKind::Ipv6 | PathKind::Ipv4 | PathKind::Local)
+    }
+}
+
+/// 大流量开始前最多等多久直连：刚连上时常常先在中继上，几秒内打洞成功再切到直连
+pub const DIRECT_WAIT: Duration = Duration::from_secs(3);
+
+/// 直连优先、中继兜底：现在在中继上（或还没选好路）的话，最多等 max 看直连能不能接通，返回等完时的线路。
+/// 给大流量、持续流量的功能（端口转发、借网、传大内容）开始前用；等不到直连照样返回，调用方接着走中继并提示
+pub async fn wait_direct(conn: &Connection, max: Duration) -> PathInfo {
+    let deadline = tokio::time::Instant::now() + max;
+    loop {
+        let info = current(conn);
+        if info.kind.is_direct() || tokio::time::Instant::now() >= deadline {
+            return info;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -188,9 +365,36 @@ pub struct PathInfo {
     pub remote: Option<String>,
 }
 
+/// 数据实际在走的那条路。iroh 标的「选中」有时是空的：选中的那条被放弃了，或者给这台设备选的路在这条连接上没开，
+/// 连接照样在收发（跨境丢包大、线路来回换，连着几个小时就会碰上）。以前空了就当「连接中」，画面一直暂停成黑屏。
+/// 空的时候从还开着的路里挑：直连优先，其次经第三台设备转的路，最后中继，同一类里延时低的优先；一条都没有才是真的还在连
+pub fn active<'a>(paths: impl Iterator<Item = Path<'a>>) -> Option<Path<'a>> {
+    let paths: Vec<Path<'a>> = paths.collect();
+    let keys: Vec<(bool, u8, Duration)> = paths
+        .iter()
+        .map(|p| {
+            let rank = match p.remote_addr() {
+                TransportAddr::Ip(_) => 0,
+                TransportAddr::Custom(addr) if addr.id() == crate::hop::HOP_TRANSPORT_ID => 1,
+                _ => 2,
+            };
+            (p.is_selected(), rank, p.rtt())
+        })
+        .collect();
+    pick(&keys).map(|i| paths[i].clone())
+}
+
+/// active 的挑法：(选中, 类别, 往返) 里先要选中的，没有就按类别（0 直连、1 转发、2 中继）再按往返挑最小的
+fn pick(paths: &[(bool, u8, Duration)]) -> Option<usize> {
+    if let Some(i) = paths.iter().position(|p| p.0) {
+        return Some(i);
+    }
+    paths.iter().enumerate().min_by_key(|(_, p)| (p.1, p.2)).map(|(i, _)| i)
+}
+
 pub fn current(conn: &Connection) -> PathInfo {
     let paths = conn.paths();
-    let Some(p) = paths.iter().find(|p| p.is_selected()) else {
+    let Some(p) = active(paths.iter()) else {
         return PathInfo {
             kind: PathKind::Unknown,
             rtt_ms: None,
@@ -210,6 +414,13 @@ pub fn current(conn: &Connection) -> PathInfo {
             )
         }
         TransportAddr::Relay(url) => (PathKind::Relay, Some(url.to_string())),
+        TransportAddr::Custom(addr) if addr.id() == crate::hop::HOP_TRANSPORT_ID => {
+            let remote = crate::hop::parse_hop_addr(addr)
+                .map(|(helper, _)| format!("hop:{helper}"))
+                .or_else(|| Some("hop".to_string()));
+            (PathKind::Hop, remote)
+        }
+        TransportAddr::Custom(_) => (PathKind::Unknown, None),
         _ => (PathKind::Unknown, None),
     };
     PathInfo {
@@ -249,7 +460,8 @@ impl ConnStats {
 }
 
 pub fn stats(conn: &Connection, endpoint: &Endpoint) -> ConnStats {
-    let local = conn.paths().iter().find(|p| p.is_selected()).and_then(|p| match p.local_addr() {
+    let paths = conn.paths();
+    let local = active(paths.iter()).and_then(|p| match p.local_addr() {
         LocalTransportAddr::Ip(ip) => ip.map(|ip| ip.to_string()),
         _ => None,
     });
@@ -310,17 +522,38 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    #[test]
+    fn active_path_falls_back_when_none_selected() {
+        // 有选中的就用选中的，哪怕它是中继
+        assert_eq!(pick(&[(false, 0, ms(10)), (true, 2, ms(300))]), Some(1));
+        // 没选中：直连里延时最低的，中继靠后
+        assert_eq!(pick(&[(false, 2, ms(5)), (false, 0, ms(80)), (false, 0, ms(30))]), Some(2));
+        // 没有直连时，经第三台设备转的路排在中继前面
+        assert_eq!(pick(&[(false, 2, ms(20)), (false, 1, ms(90))]), Some(1));
+        // 只剩中继也算一条路，不是「连接中」
+        assert_eq!(pick(&[(false, 2, ms(300))]), Some(0));
+        assert_eq!(pick(&[]), None);
+    }
+
     /// 分数四舍五入到毫秒，避开浮点误差
     fn score_ms(rtt: u64, loss: f64) -> u64 {
         (score(ms(rtt), loss).as_secs_f64() * 1000.0).round() as u64
     }
 
     fn direct(rtt: u64, loss: f64) -> Candidate {
-        Candidate { direct: true, score: score(ms(rtt), loss) }
+        Candidate { tier: 0, score: score(ms(rtt), loss) }
+    }
+
+    fn preferred_relay(rtt: u64, loss: f64) -> Candidate {
+        Candidate { tier: 1, score: score(ms(rtt), loss) }
+    }
+
+    fn custom_relay(rtt: u64, loss: f64) -> Candidate {
+        Candidate { tier: 2, score: score(ms(rtt), loss) }
     }
 
     fn relay(rtt: u64, loss: f64) -> Candidate {
-        Candidate { direct: false, score: score(ms(rtt), loss) }
+        Candidate { tier: 3, score: score(ms(rtt), loss) }
     }
 
     fn counts(sent: u64, lost: u64) -> Counts {
@@ -382,5 +615,56 @@ mod tests {
         // 中继之间也一样
         assert_eq!(choose(&[relay(29, 0.0), relay(20, 0.0)], Some(0)), None);
         assert_eq!(choose(&[relay(30, 0.0), relay(20, 0.0)], Some(0)), Some(1));
+    }
+
+    #[test]
+    fn relay_tiers_prefer_device_then_custom_then_official() {
+        // 自建中继即使延迟略高也优先于官方公共中继，且立刻从官服切过去
+        assert_eq!(choose(&[relay(15, 0.0), custom_relay(35, 0.0)], Some(0)), Some(1));
+        // 按设备指定的优先中继优先于其他自建中继
+        assert_eq!(choose(&[custom_relay(15, 0.0), preferred_relay(40, 0.0)], Some(0)), Some(1));
+        // 只要直连出现，仍高于所有中继并立即切过去
+        assert_eq!(choose(&[preferred_relay(5, 0.0), direct(80, 0.0)], Some(0)), Some(1));
+
+        let peer = iroh::SecretKey::generate().public();
+        let other = iroh::SecretKey::generate().public();
+        let mut prefs = RelayPreferences::default();
+        prefs.custom_relays.insert("https://my-relay.example.com:443".into());
+        prefs.device_preferred.insert(peer, "https://my-relay.example.com:443".into());
+
+        assert_eq!(prefs.relay_tier("https://my-relay.example.com", &peer), 1);
+        assert_eq!(prefs.relay_tier("https://my-relay.example.com", &other), 2);
+        assert_eq!(prefs.relay_tier("https://aps1-1.relay.n0.iroh.link.", &other), 3);
+
+        // Hop（tier 1）击败所有中继（tier 2..4），但一旦直连（tier 0）打通仍立刻让路
+        let hop = Candidate { tier: 1, score: score(ms(25), 0.0) };
+        let pref_relay = Candidate { tier: 2, score: score(ms(10), 0.0) };
+        assert_eq!(choose(&[pref_relay, hop], Some(0)), Some(1));
+        assert_eq!(choose(&[hop, direct(40, 0.0)], Some(0)), Some(1));
+    }
+
+    #[test]
+    fn overlay_penalty_prefers_physical_direct_on_tie_but_keeps_vpn_above_relay() {
+        let mut snap = OverlaySnapshot::default();
+        let wg_local: IpAddr = "10.8.0.2".parse().unwrap();
+        snap.local_ips.insert(wg_local);
+        snap.v4_nets.push((u32::from("10.8.0.2".parse::<std::net::Ipv4Addr>().unwrap()), u32::MAX));
+
+        // 同 /24 内的 WireGuard 对端（10.8.0.1）与 Tailscale CGNAT 段被识别为覆盖组网隧道
+        assert!(snap.matches_ip(None, "10.8.0.1".parse().unwrap()));
+        assert!(snap.matches_ip(Some(wg_local), "10.8.0.1".parse().unwrap()));
+        assert!(snap.matches_ip(None, "100.64.0.12".parse().unwrap()));
+        // 物理公网地址与普通局域网地址不受影响
+        assert!(!snap.matches_ip(None, "198.51.100.42".parse().unwrap()));
+        assert!(!snap.matches_ip(None, "192.168.1.10".parse().unwrap()));
+
+        // 同为 185 ms 延迟时，加 30 ms 惩罚后优先选物理公网直连；但 VPN 仍属于 tier 0，压过所有中继
+        let vpn = Candidate { tier: 0, score: score(ms(185), 0.0) + OVERLAY_PENALTY };
+        let wan = Candidate { tier: 0, score: score(ms(190), 0.0) };
+        assert_eq!(choose(&[vpn, wan], Some(0)), Some(1));
+        assert_eq!(choose(&[relay(30, 0.0), vpn], Some(0)), Some(1));
+        // 若 VPN 实际路线快超过 30 ms + 10 ms（如 140 ms vs 190 ms），依然允许选 VPN
+        let fast_vpn = Candidate { tier: 0, score: score(ms(140), 0.0) + OVERLAY_PENALTY };
+        assert_eq!(choose(&[wan, fast_vpn], Some(0)), Some(1));
     }
 }

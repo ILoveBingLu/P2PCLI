@@ -1,16 +1,20 @@
 **English** | [简体中文](README.zh-CN.md)
 
+<img src="WeChat.png" alt="WeChat" style="zoom:15%;" />
+
 # P2PCLI
 
-A peer-to-peer remote terminal. Enter another computer's device code and pairing password, and after the other side approves, you use its terminal inside the app window. Command-line AIs such as Claude and Codex run with the accounts and environment on that computer.
+A peer-to-peer remote terminal. Enter another computer's device code and pairing password, and you use its terminal inside the app window. Command-line AIs such as Claude and Codex run with the accounts and environment on that computer.
 
 - **Direct connection first**: IPv6 direct, then IPv4 hole punching, then a relay as the fallback. End-to-end encrypted; a relay cannot read the traffic.
-- **Pairs like remote-desktop software**: a 9-digit device code plus a 6-digit pairing password, and the other side still clicks Allow. No code is needed on the same local network.
+- **Pairs like remote-desktop software**: a 9-digit device code plus a 6-digit pairing password; the right password connects directly. No code is needed on the same local network.
 - **Terminal tabs**: sessions keep running in the background after a disconnect or after the app quits, and you pick them up when you reconnect.
 - **Knows the AI in a session**: which AI it is, whether it is working or waiting for you, and a reminder when it needs you. An input box under the terminal sends a whole sentence at once.
 - **Code editor**: edit files on the other computer in place, with completion, go to definition, errors, and a Git panel.
-- **Files, port forwarding, remote control**: drop files into a terminal to send them, forward the other side's dev server to this computer in one click, and view or control its screen.
-- **The `p2pcli` command-line tool**: send files, run commands, and read or edit files on other devices from a terminal. Your local AI can use it too.
+- **Files, port forwarding, remote control**: drop files into a terminal to send them, forward the other side's dev server to this computer in one click, and view or control its screen with a shared clipboard (text, images and files, any size).
+- **Proxy sharing and reverse forwarding**: when the other computer can't reach the internet, share your proxy with the terminals you open there in one click; ports on this computer can be made available on the other one too.
+- **Open in local VS Code**: VS Code and Cursor Remote-SSH connect through P2PCLI; a Mac or Linux computer needs no Remote Login and no password.
+- **The `p2pcli` command-line tool**: send files, run commands, and read or edit files on other devices from a terminal. Your local AI can use it too, and `p2pcli mcp` serves AIs like Cursor, Claude Desktop and Cline, including screenshots of the other screen.
 
 The interface follows the system language: Chinese locales use Simplified Chinese, every other locale uses English. Change it under Settings → Connection → Language.
 
@@ -37,7 +41,7 @@ The installers are not paid-signed, so allow the app once the first time you ope
 
 1. Install and open P2PCLI on both computers.
 2. On the computer being connected to, open This computer from the right side of the title bar and send the device code and pairing password to the other side. (The lock next to the password pins it.)
-3. On the connecting side, click the plus button in the title bar, enter the code and password, and click Connect. The other side clicks Allow.
+3. On the connecting side, click the plus button in the title bar, enter the code and password, and click Connect. The right password connects directly.
 4. You now have a terminal on the other computer. Click + for another tab.
 
 Devices you have connected to stay on the left, and one click connects again. See the [user guide](docs/usage.en.md) for everything else.
@@ -48,6 +52,7 @@ Devices you have connected to stay on the left, and one click connects again. Se
 - [The p2pcli command-line tool](docs/cli.en.md): send files, run commands on the other computer, read and edit its files in place
 - [Self-hosting the rendezvous server and relay](docs/self-hosting.en.md): the default server works out of the box; read this to run your own
 - [Development](docs/development.en.md): how it works, building, releasing, environment variables
+- [Compatibility, cross-version, and branch-merge testing best practices (ZH)](docs/testing-best-practices.md): protocol forward/backward compatibility, cross-version interop and upgrade checks, branch-merge and pre-release audit workflow
 
 ## License
 

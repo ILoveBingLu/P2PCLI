@@ -14,11 +14,12 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::time::timeout;
 
-use crate::collaboration::model::{Reply, Request};
+use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::{ALPN_TERM, PROTO_VERSION};
@@ -62,6 +63,7 @@ pub struct RemoteInfo {
 pub struct RemoteHost {
     link: Link,
     pub info: RemoteInfo,
+    relay_policy: Arc<std::sync::RwLock<crate::relay::ScreenRelayPolicy>>,
 }
 
 enum Link {
@@ -117,7 +119,7 @@ pub async fn handshake(
             password,
             version: me.version.clone(),
             os: me.os.clone(),
-            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), crate::screen::SCREEN_V1.into()],
+            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), RELAY_OFFER_V1.into(), SMART_DROP_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), CLIPBOARD_SYNC_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
         },
     )
     .await?;
@@ -145,6 +147,7 @@ pub async fn handshake(
                 multiplexer,
             },
             link: Link::Net { conn, _control: send, capabilities },
+            relay_policy: Arc::new(std::sync::RwLock::new(crate::relay::ScreenRelayPolicy::default())),
         }),
         Msg::Reject { code } => {
             conn.close(0u32.into(), b"rejected");
@@ -180,8 +183,13 @@ impl RemoteHost {
                 os: me.os.clone(),
                 multiplexer,
             },
-            link: Link::Local { host, owner: endpoint_id },
+            link: Link::Local { host: host.clone(), owner: endpoint_id },
+            relay_policy: host.relay_policy_handle(),
         }
+    }
+
+    pub fn set_relay_policy(&mut self, policy: Arc<std::sync::RwLock<crate::relay::ScreenRelayPolicy>>) {
+        self.relay_policy = policy;
     }
 
     /// 是本机自己，不是远程设备
@@ -198,7 +206,7 @@ impl RemoteHost {
     }
 
     /// 网络连接；本机自己没有
-    fn conn(&self) -> Result<&Connection> {
+    pub(crate) fn conn(&self) -> Result<&Connection> {
         match &self.link {
             Link::Net { conn, .. } => Ok(conn),
             Link::Local { .. } => bail!("本机自己没有这条通道"),
@@ -322,6 +330,45 @@ impl RemoteHost {
         match self.session_request(Msg::SendAgentMessage { session_id, kind, request_id, text }).await? {
             Msg::AgentMessageSent => Ok(()),
             other => bail!("接入请求未确认：{other:?}"),
+        }
+    }
+
+    pub async fn collab_bind_terminal(
+        &self,
+        coordinator: Option<String>,
+        project_id: String,
+        session_id: String,
+        name: String,
+        agent_kind: String,
+    ) -> Result<AgentSession> {
+        if let Link::Local { host, owner } = &self.link {
+            let (owner, id) = local_target(owner, &session_id);
+            return host.bind_collab_terminal(owner.to_string(), coordinator, project_id, id.to_string(), name, agent_kind).await;
+        }
+        if let Link::Net { capabilities, .. } = &self.link
+            && !capabilities.iter().any(|capability| capability == COLLAB_BRIDGE_V1)
+        {
+            bail!("unsupported_capability: 对方版本暂不支持免打扰自动绑定");
+        }
+        match self.session_request(Msg::CollabBindTerminal { coordinator, project_id, session_id, name, agent_kind }).await? {
+            Msg::CollabTerminalBound { session } => Ok(session),
+            other => bail!("绑定协作终端失败：{other:?}"),
+        }
+    }
+
+    pub async fn collab_wake_terminal(&self, project_id: String, session_id: String) -> Result<()> {
+        if let Link::Local { host, owner } = &self.link {
+            let (owner, id) = local_target(owner, &session_id);
+            return host.wake_collab_terminal(owner, &project_id, id).await;
+        }
+        if let Link::Net { capabilities, .. } = &self.link
+            && !capabilities.iter().any(|capability| capability == COLLAB_BRIDGE_V1)
+        {
+            return Ok(());
+        }
+        match self.session_request(Msg::CollabWakeTerminal { project_id, session_id }).await? {
+            Msg::CollabTerminalWoken => Ok(()),
+            other => bail!("唤醒协作终端失败：{other:?}"),
         }
     }
 
@@ -492,6 +539,22 @@ impl RemoteHost {
         }
     }
 
+    /// 接对方的 SSH 服务：新版本由对方挑（Mac、Linux 上是免密码的用户态 sshd），pubkey 交给对方记下；
+    /// 老版本直接接它的 22 端口
+    pub async fn open_ssh(&self, pubkey: Option<String>) -> Result<Tunnel> {
+        let supported = matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == SSH_V1));
+        if !supported {
+            return self.open_port(22).await.map_err(|_| anyhow!("对方电脑没有开 SSH 服务，或者它的 P2PCLI 版本较旧（更新以后 Mac、Linux 上不用开远程登录也能连）"));
+        }
+        let (send, mut recv) = self.open_stream(&Msg::OpenSsh { pubkey }).await?;
+        // 对方第一次要起 sshd、生成主机密钥，多等一会儿
+        match timeout(Duration::from_secs(30), read_msg(&mut recv)).await.map_err(|_| anyhow!("对方没有响应"))?? {
+            Msg::PortOpened => Ok(Tunnel::Quic(send, recv)),
+            Msg::Error { message } => bail!("{message}"),
+            other => bail!("意外的回复：{other:?}"),
+        }
+    }
+
     /// 连对方电脑 localhost 上的端口，得到一条原样传 TCP 字节的通道
     pub async fn open_port(&self, port: u16) -> Result<Tunnel> {
         if self.is_local() {
@@ -507,8 +570,82 @@ impl RemoteHost {
     }
 
     /// 对方能不能给看画面（新版本、支持的系统）
+    /// 对方能不能截屏（新版本、有远程画面实现）
+    pub fn supports_screenshot(&self) -> bool {
+        matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == crate::screen::SCREENSHOT_V1))
+    }
+
+    /// 截对方一张屏幕：对方要像查看画面一样同意（受信设备按它的设置直接放行）。
+    /// 直连优先：还在中继上的话先等一会儿直连；只能走中继时也截，但图缩到宽 1024，少占中继。返回图和这次是否走了中继
+    pub async fn screenshot(&self, display: Option<String>, max_width: u32) -> Result<(crate::screen::Screenshot, String, bool)> {
+        if self.is_local() {
+            bail!("这是本机，直接截屏就行");
+        }
+        if !self.supports_screenshot() {
+            bail!("对方的 P2PCLI 版本较旧或系统不支持截屏，请更新对方的 P2PCLI");
+        }
+        let relay = self.wait_direct(crate::path::DIRECT_WAIT).await.kind == crate::path::PathKind::Relay;
+        let max_width = if relay { max_width.min(1024) } else { max_width };
+        let (_send, mut recv) = self.open_stream(&Msg::Screenshot { display, max_width }).await?;
+        // 对方可能要弹窗等主人点
+        let (width, height, size, display) = match timeout(APPROVE_TIMEOUT + Duration::from_secs(30), read_msg(&mut recv)).await.map_err(|_| anyhow!("对方一直没有响应"))?? {
+            Msg::ScreenshotTaken { width, height, size, display } => (width, height, size, display),
+            Msg::Error { message } => bail!("{message}"),
+            other => bail!("意外的回复：{other:?}"),
+        };
+        let png = timeout(Duration::from_secs(120), async {
+            let mut body = Vec::with_capacity(size as usize);
+            while let Some(frame) = read_frame(&mut recv).await? {
+                match frame {
+                    Frame::Data(chunk) if (body.len() + chunk.len()) as u64 <= size => body.extend_from_slice(&chunk),
+                    Frame::Msg(Msg::Error { message }) => bail!("{message}"),
+                    _ => bail!("截图内容不对"),
+                }
+            }
+            if body.len() as u64 != size {
+                bail!("截图没有传完整，连接可能中断了");
+            }
+            Ok(body)
+        })
+        .await
+        .map_err(|_| anyhow!("传截图超时"))??;
+        Ok((crate::screen::Screenshot { png, width, height }, display, relay))
+    }
+
     pub fn supports_screen(&self) -> bool {
         matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == crate::screen::SCREEN_V1))
+    }
+
+    pub fn supports_clipboard_sync(&self) -> bool {
+        matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == CLIPBOARD_SYNC_V1))
+    }
+
+    /// 不开远程画面，在独立低开销控制流上建立双向剪贴板同步（零画面流量）
+    pub async fn open_clipboard_sync(
+        self: &Arc<Self>,
+        platform: Arc<dyn crate::screen_clip::ClipPlatform>,
+    ) -> Result<crate::screen_clip::StandaloneClipClient> {
+        if self.is_local() {
+            bail!("这是本机，无需同步剪贴板");
+        }
+        if !self.supports_clipboard_sync() {
+            bail!("对方的 P2PCLI 版本较旧或系统不支持独立剪贴板同步，请更新对方的 P2PCLI");
+        }
+        let (send, mut recv) = self.open_stream(&Msg::ClipSyncOpen).await?;
+        match timeout(Duration::from_secs(15), read_msg(&mut recv))
+            .await
+            .map_err(|_| anyhow!("对方响应独立剪贴板同步超时"))??
+        {
+            Msg::ClipSyncStarted { token } => Ok(crate::screen_clip::StandaloneClipClient::start(
+                self.clone(),
+                token,
+                platform,
+                send,
+                recv,
+            )),
+            Msg::Error { message } => bail!("{message}"),
+            other => bail!("意外的回复：{other:?}"),
+        }
     }
 
     /// 看对方的画面。走中继时直接不开；对方要点同意（受信设备按对方的设置可以直接放行）
@@ -519,7 +656,7 @@ impl RemoteHost {
         if !self.supports_screen() {
             bail!("对方的 P2PCLI 版本较旧或系统不支持远程画面，请更新对方的 P2PCLI");
         }
-        crate::screen::check_path(&self.path())?;
+        crate::screen::check_path_with_policy(&self.path(), &self.relay_policy.read().unwrap())?;
         let (send, mut recv) = self.open_stream(&Msg::ScreenOpen { open }).await?;
         // 对方可能要弹窗等主人点
         match timeout(APPROVE_TIMEOUT + Duration::from_secs(15), read_msg(&mut recv)).await.map_err(|_| anyhow!("对方一直没有响应"))?? {
@@ -530,6 +667,165 @@ impl RemoteHost {
             Msg::Error { message } => bail!("{message}"),
             other => bail!("意外的回复：{other:?}"),
         }
+    }
+
+    /// 对方支不支持反向端口转发（借网）
+    pub fn supports_reverse_forward(&self) -> bool {
+        matches!(&self.link, Link::Net { capabilities, .. } if capabilities.iter().any(|c| c == REVERSE_FORWARD_V1))
+    }
+
+    /// 对方支不支持远控拖放落点感知与写入远程剪贴板文件路径
+    pub fn supports_smart_drop(&self) -> bool {
+        match &self.link {
+            Link::Local { .. } => cfg!(feature = "host"),
+            Link::Net { capabilities, .. } => capabilities.iter().any(|c| c == SMART_DROP_V1),
+        }
+    }
+
+    pub async fn resolve_drop_target(&self) -> Result<(String, crate::drop_target::DropTargetSource)> {
+        if !self.supports_smart_drop() {
+            bail!("对方的 P2PCLI 版本较旧，不支持远控拖放落点感知");
+        }
+        match self.session_request(Msg::ResolveDropTarget).await? {
+            Msg::DropTargetResolved { dir, source } => Ok((dir, source)),
+            other => bail!("意外的回复：{other:?}"),
+        }
+    }
+
+    pub async fn set_clipboard_files(&self, paths: Vec<String>) -> Result<(bool, Option<String>)> {
+        if !self.supports_smart_drop() {
+            bail!("对方的 P2PCLI 版本较旧，不支持自动填入远程剪贴板");
+        }
+        match self.session_request(Msg::SetClipboardFiles { paths }).await? {
+            Msg::ClipboardFilesSet { ok, note } => Ok((ok, note)),
+            other => bail!("意外的回复：{other:?}"),
+        }
+    }
+
+    /// 对方支不支持网页版 VS Code（code serve-web 托管）
+    pub fn supports_web_ide(&self) -> bool {
+        match &self.link {
+            Link::Local { .. } => cfg!(feature = "host"),
+            Link::Net { capabilities, .. } => capabilities.iter().any(|c| c == WEB_IDE_V1),
+        }
+    }
+
+    fn require_web_ide(&self) -> Result<()> {
+        if !self.supports_web_ide() {
+            bail!("对方的 P2PCLI 版本较旧，不支持网页版 VS Code，请更新对方的 P2PCLI");
+        }
+        Ok(())
+    }
+
+    pub async fn web_ide_status(&self, backend: WebIdeBackendKind, data_mode: WebIdeDataMode) -> Result<WebIdeStatus> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => Ok(host.web_ide.status(data_mode)),
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_ide()?;
+                match self.session_request(Msg::WebIdeStatus { backend, data_mode }).await? {
+                    Msg::WebIdeStatusReply { status } => Ok(status),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn web_ide_start(&self, request: WebIdeStartRequest) -> Result<WebIdeStartSession> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => {
+                let (client_w, mut host_r) = tokio::io::duplex(LOCAL_PIPE);
+                let (mut host_w, client_r) = tokio::io::duplex(LOCAL_PIPE);
+                let host = host.clone();
+                let task = tokio::spawn(async move {
+                    if let Err(e) = host.web_ide.serve_start(request, &mut host_r, &mut host_w).await {
+                        let _ = write_msg(&mut host_w, &Msg::Error { message: format!("{e:#}") }).await;
+                    }
+                });
+                Ok(WebIdeStartSession {
+                    send: TermWrite::Local(client_w),
+                    recv: TermRead::Local(client_r),
+                    _task: Some(task),
+                })
+            }
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_ide()?;
+                let (send, recv) = self.open_stream(&Msg::WebIdeStart { request }).await?;
+                Ok(WebIdeStartSession {
+                    send: TermWrite::Quic(send),
+                    recv: TermRead::Quic(recv),
+                    _task: None,
+                })
+            }
+        }
+    }
+
+    pub async fn web_ide_set_proxy(&self, proxy_mode: WebIdeProxyMode, reverse_proxy_port: Option<u16>) -> Result<(WebIdeProxyMode, bool)> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => host.web_ide.set_proxy(proxy_mode, reverse_proxy_port).await,
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_ide()?;
+                match self.session_request(Msg::WebIdeSetProxy { proxy_mode, reverse_proxy_port }).await? {
+                    Msg::WebIdeProxyUpdated { proxy_mode, using_controller_proxy } => Ok((proxy_mode, using_controller_proxy)),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn web_ide_stop(&self) -> Result<()> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => host.web_ide.stop().await,
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_ide()?;
+                match self.session_request(Msg::WebIdeStop).await? {
+                    Msg::WebIdeStopped => Ok(()),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    /// 推送好友中继名片给对方，等待对方确认采纳（受控端需桌面版且支持 `relay_offer_v1`）
+    pub async fn offer_relay(&self, offer: crate::relay::RelayOfferCard) -> Result<(bool, Option<String>)> {
+        if self.is_local() {
+            bail!("这是本机，无需推送好友中继名片");
+        }
+        if let Link::Net { capabilities, .. } = &self.link
+            && !capabilities.iter().any(|c| c == RELAY_OFFER_V1)
+        {
+            bail!("对方的 P2PCLI 版本较旧（或为移动端），暂不支持接收好友中继名片");
+        }
+        let conn = self.conn()?;
+        timeout(APPROVE_TIMEOUT + Duration::from_secs(15), async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_msg(&mut send, &Msg::OfferRelay { offer }).await?;
+            match read_msg(&mut recv).await? {
+                Msg::RelayOfferResult { accepted, message } => Ok((accepted, message)),
+                Msg::Error { message } => bail!("{message}"),
+                other => bail!("意外的回复：{other:?}"),
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("等待对方采纳好友中继名片超时"))?
+    }
+
+    pub(crate) fn require_reverse_forward(&self) -> Result<()> {
+        if !self.supports_reverse_forward() {
+            bail!("对方的 P2PCLI 版本较旧，不支持反向端口转发，请更新对方的 P2PCLI");
+        }
+        Ok(())
     }
 
     fn require_port_forward(&self) -> Result<()> {
@@ -628,6 +924,19 @@ impl RemoteHost {
         .map_err(|_| anyhow!("对方没有响应"))?
     }
 
+    /// 收远程画面的声音：token 是对方 ScreenStarted.audio_token。丢掉（或者 close）就告诉对方停
+    pub async fn open_screen_audio(&self, token: u64) -> Result<crate::screen_audio::AudioReceiver> {
+        let (send, recv) = self.open_stream(&Msg::ScreenAudio { token }).await?;
+        Ok(crate::screen_audio::AudioReceiver::new(send, recv))
+    }
+
+    /// 往远程被控端送本机麦克风声音：token 是对方 ScreenStarted.mic_token
+    pub async fn open_screen_mic(&self, token: u64) -> Result<crate::screen_audio::MicSender> {
+        let (send, recv) = self.open_stream(&Msg::ScreenMicAudio { token }).await?;
+        let _ = send.set_priority(crate::screen_audio::AUDIO_PRIORITY);
+        Ok(crate::screen_audio::MicSender::new(send, recv))
+    }
+
     /// 在对方电脑上跑一条命令，不开终端；用返回的流收输出和退出码。
     /// 流被丢掉就等于取消，对方会结束这条命令。
     pub async fn exec(&self, command: &str, cwd: Option<String>, timeout_secs: Option<u64>) -> Result<ExecStream> {
@@ -648,6 +957,14 @@ impl RemoteHost {
         match &self.link {
             Link::Net { conn, .. } => conn.close_reason().is_some(),
             Link::Local { .. } => false,
+        }
+    }
+
+    /// 直连优先：在中继上的话最多等 max 看直连能不能接通（见 [`path::wait_direct`]）
+    pub async fn wait_direct(&self, max: Duration) -> PathInfo {
+        match &self.link {
+            Link::Net { conn, .. } => path::wait_direct(conn, max).await,
+            Link::Local { .. } => self.path(),
         }
     }
 
@@ -699,7 +1016,7 @@ async fn open_local(
         None => (owner, None),
     };
     let attachment = if persistent {
-        match host.terminals.attach(target, requested, cols, rows).await {
+        match host.terminals.attach(target, requested, cols, rows, &[]).await {
             Ok((cmd, id)) => {
                 let via = if control && !cfg!(windows) { Some(host.terminals.control_target(target, &id)?) } else { None };
                 // 别的设备开的会话：回给界面的编号和列表里一样，带着设备公钥
@@ -723,7 +1040,7 @@ async fn open_local(
         let result = match attachment {
             Some((_, id, Some(via))) => crate::tmux_control::serve_control(host_r, &mut host_w, cols, rows, via, id).await,
             Some((cmd, id, None)) => serve_session(host_r, &mut host_w, cols, rows, cmd, id).await,
-            None => serve_terminal(host_r, &mut host_w, cols, rows).await,
+            None => serve_terminal(host_r, &mut host_w, cols, rows, &[]).await,
         };
         if let Err(e) = result {
             let _ = write_msg(&mut host_w, &Msg::Error { message: format!("{e:#}") }).await;
@@ -766,13 +1083,18 @@ pub enum Tunnel {
 impl Tunnel {
     /// 和本机这头的 TCP 连接原样对拷，直到一边关掉
     pub async fn pipe(self, tcp: tokio::net::TcpStream) -> Result<()> {
+        self.pipe_with(tcp).await
+    }
+
+    /// 和本机这头的任意字节流（TCP 连接、控制口）原样对拷，直到一边关掉
+    pub async fn pipe_with<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(self, io: S) -> Result<()> {
         match self {
             Tunnel::Quic(mut send, recv) => {
-                let result = crate::ports::pipe(tcp, tokio::io::join(recv, &mut send)).await;
+                let result = crate::ports::pipe(io, tokio::io::join(recv, &mut send)).await;
                 let _ = send.finish();
                 result
             }
-            Tunnel::Local(stream) => crate::ports::pipe(tcp, stream).await,
+            Tunnel::Local(stream) => crate::ports::pipe(io, stream).await,
         }
     }
 }
@@ -813,6 +1135,47 @@ pub enum LspEvent {
     Message(String),
     /// 语言服务退出了，带着原因
     Exited(String),
+}
+
+/// 网页版 IDE 启动流返回事件
+#[derive(Debug, Clone)]
+pub enum WebIdeStartEvent {
+    Progress(WebIdeProgress),
+    Ready(WebIdeReadyInfo),
+}
+
+/// 网页版 IDE 流式启动句柄：实时接收进度，并在 `NeedProxyFallback` 时回送主控机代理端口。
+pub struct WebIdeStartSession {
+    send: TermWrite,
+    recv: TermRead,
+    _task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WebIdeStartSession {
+    pub async fn next(&mut self) -> Result<WebIdeStartEvent> {
+        match read_msg(&mut self.recv).await? {
+            Msg::WebIdeProgress { progress } => Ok(WebIdeStartEvent::Progress(progress)),
+            Msg::WebIdeReady { info } => Ok(WebIdeStartEvent::Ready(info)),
+            Msg::Error { message } => bail!("{message}"),
+            other => bail!("意外的回复：{other:?}"),
+        }
+    }
+
+    pub async fn reply_proxy(&mut self, proxy_mode: WebIdeProxyMode, reverse_proxy_port: Option<u16>) -> Result<()> {
+        write_msg(&mut self.send, &Msg::WebIdeSetProxy { proxy_mode, reverse_proxy_port }).await
+    }
+
+    pub async fn abort(&mut self, message: impl Into<String>) -> Result<()> {
+        write_msg(&mut self.send, &Msg::Error { message: message.into() }).await
+    }
+}
+
+impl Drop for WebIdeStartSession {
+    fn drop(&mut self) {
+        if let Some(task) = self._task.take() {
+            task.abort();
+        }
+    }
 }
 
 /// 收语言服务消息的这一头

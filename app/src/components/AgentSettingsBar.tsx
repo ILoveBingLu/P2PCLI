@@ -54,11 +54,24 @@ function zcodeModes(): Choice[] {
     { id: "plan", label: t("只做计划"), hint: t("只看不改，先拿方案给你") },
   ];
 }
+/** Antigravity 的执行模式，顺序照 Shift+Tab 轮换的顺序（自动模式有的账号、系统没有，轮换时会跳过） */
+function antigravityModes(): Choice[] {
+  return [
+    { id: "default", label: t("手动确认"), hint: t("改文件、跑命令都先问你") },
+    { id: "accept-edits", label: t("自动改文件"), hint: t("改文件不问，跑命令还问") },
+    { id: "auto", label: t("自动模式"), hint: t("改文件和安全的命令不问；有的账号、系统没有") },
+    { id: "plan", label: t("只做计划"), hint: t("只看不改，先拿方案给你") },
+  ];
+}
+/** Antigravity 的思考强度（有的模型没有 xhigh、max） */
+function antigravityEfforts(): Choice[] {
+  return [effortChoice("low"), effortChoice("medium"), effortChoice("high"), { ...effortChoice("xhigh"), hint: t("xhigh，有的模型没有") }, { ...effortChoice("max"), hint: t("max，有的模型没有") }];
+}
 function modeLabels(): Record<string, string> {
   return { dontAsk: t("不问就拒") };
 }
 
-export const modeChoices = (kind: string) => (kind === "zcode" ? zcodeModes() : claudeModes());
+export const modeChoices = (kind: string) => (kind === "zcode" ? zcodeModes() : kind === "antigravity" ? antigravityModes() : claudeModes());
 
 export const choiceLabel = (choices: Choice[], id: string | null | undefined) =>
   choices.find((c) => c.id === id)?.label ?? (id ? modeLabels()[id] ?? id : null);
@@ -76,6 +89,11 @@ function settingNotes(kind: string): Record<AgentSetting, string> | undefined {
       effort: t("也会成为那台电脑上新开 Claude Code 的默认值"),
       mode: t("只改这个会话，按 Shift+Tab 轮换过去"),
     },
+    antigravity: {
+      model: "",
+      effort: t("按当前模型支持的档位切"),
+      mode: t("只改这个会话，按 Shift+Tab 轮换过去"),
+    },
     zcode: {
       model: t("只改这个会话，默认模型不变"),
       effort: t("也会成为那台电脑上新开 ZCode 的默认强度"),
@@ -85,7 +103,7 @@ function settingNotes(kind: string): Record<AgentSetting, string> | undefined {
   return notes[kind];
 }
 
-/** 输入框旁边的模型、思考强度、权限模式。Claude Code、ZCode 点了直接切；Codex 的选项随账号变，打开它自己的选择框。
+/** 输入框旁边的模型、思考强度、权限模式。Claude Code、ZCode 点了直接切；Codex、OpenCode、Antigravity 的选项随账号变，打开它们自己的选择框。
  *  在等你确认时都不让切：这时按的键会被当成选项；模型和强度要等它这一轮干完 */
 export function AgentSettingsBar({ agent, switching, onSwitch, onPicker, onPalette }: {
   agent: AgentInfo;
@@ -132,6 +150,39 @@ export function AgentSettingsBar({ agent, switching, onSwitch, onPicker, onPalet
           tip={waiting ? t("模型和思考强度：先在终端里完成当前确认") : t("模型和思考强度：打开 Codex 的选择菜单")} onPress={() => onPicker("/model")} />
         <IconAction label={t("权限")} icon={ShieldCheck} disabled={waiting}
           tip={waiting ? t("权限：先在终端里完成当前确认") : t("权限：打开 Codex 的权限选择")} onPress={() => onPicker("/permissions")} />
+      </div>
+    );
+  }
+  if (agent.kind === "antigravity") {
+    // 模型随账号变，打开它自己的列表（里面也能调强度）；强度直接用 /effort 档位，执行模式按 Shift+Tab 轮换。
+    // 状态栏还没读到（刚启动、被确认框盖住）时，强度也退回打开它自己的选择
+    const notes = settingNotes(agent.kind)!;
+    const busy = switching != null;
+    const blocked = waiting ? t("{{name}} 在等你确认，先在终端里选", { name: agent.name }) : undefined;
+    const lockedByWork = blocked ?? (agent.state === "working" ? t("等它这一轮干完再切") : undefined);
+    const efforts = antigravityEfforts();
+    return (
+      <div className="agent-settings">
+        <IconAction label={t("模型")} icon={Box} disabled={waiting || busy}
+          tip={blocked ? t("模型：{{reason}}", { reason: blocked })
+            : settings.model ? t("模型：{{model}}，点开 Antigravity 的模型列表（里面也能调思考强度）", { model: settings.model })
+            : t("模型：打开 Antigravity 的模型列表")}
+          onPress={() => onPicker("/model")} />
+        {settings.effort ? (
+          <Chip icon={Brain} title={t("思考强度")} value={choiceLabel(efforts, settings.effort) ?? settings.effort}
+            choices={efforts} current={settings.effort} note={notes.effort}
+            spinning={switching === "effort"} disabled={busy || !!lockedByWork} reason={lockedByWork}
+            onPick={(id) => onSwitch("effort", id)} />
+        ) : (
+          <IconAction label={t("思考强度")} icon={Brain} disabled={waiting || busy}
+            tip={blocked ? t("思考强度：{{reason}}", { reason: blocked }) : t("思考强度：选当前模型支持的档位")} onPress={() => onPicker("/effort")} />
+        )}
+        {settings.mode && (
+          <Chip icon={ShieldCheck} title={t("执行模式")} value={choiceLabel(antigravityModes(), settings.mode) ?? settings.mode}
+            choices={antigravityModes()} current={settings.mode} note={notes.mode}
+            spinning={switching === "mode"} disabled={busy || waiting} reason={blocked}
+            onPick={(id) => onSwitch("mode", id)} />
+        )}
       </div>
     );
   }

@@ -6,6 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LoaderCircle } from "lucide-react";
 import { api, type EditorRequest } from "../../api";
 import { Button } from "@/components/ui/button";
+import { Toaster } from "@/components/ui/toast";
 import {
   AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
@@ -83,7 +84,7 @@ export default function EditorWindow() {
     <div className="editor-window">
       <Suspense fallback={<div className="remote-editor-placeholder"><LoaderCircle className="animate-spin" />{t("正在加载编辑器…")}</div>}>
         <RemoteEditor connId={connId} root={root.path} rootSeq={root.seq} openRequest={open} active
-          onDirty={setDirty} onClose={close} />
+          title={t("{{device}} — 代码编辑器", { device: device.name })} endpointId={device.endpointId} deviceName={device.name} onDirty={setDirty} />
       </Suspense>
       {askClose && <AlertDialog open>
         <AlertDialogContent>
@@ -97,6 +98,7 @@ export default function EditorWindow() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>}
+      <Toaster />
     </div>
   );
 }

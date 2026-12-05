@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowRightLeft,
   Check,
   FileDown,
   FileText,
+  Globe,
+  KeyRound,
   Laptop,
   LoaderCircle,
+  Lock,
   Monitor,
-  Radio,
   RefreshCw,
+  Share2,
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
@@ -19,7 +23,10 @@ import {
   platformLabel,
   type Diagnosis,
   type FileRequest,
+  type HopRequest,
   type IncomingRequest,
+  type RelayOfferRequest,
+  type RescueApprovalRequest,
   type ScreenRequest,
 } from "../api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -45,8 +52,8 @@ import {
 import {
   FieldGroup,
 } from "@/components/ui/field";
-import { Separator } from "@/components/ui/separator";
-import { intlLocale, t, tr } from "@/i18n";
+import { Ipv6CheckupWizard } from "./Ipv6CheckupWizard";
+import { intlLocale, t } from "@/i18n";
 
 export function ApproveDialog({
   req,
@@ -392,7 +399,15 @@ export function ScreenApproveDialog({
   );
 }
 
-export function DiagDialog({ onClose, publicKey }: { onClose: () => void; publicKey: string | null }) {
+export function DiagDialog({
+  onClose,
+  publicKey,
+  onOpenSettings,
+}: {
+  onClose: () => void;
+  publicKey: string | null;
+  onOpenSettings?: () => void;
+}) {
   const [diagnosis, setDiagnosis] = useState<Diagnosis | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -422,14 +437,14 @@ export function DiagDialog({ onClose, publicKey }: { onClose: () => void; public
   const d = diagnosis;
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="dialog-wide">
+      <DialogContent className="dialog-wide dialog-wizard">
         <DialogHeader>
           <div className="dialog-symbol">
             <Activity />
           </div>
           <DialogTitle>{t("网络诊断")}</DialogTitle>
           <DialogDescription>
-            {t("查看直连条件、网络地址与中继状态。")}
+            {t("五层傻瓜化 IPv6 唤醒体检、代理避让、路由器引导与完整专业详情。")}
           </DialogDescription>
         </DialogHeader>
         <div className="dialog-scroll">
@@ -446,74 +461,14 @@ export function DiagDialog({ onClose, publicKey }: { onClose: () => void; public
             </Alert>
           )}
           {d && (
-            <div className="flex flex-col gap-5">
-              <Alert
-                variant={
-                  d.rating === "好"
-                    ? "success"
-                    : d.rating === "未知"
-                      ? "default"
-                      : "warning"
-                }
-              >
-                <Radio />
-                <AlertTitle>{t("直连条件：{{rating}}", { rating: tr(d.rating) })}</AlertTitle>
-                <AlertDescription>{d.summary}</AlertDescription>
-              </Alert>
-              <dl className="network-details">
-                <div>
-                  <dt>{t("公网 IPv4")}</dt>
-                  <dd>{d.ipv4_public ?? t("未检测到")}</dd>
-                </div>
-                <div>
-                  <dt>{t("公网 IPv6")}</dt>
-                  <dd>{d.ipv6_addrs.join("、") || t("未检测到")}</dd>
-                </div>
-                <div>
-                  <dt>{t("NAT 类型")}</dt>
-                  <dd>
-                    {
-                      {
-                        none: t("无 NAT"),
-                        cone: t("锥形 NAT"),
-                        symmetric: t("对称 NAT"),
-                        unknown: t("未知"),
-                      }[d.nat]
-                    }
-                  </dd>
-                </div>
-                <div>
-                  <dt>{t("中继连接")}</dt>
-                  <dd>
-                    {d.relay_connected
-                      ? t("已连接{{value}}", { value: d.relay_latency_ms != null ? ` · ${d.relay_latency_ms} ms` : "" })
-                      : t("未连接")}
-                  </dd>
-                </div>
-              </dl>
-              <Separator />
-              <ul className="diagnosis-notes">
-                {d.notes.map((note, i) => (
-                  <li key={i}>
-                    <span />
-                    {note}
-                  </li>
-                ))}
-              </ul>
-              <p className="detail-note">
-                {t("通过 STUN 检测 NAT；检测失败时使用中继探测结果。")}
-              </p>
-            </div>
+            <Ipv6CheckupWizard
+              diagnosis={d}
+              publicKey={publicKey}
+              busy={busy}
+              onRerun={run}
+              onOpenSettings={onOpenSettings}
+            />
           )}
-          <section className="mt-5" aria-labelledby="diagnosis-details-title">
-            <h3 id="diagnosis-details-title" className="mb-3 text-sm font-medium">{t("详细信息")}</h3>
-            <dl className="network-details">
-              <div>
-                <dt>{t("本机公钥")}</dt>
-                <dd><code className="select-text break-all">{publicKey ?? t("未获取到")}</code></dd>
-              </div>
-            </dl>
-          </section>
           {logError && <p role="alert" className="mt-3 text-sm text-danger">{logError}</p>}
         </div>
         <DialogFooter>
@@ -532,5 +487,247 @@ export function DiagDialog({ onClose, publicKey }: { onClose: () => void; public
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** 好友主动借出他的共享中继名片给本机：点“立即采用”写进中继池并立即生效、解封画面 */
+export function RelayOfferDialog({
+  req,
+  onRespond,
+}: {
+  req: RelayOfferRequest;
+  onRespond: (req: RelayOfferRequest, accept: boolean) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const respond = async (accept: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onRespond(req, accept);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AlertDialog open>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <div className="dialog-symbol">
+            <Share2 />
+          </div>
+          <AlertDialogTitle>{t("好友「{{name}}」向你借出中继", { name: req.name })}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("对方（{{platform}}）发来一张加密中继授权名片。采用后将加入本机中继池并优先用于你们之间的连接。", {
+              platform: platformLabel(req.platform),
+            })}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-sm font-medium">{req.offer.name}</span>
+            <Badge variant={req.offer.allow_screen ? "success" : "outline"}>
+              <Monitor className="mr-1 size-3" />
+              {req.offer.allow_screen ? t("允许远程画面") : t("仅终端")}
+            </Badge>
+            <Badge variant="outline">
+              <KeyRound className="mr-1 size-3" />
+              {t("绑定短期 Token")}
+            </Badge>
+            {req.offer.tls_fingerprint && (
+              <Badge variant="outline">
+                <ShieldCheck className="mr-1 size-3" />
+                {t("TLS 指纹钉选")}
+              </Badge>
+            )}
+          </div>
+          <code className="break-all font-mono text-[11px] text-muted-foreground">{req.offer.url}</code>
+          {req.offer.expires_at_unix && (
+            <span className="text-[11px] text-muted-foreground">
+              {t("授权有效期至")}：{new Date(req.offer.expires_at_unix * 1000).toLocaleString(intlLocale())}
+            </span>
+          )}
+        </div>
+
+        <Alert>
+          <Lock className="size-4" />
+          <AlertDescription>
+            {t("端到端 QUIC 零知识隐私保护：好友只帮忙转发密文数据包，看不到你的屏幕内容与终端输入。")}
+          </AlertDescription>
+        </Alert>
+
+        <AlertDialogFooter>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => void respond(false)}>
+            {t("暂不采用")}
+          </Button>
+          <Button type="button" disabled={busy} onClick={() => void respond(true)}>
+            {busy && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
+            {t("立即采用")}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/** 两位对称 NAT 好友请求通过本机充当免开埠应用层加密跳板（ALPN_HOP） */
+export function HopApproveDialog({
+  req,
+  onRespond,
+}: {
+  req: HopRequest;
+  onRespond: (req: HopRequest, allow: boolean) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const respond = async (allow: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onRespond(req, allow);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AlertDialog open>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <div className="dialog-symbol">
+            <ArrowRightLeft />
+          </div>
+          <AlertDialogTitle>{t("允许好友通过本机加密跳板连接吗？")}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("好友「{{requester}}」（{{platform}}）处于严格对称 NAT 后，希望通过本机转发加密数据包连向「{{target}}」。", {
+              requester: req.requester_name,
+              platform: platformLabel(req.requester_platform),
+              target: req.target_name,
+            })}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+
+        <Alert>
+          <Lock className="size-4" />
+          <AlertTitle>{t("零知识转发 · 免开端口")}</AlertTitle>
+          <AlertDescription>
+            {t("本机仅在应用层转发 QUIC 密文，看不到双方的屏幕与终端内容，也无需路由器开埠；可随时在好友中继面板一键终止。")}
+          </AlertDescription>
+        </Alert>
+
+        <AlertDialogFooter>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => void respond(false)}>
+            {t("拒绝")}
+          </Button>
+          <Button type="button" disabled={busy} onClick={() => void respond(true)}>
+            {busy && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
+            {t("允许转发")}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/** 临时浏览器请求通过端到端加密通道接入本机救火：60 秒内不点即自动拒绝，支持核对 6 位 SAS 校验码并选只看或完整远控 */
+export function RescueApproveDialog({
+  req,
+  onRespond,
+}: {
+  req: RescueApprovalRequest;
+  onRespond: (req: RescueApprovalRequest, allow: boolean, control: boolean) => Promise<void>;
+}) {
+  const [left, setLeft] = useState(60);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const deadline = useRef(Date.now() + 60000);
+  const sending = useRef(false);
+
+  const respond = useCallback(
+    async (allow: boolean, control: boolean) => {
+      if (sending.current) return;
+      sending.current = true;
+      setBusy(true);
+      setError(null);
+      try {
+        await onRespond(req, allow, control);
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        sending.current = false;
+        setBusy(false);
+      }
+    },
+    [onRespond, req],
+  );
+
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setLeft(Math.max(0, Math.ceil((deadline.current - Date.now()) / 1000))),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (left === 0) void respond(false, false);
+  }, [left, respond]);
+
+  return (
+    <AlertDialog open>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <div className="dialog-symbol">
+            <Globe />
+          </div>
+          <AlertDialogTitle>{t("临时浏览器请求接入本机")}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("有外部浏览器拿着你的 10 分钟临时救援口令发起了连接。请先核对下方 6 位安全校验码与对方屏幕上显示的一致，再决定是否放行。")}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+
+        <div className="request-device">
+          <div className="device-symbol">
+            <Globe />
+          </div>
+          <div className="min-w-0">
+            <strong className="block truncate">{req.viewer_label}</strong>
+            <span>{req.remote_ip ?? t("未知来源地址")}</span>
+          </div>
+          <Badge variant="outline">{req.view_only_forced ? t("会话限制只看") : t("浏览器救火")}</Badge>
+        </div>
+
+        <div className="flex flex-col items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-center">
+          <span className="text-xs text-muted-foreground">{t("端到端安全校验码（SAS）")}</span>
+          <code className="font-mono text-2xl font-bold tracking-[0.22em] text-amber-300">
+            {req.sas_code}
+          </code>
+          <span className="text-[11px] text-muted-foreground">
+            {t("若双方数字不一致，可能存在中间人拦截，请立即拒绝！")}
+          </span>
+        </div>
+
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        <AlertDialogFooter>
+          <Button variant="outline" disabled={busy} autoFocus onClick={() => void respond(false, false)}>
+            {t("拒绝")}{left > 0 ? `（${left}s）` : ""}
+          </Button>
+          <Button variant="outline" disabled={busy || left === 0} onClick={() => void respond(true, false)}>
+            {t("仅允许观看")}
+          </Button>
+          {!req.view_only_forced && (
+            <Button disabled={busy || left === 0} onClick={() => void respond(true, true)}>
+              {busy ? <LoaderCircle className="animate-spin" data-icon="inline-start" /> : <Check data-icon="inline-start" />}
+              {t("允许远控与终端")}
+            </Button>
+          )}
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }

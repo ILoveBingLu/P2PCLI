@@ -6,11 +6,13 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::collaboration::model::{Reply, Request};
+use crate::collaboration::model::{AgentSession, Reply, Request};
 
 pub const KIND_MSG: u8 = 1;
 pub const COLLABORATION_V1: &str = crate::collaboration::model::CAPABILITY;
 pub const AGENT_MESSAGE_V1: &str = "agent_message_v1";
+/// 协作终端桥接：由目标设备直接登记协作会话、维持心跳并在空闲时自动唤醒 AI 执行任务
+pub const COLLAB_BRIDGE_V1: &str = "collab_bridge_v1";
 /// 状态栏点路径选目录：列子目录、把会话切过去
 pub const DIR_PICKER_V1: &str = "dir_picker_v1";
 /// 远程编辑：列出目录里的文件、读写文本文件
@@ -23,6 +25,18 @@ pub const REMOTE_LSP_V1: &str = "remote_lsp_v1";
 pub const PORT_FORWARD_V1: &str = "port_forward_v1";
 /// 编辑器的 Git 面板：暂存、提交、推送、拉取、提交记录
 pub const GIT_V1: &str = "git_v1";
+/// 反向端口转发：把本机的端口接到对方电脑的 127.0.0.1 上，借网给对方
+pub const REVERSE_FORWARD_V1: &str = "reverse_forward_v1";
+/// SSH：对方给一个能用的 SSH 服务（Mac、Linux 上是 P2PCLI 起的用户态 sshd，免密码；不然是系统的 22 端口）
+pub const SSH_V1: &str = "ssh_v1";
+/// 网页版 IDE（code serve-web）：按需下载官方 CLI 并在受控端托管 Web IDE 服务
+pub const WEB_IDE_V1: &str = "web_ide_v1";
+/// 远控拖放落点感知：查询当前焦点资源管理器/桌面落点、将落地文件填入远程系统剪贴板
+pub const SMART_DROP_V1: &str = "smart_drop_v1";
+/// 好友中继一键借出与采纳名片
+pub const RELAY_OFFER_V1: &str = "relay_offer_v1";
+/// 不开远程画面，仅经由低开销控制流独立双向同步剪贴板
+pub const CLIPBOARD_SYNC_V1: &str = "clipboard_sync_v1";
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
 pub const MAX_FRAME: usize = 1 << 20;
@@ -122,6 +136,21 @@ pub enum Msg {
     AgentOptionChosen,
     SendAgentMessage { session_id: String, kind: String, request_id: String, text: String },
     AgentMessageSent,
+    /// 将目标设备上的 AI 终端直接绑定到协作项目（登记会话、保存私有凭据、自动心跳与任务唤醒）
+    CollabBindTerminal {
+        coordinator: Option<String>,
+        project_id: String,
+        session_id: String,
+        name: String,
+        agent_kind: String,
+    },
+    CollabTerminalBound { session: AgentSession },
+    /// 立即触发一次任务唤醒检查（新建/重做/改派任务后减少等待延迟）
+    CollabWakeTerminal {
+        project_id: String,
+        session_id: String,
+    },
+    CollabTerminalWoken,
     /// 列出对方电脑上某个目录的子目录；路径空着是用户目录
     ListDir { path: String },
     DirListing { listing: crate::dirs::DirListing },
@@ -173,9 +202,45 @@ pub enum Msg {
     /// 端口转发：对方连它自己 localhost 上的这个端口，回 PortOpened 以后这条流上就是原样的 TCP 字节
     ForwardPort { port: u16 },
     PortOpened,
+    /// 反向端口转发（见 reverse 模块）：对方在它的 127.0.0.1:port 上监听（0 是随便挑），回 ReverseListening；
+    /// 这条流一直连着，每来一个连接对方发 ReverseIncoming。proxy 有值时是借网：对方给这条连接之后新开的终端加代理环境变量
+    ReverseForward {
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<crate::reverse::ProxyKind>,
+    },
+    ReverseListening { port: u16, token: u64 },
+    ReverseIncoming { id: u64 },
+    /// 接上反向转发等着的某个连接：对方回 PortOpened 以后这条流上就是原样的 TCP 字节
+    ReverseConnect { token: u64, id: u64 },
+    /// 接对方的 SSH 服务：pubkey 是连接方的公钥，对方记下以后免密码登录。回 PortOpened 以后是原样的字节
+    OpenSsh {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pubkey: Option<String>,
+    },
     /// 远程画面：看对方的屏幕（可以操作）。对方同意后回 ScreenStarted，之后这条流按 screen 模块的格式走。需要 screen_v1
     ScreenOpen { open: crate::screen::ScreenOpen },
     ScreenStarted { started: crate::screen::ScreenStarted },
+    /// 截一张屏幕（给 AI 看）：对方像查看画面一样问过主人（受信设备直接放行），回 ScreenshotTaken，
+    /// 后面跟 PNG 的原始字节帧，流结束就是传完。需要 screenshot_v1
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
+        max_width: u32,
+    },
+    ScreenshotTaken { width: u32, height: u32, size: u64, display: String },
+    /// 远程控制时剪贴板里的内容（文件、大图片……），粘贴时才传。观看方开，被连方按 token 找到那一路画面。
+    /// 只在 ScreenStarted.clipboard 为真时用
+    ScreenClip { req: crate::screen_clip::ClipStreamReq },
+    /// 远程画面的声音：观看方开，带上 ScreenStarted.audio_token，被连方往这条流里写 Opus 包（见 screen_audio）。
+    /// 只在 audio_token 不是 0 时用
+    ScreenAudio { token: u64 },
+    /// 双向远程麦克风穿透：观看方手动开启麦克风后开流，带上 ScreenStarted.mic_token，持续写入 48kHz Opus 包
+    ScreenMicAudio { token: u64 },
+    /// 不开远程画面，在独立控制流上双向实时同步剪贴板（零画面流量）。需要 clipboard_sync_v1
+    ClipSyncOpen,
+    /// 被连方就绪后返回其 HostClip 注册令牌，双方随后可在同一条流收发 ClipSyncMsg
+    ClipSyncStarted { token: u64 },
     /// 在对方电脑上跑一条命令，不开终端：输出走原始字节帧，第一个字节是 1（标准输出）或 2（标准错误）
     Exec {
         command: String,
@@ -197,7 +262,24 @@ pub enum Msg {
     /// 把对方电脑上的文件拉过来：之后这条流按传文件的格式走，对方是发送方
     GetFiles { paths: Vec<String> },
     /// 把文件推到对方电脑上指定的目录：之后这条流按传文件的格式走，对方是接收方
-    PutFiles { dest: String },
+    PutFiles {
+        dest: String,
+        #[serde(default = "default_true")]
+        overwrite: bool,
+    },
+    /// 查询远控拖放的智能落点目录（焦点文件管理器 → 桌面 → 收件夹）
+    ResolveDropTarget,
+    DropTargetResolved {
+        dir: String,
+        source: crate::drop_target::DropTargetSource,
+    },
+    /// 把刚保存到被控端的文件路径写入系统剪贴板，方便直接 Ctrl+V
+    SetClipboardFiles { paths: Vec<String> },
+    ClipboardFilesSet {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     Resize {
         cols: u16,
         rows: u16,
@@ -206,9 +288,53 @@ pub enum Msg {
     Exit {
         code: Option<u32>,
     },
+    /// 网页版 IDE：查询状态、启动（流式回传进度，需要代理时协商后继续）、热切换代理、停止。需要 web_ide_v1
+    WebIdeStatus {
+        #[serde(default)]
+        backend: crate::web_ide::WebIdeBackendKind,
+        #[serde(default)]
+        data_mode: crate::web_ide::WebIdeDataMode,
+    },
+    WebIdeStatusReply {
+        status: crate::web_ide::WebIdeStatus,
+    },
+    WebIdeStart {
+        request: crate::web_ide::WebIdeStartRequest,
+    },
+    WebIdeProgress {
+        progress: crate::web_ide::WebIdeProgress,
+    },
+    WebIdeReady {
+        info: crate::web_ide::WebIdeReadyInfo,
+    },
+    WebIdeSetProxy {
+        #[serde(default)]
+        proxy_mode: crate::web_ide::WebIdeProxyMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reverse_proxy_port: Option<u16>,
+    },
+    WebIdeProxyUpdated {
+        proxy_mode: crate::web_ide::WebIdeProxyMode,
+        using_controller_proxy: bool,
+    },
+    WebIdeStop,
+    WebIdeStopped,
+    /// P2P 好友圈推送中继授权名片，对方点击“立即采用”后直接入池并解锁画面
+    OfferRelay {
+        offer: crate::relay::RelayOfferCard,
+    },
+    RelayOfferResult {
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     Error {
         message: String,
     },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -352,6 +478,104 @@ mod tests {
         let json = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<Msg>(&json).unwrap(), message);
         assert!(json.contains("\"t\":\"send_agent_message\""));
+    }
+
+    #[test]
+    fn web_ide_messages_round_trip() {
+        use crate::web_ide::*;
+        let msgs = [
+            Msg::WebIdeStatus { backend: WebIdeBackendKind::VscodeServeWeb, data_mode: WebIdeDataMode::Reuse },
+            Msg::WebIdeStart {
+                request: WebIdeStartRequest {
+                    backend: WebIdeBackendKind::VscodeServeWeb,
+                    data_mode: WebIdeDataMode::Isolated,
+                    proxy_mode: WebIdeProxyMode::Auto,
+                    reverse_proxy_port: Some(12345),
+                    force_update: false,
+                    accept_license: true,
+                },
+            },
+            Msg::WebIdeProgress {
+                progress: WebIdeProgress {
+                    stage: WebIdeStage::DownloadingServer,
+                    downloaded_bytes: Some(1024),
+                    total_bytes: Some(2048),
+                    percent: Some(50.0),
+                    speed_bps: Some(512_000),
+                    using_controller_proxy: true,
+                    message: "下载中".into(),
+                },
+            },
+            Msg::WebIdeSetProxy {
+                proxy_mode: WebIdeProxyMode::ControllerProxy,
+                reverse_proxy_port: Some(33333),
+            },
+            Msg::WebIdeProxyUpdated {
+                proxy_mode: WebIdeProxyMode::ControllerProxy,
+                using_controller_proxy: true,
+            },
+            Msg::WebIdeReady {
+                info: WebIdeReadyInfo {
+                    backend: WebIdeBackendKind::VscodeServeWeb,
+                    port: 40001,
+                    token: "deadbeef".into(),
+                    reused: false,
+                    data_mode: WebIdeDataMode::Reuse,
+                    proxy_mode: WebIdeProxyMode::Auto,
+                    using_controller_proxy: true,
+                    commit_id: None,
+                },
+            },
+            Msg::WebIdeStop,
+            Msg::WebIdeStopped,
+            Msg::ResolveDropTarget,
+            Msg::DropTargetResolved {
+                dir: r"C:\Users\alice\Desktop".into(),
+                source: crate::drop_target::DropTargetSource::Desktop,
+            },
+            Msg::SetClipboardFiles {
+                paths: vec![r"C:\Users\alice\Desktop\report.pdf".into()],
+            },
+            Msg::ClipboardFilesSet {
+                ok: true,
+                note: None,
+            },
+            Msg::PutFiles {
+                dest: "/tmp".into(),
+                overwrite: false,
+            },
+            Msg::OfferRelay {
+                offer: crate::relay::RelayOfferCard {
+                    url: "https://friend.example.com:18443".into(),
+                    name: "好友中继".into(),
+                    token: "frt1.abc.def".into(),
+                    tls_fingerprint: Some("01".repeat(32)),
+                    allow_screen: true,
+                    max_screen_mbps: Some(12),
+                    quic_port: Some(17842),
+                    expires_at_unix: Some(1_900_000_000),
+                    lender_name: Some("Alice Mac".into()),
+                },
+            },
+            Msg::RelayOfferResult {
+                accepted: true,
+                message: Some("已采纳".into()),
+            },
+            Msg::ClipSyncOpen,
+            Msg::ClipSyncStarted { token: 0x1234_5678 },
+        ];
+        for msg in msgs {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<Msg>(&json).unwrap(), msg);
+        }
+        let legacy_put: Msg = serde_json::from_str(r#"{"t":"put_files","dest":"/tmp/a"}"#).unwrap();
+        assert_eq!(
+            legacy_put,
+            Msg::PutFiles {
+                dest: "/tmp/a".into(),
+                overwrite: true,
+            }
+        );
     }
 
     #[test]

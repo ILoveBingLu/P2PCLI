@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
-import { ArrowDownUp, BookOpen, Bot, Check, Download, FolderOpen, Globe2, Info, Monitor, Network, LoaderCircle, LockKeyhole, RefreshCw, Save, ShieldCheck, SquareTerminal, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { ArrowDownUp, BookOpen, ImagePlus, Bot, Check, Download, FolderOpen, Globe2, Info, Monitor, Network, LoaderCircle, LockKeyhole, RefreshCw, Save, ShieldCheck, SquareTerminal, Trash2 } from "lucide-react";
 import { Tabs, Checkbox, Description, Radio, RadioGroup, Switch } from "@heroui/react";
-import { api, platformLabel, type CliStatus, type InstalledAgent, type Overview, type SettingsView, type SystemPermission } from "../api";
+import { api, platformLabel, type CliStatus, type InstalledAgent, type Overview, type ProxyMode, type RelayPoolConfig, type SettingsView, type SystemPermission } from "../api";
 import { AboutPanel } from "./AboutPanel";
 import { AiHintSettings } from "./AiHintSettings";
+import { FriendRelaySection } from "./FriendRelaySection";
+import { RelayPoolSection } from "./RelayPoolSection";
 import { ScreenSettings } from "./ScreenSettings";
+import { RendezvousDualSection } from "./RendezvousDualSection";
 import { AgentIcon } from "./Agent";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "@/components/ui/toast";
@@ -15,9 +19,12 @@ import { Input } from "@/components/ui/input";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { OverlayScroll } from "./OverlayScroll";
 import { PlatformIcon } from "./PlatformIcon";
+import { isCanaryVersion } from "./useAppVersion";
 import { type useUpdater } from "./useUpdater";
 import { applyLocaleChoice, intlLocale, storedLocaleChoice, t, tr, type LocaleChoice } from "@/i18n";
 import { isMobile } from "@/lib/platform";
+import { currentAppearance, resolveTheme, setAppearance, setThemeId, themeLabel, THEME_IDS, useAppTheme, type Appearance } from "@/lib/theme";
+import { BACKDROP_KINDS, MAX_BLUR, selectBackdrop, setBackdropImage, updateBackdrop, useBackdrop, useBackdropImage, type BackdropKind } from "@/lib/backdrop";
 
 /** 牵线服务器选“自定义”时的取值，预设项的取值就是它的地址 */
 const CUSTOM_SERVER = "custom";
@@ -60,6 +67,171 @@ function LanguageField() {
   );
 }
 
+/** 外观：跟随系统、浅色、深色。立刻生效，所有窗口一起换；终端一直是深色 */
+function AppearanceField() {
+  const [choice, setChoice] = useState<Appearance>(() => currentAppearance());
+  return (
+    <RadioGroup
+      value={choice}
+      onChange={(value) => {
+        const next = value as Appearance;
+        setChoice(next);
+        setAppearance(next);
+      }}
+    >
+      <FieldLabel>{t("外观")}</FieldLabel>
+      <Radio value="system">
+        <Radio.Content className="gap-3 text-sm">
+          <Radio.Control><Radio.Indicator /></Radio.Control>
+          {t("跟随系统")}
+        </Radio.Content>
+      </Radio>
+      <Radio value="light">
+        <Radio.Content className="gap-3 text-sm">
+          <Radio.Control><Radio.Indicator /></Radio.Control>
+          {t("浅色")}
+        </Radio.Content>
+      </Radio>
+      <Radio value="dark">
+        <Radio.Content className="gap-3 text-sm">
+          <Radio.Control><Radio.Indicator /></Radio.Control>
+          {t("深色")}
+        </Radio.Content>
+      </Radio>
+      <FieldDescription>{t("浅色外观下终端仍保持深色。")}</FieldDescription>
+    </RadioGroup>
+  );
+}
+
+/** 配色立刻生效，也不跟“保存设置”走；色块按当前的深浅色显示 */
+function ThemeField() {
+  const theme = useAppTheme();
+  return (
+    <div className="flex flex-col gap-2">
+      <FieldLabel id="theme-label">{t("界面主题")}</FieldLabel>
+      <div className="theme-swatches" role="radiogroup" aria-labelledby="theme-label">
+        {THEME_IDS.map((id) => {
+          const [background, surface, accent] = resolveTheme(id, theme.mode).preview;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={theme.id === id}
+              className="theme-swatch"
+              onClick={() => setThemeId(id)}
+            >
+              <span className="theme-swatch-preview" style={{ background }} aria-hidden="true">
+                <span style={{ background: surface }} />
+                <span style={{ background: accent }} />
+              </span>
+              <span className="theme-swatch-label">
+                {theme.id === id && <Check aria-hidden="true" />}
+                {themeLabel(id, theme.mode)}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <FieldDescription>{t("换底色色调和强调色，浅色、深色各有一套。")}</FieldDescription>
+    </div>
+  );
+}
+
+function backdropLabel(kind: BackdropKind): string {
+  switch (kind) {
+    case "none": return t("无");
+    case "dots": return t("点阵");
+    case "grid": return t("网格");
+    case "stripes": return t("斜纹");
+    case "glow": return t("光晕");
+    case "image": return t("图片");
+  }
+}
+
+/** 背景图案：只铺在主窗口终端以外的地方，立刻生效 */
+function BackdropField() {
+  const { kind, opacity, blur } = useBackdrop();
+  const image = useBackdropImage();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [loading, setLoading] = useState(false);
+  const pickImage = () => fileInput.current?.click();
+  return (
+    <div className="flex flex-col gap-2">
+      <FieldLabel id="backdrop-label">{t("背景图案")}</FieldLabel>
+      <div className="theme-swatches" role="radiogroup" aria-labelledby="backdrop-label">
+        {BACKDROP_KINDS.map((item) => (
+          <button
+            key={item}
+            type="button"
+            role="radio"
+            aria-checked={kind === item}
+            className="theme-swatch"
+            disabled={item === "image" && loading}
+            onClick={() => {
+              if (item === "image" && !image) pickImage();
+              else selectBackdrop(item);
+            }}
+          >
+            <span
+              className="theme-swatch-preview backdrop-art flex items-center justify-center"
+              data-kind={item}
+              style={item === "image" && image ? { backgroundImage: `url("${image}")` } : undefined}
+              aria-hidden="true"
+            >
+              {item === "image" && !image && (loading ? <LoaderCircle className="size-4 animate-spin text-muted-foreground" /> : <ImagePlus className="size-4 text-muted-foreground" />)}
+            </span>
+            <span className="theme-swatch-label">
+              {kind === item && <Check aria-hidden="true" />}
+              {backdropLabel(item)}
+            </span>
+          </button>
+        ))}
+      </div>
+      <input
+        ref={fileInput}
+        type="file"
+        accept="image/*"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (!file) return;
+          setLoading(true);
+          setBackdropImage(file)
+            .catch((err) => toast.error(t("读不了这张图片：{{error}}", { error: String(err) })))
+            .finally(() => setLoading(false));
+        }}
+      />
+      {kind !== "none" && (
+        <div className="flex flex-col gap-2 pt-1">
+          <label className="backdrop-slider">
+            {t("浓淡")}
+            <input type="range" min={5} max={100} value={opacity} onChange={(e) => updateBackdrop({ opacity: Number(e.target.value) })} />
+            <output>{opacity}%</output>
+          </label>
+          {kind === "image" && (
+            <label className="backdrop-slider">
+              {t("模糊")}
+              <input type="range" min={0} max={MAX_BLUR} value={blur} onChange={(e) => updateBackdrop({ blur: Number(e.target.value) })} />
+              <output>{blur}px</output>
+            </label>
+          )}
+          {kind === "image" && (
+            <div>
+              <Button variant="outline" size="sm" onClick={pickImage} disabled={loading}>
+                {loading ? <LoaderCircle className="animate-spin" /> : <ImagePlus />}
+                {t("换一张图片")}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+      <FieldDescription>{t("铺在标题栏、侧边栏、首页和设置页底下，终端里不显示。图案颜色跟着主题走。")}</FieldDescription>
+    </div>
+  );
+}
+
 /** 左边菜单的分类，右边标题也用这个名字 */
 /** 手机上留下的设置分类 */
 const MOBILE_SECTIONS = ["general", "proxy", "files", "about"];
@@ -82,18 +254,28 @@ export function SettingsPage({
   ov,
   onChanged,
   updater,
+  onOpenDiag,
 }: {
   ov: Overview;
   onChanged: () => void;
   updater: ReturnType<typeof useUpdater>;
+  onOpenDiag?: () => void;
 }) {
   const [tab, setTab] = useState("general");
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [serverChoice, setServerChoice] = useState(CUSTOM_SERVER);
   const [customServer, setCustomServer] = useState("");
-  const [relay, setRelay] = useState("");
-  const [proxyEnabled, setProxyEnabled] = useState(false);
+  const [relayPool, setRelayPool] = useState<RelayPoolConfig>({ include_official: true, entries: [], device_preferred: {} });
+  const [proxyMode, setProxyMode] = useState<ProxyMode>("off");
+  const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(null);
+  const [detectedProxySource, setDetectedProxySource] = useState<string>("none");
+  const [detectingProxy, setDetectingProxy] = useState(false);
+  const [autostartEnabled, setAutostartEnabled] = useState(true);
+  const [autostartSilent, setAutostartSilent] = useState(true);
+  const [autostartRegistered, setAutostartRegistered] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const [lanVisible, setLanVisible] = useState(true);
+  const [dualRendezvous, setDualRendezvous] = useState(true);
   const [proxy, setProxy] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -111,6 +293,7 @@ export function SettingsPage({
   const [permissionsLoading, setPermissionsLoading] = useState(true);
   const [permissionBusy, setPermissionBusy] = useState<string | null>(null);
   const mac = ov.platform === "macos";
+  const canary = isCanaryVersion(updater.version);
   // 手机只当连接的一方：没有本机的 AI、命令行工具和系统权限，也不能被别人连，受信设备用不上
   const sections = isMobile
     ? settingsSections().filter((section) => MOBILE_SECTIONS.includes(section.id))
@@ -163,10 +346,16 @@ export function SettingsPage({
       const preset = value.server_presets.find((p) => p.address === (value.server ?? value.default_server));
       setServerChoice(preset ? preset.address : CUSTOM_SERVER);
       setCustomServer(preset ? "" : (value.server ?? ""));
-      setRelay(value.relay ?? "");
+      setRelayPool(value.relay_pool ?? { include_official: true, entries: [], device_preferred: {} });
       setName(value.device_name ?? "");
-      setProxyEnabled(!!value.proxy);
+      setProxyMode(value.proxy_mode ?? (value.proxy ? "manual" : "off"));
+      setDetectedSystemProxy(value.detected_system_proxy ?? null);
+      setDetectedProxySource(value.detected_system_proxy_source ?? "none");
+      setAutostartEnabled(value.autostart_enabled ?? true);
+      setAutostartSilent(value.autostart_silent ?? true);
+      setAutostartRegistered(value.autostart_registered ?? false);
       setLanVisible(value.lan_visible);
+      setDualRendezvous(value.dual_rendezvous ?? true);
       setProxy(value.proxy ?? "");
     } catch (e) {
       setError(String(e));
@@ -176,9 +365,17 @@ export function SettingsPage({
   }, []);
   useEffect(() => {
     void load();
-    if (isMobile) return;
+    const unsub = listen("settings-changed", () => void load());
+    if (isMobile) {
+      return () => {
+        void unsub.then((fn) => fn());
+      };
+    }
     void loadAgents();
     void loadPermissions();
+    return () => {
+      void unsub.then((fn) => fn());
+    };
   }, [load, loadAgents, loadPermissions]);
   useEffect(() => {
     if (!mac || tab !== "permissions") return;
@@ -201,7 +398,35 @@ export function SettingsPage({
       setInboxBusy(false);
     }
   };
-  const save = async () => {
+  const refreshSystemProxy = async () => {
+    setDetectingProxy(true);
+    try {
+      const info = await api.detectSystemProxy();
+      setDetectedSystemProxy(info.url);
+      setDetectedProxySource(info.source);
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setDetectingProxy(false);
+    }
+  };
+  const updateAutostart = async (nextEnabled: boolean, nextSilent: boolean) => {
+    if (autostartBusy) return;
+    setAutostartBusy(true);
+    try {
+      const updated = await api.setAutostart(nextEnabled, nextSilent);
+      setSettings(updated);
+      setAutostartEnabled(updated.autostart_enabled ?? nextEnabled);
+      setAutostartSilent(updated.autostart_silent ?? nextSilent);
+      setAutostartRegistered(updated.autostart_registered ?? false);
+      toast.success(nextEnabled ? t("已更新开机自启设置") : t("已关闭开机自动启动"));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+  const saveWithPool = async (poolToSave: RelayPoolConfig, showToast: boolean) => {
     if (!settings || saving) return;
     setSaving(true);
     setError(null);
@@ -210,14 +435,31 @@ export function SettingsPage({
       const server = serverChoice === CUSTOM_SERVER
         ? customServer
         : serverChoice === settings.default_server ? null : serverChoice;
-      await api.saveSettings(server, name, relay, proxyEnabled ? proxy : null, lanVisible, agentCommands);
+      const enabledUrls = poolToSave.entries.filter((e) => e.enabled).map((e) => e.url.trim()).filter(Boolean);
+      const legacyRelay = enabledUrls.length ? enabledUrls.join(", ") : null;
+      await api.saveSettings(
+        server,
+        name,
+        legacyRelay,
+        proxy.trim() || null,
+        lanVisible,
+        agentCommands,
+        poolToSave,
+        dualRendezvous,
+        proxyMode,
+      );
+      setRelayPool(poolToSave);
       onChanged();
-      toast.success(t("设置已保存并立即应用"));
+      if (showToast) toast.success(t("设置已保存并立即应用"));
     } catch (e) {
       setError(String(e));
+      throw e;
     } finally {
       setSaving(false);
     }
+  };
+  const save = async () => {
+    await saveWithPool(relayPool, true).catch(() => {});
   };
   const removeTrusted = async (id: string, paired = false) => {
     setRemoving(id);
@@ -288,6 +530,9 @@ export function SettingsPage({
                 ) : (
                   <FieldGroup className="gap-5">
                     <LanguageField />
+                    {!isMobile && <AppearanceField />}
+                    <ThemeField />
+                    {!isMobile && <BackdropField />}
                     <Field data-disabled={saving}>
                       <FieldLabel htmlFor="device-name">{t("设备名称")}</FieldLabel>
                       <Input
@@ -333,6 +578,15 @@ export function SettingsPage({
                         </Description>
                       </Radio>
                     </RadioGroup>
+                    <RendezvousDualSection
+                      visible={
+                        serverChoice !== CUSTOM_SERVER &&
+                        /^wss:\/\/p2pcli\.(aiqji|yscopy)\.cn\/?$/i.test(serverChoice)
+                      }
+                      enabled={dualRendezvous}
+                      disabled={saving}
+                      onChange={setDualRendezvous}
+                    />
                     {serverChoice === CUSTOM_SERVER && (
                       <Field data-disabled={saving} className="-mt-2 pl-7">
                         <Input
@@ -348,23 +602,17 @@ export function SettingsPage({
                         />
                       </Field>
                     )}
-                    <Field data-disabled={saving}>
-                      <FieldLabel htmlFor="relay-address">{t("中继服务器")}</FieldLabel>
-                      <Input
-                        id="relay-address"
-                        variant="secondary"
-                        value={relay}
-                        placeholder={
-                          settings.effective_relay ?? "https://relay.example.com"
-                        }
-                        onChange={(e) => { setRelay(e.target.value); }}
-                        spellCheck={false}
-                        disabled={saving}
-                      />
-                      <FieldDescription>
-                        {t("直连失败时转发加密数据，多个地址用逗号分隔。")}
-                      </FieldDescription>
-                    </Field>
+                    <RelayPoolSection
+                      ov={ov}
+                      officialRelays={settings.official_relays ?? []}
+                      pool={relayPool}
+                      onChange={setRelayPool}
+                      onPersistPool={async (nextPool) => {
+                        await saveWithPool(nextPool, false);
+                      }}
+                      disabled={saving}
+                    />
+                    {!isMobile && <FriendRelaySection ov={ov} disabled={saving} />}
                     {/* 手机不能被连，不用让附近的设备看到 */}
                     {!isMobile && <Checkbox isSelected={lanVisible} onChange={setLanVisible} isDisabled={saving}>
                       <Checkbox.Content className="gap-3 text-sm">
@@ -372,9 +620,57 @@ export function SettingsPage({
                         {t("在局域网中显示本机")}
                       </Checkbox.Content>
                       <Description className="pl-7 text-xs text-muted-foreground">
-                        {t("同一网络里的其他 P2PCLI 能看到本机名称，点一下就能发起连接，仍然要配对密码和你的同意。在公共 Wi-Fi 上可以关掉。")}
+                        {t("同一网络里的其他 P2PCLI 能看到本机名称，点一下就能发起连接，仍然要输对配对密码。在公共 Wi-Fi 上可以关掉。")}
                       </Description>
                     </Checkbox>}
+                    {!isMobile && settings.autostart_supported && (
+                      <div className="rounded-lg border border-border bg-muted-surface/40 p-3.5 flex flex-col gap-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-medium">{t("开机自动启动")}</span>
+                          <Badge variant={settings.autostart_managed_by_service ? "success" : autostartEnabled ? (autostartRegistered ? "success" : "secondary") : "outline"}>
+                            {settings.autostart_managed_by_service
+                              ? t("已由系统服务接管")
+                              : autostartEnabled
+                                ? (autostartRegistered ? t("已写入系统启动项") : t("默认开启"))
+                                : t("已关闭")}
+                          </Badge>
+                        </div>
+                        {settings.autostart_managed_by_service && (
+                          <p className="text-xs text-muted-foreground">
+                            {t("已启用 P2PCLI Windows 系统服务：开机与锁屏待命由服务接管，不再重复写入当前用户启动项。")}
+                          </p>
+                        )}
+                        {canary && (
+                          <p className="text-xs text-muted-foreground">
+                            {t("Canary 默认关闭开机自动启动，开启后也会写入独立的 Canary 启动项，不覆盖正式版。")}
+                          </p>
+                        )}
+                        <Checkbox
+                          isSelected={autostartEnabled}
+                          onChange={(enabled) => void updateAutostart(enabled, autostartSilent)}
+                          isDisabled={autostartBusy}
+                        >
+                          <Checkbox.Content className="gap-3 text-sm">
+                            <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+                            {t("开机自动启动 P2PCLI")}
+                          </Checkbox.Content>
+                        </Checkbox>
+                        <Checkbox
+                          className="pl-7"
+                          isSelected={autostartSilent}
+                          onChange={(silent) => void updateAutostart(autostartEnabled, silent)}
+                          isDisabled={autostartBusy || !autostartEnabled}
+                        >
+                          <Checkbox.Content className="gap-3 text-sm">
+                            <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+                            {t("开机自启时静默收进系统托盘（不弹出主窗口）")}
+                          </Checkbox.Content>
+                          <Description className="pl-7 text-xs text-muted-foreground">
+                            {t("开启后以 --autostart 参数在系统托盘后台待命；若系统托盘创建失败会自动显示主窗口，不留无界面进程。")}
+                          </Description>
+                        </Checkbox>
+                      </div>
+                    )}
                   </FieldGroup>
                 )}
               </Tabs.Panel>
@@ -385,23 +681,108 @@ export function SettingsPage({
                   <Button variant="outline" onClick={load}>{t("重新加载设置")}</Button>
                 ) : (
                   <FieldGroup className="gap-5">
-                    <Checkbox isSelected={proxyEnabled} onChange={(enabled) => { setProxyEnabled(enabled); }} isDisabled={saving}>
-                      <Checkbox.Content className="gap-3 text-sm">
-                        <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
-                        {t("使用 HTTP 代理")}
-                      </Checkbox.Content>
-                      <Description className="pl-7 text-xs text-muted-foreground">
-                        {t("用于 WebSocket 牵线和 HTTP(S) 中继连接，点对点直连不经过代理。")}
+                    <RadioGroup
+                      value={proxyMode}
+                      onChange={(value) => setProxyMode(value as ProxyMode)}
+                      isDisabled={saving}
+                    >
+                      <FieldLabel>{t("代理模式")}</FieldLabel>
+                      <Description className="text-xs text-muted-foreground">
+                        {t("用于 WebSocket 牵线、HTTP(S) 中继连接与自动更新检测，点对点直连不经过代理。")}
                       </Description>
-                    </Checkbox>
-                    <Field data-disabled={saving || !proxyEnabled}>
-                      <FieldLabel htmlFor="proxy-address">{t("代理地址")}</FieldLabel>
+                      <Radio value="off">
+                        <Radio.Content className="gap-3 text-sm">
+                          <Radio.Control><Radio.Indicator /></Radio.Control>
+                          {t("不使用代理（直连）")}
+                        </Radio.Content>
+                      </Radio>
+                      <Radio value="system">
+                        <Radio.Content className="gap-3 text-sm">
+                          <Radio.Control><Radio.Indicator /></Radio.Control>
+                          {t("自动读取系统代理")}
+                          {detectedSystemProxy && <Badge variant="secondary" className="font-mono text-[11px]">{detectedSystemProxy}</Badge>}
+                        </Radio.Content>
+                        <Description className="pl-7 text-xs text-muted-foreground">
+                          {t("自动识别 macOS 系统网络、Windows Internet 设置、Linux GNOME 或环境变量中的 HTTP / SOCKS5 代理。")}
+                        </Description>
+                      </Radio>
+                      <Radio value="manual">
+                        <Radio.Content className="gap-3 text-sm">
+                          <Radio.Control><Radio.Indicator /></Radio.Control>
+                          {t("手动配置代理")}
+                        </Radio.Content>
+                      </Radio>
+                    </RadioGroup>
+                    <div className="rounded-lg border border-border bg-muted-surface/40 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-foreground">
+                          {detectedSystemProxy
+                            ? t("当前检测到的系统代理：{{url}}", { url: detectedSystemProxy })
+                            : t("当前未检测到系统代理")}
+                        </div>
+                        <div className="text-muted-foreground">
+                          {detectedProxySource === "macos_scutil"
+                            ? t("来源：macOS 系统网络设置 (scutil)")
+                            : detectedProxySource === "windows_registry"
+                              ? t("来源：Windows Internet 设置注册表")
+                              : detectedProxySource === "linux_gsettings"
+                                ? t("来源：Linux GNOME 系统设置")
+                                : detectedProxySource === "env"
+                                  ? t("来源：环境变量 (HTTP_PROXY / ALL_PROXY)")
+                                  : t("可点击右侧按钮随时重新检测")}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {proxyMode === "manual" && detectedSystemProxy && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={saving}
+                            onClick={() => setProxy(detectedSystemProxy)}
+                          >
+                            {t("填入系统代理")}
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={detectingProxy}
+                          onClick={() => void refreshSystemProxy()}
+                        >
+                          {detectingProxy ? <LoaderCircle className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+                          {t("重新检测")}
+                        </Button>
+                      </div>
+                    </div>
+                    <Field data-disabled={saving || proxyMode !== "manual"}>
+                      <FieldLabel htmlFor="proxy-address">{t("代理地址（HTTP / SOCKS5）")}</FieldLabel>
                       <Input id="proxy-address" variant="secondary" value={proxy}
-                        placeholder="http://127.0.0.1:7890"
+                        placeholder="socks5://user:pass@127.0.0.1:1080"
                         onChange={(e) => { setProxy(e.target.value); }}
-                        disabled={saving || !proxyEnabled} spellCheck={false} autoComplete="off" />
-                      <FieldDescription>{t("填写 HTTP 或混合代理端口，使用 http:// 开头；暂不支持 SOCKS5 和账号密码认证。关闭后直接连接。")}</FieldDescription>
+                        disabled={saving || proxyMode !== "manual"} spellCheck={false} autoComplete="off" />
+                      <FieldDescription>{t("支持 http://、socks5:// 与 socks5h://，可选用户名密码（如 socks5://user:pass@127.0.0.1:1080 或 http://127.0.0.1:7890）。")}</FieldDescription>
                     </Field>
+                    {settings.effective_proxy && (
+                      <div className="text-xs text-muted-foreground">
+                        {t("当前生效代理：")}<span className="font-mono">{settings.effective_proxy}</span>
+                      </div>
+                    )}
+                    {onOpenDiag && (
+                      <div className="rounded-lg border p-3.5 flex flex-wrap items-center justify-between gap-3 bg-muted-surface/60">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-medium">{t("IPv6 唤醒体检与直连加速")}</div>
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {t("一键排查代理 TUN 吞噬 IPv6、绑定物理网卡绕过代理、信任 Tailscale/EasyTier 虚拟网卡或打开路由器 3 步开启指南。")}
+                          </p>
+                        </div>
+                        <Button variant="outline" size="sm" onClick={onOpenDiag}>
+                          <Network data-icon="inline-start" />
+                          {t("打开网络体检向导")}
+                        </Button>
+                      </div>
+                    )}
                   </FieldGroup>
                 )}
               </Tabs.Panel>
@@ -440,7 +821,7 @@ export function SettingsPage({
                   <Field>
                     <FieldLabel>{t("命令行工具 p2pcli")}</FieldLabel>
                     <FieldDescription>
-                      {t("终端里的 AI 也能用它在设备之间传文件、拉文件、跑命令，要 P2PCLI 开着。\n                      跑命令、拉文件和推到指定目录用的是和开终端一样的认证：先在界面里连过一次，对方没勾受信时每次连接要它点同意。")}
+                      {t("终端里的 AI 也能用它在设备之间传文件、拉文件、跑命令，要 P2PCLI 开着。\n                      跑命令、拉文件和推到指定目录用的是和开终端一样的认证：先在界面里输配对密码连过一次，会记住密码，之后直接能用；对方换了密码要重新连一次。")}
                     </FieldDescription>
                     <pre className="overflow-x-auto rounded-md bg-muted-surface px-3 py-2 text-xs leading-relaxed [font-variant-ligatures:none]">{[
                       t("p2pcli devices                      列出设备、在线和延迟"),
@@ -471,6 +852,11 @@ export function SettingsPage({
                         </Button>
                       )}
                     </div>
+                    {canary && (
+                      <FieldDescription>
+                        {t("Canary 启动时不会自动覆写正式版的命令行工具、SSH 配置与 AI 使用说明；仅在手动点击安装时写入。")}
+                      </FieldDescription>
+                    )}
                   </Field>
                   </>}
                 </FieldGroup>
@@ -587,7 +973,7 @@ export function SettingsPage({
                 )}
                 <h3 className="mt-8 mb-1 text-sm font-medium">{t("配对过的设备（{{count}}）", { count: ov.paired.length })}</h3>
                 <p className="detail-note mb-4">
-                  {t("你同意过一次的设备。它们能在后台看到本机在不在线、延迟多少，以及它自己开在本机上的会话（只有编号、状态，和里面的 AI 在干活还是在等它，看不到目录、程序和屏幕内容）。打开终端照常要配对密码和你的同意，受信设备除外。移除后就看不到了，下次你再同意它连接时会重新加进来。")}
+                  {t("连上过本机的设备。它们能在后台看到本机在不在线、延迟多少，以及它自己开在本机上的会话（只有编号、状态，和里面的 AI 在干活还是在等它，看不到目录、程序和屏幕内容）。打开终端照常要配对密码，受信设备除外。移除后就看不到了，下次它再连上本机时会重新加进来。")}
                 </p>
                 {ov.paired.length === 0 ? (
                   <p className="text-xs text-muted-foreground">{t("暂无配对过的设备。")}</p>
@@ -688,7 +1074,7 @@ export function SettingsPage({
               <span className="mr-auto text-xs text-muted-foreground">{tab === "agents" ? t("保存后立即用于之后的 AI 启动，不会中断现有会话。") : t("保存后即时生效。代理、中继或局域网显示变更会重连网络，后台终端会话保留。")}</span>
               <Button
                 onClick={save}
-                disabled={loading || !settings || saving || (proxyEnabled && !proxy.trim()) || (serverChoice === CUSTOM_SERVER && !customServer.trim())}
+                disabled={loading || !settings || saving || (proxyMode === "manual" && !proxy.trim()) || (serverChoice === CUSTOM_SERVER && !customServer.trim())}
               >
                 {saving ? (
                   <LoaderCircle data-icon="inline-start" className="animate-spin" />

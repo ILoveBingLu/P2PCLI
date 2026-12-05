@@ -20,11 +20,16 @@ function hostTriple() {
   return line.slice(6).trim();
 }
 
+/** 编一个目标的 Cargo 二进制并返回编出来的文件 */
+function buildBin(pkg, bin, triple, release) {
+  run("cargo", ["build", "-p", pkg, "--target", triple, ...(release ? ["--release"] : [])]);
+  const exe = triple.includes("windows") ? `${bin}.exe` : bin;
+  return path.join(root, "target", triple, release ? "release" : "debug", exe);
+}
+
 /** 编一个目标的 p2pcli，返回编出来的文件 */
 function build(triple, release) {
-  run("cargo", ["build", "-p", "p2pcli-cli", "--target", triple, ...(release ? ["--release"] : [])]);
-  const exe = triple.includes("windows") ? "p2pcli.exe" : "p2pcli";
-  return path.join(root, "target", triple, release ? "release" : "debug", exe);
+  return buildBin("p2pcli-cli", "p2pcli", triple, release);
 }
 
 /** release 不传时：在 Tauri 打包里跑（有 TAURI_ENV_PLATFORM）就看是不是调试版，直接跑就编调试版 */
@@ -43,6 +48,11 @@ export function main({ release } = {}) {
     copyFileSync(build(triple, release), out);
   }
   console.log(`命令行工具已放到 ${path.relative(root, out)}`);
+  if (triple.includes("windows")) {
+    const svcOut = path.join(binaries, `p2pcli-service-${triple}.exe`);
+    copyFileSync(buildBin("p2pcli-service", "p2pcli-service", triple, release), svcOut);
+    console.log(`Windows 系统服务组件已放到 ${path.relative(root, svcOut)}`);
+  }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

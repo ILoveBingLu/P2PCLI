@@ -21,6 +21,7 @@ export interface TaskAttempt {
 export interface CollaborationTask {
   id: string; project_id: string; creator_device: string; creator_session: string | null;
   spec: TaskSpec; state: TaskState; version: number; attempts: TaskAttempt[]; progress: string | null;
+  requeue_note?: string | null;
   created_at: number; updated_at: number;
 }
 export interface CollaborationArtifact {
@@ -30,14 +31,23 @@ export interface CollaborationArtifact {
 export interface CollaborationEvent {
   seq: number; kind: string; entity_id: string; data: unknown; created_at: number;
 }
+export interface CollaborationMessage {
+  id: string; project_id: string; task_id: string | null;
+  from: SessionRef; to: SessionRef; body: string;
+  delivered: boolean; consumed: boolean; created_at: number;
+}
 export type CollaborationAction =
   | { type: "projects_list" | "project_get" | "members_list" | "sessions_list" | "tasks_list" }
   | { type: "project_create"; name: string }
   | { type: "member_set"; device_id: string; role: CollaborationRole; revoked: boolean }
+  | { type: "session_remove"; session_id: string }
   | { type: "task_create"; spec: TaskSpec }
   | { type: "task_get" | "artifacts_list"; task_id: string }
-  | { type: "task_accept" | "task_cancel" | "task_requeue"; task_id: string; expected_version: number }
+  | { type: "task_accept" | "task_cancel"; task_id: string; expected_version: number }
+  | { type: "task_requeue"; task_id: string; expected_version: number; feedback?: string }
   | { type: "task_assign"; task_id: string; expected_version: number; assignee: SessionRef }
+  | { type: "messages_list"; task_id?: string | null }
+  | { type: "artifact_receipt"; artifact_id: string; local_path: string }
   | { type: "events_read"; after: number; limit: number };
 export interface CollaborationRequest { request_id: string; project_id: string | null; action: CollaborationAction }
 export type CollaborationResponse =
@@ -49,6 +59,8 @@ export type CollaborationResponse =
   | { type: "sessions"; sessions: CollaborationSession[] }
   | { type: "task"; task: CollaborationTask }
   | { type: "tasks"; tasks: CollaborationTask[] }
+  | { type: "messages"; messages: CollaborationMessage[] }
+  | { type: "artifact"; artifact: CollaborationArtifact }
   | { type: "artifacts"; artifacts: CollaborationArtifact[] }
   | { type: "events"; events: CollaborationEvent[]; cursor: number }
   | { type: "ack" };
@@ -77,6 +89,23 @@ export function taskStateLabels(): Record<TaskState, string> {
     queued: t("待领取"), running: t("执行中"), blocked: t("待处理"), result_ready: t("待验收"),
     completed: t("已完成"), failed: t("失败"), cancel_requested: t("等待停止确认"), cancelled: t("已取消"),
   };
+}
+/** 任务状态标签的颜色：要你动手的（待验收、卡住）醒目，结束了的灰掉 */
+export function taskStateColor(state: TaskState): "accent" | "success" | "warning" | "danger" | "default" {
+  return ({
+    queued: "default", running: "accent", blocked: "warning", result_ready: "success",
+    completed: "default", failed: "danger", cancel_requested: "warning", cancelled: "default",
+  } as const)[state];
+}
+/** 已经结束、不用再管的任务 */
+export const taskFinished = (state: TaskState) => state === "completed" || state === "cancelled";
+/** “3 分钟前”这种，超过一天写日期 */
+export function collaborationAgo(seconds: number, now = Date.now() / 1000) {
+  const ago = Math.max(0, now - seconds);
+  if (ago < 60) return t("刚刚");
+  if (ago < 3600) return t("{{n}} 分钟前", { n: Math.floor(ago / 60) });
+  if (ago < 86400) return t("{{n}} 小时前", { n: Math.floor(ago / 3600) });
+  return collaborationTime(seconds);
 }
 export function roleLabels(): Record<CollaborationRole, string> {
   return { admin: t("管理员"), dispatcher: t("调度者"), worker: t("执行者"), viewer: t("观察者") };

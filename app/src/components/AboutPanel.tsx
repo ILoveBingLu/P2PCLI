@@ -9,15 +9,15 @@ import alibabaCloudIcon from "@/assets/technologies/alibabacloud.svg";
 import cloudflareIcon from "@/assets/technologies/cloudflare.svg";
 import { api } from "../api";
 import { GlassLogo } from "./GlassLogo";
+import { GithubMark, REPO_URL } from "./GithubMark";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
+import { isCanaryVersion } from "./useAppVersion";
 import { progressText, type useUpdater } from "./useUpdater";
 import { t } from "@/i18n";
 import { isMobile } from "@/lib/platform";
 
-/** 项目主页，和后端 links.rs 里的 REPO_URL 一致；后端只认这个地址和它下面的页面 */
-const REPO_URL = "https://github.com/ILoveBingLu/P2PCLI";
 
 /** 页面底部的两行小图标：上行是软件框架，下行是服务端。统一单色，跟着次要文字颜色走 */
 const FRAMEWORKS = [
@@ -57,17 +57,10 @@ function StackRow({ items }: { items: { name: string; icon: string }[] }) {
   );
 }
 
-/** lucide 没有品牌图标，用 GitHub 官方的 mark */
-function GithubMark({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" className={className} data-icon="inline-start">
-      <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" />
-    </svg>
-  );
-}
 
 /** 设置 → 关于：项目入口、特点、更新 */
 export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater> }) {
+  const canary = isCanaryVersion(updater.version);
   const open = (path = "") => {
     api.openUrl(REPO_URL + path).catch((e) => toast.error(String(e)));
   };
@@ -94,15 +87,15 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
             <GlassLogo className="size-16" />
             <div className="flex min-w-0 flex-col gap-1">
               <div className="flex items-center gap-2">
-                <h2 className="text-xl font-semibold tracking-tight">P2PCLI</h2>
-                <Badge className="border border-[#b78c3f]/50 bg-[#17130c] text-[#e7c477]">Beta</Badge>
+                <h2 className="text-xl font-semibold tracking-tight">{canary ? "P2PCLI Canary" : "P2PCLI"}</h2>
+                {canary && <Badge className="border border-amber-400/60 bg-amber-500/15 text-amber-300">Canary</Badge>}
+                {updater.version && <Badge className="border border-[#b78c3f]/50 bg-[#17130c] tabular-nums text-[#e7c477]">v{updater.version}</Badge>}
               </div>
               <p className="text-sm text-muted-foreground">{t("点对点远程终端")}</p>
-              {updater.version && <p className="text-xs tabular-nums text-muted-foreground">v{updater.version}</p>}
             </div>
           </div>
           <p className="max-w-[46ch] text-sm leading-relaxed text-muted-foreground">
-            {t("输入对方的设备码，对方点同意，就能在软件里用它的终端。Claude Code、Codex 这类命令行 AI 直接用对方电脑上的账号和环境运行。\n            项目开源，觉得好用欢迎点个 Star，遇到问题也可以直接提。")}
+            {t("输入对方的设备码和配对密码，就能在软件里用它的终端。Claude Code、Codex 这类命令行 AI 直接用对方电脑上的账号和环境运行。\n            项目开源，觉得好用欢迎点个 Star，遇到问题也可以直接提。")}
           </p>
           <div className="flex flex-wrap gap-2">
             <Button onClick={() => open()} aria-label={t("在浏览器中打开 GitHub 项目")}>
@@ -113,7 +106,7 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
             <Button variant="outline" onClick={() => open("/issues")}>
               <Bug data-icon="inline-start" />{t("反馈问题")}
             </Button>
-            <Button variant="outline" onClick={() => open("/releases")}>
+            <Button variant="outline" onClick={() => open(canary ? "/releases/tag/canary" : "/releases")}>
               <Package data-icon="inline-start" />{t("版本发布")}
             </Button>
           </div>
@@ -126,6 +119,11 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="text-sm font-medium">{t("软件更新")}</span>
             <span className="text-xs text-muted-foreground" aria-live="polite">{status}</span>
+            {canary && (
+              <span className="text-xs text-amber-300/90">
+                {t("当前为 Canary 开发者预览通道，仅检测 Canary 线更新，与正式版独立并存。")}
+              </span>
+            )}
           </div>
           <div className="flex flex-wrap gap-2">
             {updater.update ? (
@@ -133,7 +131,7 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
                 {updater.installing
                   ? <LoaderCircle data-icon="inline-start" className="animate-spin" />
                   : <Download data-icon="inline-start" />}
-                {t("更新并重启")}
+                {updater.update.portable ? t("下载新的便携版") : t("更新并重启")}
               </Button>
             ) : null}
             <Button variant="outline" size="sm" onClick={() => void updater.check()} disabled={updater.checking || updater.installing}>

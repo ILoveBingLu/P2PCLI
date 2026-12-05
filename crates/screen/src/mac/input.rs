@@ -9,7 +9,8 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventType, CGMouseButton, CGScrollEventUnit,
 };
-use p2pcli_core::screen::{InputEvent, MouseButton};
+use p2pcli_core::screen::{InputEvent, LockKeys, MouseButton};
+use p2pcli_core::screen_keys::lock_key_toggles;
 
 /// 双击判定：间隔和距离
 const MULTI_CLICK: Duration = Duration::from_millis(500);
@@ -38,14 +39,70 @@ fn index(b: MouseButton) -> usize {
     }
 }
 
-fn modifier(vk: u16) -> Option<CGEventFlags> {
-    Some(match vk {
-        0x38 | 0x3C => CGEventFlags::MaskShift,
-        0x3B | 0x3E => CGEventFlags::MaskControl,
-        0x3A | 0x3D => CGEventFlags::MaskAlternate,
-        0x37 | 0x36 => CGEventFlags::MaskCommand,
-        _ => return None,
-    })
+/// 修饰键虚拟键码对应的（通用掩码 | 左右设备位），与 IOLLEvent.h 及 mac/key_grab.rs 一致
+fn modifier_bits(vk: u16) -> u64 {
+    match vk {
+        0x38 => CGEventFlags::MaskShift.0 | 0x0002,     // NX_DEVICELSHIFTKEYMASK
+        0x3C => CGEventFlags::MaskShift.0 | 0x0004,     // NX_DEVICERSHIFTKEYMASK
+        0x3B => CGEventFlags::MaskControl.0 | 0x0001,   // NX_DEVICELCTLKEYMASK
+        0x3E => CGEventFlags::MaskControl.0 | 0x2000,   // NX_DEVICERCTLKEYMASK
+        0x3A => CGEventFlags::MaskAlternate.0 | 0x0020, // NX_DEVICELALTKEYMASK
+        0x3D => CGEventFlags::MaskAlternate.0 | 0x0040, // NX_DEVICERALTKEYMASK
+        0x37 => CGEventFlags::MaskCommand.0 | 0x0008,   // NX_DEVICELCMDKEYMASK
+        0x36 => CGEventFlags::MaskCommand.0 | 0x0010,   // NX_DEVICERCMDKEYMASK
+        _ => 0,
+    }
+}
+
+/// 根据当前仍按住的虚拟键集合重算修饰键标志，避免左右修饰键同时按住时松开一侧误清另一侧
+fn modifier_flags(keys: &HashSet<u16>) -> CGEventFlags {
+    let mut raw = 0u64;
+    for &vk in keys {
+        raw |= modifier_bits(vk);
+    }
+    CGEventFlags(raw)
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn IOServiceMatching(name: *const std::ffi::c_char) -> *const std::ffi::c_void;
+    fn IOServiceGetMatchingService(main_port: u32, matching: *const std::ffi::c_void) -> u32;
+    fn IOServiceOpen(service: u32, owning_task: u32, conn_type: u32, connect: *mut u32) -> i32;
+    fn IOServiceClose(connect: u32) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+}
+
+fn alpha_shift_flag() -> u64 {
+    CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).0 & CGEventFlags::MaskAlphaShift.0
+}
+
+/// 读取本机 CapsLock 状态（macOS 无 NumLock / ScrollLock）
+pub fn lock_keys() -> LockKeys {
+    LockKeys { caps: Some(alpha_shift_flag() != 0), num: None, scroll: None }
+}
+
+fn set_macos_caps_lock(state: bool) -> bool {
+    unsafe {
+        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+        if matching.is_null() {
+            return false;
+        }
+        let service = IOServiceGetMatchingService(0, matching);
+        if service == 0 {
+            return false;
+        }
+        let mut conn: u32 = 0;
+        let kr = IOServiceOpen(service, mach_task_self_, 1, &mut conn);
+        let _ = IOObjectRelease(service);
+        if kr != 0 || conn == 0 {
+            return false;
+        }
+        let ok = IOHIDSetModifierLockState(conn, 1, state) == 0;
+        let _ = IOServiceClose(conn);
+        ok
+    }
 }
 
 /// 方向键、翻页这些键真实键盘发出来时带 Fn 和小键盘标记，有的程序认这个
@@ -62,6 +119,8 @@ impl Injector {
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
         // 默认注入一个事件后本机的键鼠会被压住 0.25 秒；对面在操作时本机的人也要能动
         CGEventSource::set_local_events_suppression_interval(source.as_deref(), 0.0);
+        // 打上标记：隐私屏拦本机键鼠时认它放行
+        CGEventSource::set_user_data(source.as_deref(), crate::privacy::INPUT_TAG as i64);
         Injector { source, keys: HashSet::new(), buttons: [false; 5], flags: CGEventFlags(0), last: CGPoint::new(0.0, 0.0), click: None }
     }
 
@@ -111,23 +170,39 @@ impl Injector {
     }
 
     fn key(&mut self, vk: u16, down: bool) {
-        if let Some(m) = modifier(vk) {
-            if down {
-                self.flags.0 |= m.0;
-            } else {
-                self.flags.0 &= !m.0;
-            }
-        }
         if down {
             self.keys.insert(vk);
         } else {
             self.keys.remove(&vk);
         }
+        let caps = self.flags.0 & CGEventFlags::MaskAlphaShift.0;
+        self.flags = CGEventFlags(modifier_flags(&self.keys).0 | caps);
         let ev = CGEvent::new_keyboard_event(self.source.as_deref(), vk, down);
         if let Some(ev) = ev {
-            CGEvent::set_flags(Some(&ev), CGEventFlags(self.flags.0 | extra_flags(vk).0));
+            // 保留系统当前的 CapsLock 状态与非合并/左右设备位，避免应用或事件钩子误判修饰键状态
+            let alpha = if vk == 0x39 { 0 } else { alpha_shift_flag() };
+            let flags = self.flags.0 | alpha | extra_flags(vk).0 | CGEventFlags::MaskNonCoalesced.0;
+            CGEvent::set_flags(Some(&ev), CGEventFlags(flags));
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
         }
+    }
+
+    pub fn sync_lock_keys(&mut self, want: LockKeys) -> LockKeys {
+        let current = lock_keys();
+        if !lock_key_toggles(current, want).is_empty()
+            && let Some(want_caps) = want.caps
+        {
+            if !set_macos_caps_lock(want_caps) {
+                self.key(0x39, true);
+                self.key(0x39, false);
+            }
+            if want_caps {
+                self.flags.0 |= CGEventFlags::MaskAlphaShift.0;
+            } else {
+                self.flags.0 &= !CGEventFlags::MaskAlphaShift.0;
+            }
+        }
+        lock_keys()
     }
 
     pub fn inject(&mut self, display: &str, ev: &InputEvent) -> Result<()> {
@@ -135,15 +210,7 @@ impl Injector {
             InputEvent::Move { x, y } => {
                 let at = Self::point(display, x, y)?;
                 self.last = at;
-                let (kind, button) = if self.buttons[0] {
-                    (CGEventType::LeftMouseDragged, CGMouseButton::Left)
-                } else if self.buttons[1] {
-                    (CGEventType::RightMouseDragged, CGMouseButton::Right)
-                } else if self.buttons[2..].iter().any(|b| *b) {
-                    (CGEventType::OtherMouseDragged, CGMouseButton::Center)
-                } else {
-                    (CGEventType::MouseMoved, CGMouseButton::Left)
-                };
+                let (kind, button) = self.move_kind();
                 self.mouse(kind, at, button, 0, 0);
             }
             InputEvent::Button { button, down, x, y } => {
@@ -189,33 +256,108 @@ impl Injector {
                     self.key(vk, down);
                 }
             }
-            InputEvent::Text { ref text } => self.text(text),
             InputEvent::ReleaseAll => self.release_all(),
+            InputEvent::Text { ref text } => {
+                // 按着的修饰键会把字变成快捷键：先松开
+                self.release_all();
+                self.text(text);
+            }
+            InputEvent::RelativeMove { dx, dy } => {
+                // 指针在原来的位置挪一点，同时带上移动量：游戏读的是移动量
+                let mut at = Self::here();
+                at.x += dx;
+                at.y += dy;
+                if let Ok(id) = display.parse::<CGDirectDisplayID>() {
+                    let b = CGDisplayBounds(id);
+                    at.x = at.x.clamp(b.origin.x, b.origin.x + (b.size.width - 1.0).max(0.0));
+                    at.y = at.y.clamp(b.origin.y, b.origin.y + (b.size.height - 1.0).max(0.0));
+                }
+                self.last = at;
+                let (kind, button) = self.move_kind();
+                let ev = CGEvent::new_mouse_event(self.source.as_deref(), kind, at, button);
+                if let Some(ev) = &ev {
+                    CGEvent::set_integer_value_field(Some(ev), CGEventField::MouseEventDeltaX, dx.round() as i64);
+                    CGEvent::set_integer_value_field(Some(ev), CGEventField::MouseEventDeltaY, dy.round() as i64);
+                }
+                self.post(ev);
+            }
+            InputEvent::ButtonHere { button, down } => {
+                let at = Self::here();
+                self.last = at;
+                self.buttons[index(button)] = down;
+                let (kind, cg, number) = Self::button_kind(button, down);
+                self.mouse(kind, at, cg, number, 1);
+            }
+            InputEvent::WheelHere { dx, dy } => {
+                let ev = CGEvent::new_scroll_wheel_event2(
+                    self.source.as_deref(),
+                    CGScrollEventUnit::Pixel,
+                    2,
+                    (-dy).round() as i32,
+                    (-dx).round() as i32,
+                    0,
+                );
+                self.post(ev);
+            }
         }
         Ok(())
     }
 
-    /// 直接打一段文字：键盘事件带上 Unicode 字符串，程序收到的就是这些字，不经过键盘布局和输入法。
-    /// 一个事件最多带 20 个 UTF-16 单元，长的分几段（不把代理对拆开）。按着的修饰键不带上，免得变成快捷键
+    /// 指针现在在哪（全局坐标）
+    fn here() -> CGPoint {
+        CGEvent::new(None).map(|e| CGEvent::location(Some(&e))).unwrap_or(CGPoint::new(0.0, 0.0))
+    }
+
+    /// 移动用哪种事件：按着键时是拖动
+    fn move_kind(&self) -> (CGEventType, CGMouseButton) {
+        if self.buttons[0] {
+            (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+        } else if self.buttons[1] {
+            (CGEventType::RightMouseDragged, CGMouseButton::Right)
+        } else if self.buttons[2..].iter().any(|b| *b) {
+            (CGEventType::OtherMouseDragged, CGMouseButton::Center)
+        } else {
+            (CGEventType::MouseMoved, CGMouseButton::Left)
+        }
+    }
+
+    /// 直接打字：每个键盘事件带一段 Unicode 文字（一次最多 20 个 UTF-16 码元），不经过键盘布局和输入法。
+    /// 回车、Tab 按真键发
     fn text(&mut self, text: &str) {
-        const MAX: usize = 20;
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let mut start = 0;
-        while start < units.len() {
-            let mut end = (start + MAX).min(units.len());
-            if end < units.len() && (0xD800..0xDC00).contains(&units[end - 1]) {
-                end -= 1;
-            }
-            let chunk = &units[start..end];
-            for down in [true, false] {
-                if let Some(ev) = CGEvent::new_keyboard_event(self.source.as_deref(), 0, down) {
-                    CGEvent::set_flags(Some(&ev), CGEventFlags(0));
-                    unsafe { CGEvent::keyboard_set_unicode_string(Some(&ev), chunk.len() as _, chunk.as_ptr()) };
-                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
+        let mut pending: Vec<u16> = Vec::new();
+        let flush = |this: &Self, pending: &mut Vec<u16>| {
+            for chunk in pending.chunks(20) {
+                for down in [true, false] {
+                    let ev = CGEvent::new_keyboard_event(this.source.as_deref(), 0, down);
+                    if let Some(ev) = &ev {
+                        unsafe { CGEvent::keyboard_set_unicode_string(Some(ev), chunk.len() as _, chunk.as_ptr()) };
+                        CGEvent::set_flags(Some(ev), CGEventFlags(0));
+                        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(ev));
+                    }
                 }
             }
-            start = end;
+            pending.clear();
+        };
+        for ch in text.replace("\r\n", "\n").chars() {
+            let real = match ch {
+                '\n' | '\r' => Some(0x24),
+                '\t' => Some(0x30),
+                _ => None,
+            };
+            if let Some(vk) = real {
+                flush(self, &mut pending);
+                self.key(vk, true);
+                self.key(vk, false);
+            } else {
+                let mut buf = [0u16; 2];
+                pending.extend_from_slice(ch.encode_utf16(&mut buf));
+                // 别把一对代理码元（表情之类）拆到两个事件里
+                if pending.len() >= 18 {
+                    flush(self, &mut pending);
+                }
+            }
         }
+        flush(self, &mut pending);
     }
 
     fn release_all(&mut self) {
@@ -232,5 +374,51 @@ impl Injector {
             }
         }
         self.buttons = [false; 5];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! relative_move_moves_pointer 会真的挪本机的鼠标、要辅助功能权限，默认不跑：
+    //! cargo test -p p2pcli-screen --lib -- --ignored relative_move
+    use super::*;
+
+    #[test]
+    fn modifier_flags_preserve_device_bits_and_dual_sided_holds() {
+        let mut keys = HashSet::new();
+        keys.insert(0x37); // MetaLeft
+        keys.insert(0x36); // MetaRight
+        let both = modifier_flags(&keys).0;
+        assert_ne!(both & CGEventFlags::MaskCommand.0, 0);
+        assert_ne!(both & 0x0008, 0);
+        assert_ne!(both & 0x0010, 0);
+
+        // 松开右 ⌘ 时左 ⌘ 及其通用掩码不能被误清
+        keys.remove(&0x36);
+        let left_only = modifier_flags(&keys).0;
+        assert_ne!(left_only & CGEventFlags::MaskCommand.0, 0);
+        assert_ne!(left_only & 0x0008, 0);
+        assert_eq!(left_only & 0x0010, 0);
+
+        // 左 ⌘ 也松开后归零
+        keys.remove(&0x37);
+        assert_eq!(modifier_flags(&keys).0, 0);
+    }
+
+    /// 相对移动真的挪了指针（往右挪再挪回来，贴着屏幕边时有一次挪不动）
+    #[test]
+    #[ignore]
+    fn relative_move_moves_pointer() {
+        let mut inj = Injector::new();
+        let display = objc2_core_graphics::CGMainDisplayID().to_string();
+        let start = Injector::here();
+        inj.inject(&display, &InputEvent::RelativeMove { dx: 40.0, dy: 0.0 }).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mid = Injector::here();
+        inj.inject(&display, &InputEvent::RelativeMove { dx: -40.0, dy: 0.0 }).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let end = Injector::here();
+        println!("指针 {:?} → {:?} → {:?}", (start.x, start.y), (mid.x, mid.y), (end.x, end.y));
+        assert!((mid.x - start.x).abs() >= 1.0 || (end.x - mid.x).abs() >= 1.0, "相对移动没挪动指针");
     }
 }

@@ -17,6 +17,10 @@ const ov: Overview = {
   password: "ankab7",
   password_fixed: false,
   server: { state: "online" },
+  servers: [
+    { address: "wss://p2pcli.aiqji.cn", primary: true, status: { state: "online" }, code: "246813579" },
+    { address: "wss://p2pcli.yscopy.cn", primary: false, status: { state: "online" }, code: "246813579" },
+  ],
   // s=busy：有人正连着本机用终端；s=busy-many：两台同时连着
   sessions:
     s === "busy" || s === "busy-many"
@@ -63,11 +67,29 @@ if (s === "unconfigured") {
 // s=lan-empty：局域网里没发现设备
 if (s === "unconfigured" || s === "lan-empty") ov.nearby = [];
 if (s === "offline") ov.server = { state: "offline", error: "无法连接牵线服务器" };
+const previewOfficialRelays = [
+  "https://aps1-1.relay.n0.iroh.link.",
+  "https://euc1-1.relay.n0.iroh.link.",
+  "https://use1-1.relay.n0.iroh.link.",
+];
 const previewSettings: SettingsView = {
   server: null, device_name: null, relay: null, proxy: null,
+  proxy_mode: "off",
+  detected_system_proxy: "http://127.0.0.1:7890",
+  detected_system_proxy_source: "macos_scutil",
+  effective_proxy: null,
+  autostart_supported: true,
+  autostart_enabled: true,
+  autostart_silent: true,
+  autostart_registered: false,
+  autostart_managed_by_service: false,
+  relay_pool: { include_official: true, entries: [], device_preferred: {} },
+  official_relays: previewOfficialRelays,
   effective_relay: null, effective_server: "wss://p2pcli.aiqji.cn",
   default_server: "wss://p2pcli.aiqji.cn",
   lan_visible: true,
+  dual_rendezvous: true,
+  dual_rendezvous_available: true,
   agent_commands: {},
   inbox_dir: "/Users/me/Downloads/P2PCLI",
   server_presets: [
@@ -77,7 +99,7 @@ const previewSettings: SettingsView = {
 };
 /** 预览里的远程画面设置 */
 // s=perm-guide：Mac 第一次打开时的权限引导
-const previewScreen = { supported: true, enabled: true, view_only: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide" };
+const previewScreen = { supported: true, enabled: true, view_only: false, privacy_supported: true, privacy_blackout_supported: true, privacy: { allow: "trusted", background: "black", clock_off: false, message: "" }, privacy_has_image: false, capture_permission: s !== "perm-guide", control_permission: false, capture_needs_restart: false, guide_done: s !== "perm-guide", clip_hdrop_supported: true, clip_hdrop_enabled: true, clip_hdrop_max_mb: 100, disconnect_lock_supported: true, disconnect_lock_enabled: false, disconnect_lock_delay_secs: 30, single_window_tabs: true };
 const previewPermissions: SystemPermission[] = [{
   id: "local_network",
   name: "局域网访问",
@@ -188,6 +210,24 @@ function collabAction(action: CollaborationAction, projectId: string | null, tar
     return collabReply({ type: "events", events, cursor: events.at(-1)?.seq ?? action.after });
   }
   if (action.type === "artifacts_list") return collabReply({ type: "artifacts", artifacts: artifacts.filter((artifact) => artifact.task_id === action.task_id) });
+  if (action.type === "messages_list") return collabReply({ type: "messages", messages: [] });
+  if (action.type === "session_remove") {
+    const idx = sessions.findIndex((item) => item.id === action.session_id);
+    if (idx < 0) return { error: { code: "not_found", message: "会话不存在" } };
+    const session = sessions[idx];
+    if (tasks.some((t) => t.spec.assignee.device_id === session.device_id && t.spec.assignee.session_id === session.id && ["queued", "running", "blocked", "cancel_requested"].includes(t.state))) {
+      return collabReject("invalid_state", "该会话还有未结束的任务，暂不能移除");
+    }
+    sessions.splice(idx, 1);
+    return collabReply({ type: "ack" });
+  }
+  if (action.type === "artifact_receipt") {
+    const artifact = artifacts.find((item) => item.id === action.artifact_id);
+    if (!artifact) return { error: { code: "not_found", message: "产物不存在" } };
+    artifact.received = true;
+    artifact.local_path = action.local_path;
+    return collabReply({ type: "artifact", artifact: collabClone(artifact) });
+  }
   if (action.type === "member_set") {
     if (own.role !== "admin") return collabReject("forbidden", "需要管理员角色");
     const member = members.find((item) => item.device_id === action.device_id);
@@ -234,6 +274,7 @@ function collabAction(action: CollaborationAction, projectId: string | null, tar
     if (action.type === "task_requeue") {
       if (!["result_ready", "failed", "cancelled"].includes(task.state) || (task.attempts.length > 0 && !task.attempts.at(-1)?.stopped)) return collabReject("invalid_state", "上一执行尚未停止或当前状态不能重新排队");
       task.state = "queued"; task.progress = null;
+      task.requeue_note = action.feedback?.trim() || null;
     }
     task.version += 1; task.updated_at = Math.floor(Date.now() / 1000);
     return collabReply({ type: "task", task: collabClone(task) });
@@ -407,7 +448,7 @@ const previewCommits = [
   { hash: "b".repeat(40), short: "9f8e7d6", author: "demo", time: Math.floor(Date.now() / 1000) - 86400 * 2, subject: "初始化项目" },
 ];
 function previewUnder(path: string, dir: string) { return path === dir || path.startsWith(dir + "/"); }
-const previewForwards: { id: number; conn_id: number; remote_port: number; local_port: number; connections: number }[] = [];
+const previewForwards: { id: number; endpoint_id: string; name: string; remote_port: number; local_port: number; connections: number; saved: boolean; problem: string | null }[] = [];
 let previewForwardSeq = 0;
 // 假的语言服务：Rust 和 TypeScript 文件有补全、悬停、报错、跳转，其他语言当成对方没装
 const previewLsps = new Map<number, (message: any) => void>();
@@ -922,6 +963,38 @@ mockIPC(
         }, 1500);
         return null;
       }
+      case "collab_bind_terminal": {
+        if (s === "collab-onboarding-old") throw new Error("unsupported_capability: 对方版本暂不支持免打扰自动绑定");
+        const coordinatorId = (args.coordinator as string | null) ?? collabDevice;
+        const projectId = String(args.projectId);
+        const terminalId = String(args.sessionId);
+        const data = collabCoordinators.get(coordinatorId === collabDevice ? "local" : coordinatorId)?.find((item) => item.project.id === projectId);
+        if (!data) throw new Error("项目不存在");
+        const existing = data.sessions.find((item) => item.terminal?.terminal_id === terminalId);
+        if (existing) {
+          existing.available = true;
+          existing.last_seen = Math.floor(Date.now() / 1000);
+          return collabClone(existing);
+        }
+        const terminal = terminalSessions.find((item) => item.id === terminalId);
+        const session: CollaborationSession = {
+          id: `bound-${terminalId}`,
+          project_id: projectId,
+          device_id: collabDevice,
+          name: String(args.name || terminal?.agent?.name || "AI"),
+          mode: "manual_pull",
+          terminal: { host_device_id: collabDevice, owner_device_id: collabDevice, terminal_id: terminalId },
+          cwd: terminal?.details?.current_path ?? null,
+          available: true,
+          last_seen: Math.floor(Date.now() / 1000),
+        };
+        data.sessions.push(session);
+        return collabClone(session);
+      }
+      case "collab_wake_terminal":
+        return null;
+      case "collab_reconcile_artifacts":
+        return 0;
       case "list_dir": {
         // 假的目录树：从路径算出几个子目录，够看列表、筛选和上一级
         await new Promise((r) => setTimeout(r, 200));
@@ -992,20 +1065,34 @@ mockIPC(
         return [{ port: 5173, process: "node", pid: 4242 }, { port: 8000, process: "python3", pid: 4300 }, { port: 5432, process: "postgres", pid: 88 }];
       case "forward_port": {
         await new Promise((r) => setTimeout(r, 300));
-        const existing = previewForwards.find((f) => f.conn_id === args.connId && f.remote_port === args.remotePort);
+        // 预览里连接 2 是 Windows 那台，别的都当成 Mac mini
+        const endpoint = Number(args.connId) === 2 ? "windows-device-01" : "x";
+        const existing = previewForwards.find((f) => f.endpoint_id === endpoint && f.remote_port === args.remotePort);
         if (existing) return existing;
         if (args.remotePort === 9) throw new Error("对方电脑上这个端口没有服务在监听");
         // 本机 5173 假装被占用了，换成 5174
-        const local = args.remotePort === 5173 ? 5174 : Number(args.remotePort);
-        const forward = { id: ++previewForwardSeq, conn_id: Number(args.connId), remote_port: Number(args.remotePort), local_port: local, connections: 0 };
+        const local = args.localPort ? Number(args.localPort) : args.remotePort === 5173 ? 5174 : Number(args.remotePort);
+        const forward = { id: ++previewForwardSeq, endpoint_id: endpoint, name: endpoint === "x" ? "工作室 Mac mini" : "Windows", remote_port: Number(args.remotePort), local_port: local,
+          connections: 0, saved: !!args.keep, problem: null };
         previewForwards.push(forward);
         return forward;
+      }
+      case "keep_forward": {
+        const f = previewForwards.find((f) => f.id === args.id);
+        if (!f) throw new Error("这个转发已经停了");
+        f.saved = !!args.keep;
+        return f;
       }
       case "stop_forward":
         previewForwards.splice(previewForwards.findIndex((f) => f.id === args.id), 1);
         return;
+      // 没有反向转发；不处理会落到最后的 null，界面拿它取 length 就崩了
+      case "reverse_forwards":
+        return [];
       case "port_forwards":
-        return previewForwards.map((f) => ({ ...f, connections: f.remote_port === 5173 ? 3 : 0 }));
+        // s=forward-problem：演示本机端口被占时的提示
+        return previewForwards.map((f) => ({ ...f, connections: f.remote_port === 5173 ? 3 : 0,
+          problem: s === "forward-problem" && f.remote_port === 8000 ? "本机的 8000 端口被别的程序占着（Address already in use），过几秒再试" : null }));
       case "open_forward":
       case "open_localhost":
         console.log("[preview] 打开浏览器", cmd, JSON.stringify(args));
@@ -1172,13 +1259,165 @@ mockIPC(
         previewScreen.enabled = (args as { enabled: boolean }).enabled;
         previewScreen.view_only = (args as { viewOnly: boolean }).viewOnly;
         return { ...previewScreen };
+      case "set_screen_clip_settings":
+        previewScreen.clip_hdrop_enabled = (args as { enabled: boolean }).enabled;
+        previewScreen.clip_hdrop_max_mb = (args as { maxMb: number }).maxMb;
+        return { ...previewScreen };
+      case "set_screen_disconnect_lock":
+        previewScreen.disconnect_lock_enabled = (args as { enabled: boolean }).enabled;
+        previewScreen.disconnect_lock_delay_secs = (args as { delaySecs: number }).delaySecs;
+        return { ...previewScreen };
+      case "screen_set_tabbed_mode":
+        previewScreen.single_window_tabs = (args as { enabled: boolean }).enabled;
+        return { ...previewScreen };
+      case "win_service_status":
+      case "win_service_install":
+      case "win_service_uninstall":
+      case "win_service_start":
+      case "win_service_stop":
+        return {
+          supported: false,
+          installed: false,
+          running: false,
+          auto_start: false,
+          helper_connected: false,
+          standby_active: false,
+          elevated: false,
+          bundled_available: false,
+          can_install: false,
+          data_dir: null,
+          note: null,
+        };
+      case "win_vdd_status":
+      case "win_vdd_install":
+      case "win_vdd_set_enabled":
+        return {
+          supported: false,
+          state: "not_installed",
+          driver_name: null,
+          pipe_connected: false,
+          config_path: null,
+          virtual_display_ids: [],
+          release_url: "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest",
+          arch: "x86_64",
+          note: null,
+        };
+      case "win_mic_status":
+      case "win_mic_select":
+        return {
+          supported: false,
+          driver_ready: false,
+          selected_device: null,
+          active_device: null,
+          devices: [],
+          install_hint: null,
+        };
+      case "screen_set_mic":
+      case "screen_push_mic_pcm":
+        return null;
+      case "screen_reconnect":
+        return {
+          conn_id: 1,
+          code: null,
+          info: { endpoint_id: String((args as { endpointId: string }).endpointId ?? ""), name: "客厅的 Windows", platform: "windows", ip: "192.168.1.20" },
+          path: { kind: "ipv6", rtt_ms: 12, remote: "[240e::1]:7788" },
+          mutual: false,
+        };
+      case "connect_ticket":
+        return "p2pcli://connect?id=459a2c0a8c093ad76c1b00d7ecfd6dce576f219cdc3c2907cdfc49b3b9ac9ca9&hints=[240e::1]:7788&v=1";
+      case "pick_local_dir":
+        return "/Users/me/Downloads/Picked";
+      case "pull_files":
+        return "preview-pull-1";
+      case "put_files":
+        return "preview-put-1";
+      case "screen_drop_files":
+        return {
+          transfer_id: "preview-drop-1",
+          conn_id: args.connId ?? 1,
+          mode: args.mode === "focus" ? "focus" : "inbox",
+          target: args.mode === "focus" ? "C:\\Users\\Demo\\Desktop" : "",
+          source: args.mode === "focus" ? "desktop" : null,
+          clipboard_will_set: args.mode === "focus",
+        };
       case "remote_supports_screen":
         return true;
       // 画面窗口（preview.html?window=screen）：只看工具栏和全屏的样子，不真的出画面
       case "screen_window_info":
-        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows" };
+        return { endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", device_name: "客厅的 Windows", platform: "windows", display: null, display_name: null, window_label: "screen-hub", is_hub: true, single_window_tabs: previewScreen.single_window_tabs };
+      case "screen_get_window_tabs":
+        return (window as any).__previewScreenState ?? ((window as any).__previewScreenState = {
+          window_label: "screen-hub",
+          is_hub: true,
+          tabs: [{ endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", name: "客厅的 Windows", platform: "windows" }],
+          active_endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4",
+          pip: false,
+          pip_opacity: 0.92,
+          native_opacity_supported: true,
+        });
+      case "screen_set_active_tab": {
+        const st = (window as any).__previewScreenState;
+        if (st) st.active_endpoint_id = args.endpointId;
+        return st;
+      }
+      case "screen_reorder_tabs": {
+        const st = (window as any).__previewScreenState;
+        if (st) {
+          const order: string[] = args.orderedEndpointIds ?? [];
+          st.tabs = order.map((id: string) => st.tabs.find((t: any) => t.endpoint_id === id)).filter(Boolean);
+        }
+        return st;
+      }
+      case "screen_close_tab": {
+        const st = (window as any).__previewScreenState;
+        if (!st) return null;
+        st.tabs = st.tabs.filter((t: any) => t.endpoint_id !== args.endpointId);
+        if (st.tabs.length === 0) return null;
+        if (st.active_endpoint_id === args.endpointId) st.active_endpoint_id = st.tabs[0].endpoint_id;
+        return st;
+      }
+      case "screen_detach_tab":
+      case "screen_merge_to_hub":
+        return null;
+      case "screen_set_pip": {
+        const st = (window as any).__previewScreenState;
+        if (st) {
+          st.pip = Boolean(args.enabled);
+          if (typeof args.opacity === "number") st.pip_opacity = args.opacity;
+        }
+        return st;
+      }
+      case "screen_set_pip_opacity": {
+        const st = (window as any).__previewScreenState;
+        if (st) st.pip_opacity = args.opacity;
+        return st;
+      }
+      case "clip_sync_list":
+        return [...((window as any).__previewClipSyncs ??= [])];
+      case "clip_sync_start": {
+        const list: string[] = ((window as any).__previewClipSyncs ??= []);
+        if (!list.includes(args.endpointId)) list.push(args.endpointId);
+        return [...list];
+      }
+      case "clip_sync_stop": {
+        const list: string[] = ((window as any).__previewClipSyncs ??= []);
+        const next = list.filter((id) => id !== args.endpointId);
+        (window as any).__previewClipSyncs = next;
+        return [...next];
+      }
+      case "detect_system_proxy":
+        return { url: previewSettings.detected_system_proxy ?? null, source: previewSettings.detected_system_proxy_source ?? "none" };
+      case "set_autostart":
+        previewSettings.autostart_enabled = Boolean(args.enabled);
+        previewSettings.autostart_silent = Boolean(args.silent);
+        previewSettings.autostart_registered = Boolean(args.enabled);
+        return { ...previewSettings };
       case "screen_set_fullscreen":
         return (args as { on: boolean }).on;
+      case "screen_set_key_grab":
+        return { active: false, supported: false, degraded_reason: "preview_mode" };
+      case "screen_local_lock_keys":
+        return { caps: false, num: true, scroll: false };
       case "system_permissions":
       case "request_system_permission":
         return previewPermissions;
@@ -1188,11 +1427,43 @@ mockIPC(
         previewSettings.server = args.server?.trim() || null;
         previewSettings.device_name = args.deviceName?.trim() || null;
         previewSettings.relay = args.relay?.trim() || null;
+        if (args.relayPool) previewSettings.relay_pool = args.relayPool;
         previewSettings.proxy = args.proxy?.trim() || null;
+        if (args.proxyMode) previewSettings.proxy_mode = args.proxyMode;
+        previewSettings.effective_proxy = previewSettings.proxy_mode === "off"
+          ? null
+          : previewSettings.proxy_mode === "system"
+            ? previewSettings.detected_system_proxy ?? null
+            : previewSettings.proxy;
         previewSettings.lan_visible = args.lanVisible ?? true;
+        previewSettings.dual_rendezvous = args.dualRendezvous ?? previewSettings.dual_rendezvous;
         previewSettings.agent_commands = args.agentCommands ?? {};
         ov.name = previewSettings.device_name ?? "我的 MacBook Pro";
         return null;
+      case "relay_probe_pool": {
+        const pool = args.pool ?? previewSettings.relay_pool;
+        const custom = (pool.entries ?? []).map((e: any, i: number) => ({
+          id: e.id, name: e.name, url: e.url, official: false, enabled: e.enabled, allow_screen: e.allow_screen,
+          online: true, rtt_ms: 18 + i * 7, home: i === 0, auth_ok: true, error: null,
+        }));
+        const official = pool.include_official ? previewOfficialRelays.map((u, i) => ({
+          id: u, name: u.replace(/^https:\/\//, "").replace(/\.$/, ""), url: u, official: true, enabled: true, allow_screen: false,
+          online: true, rtt_ms: 95 + i * 35, home: custom.length === 0 && i === 0, auth_ok: null, error: null,
+        })) : [];
+        return [...custom, ...official];
+      }
+      case "relay_parse_link": {
+        const parsed = (await import("./lib/pairLink")).parseRelayLink(String(args.text ?? ""));
+        if (!parsed) throw "中继分享口令格式不对";
+        return { id: parsed.url, name: parsed.name || parsed.url, url: parsed.url, token: parsed.token ?? null, tls_fingerprint: parsed.tls_fingerprint ?? null, enabled: true, allow_screen: parsed.allow_screen ?? true, max_screen_mbps: parsed.max_screen_mbps ?? null, quic_port: parsed.quic_port ?? null };
+      }
+      case "relay_build_link":
+        return (await import("./lib/pairLink")).buildRelayLink(args.entry);
+      case "relay_pick_qr_image":
+      case "relay_decode_qr_bytes":
+        return "p2pcli://relay?url=https%3A%2F%2F1.2.3.4%3A8443&token=rly_demo&screen=1&name=%E9%A2%84%E8%A7%88%E8%8A%82%E7%82%B9";
+      case "relay_ssh_deploy":
+        return { share_link: "p2pcli://relay?url=https%3A%2F%2F1.2.3.4%3A8443&token=rly_demo&screen=1", entry: null, log: "预览模式：未连接真实 SSH 服务器" };
       case "restart":
         return null;
       case "transfers":
@@ -1236,6 +1507,28 @@ mockIPC(
         return null;
       case "plugin:barcode-scanner|vibrate":
         return null;
+      case "get_network_boost":
+        return {
+          bind_physical_nic: Boolean((window as any).__previewBindPhysicalNic),
+          trust_overlay_nics: Boolean((window as any).__previewTrustOverlayNics),
+        };
+      case "set_network_boost":
+        (window as any).__previewBindPhysicalNic = Boolean(args?.bindPhysicalNic);
+        (window as any).__previewTrustOverlayNics = Boolean(args?.trustOverlayNics);
+        return {
+          bind_physical_nic: Boolean(args?.bindPhysicalNic),
+          trust_overlay_nics: Boolean(args?.trustOverlayNics),
+        };
+      case "repair_os_ipv6":
+        return {
+          ok: true,
+          needs_reboot: false,
+          applied_steps: ["预览模式：已模拟开启系统 IPv6 自动获取（Automatic）"],
+          message: "已完成系统 IPv6 修复，正在重新检测",
+          manual_command: null,
+        };
+      case "open_router_admin":
+        return null;
       case "diagnose":
         if (s === "error") return Promise.reject("网络检测暂时不可用，请稍后重试。");
         return new Promise((r) =>
@@ -1243,26 +1536,260 @@ mockIPC(
             () =>
               r({
                 rating: "差",
-                summary: "没有 IPv6，IPv4 是对称 NAT：对方网络好时还能直连，否则走中继，延迟会高一些",
+                summary: "当前处于代理 TUN 模式或路由器未开 IPv6：已为你标出优先排查项",
                 ipv6_addrs: [],
+                ipv6_outbound: null,
+                ipv6_lan: [],
                 ipv4_public: "203.0.113.25",
                 nat: "symmetric",
                 nat_source: "relay",
-                stun_error: "小米 STUN 服务器连不上，可能是路由器或代理拦了 UDP 3478",
+                stun_error: "国内 IPv6 STUN 暂未探测到公网出口",
+                port_allocation: { kind: "random" },
+                port_samples: [51204, 58911, 53472],
+                filtering: "address_port",
                 relay: "https://relay.example.com/",
                 relay_connected: true,
                 relay_latency_ms: 38,
+                server: { state: "online" },
                 notes: [
-                  "没有公网 IPv6，只能走 IPv4 打洞或中继",
-                  "IPv4 是对称 NAT（经中继测得）：每个目标外网端口都不同；对方是锥形 NAT 时多半还能打通，对方也是对称 NAT 就只能走中继",
-                  "STUN 检测没成功：小米 STUN 服务器连不上，可能是路由器或代理拦了 UDP 3478",
+                  "检测到活跃代理虚拟网卡 utun4（Clash / Mihomo），Fake-IP 198.18.0.0/16 正在接管解析",
+                  "IPv4 是随机端口对称 NAT（经中继测得），已开启受控生日悖论多埠打洞补偿",
                   "中继已连上：https://relay.example.com/，延迟 38 毫秒",
-                  "牵线服务器在线",
                 ],
+                os_ipv6: {
+                  os: "macos",
+                  state: "ok",
+                  can_auto_fix: false,
+                  issues: [],
+                  detail: "macOS 网络服务「Wi-Fi」IPv6 已设置为自动（Automatic）",
+                },
+                router: {
+                  gateway_ipv4: "192.168.31.1",
+                  gateway_ipv6: null,
+                  gateway_mac: "28:6C:07:11:22:33",
+                  admin_url: "http://192.168.31.1",
+                  brand_id: "xiaomi",
+                  brand_name: "小米 / 红米路由器",
+                  detection_source: "mac_oui",
+                  is_virtual_gateway: false,
+                },
+                tun_conflict: {
+                  kind: "fake_ip_swallowing_ipv6",
+                  suspected_software: "Clash / Mihomo / Surge",
+                  tun_interfaces: ["utun4 (Meta)"],
+                  has_fake_ip: true,
+                  default_route_is_tun: true,
+                  recommended_bind_iface: "en0",
+                  recommended_bind_ipv4: "192.168.31.88",
+                  recommended_bind_ipv6: null,
+                  clash_bypass_rules:
+                    "dns:\n  fake-ip-filter:\n    - '+.p2pcli.aiqji.cn'\nrules:\n  - PROCESS-NAME,p2pcli,DIRECT",
+                  reason: "代理 TUN（utun4）与 Fake-IP 正在接管系统流量与 DNS，可能吞掉本机 IPv6 探测。",
+                },
+                interfaces: [
+                  {
+                    name: "Wi-Fi",
+                    system_name: "en0",
+                    kind: "Wi-Fi 无线网卡",
+                    is_default: true,
+                    is_up: true,
+                    is_tun: false,
+                    overlay_kind: null,
+                    mac: "AA:BB:CC:11:22:33",
+                    ipv4: ["192.168.31.88/24"],
+                    ipv6_global: [],
+                    ipv6_ula: [],
+                    ipv6_link_local: ["fe80::1234/64"],
+                    ipv6_temp_count: 0,
+                    ipv6_deprecated_count: 0,
+                    dns_servers: ["192.168.31.1"],
+                    gateway_v4: "192.168.31.1",
+                    gateway_v6: null,
+                  },
+                ],
+                portmap: {
+                  upnp_available: false,
+                  nat_pmp_available: false,
+                  pcp_v4_available: false,
+                  pcp_v6_supported: false,
+                  mapped_v4: null,
+                  mapped_v6: null,
+                  pcp_v6_lifetime_secs: null,
+                  status: "unavailable",
+                  detail: "未探测到可用的 UPnP / NAT-PMP / PCP 网关映射",
+                },
+                stun_probes: [
+                  {
+                    server: "stun.miwifi.com:3478",
+                    family: "ipv4",
+                    mapped: "203.0.113.25:51204",
+                    latency_ms: 19,
+                    error: null,
+                  },
+                  {
+                    server: "stun.miwifi.com:3478 (IPv6)",
+                    family: "ipv6",
+                    mapped: null,
+                    latency_ms: null,
+                    error: "无公网 IPv6 地址可用",
+                  },
+                ],
+                ipv6_nat_varies: null,
+                birthday_punch_active: true,
+                bind_physical_nic: Boolean((window as any).__previewBindPhysicalNic),
+                bound_physical_ip: (window as any).__previewBindPhysicalNic ? "192.168.31.88" : null,
+                trust_overlay_nics: Boolean((window as any).__previewTrustOverlayNics),
+                route_summary: ["默认物理网关: Wi-Fi (192.168.31.1)", "活跃代理 TUN: utun4"],
+                checkup: {
+                  health: "yellow",
+                  verdict_code: "tun_proxy_conflict",
+                  headline: "检测到代理 TUN（Fake-IP）可能正在挡住直连和 IPv6",
+                  explanation:
+                    "你的 Clash / Mihomo / Surge（utun4）开启了 Fake-IP 或 TUN 接管。开启「直连流量绑定物理网卡绕过代理」或添加分流直连规则后，通常就能恢复原生直连与 IPv6。",
+                  primary_action: "bypass_tun",
+                  layers: [
+                    {
+                      id: "os",
+                      status: "ok",
+                      summary: "本机系统 IPv6 已开启",
+                      detail: "macOS Wi-Fi IPv6 模式为 Automatic",
+                    },
+                    {
+                      id: "proxy_tun",
+                      status: "warn",
+                      summary: "代理 TUN（Clash/Mihomo）接管中",
+                      detail: "Fake-IP 198.18.0.1 活跃，建议绑定物理网卡绕过代理",
+                    },
+                    {
+                      id: "router",
+                      status: "warn",
+                      summary: "小米 / 红米路由器未下发公网 IPv6",
+                      detail: "网关 192.168.31.1 暂无 IPv6 前缀",
+                    },
+                    {
+                      id: "ipv6_stun",
+                      status: "warn",
+                      summary: "暂无可用公网 IPv6",
+                      detail: "本机与路由器均未获得公网 IPv6",
+                    },
+                    {
+                      id: "nat_relay",
+                      status: "ok",
+                      summary: "中继已连接（38 ms），随机端口已开生日悖论打洞",
+                      detail: "IPv4 随机对称 NAT + 38ms 中继兜底",
+                    },
+                  ],
+                },
               }),
             800,
           ),
         );
+      case "friend_relay_status":
+      case "friend_relay_reset_quota":
+        return {
+          running: false,
+          paused_reason: null,
+          quota_tripped_reason: null,
+          listen_https_addr: null,
+          listen_quic_addr: null,
+          primary_url: null,
+          reachable_urls: [],
+          tls_fingerprint: null,
+          effective_per_client_mbps: 20,
+          pinhole: {
+            ipv6_pcp_tcp: null,
+            ipv6_pcp_udp: null,
+            ipv4_mapped_tcp: null,
+            ipv4_mapped_udp: null,
+            upnp_available: false,
+            nat_pmp_available: false,
+            pcp_v4_available: false,
+            pcp_v6_supported: false,
+            detail: "预览模式：未开启好友中继",
+          },
+          config: {
+            enabled: false,
+            display_name: null,
+            https_port: 9443,
+            quic_port: 9444,
+            public_host: null,
+            per_client_mbps: 20,
+            total_mbps: 40,
+            daily_quota_mb: 5 * 1024,
+            monthly_quota_mb: 100 * 1024,
+            max_concurrent_friends: 4,
+            allow_screen: true,
+            max_screen_mbps: 18,
+            require_ac_power: false,
+            idle_only: false,
+            idle_start_hour: 23,
+            idle_end_hour: 8,
+            auto_portmap: true,
+          },
+          usage: {
+            day_key: "2026-12-02",
+            month_key: "2026-12",
+            day_bytes: 0,
+            daily_limit_bytes: 5 * 1024 ** 3,
+            month_bytes: 0,
+            monthly_limit_bytes: 100 * 1024 ** 3,
+            total_bytes: 0,
+          },
+          active_peers: [],
+          tokens: [],
+          blocked_peers: [],
+          hop_sessions: [],
+        };
+      case "friend_relay_set_enabled":
+      case "friend_relay_update_config":
+        return {
+          running: !!(args as { enabled?: boolean })?.enabled,
+          reachable_urls: [],
+          effective_per_client_mbps: 20,
+          pinhole: { upnp_available: false, nat_pmp_available: false, pcp_v4_available: false, pcp_v6_supported: false, detail: "" },
+          config: {
+            enabled: !!(args as { enabled?: boolean })?.enabled,
+            https_port: 9443,
+            per_client_mbps: 20,
+            total_mbps: 40,
+            daily_quota_mb: 5120,
+            monthly_quota_mb: 102400,
+            max_concurrent_friends: 4,
+            allow_screen: true,
+            max_screen_mbps: 18,
+            require_ac_power: false,
+            idle_only: false,
+            idle_start_hour: 23,
+            idle_end_hour: 8,
+            auto_portmap: true,
+          },
+          usage: { day_key: "2026-12-02", month_key: "2026-12", day_bytes: 0, daily_limit_bytes: 5 * 1024 ** 3, month_bytes: 0, monthly_limit_bytes: 100 * 1024 ** 3, total_bytes: 0 },
+          active_peers: [],
+          tokens: [],
+          blocked_peers: [],
+          hop_sessions: [],
+        };
+      case "friend_relay_create_token":
+        return {
+          record: { id: "tok_preview", label: "预览", created_at: 0, expires_at: 86400, token: "frt1.preview" },
+          share_link: null,
+          offer: null,
+        };
+      case "friend_relay_revoke_token":
+      case "friend_relay_kick_peer":
+      case "friend_relay_unblock_peer":
+      case "friend_hop_stop_session":
+        return true;
+      case "friend_relay_lend_to_peer":
+        return {
+          accepted: true,
+          message: null,
+          offer: { url: "https://127.0.0.1:9443", name: "预览好友中继", token: "frt1.preview", allow_screen: true },
+        };
+      case "respond_relay_offer":
+      case "respond_hop_request":
+      case "friend_hop_register_standby":
+        return null;
       default:
         return null;
     }

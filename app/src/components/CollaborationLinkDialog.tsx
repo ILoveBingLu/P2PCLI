@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   Accordion, Alert, Avatar, AvatarGroup, Button, Checkbox, Description, Fieldset, Form, Label,
   ListBox, Modal, Select, Spinner, TextArea, TextField, Tooltip,
@@ -11,11 +11,12 @@ import {
   type CollaborationSession, type TaskSpec,
 } from "../lib/collaboration";
 import {
-  canCoordinate, endpointKey, linkInputs, matchingSessions, registrationDrafts, registrationDraftText, sessionReady, teamParticipants, teamTaskSpec,
-  type CollaborationEndpoint,
+  canCoordinate, endpointKey, linkInputs, matchingSessions, registrationDrafts, registrationDraftText, sessionReady, teamParticipants, teamTaskSpec, workspaceInputs,
+  type CollaborationEndpoint, type TaskWorkspace,
 } from "../lib/collaborationLinks";
 import { useCollaboration } from "./CollaborationContext";
 import { AgentIcon } from "./Agent";
+import { WorkspaceContextField } from "./CollaborationAgentLauncher";
 import { PlatformIcon } from "./PlatformIcon";
 import { toast } from "./ui/toast";
 import { t } from "@/i18n";
@@ -36,6 +37,7 @@ function LinkDialog() {
   const [acceptance, setAcceptance] = useState("");
   const [sessionId, setSessionId] = useState("");
   const [leadId, setLeadId] = useState("");
+  const [workspace, setWorkspace] = useState<TaskWorkspace>({});
   const [terminalId, setTerminalId] = useState(link.destination.terminalId ?? "");
   const [consent, setConsent] = useState(false);
   const [error, setError] = useState("");
@@ -54,6 +56,11 @@ function LinkDialog() {
   const lead = leads.find((session) => session.id === leadId) ?? (!leadId && leads.length === 1 ? leads[0] : null);
   const participants = teamParticipants(ready, lead);
   const hasAssignee = allSessions ? !!lead && participants.length > 0 : !!selected;
+  const activeSession = allSessions ? lead : selected;
+  const activeSessionKey = activeSession ? `${activeSession.device_id}/${activeSession.id}` : "";
+  useEffect(() => {
+    setWorkspace(activeSession?.cwd ? { workdir: activeSession.cwd } : {});
+  }, [activeSessionKey, activeSession?.cwd]);
   const terminals = collab.terminals.filter((terminal) => terminal.deviceId === link.destination.deviceId &&
     (!link.destination.terminalId || terminal.terminalId === link.destination.terminalId));
   const allTerminals = terminalId === ALL_SESSIONS && !link.destination.terminalId;
@@ -140,6 +147,10 @@ function LinkDialog() {
           const members = expectCollaboration(membersResult, "members").members;
           const freshTargets = matchingSessions(sessions, link.destination, owner);
           let spec: TaskSpec;
+          const resolvedWorkspace: TaskWorkspace = {
+            ...workspace,
+            workdir: workspace.workdir?.trim() || (allSessions ? lead?.cwd : selected?.cwd)?.trim() || undefined,
+          };
           if (allSessions) {
             const freshLead = matchingSessions(sessions, link.source, owner).find((session) => session.id === lead?.id);
             if (!freshLead) throw new Error(t("主会话已不可用，请重新选择或接入"));
@@ -150,14 +161,14 @@ function LinkDialog() {
             });
             spec = teamTaskSpec({
               source: link.source, destination: link.destination, ownerId: owner, coordinatorId: project.coordinator_id, goal, acceptance,
-              lead: freshLead, participants: freshParticipants, members,
+              lead: freshLead, participants: freshParticipants, members, workspace: resolvedWorkspace,
             });
           } else {
             const session = freshTargets.find((session) => session.id === selected?.id);
             if (!session || !sessionReady(session, members)) throw new Error(t("执行会话已不可用，请重新选择或接入"));
             spec = {
               title: goal.trim().split("\n")[0].slice(0, 120), goal: goal.trim(), acceptance: acceptance.trim(),
-              inputs: linkInputs(link.source, owner), assignee: sessionRef(session),
+              inputs: { ...linkInputs(link.source, owner), ...workspaceInputs(resolvedWorkspace) }, assignee: sessionRef(session),
             };
           }
           submission.current = {
@@ -174,8 +185,10 @@ function LinkDialog() {
         return;
       }
       const task = expectCollaboration(response, "task").task;
+      const wakeTarget = allSessions ? lead : selected;
+      if (wakeTarget) void collab.wakeSession(wakeTarget);
       collab.selectTask(task.id); collab.setOpen(true); collab.setLink(null);
-      toast.success(allSessions ? t("主任务已创建，等待主会话领取并分配") : t("任务已创建，等待执行会话领取"));
+      toast.success(allSessions ? t("主任务已创建，已通知主会话领取并分配") : t("任务已创建，已通知执行会话领取"));
     } catch (e) {
       if (e instanceof CollaborationError) { submission.current = null; setUncertain(false); }
       else setUncertain(!!submission.current);
@@ -251,6 +264,15 @@ function LinkDialog() {
                   <Alert.Description>{selected.mode === "manual_pull" ? t("等待会话主动领取") : t("托管执行")}</Alert.Description>
                 </Alert.Content>
               </Alert>}
+              {activeSession && (
+                <WorkspaceContextField
+                  deviceId={activeSession.device_id}
+                  sessionCwd={activeSession.cwd}
+                  value={workspace}
+                  onChange={setWorkspace}
+                  disabled={blocked || frozen}
+                />
+              )}
               <TextField value={goal} onChange={setGoal} isDisabled={blocked || frozen}>
                 <Label>{t("让它做什么")}</Label>
                 <TextArea autoFocus rows={4} maxLength={16000} />
@@ -304,7 +326,7 @@ function LinkDialog() {
               </Checkbox.Content>
               <Description>{t("读取分配给它的任务并回报结果。")}</Description>
             </Checkbox>}
-            {denied && <Button variant="secondary" size="sm" onPress={() => { collab.setLink(null); collab.setAdvanced(true); }}>{t("查看权限")}</Button>}
+            {denied && <Button variant="secondary" size="sm" onPress={() => { collab.setLink(null); collab.selectTask(null); collab.setView("devices"); collab.setOpen(true); }}>{t("查看权限")}</Button>}
             {prompt && <Accordion>
               <Accordion.Item>
                 <Accordion.Heading><Accordion.Trigger>{t("接入请求")}<Accordion.Indicator /></Accordion.Trigger></Accordion.Heading>

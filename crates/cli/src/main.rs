@@ -15,6 +15,7 @@ use p2pcli_core::presence::PresenceState;
 
 mod collab;
 mod fs;
+mod mcp;
 mod worker;
 
 /// 等对方同意超过这么久才提示，配对过的设备一般马上就收
@@ -79,6 +80,18 @@ enum Cmd {
     },
     #[command(flatten)]
     Fs(fs::FsCmd),
+    /// 把标准输入输出接到另一台设备 localhost 的某个端口上，原样传字节。给 OpenSSH 当 ProxyCommand 用：
+    /// ssh -o ProxyCommand="p2pcli pipe 设备名 ssh" 用户名@设备名。提示只写标准错误
+    Pipe {
+        /// 设备名（可以只写一部分）、9 位设备码或公钥开头几位
+        device: String,
+        /// 对方电脑 localhost 上的端口；写 ssh 是接对方的 SSH 服务（Mac、Linux 上不用开远程登录，
+        /// 用 P2PCLI 管的密钥免密码登录）
+        port: String,
+    },
+    /// 作为 MCP 服务运行（stdio）：让 Cursor、Claude Desktop、Cline 这类 AI 直接操作别的设备。
+    /// 在 AI 的 MCP 设置里填命令 p2pcli、参数 mcp
+    Mcp,
     /// 看最近收到的文件
     Inbox {
         /// 最多列几条
@@ -111,6 +124,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::Collab(options) => return collab::run(options, &dir, cli.json).await,
         Cmd::Fs(cmd) => return fs::run(cmd, &dir, cli.json).await,
+        Cmd::Mcp => mcp::run(&dir).await?,
+        Cmd::Pipe { device, port } => {
+            let to = if port.eq_ignore_ascii_case("ssh") {
+                // 桌面版替本机管的 SSH 公钥：交给对方记下，免密码登录
+                let pubkey = std::fs::read_to_string(dir.join("ssh").join("id_ed25519.pub")).ok().map(|k| k.trim().to_string());
+                control::PipeTo::Ssh { pubkey }
+            } else {
+                control::PipeTo::Port(port.parse().map_err(|_| anyhow!("端口写数字，或者写 ssh"))?)
+            };
+            pipe(&dir, &device, to).await?
+        }
         Cmd::Devices => {
             let devices = ask(&dir, Request::Devices, |r| match r {
                 Reply::Devices { devices } => Some(devices),
@@ -159,6 +183,28 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// 标准输入输出接到对方电脑的端口上，直到一边关掉。标准输出只放对方端口来的字节
+async fn pipe(dir: &Path, device: &str, to: control::PipeTo) -> Result<()> {
+    let mut hinted = false;
+    let (mut stream, relay) = control::open_pipe(dir, device, to, |message| {
+        // 对方可能要点同意：提示一次就好，免得刷屏
+        if !hinted {
+            eprintln!("p2pcli：{message}…");
+            hinted = true;
+        }
+    })
+    .await?;
+    if relay {
+        eprintln!("p2pcli：现在走的是中继，会比较慢；直连接通后会自动切过去");
+    }
+    let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+    // 一边读到头就把另一边关掉；对方断开、本机这头关掉都正常结束。
+    // Windows 上控制口是命名管道，关不了单独一头：标准输入读完以后对方收不到“写完了”，
+    // 要等对方自己关（SSH 不受影响：ssh 结束时直接结束这个进程）
+    let _ = tokio::io::copy_bidirectional(&mut stdio, &mut stream).await;
+    Ok(())
+}
+
 /// 发一个请求，取第一条想要的回复；软件回了错误就报错
 async fn ask<T>(dir: &Path, req: Request, pick: impl Fn(Reply) -> Option<T>) -> Result<T> {
     let (mut out, mut err) = (None, None);
@@ -186,6 +232,8 @@ async fn transfer(dir: &Path, request: Request, verb: Verb, json: bool) -> Resul
     let started = Instant::now();
     let (mut done, mut err) = (None::<Transfer>, None);
     let (mut waiting_since, mut hinted) = (None::<Instant>, false);
+    // 走中继时提示一次：中继只是兜底，会比较慢
+    let mut relay_hinted = false;
     control::request(dir, &request, |reply| match reply {
         Reply::Progress { transfer } => match transfer.state {
             // 连接中也提示：用终端连接认证的操作，对方可能要点同意
@@ -196,9 +244,18 @@ async fn transfer(dir: &Path, request: Request, verb: Verb, json: bool) -> Resul
                     hinted = true;
                 }
             }
-            TransferState::Running if tty => {
-                eprint!("\r\x1b[K{}", progress_line(&transfer, started.elapsed(), verb));
-                let _ = std::io::stderr().flush();
+            TransferState::Running => {
+                if transfer.relay && !relay_hinted && !json {
+                    relay_hinted = true;
+                    if tty {
+                        eprint!("\r\x1b[K");
+                    }
+                    eprintln!("现在走的是中继，会比较慢；直连接通后会自动切过去");
+                }
+                if tty {
+                    eprint!("\r\x1b[K{}", progress_line(&transfer, started.elapsed(), verb));
+                    let _ = std::io::stderr().flush();
+                }
             }
             _ => {}
         },
@@ -329,7 +386,8 @@ fn progress_line(t: &Transfer, elapsed: Duration, verb: Verb) -> String {
     let percent = (t.done * 100).checked_div(t.total).unwrap_or(100);
     let speed = t.done as f64 / elapsed.as_secs_f64().max(0.1);
     let what = if verb == Verb::Pull { "拉取中" } else { "发送中" };
-    format!("{what} {percent}%  {} / {}  {}/s", size(t.done), size(t.total), size(speed as u64))
+    let relay = if t.relay { "  经中继，较慢" } else { "" };
+    format!("{what} {percent}%  {} / {}  {}/s{relay}", size(t.done), size(t.total), size(speed as u64))
 }
 
 fn print_devices(devices: &[KnownDevice]) {
@@ -338,33 +396,38 @@ fn print_devices(devices: &[KnownDevice]) {
         return;
     }
     for d in devices {
-        let state = match d.state {
-            Some(PresenceState::Online) => match &d.path {
-                Some(p) => match p.rtt_ms {
-                    Some(ms) => format!("在线 · {} · {ms} ms", p.kind.label()),
-                    None => format!("在线 · {}", p.kind.label()),
-                },
-                None => "在线".into(),
-            },
-            Some(PresenceState::Offline) => "离线".into(),
-            Some(PresenceState::OldVersion) => "在线，但版本太旧，要先更新".into(),
-            Some(PresenceState::Checking) | None => "状态未知".into(),
-        };
-        let mut line = format!("{}  {}  {state}", d.name, platform(&d.platform));
-        if d.lan {
-            line.push_str(" · 局域网");
-        }
-        match d.paired {
-            Some(true) => line.push_str("  发文件直接收"),
-            Some(false) => line.push_str("  发文件可能要对方同意"),
-            None => {}
-        }
-        if let Some(code) = &d.code {
-            line.push_str(&format!("  设备码 {code}"));
-        }
-        line.push_str(&format!("  公钥 {}", &d.endpoint_id[..8.min(d.endpoint_id.len())]));
-        println!("{line}");
+        println!("{}", device_line(d));
     }
+}
+
+/// 一台设备一行：名字、系统、在线和线路、发文件要不要同意、设备码、公钥开头
+pub(crate) fn device_line(d: &KnownDevice) -> String {
+    let state = match d.state {
+        Some(PresenceState::Online) => match &d.path {
+            Some(p) => match p.rtt_ms {
+                Some(ms) => format!("在线 · {} · {ms} ms", p.kind.label()),
+                None => format!("在线 · {}", p.kind.label()),
+            },
+            None => "在线".into(),
+        },
+        Some(PresenceState::Offline) => "离线".into(),
+        Some(PresenceState::OldVersion) => "在线，但版本太旧，要先更新".into(),
+        Some(PresenceState::Checking) | None => "状态未知".into(),
+    };
+    let mut line = format!("{}  {}  {state}", d.name, platform(&d.platform));
+    if d.lan {
+        line.push_str(" · 局域网");
+    }
+    match d.paired {
+        Some(true) => line.push_str("  发文件直接收"),
+        Some(false) => line.push_str("  发文件可能要对方同意"),
+        None => {}
+    }
+    if let Some(code) = &d.code {
+        line.push_str(&format!("  设备码 {code}"));
+    }
+    line.push_str(&format!("  公钥 {}", &d.endpoint_id[..8.min(d.endpoint_id.len())]));
+    line
 }
 
 fn print_inbox(items: &[InboxItem], root: &str) {
@@ -396,7 +459,7 @@ fn platform(p: &str) -> &str {
     }
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1024 {
         return format!("{bytes} B");

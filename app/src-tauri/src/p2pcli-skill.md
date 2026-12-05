@@ -90,15 +90,15 @@ p2pcli inbox                               # 本机最近收到的文件
 ## 出错时怎么办
 
 - 提示 P2PCLI 没在运行：让用户先打开 P2PCLI。
-- 提示需要某台设备的配对密码：说明那台设备和本机之前从没互相连过。让用户先在 P2PCLI 里连一次它并输入它的配对密码，连的时候勾选互相信任，之后你就能直接操作，对方也能直接操作本机。不要自己去猜或要密码。
+- 提示需要某台设备的配对密码：说明本机没记着它的配对密码（从没连过，或者它换了密码）。让用户先在 P2PCLI 里连一次它并输入它的配对密码，密码对了直接连上、会记住，之后你就能直接操作；连的时候勾选互相信任，对方也能直接操作本机。不要自己去猜或要密码。
 - 提示等某台设备同意：对方电脑上弹了窗、没在看软件时还发了系统通知，请用户让对方点允许，然后等待，不要反复重试。对方点了拒绝，短时间内再试也会直接被拒，别硬试。
-- 对方以前连过本机时，本机去操作它不需要密码，只需要它点允许；对方勾了互相信任或受信，连点允许都不用。
+- 对方以前连过本机、本机又没记着它的密码时，本机去操作它要它点允许；对方勾了互相信任或受信，连点允许都不用。
 - 设备离线、或版本太旧需要更新：照实告诉用户。
 - 找不到设备：用 `p2pcli devices` 看真实的名字，别凭印象猜。
 
 ## 跨设备、跨会话协作
 
-协作项目把任务、消息和结果绑定到协调设备上的一个项目。协作会话必须先登记，凭据文件只保存本机的 `coordinator`、`project_id` 和 `auth.session_id`/`auth.token`，文件由 P2PCLI 创建并限制为本人可读。不要打印 token，也不要把一个项目的凭据用于另一个项目。
+协作项目把任务、消息和结果绑定到协调设备上的一个项目。在 P2PCLI 桌面端接入的交互式 AI 终端会由 P2PCLI 直接完成会话登记、自动续心跳保活，并在 AI 空闲时自动投递新任务、打回重做（含修改意见）、AI 间收件箱留言和子任务完成回呼；任务被叫停时也会发送停止中断并自动确认停止。凭据文件只保存本机的 `coordinator`、`project_id` 和 `auth.session_id`/`auth.token`，权限限制为本人可读。不要打印 token，也不要把一个项目的凭据用于另一个项目。
 
 先在协调设备创建项目，再给参与设备授权。`--coordinator` 不写表示本机，跨设备时使用设备公钥或 `p2pcli devices` 得到的设备标识；所有需要会话身份的命令都使用同一项目的 `--session-file`。
 
@@ -108,6 +108,7 @@ p2pcli collab project list
 p2pcli collab member set <设备公钥> --role worker --project <项目 ID>
 p2pcli collab session register --project <项目 ID> --name "Windows worker" --mode managed-adapter --session-file ~/.config/p2pcli/windows-session.json
 p2pcli collab session list --project <项目 ID> --session-file ~/.config/p2pcli/windows-session.json
+p2pcli collab session remove <会话 ID> --project <项目 ID>
 ```
 
 `managed-adapter` 只登记接入模式，不代表任意 AI 已经自动接手。适配器或会话必须明确领取任务并提交结果。会话登记成功时，命令只输出会话信息和凭据路径，token 留在受限凭据文件中。
@@ -121,15 +122,17 @@ p2pcli collab task claim <任务 ID> --project <项目 ID> --session-file ~/.con
 p2pcli collab task progress <任务 ID> --attempt <attempt ID> --file progress.txt --project <项目 ID> --session-file ~/.config/p2pcli/session.json
 p2pcli collab task result <任务 ID> --attempt <attempt ID> --file result.json --project <项目 ID> --session-file ~/.config/p2pcli/session.json
 p2pcli collab task accept <任务 ID> --project <项目 ID> --session-file ~/.config/p2pcli/session.json
+p2pcli collab task requeue <任务 ID> --message "请补充边界测试" --project <项目 ID> --session-file ~/.config/p2pcli/session.json
 ```
 
-`task wait --timeout 60` 只结束等待，不取消任务。`--file` 可用于进度和结果文本，结果 JSON 应包含 `summary`、`completed`、`remaining`、`verification`、`artifact_ids` 和 `failed`。
+`task wait --timeout 60` 只结束等待，不取消任务。`--file` 可用于进度和结果文本，结果 JSON 应包含 `summary`、`completed`、`remaining`、`verification`、`artifact_ids` 和 `failed`。如果任务需要交付文件，先 `artifact declare` 声明大小与 BLAKE3 哈希，再用 `p2pcli send` 发给协调设备；协调设备收到落盘后会自动校验哈希并签收，无需手动签发 receipt。
 
 消息和收件箱也需要明确的会话凭据：
 
 ```sh
 p2pcli collab inbox --project <项目 ID> --session-file ~/.config/p2pcli/session.json
-p2pcli collab message send --device <设备公钥> --session <会话 ID> --file message.txt --project <项目 ID> --session-file ~/.config/p2pcli/session.json
+p2pcli collab message send --device <设备公钥> --session <会话 ID> --task <任务 ID> --file message.txt --project <项目 ID> --session-file ~/.config/p2pcli/session.json
+p2pcli collab message list --task <任务 ID> --project <项目 ID>
 p2pcli collab message consume <消息 ID> --project <项目 ID> --session-file ~/.config/p2pcli/session.json
 ```
 

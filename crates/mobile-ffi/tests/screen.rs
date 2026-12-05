@@ -23,7 +23,7 @@ impl HostDelegate for AllowAll {
     }
     fn event(&self, _ev: HostEvent) {}
     fn approve_screen(&self, _req: ScreenRequest) -> BoxFuture<ScreenDecision> {
-        Box::pin(async { ScreenDecision { allow: true, control: true } })
+        Box::pin(async { ScreenDecision { allow: true, control: true, privacy: false } })
     }
 }
 
@@ -42,7 +42,7 @@ struct FakeCapture {
 
 impl ScreenBackend for FakeBackend {
     fn displays(&self) -> Result<Vec<DisplayInfo>> {
-        Ok(vec![DisplayInfo { id: "1".into(), name: "主屏".into(), width: 1920, height: 1080, primary: true }])
+        Ok(vec![DisplayInfo { id: "1".into(), name: "主屏".into(), width: 1920, height: 1080, primary: true, ..Default::default() }])
     }
     fn check_capture(&self) -> Result<()> {
         Ok(())
@@ -53,6 +53,10 @@ impl ScreenBackend for FakeBackend {
     fn start(&self, opts: CaptureOptions) -> Result<Arc<dyn ScreenCapture>> {
         *self.0.codec.lock().unwrap() = Some(opts.codec);
         Ok(Arc::new(FakeCapture { fake: self.0.clone(), key: AtomicBool::new(true) }))
+    }
+    // 认得直接送文字，手机才会整段发中文
+    fn input_v2(&self) -> bool {
+        true
     }
     fn inject(&self, _display: &str, ev: &InputEvent) -> Result<()> {
         self.0.inputs.lock().unwrap().push(ev.clone());
@@ -83,7 +87,7 @@ impl ScreenCapture for FakeCapture {
                     description: "AQ==".into(),
                     full_range: false,
                     primaries: Default::default(),
-                    layout: Default::default(),
+                    chroma444: false,
                 }),
             })
         })

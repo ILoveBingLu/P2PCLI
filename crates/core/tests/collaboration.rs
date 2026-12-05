@@ -634,6 +634,7 @@ async fn late_old_attempt_result_cannot_replace_requeued_attempt() {
         pair.local(Action::TaskRequeue {
             task_id: running.id.clone(),
             expected_version: stopped.version,
+            feedback: None,
         })
         .await,
     );

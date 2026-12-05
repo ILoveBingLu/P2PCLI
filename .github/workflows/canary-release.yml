@@ -1,0 +1,235 @@
+# Canary 预览版发布（双线自动更新通道，独立并存 App：P2PCLI Canary）：
+# - 手动触发（workflow_dispatch）：可选快速双端（Mac Apple 芯片 + Windows x64）或全桌面 7 平台（不含无应用内更新的手机端），
+#   创建不可变历史 Pre-release（canary-v<base>-canary.<run_number>）并刷新固定滚动 Pre-release（canary）上的 latest.json。
+# - 推送 canary-ci/** 分支：只跑全桌面 7 平台 dry-run（校验编译与更新清单生成，不创建 GitHub Release）。
+# - 严格标记 --prerelease --latest=false，绝不覆盖正式版 /releases/latest/download/latest.json。
+name: Canary 预览版发布
+
+on:
+  workflow_dispatch:
+    inputs:
+      matrix:
+        description: 构建矩阵（fast = Mac Apple 芯片 + Windows x64；desktop = 全桌面 7 平台）
+        type: choice
+        required: true
+        default: fast
+        options:
+          - fast
+          - desktop
+      notes:
+        description: 可选更新说明（留空自动整理相对 main 的变更摘要）
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: 仅编译并校验更新清单（不发布 GitHub Pre-release）
+        type: boolean
+        required: false
+        default: false
+      keep_releases:
+        description: 自动保留最近 N 个历史 canary-v* Pre-release（填 0 则不清理）
+        type: string
+        required: false
+        default: "5"
+  push:
+    branches: ["canary-ci/**"]
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: 解析 Canary 版本与构建矩阵
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      profile: ${{ steps.meta.outputs.profile }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        shell: bash
+        run: |
+          base=$(node -p "require('./app/src-tauri/tauri.conf.json').version.split('-')[0]")
+          version="${base}-canary.${GITHUB_RUN_NUMBER}"
+          tag="canary-v${version}"
+          short_sha="${GITHUB_SHA::8}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            profile="desktop"
+            dry_run="true"
+          else
+            profile="${{ inputs.matrix }}"
+            dry_run="${{ inputs.dry_run }}"
+          fi
+          if [ "$profile" = "fast" ]; then
+            matrix='[
+              {"name":"Mac（Apple 芯片）","os":"macos-latest","target":"aarch64-apple-darwin","bundles":"app,dmg","arch":"aarch64"},
+              {"name":"Windows（x64）","os":"windows-latest","target":"x86_64-pc-windows-msvc","bundles":"nsis","arch":"x64"}
+            ]'
+          else
+            matrix='[
+              {"name":"Mac（Apple 芯片）","os":"macos-latest","target":"aarch64-apple-darwin","bundles":"app,dmg","arch":"aarch64"},
+              {"name":"Mac（Intel）","os":"macos-15-intel","target":"x86_64-apple-darwin","bundles":"app,dmg","arch":"x64"},
+              {"name":"Windows（x64）","os":"windows-latest","target":"x86_64-pc-windows-msvc","bundles":"nsis","arch":"x64"},
+              {"name":"Windows（ARM64）","os":"windows-latest","target":"aarch64-pc-windows-msvc","bundles":"nsis","arch":"arm64"},
+              {"name":"Windows（32 位）","os":"windows-latest","target":"i686-pc-windows-msvc","bundles":"nsis","arch":"x86"},
+              {"name":"Linux（x64）","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","bundles":"appimage,deb,rpm","arch":"x64"},
+              {"name":"Linux（ARM64）","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","bundles":"appimage,deb,rpm","arch":"arm64"}
+            ]'
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "profile=$profile" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(echo "$matrix" | tr -d '\n' | tr -s ' ')" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Canary · ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-app
+        with:
+          target: ${{ matrix.target }}
+          bundles: ${{ matrix.bundles }}
+          arch: ${{ matrix.arch }}
+          signing-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          macos-certificate: ${{ secrets.MACOS_CERTIFICATE }}
+          macos-certificate-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          channel: canary
+          version-override: ${{ needs.prepare.outputs.version }}
+
+  publish:
+    name: 生成 Canary 更新清单并发布
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 生成 Canary 更新清单
+        env:
+          RELEASE_CHANNEL: canary
+          RELEASE_TARGETS: ${{ needs.prepare.outputs.profile }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          ver="${{ needs.prepare.outputs.version }}"
+          sha="${{ needs.prepare.outputs.short_sha }}"
+          notes="$INPUT_NOTES"
+          if [ -z "$notes" ]; then
+            git fetch --depth=50 origin main || true
+            diff_log=""
+            if git rev-parse --verify origin/main >/dev/null 2>&1; then
+              diff_log="$(git log --oneline -n 20 origin/main..HEAD || true)"
+            fi
+            if [ -n "$diff_log" ]; then
+              notes="P2PCLI Canary ${ver} (${sha})
+
+          相对 main 的测试提交：
+          ${diff_log}"
+            else
+              notes="P2PCLI Canary ${ver} (${sha})"
+            fi
+          fi
+          RELEASE_NOTES="$notes" node scripts/app-release.mjs
+          cat dist/latest.json
+          cat dist/SHA256SUMS
+          {
+            echo "RELEASE_NOTES<<__P2PCLI_CANARY_NOTES__"
+            printf '%s\n' "$notes"
+            echo "__P2PCLI_CANARY_NOTES__"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canary-manifest
+          path: |
+            dist/latest.json
+            dist/SHA256SUMS
+
+      - name: 发布 Canary Pre-release 与滚动更新清单
+        if: ${{ needs.prepare.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${{ needs.prepare.outputs.version }}"
+          tag="${{ needs.prepare.outputs.tag }}"
+          profile="${{ needs.prepare.outputs.profile }}"
+          keep="${{ inputs.keep_releases || '5' }}"
+
+          cat <<EOF > release-body.md
+          ${RELEASE_NOTES}
+
+          > 开发者预览版（\`P2PCLI Canary\`），与正式版 \`P2PCLI\` 独立安装、独立数据目录、互不覆写，仅追踪 \`canary\` 更新通道。
+          > 构建矩阵：\`${profile}\` · 提交：\`${GITHUB_SHA}\`
+
+          SHA256SUMS 可核对下载完整性。便携版需保持同目录内 \`portable\` 文件完整。
+          EOF
+
+          # 1. 创建不可变历史 Pre-release（承载实体安装包与 .sig）
+          gh release create "$tag" \
+            dist/* \
+            --target "$GITHUB_SHA" \
+            --title "P2PCLI Canary ${ver}" \
+            --notes-file release-body.md \
+            --prerelease \
+            --latest=false
+
+          # 2. 更新固定滚动 Pre-release 标签 canary（仅承载 latest.json，绝不标记为 Latest）
+          cat <<EOF > rolling-body.md
+          本 Pre-release 为 \`P2PCLI Canary\` 在线更新固定通道指针（\`latest.json\`）。
+          当前最新版本：**[${ver}](https://github.com/${{ github.repository }}/releases/tag/${tag})**
+
+          普通用户请下载主页标记 **Latest** 的正式稳定版；开发测试用请安装 \`P2PCLI Canary\`，软件会自动从本通道检查并安装后续 Canary 更新。
+          EOF
+
+          if gh release view canary >/dev/null 2>&1; then
+            gh release upload canary dist/latest.json --clobber
+            gh release edit canary \
+              --title "P2PCLI Canary (在线更新通道)" \
+              --notes-file rolling-body.md \
+              --prerelease
+          else
+            gh release create canary \
+              dist/latest.json \
+              --target "$GITHUB_SHA" \
+              --title "P2PCLI Canary (在线更新通道)" \
+              --notes-file rolling-body.md \
+              --prerelease \
+              --latest=false
+          fi
+
+          # 3. 清理更早的历史 canary-v* Pre-release（仅保留最近 N 个，不动 canary 指针与正式版）
+          if [[ "$keep" =~ ^[0-9]+$ ]] && [ "$keep" -gt 0 ]; then
+            old_tags="$(gh release list --limit 100 --json tagName,isPrerelease,publishedAt \
+              --jq "[.[] | select(.isPrerelease and (.tagName | startswith(\"canary-v\")))] | sort_by(.publishedAt) | reverse | .[$keep:] | .[].tagName")"
+            for old_tag in $old_tags; do
+              if [ "$old_tag" != "$tag" ] && [ "$old_tag" != "canary" ]; then
+                echo "清理旧 Canary Pre-release：$old_tag"
+                gh release delete "$old_tag" --yes --cleanup-tag || true
+              fi
+            done
+          fi

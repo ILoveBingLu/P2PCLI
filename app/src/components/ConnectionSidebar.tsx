@@ -1,13 +1,20 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Accordion } from "@heroui/react";
-import { ArrowUpRight, Copy, FileUp, FolderUp, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Trash2 } from "lucide-react";
-import { api, pathLabel, type DeviceStatus, type NearbyDevice, type Overview, type PathInfo, type TerminalSession, type TerminalSessionSnapshot } from "../api";
+import { ArrowRightLeft, ArrowUpRight, Cable, ClipboardCopy, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Share2, Square, Star, Trash2 } from "lucide-react";
+import { api, pathLabel, type Connected, type DeviceStatus, type ForwardView, type NearbyDevice, type Overview, type PathInfo, type ReverseView, type TerminalSession, type TerminalSessionSnapshot } from "../api";
+import { lendProxy } from "../lib/lending";
+import { isMobile } from "@/lib/platform";
+import { HopConnectDialog } from "./HopConnectDialog";
+import { PortForwardsDialog } from "./PortForwards";
+import { OpenInEditorDialog } from "./OpenInEditorDialog";
+import { OpenWebIdeDialog } from "./OpenWebIdeDialog";
 import { writeClipboardText } from "../lib/clipboard";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/toast";
 import { PlatformIcon } from "./PlatformIcon";
+import { GithubMark, REPO_URL } from "./GithubMark";
 import { DeviceSessions, type SidebarTab } from "./DeviceSessions";
 import { RemarkDialog } from "./RemarkDialog";
 import { useRemarks } from "./Remarks";
@@ -20,7 +27,7 @@ const EXPANDED_DEVICES_KEY = "p2pcli.sidebar.expanded-devices";
 /** 本机那一行第一次出现时默认展开，之后听用户的 */
 const LOCAL_SEEDED_KEY = "p2pcli.sidebar.local-seeded";
 
-export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, onConnect, onConnectLan, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
+export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, clipSyncEndpoints = [], onToggleClipSync, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
   ov: Overview | null;
   liveSessions: Record<number, TerminalSessionSnapshot>;
   busy: boolean;
@@ -32,9 +39,17 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   paths: Record<number, PathInfo>;
   activeKey: number | null;
   sessionTarget: SessionTarget | null;
+  /** 端口转发、反向转发（借网）：设备的右键菜单里也能开、能停 */
+  forwards: ForwardView[];
+  reverses: ReverseView[];
+  clipSyncEndpoints?: string[];
+  onToggleClipSync?: (endpointId: string, connId?: number, deviceName?: string) => void;
+  onForwardsChanged: () => void;
   onConnect: (code: string) => void;
   /** 局域网里的设备按公钥连，不经过牵线服务器 */
   onConnectLan: (device: NearbyDevice) => void;
+  /** 通过好友加密跳板直连成功 */
+  onHopConnected?: (res: Connected) => void;
   onRefresh: () => void;
   onOpenSession: (target: SessionTarget, sessionId?: string) => void;
   onShowSessions: (target: SessionTarget) => void;
@@ -153,6 +168,101 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
           openRemoteControl({ endpoint_id: device.endpoint_id, name: deviceLabel(device), platform: device.platform });
         } }]
       : [];
+  // 借网、端口转发、独立剪贴板同步：要一条连上的连接。没连上就先连，连上以后接着做
+  type DeviceAction = "lend" | "lendRelay" | "ports" | "editor" | "webide" | "clipSync";
+  const pendingAction = useRef<{ endpointId: string; name: string; kind: DeviceAction; at: number } | null>(null);
+  const [portsTarget, setPortsTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
+  const [editorTarget, setEditorTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
+  const [webIdeTarget, setWebIdeTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
+  const [hopTarget, setHopTarget] = useState<{ endpointId: string; name: string } | null>(null);
+  /** 这台设备已经连上的连接（正在看它的会话页，或者开着的终端标签） */
+  const openTarget = (endpointId: string): SessionTarget | undefined =>
+    sessionTarget?.info.endpoint_id === endpointId ? sessionTarget : tabs.find((tab) => tab.info.endpoint_id === endpointId && tab.state === "open");
+  /** 正在把本机代理借给这台设备的那个反向转发（关了标签也还在借的也算） */
+  const lendingFor = (endpointId: string) => reverses.find((r) => r.proxy && r.endpoint_id === endpointId);
+  /** 这台设备上正在转发的端口（关了标签也不停） */
+  const forwardsFor = (endpointId: string) => forwards.filter((f) => f.endpoint_id === endpointId);
+  const runAction = (kind: DeviceAction, target: SessionTarget, name: string) => {
+    if (kind === "ports") return setPortsTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
+    if (kind === "editor") return setEditorTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
+    if (kind === "webide") return setWebIdeTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
+    if (kind === "clipSync") {
+      onToggleClipSync?.(target.info.endpoint_id, target.connId, name);
+      return;
+    }
+    if (kind === "lendRelay") {
+      void api.friendRelayLendToPeer(target.connId, name, 86_400)
+        .then((res) => {
+          if (res.accepted) {
+            toast.success(t("「{{name}}」已采用你的好友中继名片，现可经由你的节点互连", { name }));
+          } else {
+            toast.notice(res.message || t("「{{name}}」暂未采用你借出的中继", { name }));
+          }
+        })
+        .catch((e) => toast.error(String(e)));
+      return;
+    }
+    void lendProxy(target.connId, name).then(onForwardsChanged);
+  };
+  useEffect(() => {
+    const pending = pendingAction.current;
+    if (!pending) return;
+    // 那次没连上：过了一分钟就不再等，免得以后手动连上时突然借网
+    if (Date.now() - pending.at > 60_000) {
+      pendingAction.current = null;
+      return;
+    }
+    const target = openTarget(pending.endpointId);
+    if (!target) return;
+    pendingAction.current = null;
+    runAction(pending.kind, target, pending.name);
+  });
+  const networkActions = (endpointId: string, name: string, platform: string, connect: () => void, disabled: boolean): MenuAction[] => {
+    const lending = lendingFor(endpointId);
+    const clipSyncActive = clipSyncEndpoints.includes(endpointId);
+    const target = openTarget(endpointId);
+    const act = (kind: DeviceAction) => {
+      if (target) return runAction(kind, target, name);
+      pendingAction.current = { endpointId, name, kind, at: Date.now() };
+      connect();
+    };
+    return [
+      lending
+        ? { id: "lend-stop", label: t("停止借网"), icon: <Square className="size-4" />, separated: true,
+          onAction: () => void api.stopReverse(lending.id).then(() => { onForwardsChanged(); toast.success(t("已停止借网")); }) }
+        : { id: "lend", label: t("把本机代理借给这台设备"), icon: <Globe className="size-4" />, separated: true, disabled, onAction: () => act("lend") },
+      ...(!isMobile
+        ? [{ id: "lend-relay", label: t("把我的中继借给这台设备"), icon: <Share2 className="size-4" />, disabled, onAction: () => act("lendRelay") }]
+        : []),
+      ...(!isMobile && onToggleClipSync
+        ? [
+            clipSyncActive
+              ? {
+                  id: "clip-sync-stop",
+                  label: t("停止同步剪贴板"),
+                  icon: <Square className="size-4" />,
+                  onAction: () => onToggleClipSync(endpointId, target?.connId, name),
+                }
+              : {
+                  id: "clip-sync-start",
+                  label: t("同步剪贴板（零画面流量）"),
+                  icon: <ClipboardCopy className="size-4" />,
+                  disabled,
+                  onAction: () => act("clipSync"),
+                },
+          ]
+        : []),
+      { id: "hop-connect", label: t("通过此好友跳板连接…"), icon: <ArrowRightLeft className="size-4" />, disabled: busy, onAction: () => setHopTarget({ endpointId, name }) },
+      { id: "ports", label: t("端口转发…"), icon: <Cable className="size-4" />, disabled, onAction: () => act("ports") },
+      // 用本机 VS Code / Cursor 经 SSH 打开、或网页版 VS Code：受控机需是电脑端
+      ...(["macos", "windows", "linux"].includes(platform)
+        ? [
+            { id: "editor", label: t("用本机 VS Code 打开…"), icon: <Code2 className="size-4" />, disabled, onAction: () => act("editor") },
+            { id: "webide", label: t("用网页版 VS Code 打开…"), icon: <Globe className="size-4" />, disabled, onAction: () => act("webide") },
+          ]
+        : []),
+    ];
+  };
   const sendActions = (endpointId: string, disabled: boolean): MenuAction[] => [
     { id: "send-files", label: t("发送文件…"), icon: <FileUp className="size-4" />, disabled, separated: true, onAction: () => void sendTo(endpointId, false) },
     { id: "send-folder", label: t("发送文件夹…"), icon: <FolderUp className="size-4" />, disabled, onAction: () => void sendTo(endpointId, true) },
@@ -182,6 +292,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
       actions = [
         ...actions,
         ...controlAction(device, target, () => connectDevice(device), !target && (busy || offline)),
+        ...networkActions(endpointId, deviceLabel(device), device.platform, () => connectDevice(device), !target && (busy || offline)),
         { id: "remark", label: deviceRemark(device).trim() ? t("修改备注") : t("添加备注"), icon: <Pencil className="size-4" />, onAction: () => setRemarkTarget({ endpointId, name: device.name, remark: deviceRemark(device) }) },
         ...sendActions(endpointId, !target && offline),
         { id: "copy", label: t("复制设备码"), icon: <Copy className="size-4" />, onAction: () => void copyCode(device.code) },
@@ -201,6 +312,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         ? [{ id: "new", label: t("新建会话"), icon: <Plus className="size-4" />, onAction: () => onOpenSession(target) }]
         : [{ id: "connect", label: t("连接"), icon: <ArrowUpRight className="size-4" />, disabled: busy || !device.online, onAction: () => onConnectLan(device) }];
       actions.push(...controlAction(device, target, () => onConnectLan(device), !target && (busy || !device.online)));
+      actions.push(...networkActions(endpointId, deviceLabel(device), device.platform, () => onConnectLan(device), !target && (busy || !device.online)));
       actions.push({
           id: "remark",
           label: deviceRemark(device) ? t("修改备注") : t("添加备注"),
@@ -228,6 +340,32 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
           toast.success(t("设备备注已保存"));
         }}
       />
+      {portsTarget && (
+        <PortForwardsDialog open onOpenChange={(next) => !next && setPortsTarget(null)}
+          connId={portsTarget.connId} deviceName={portsTarget.name}
+          forwards={forwardsFor(portsTarget.endpointId)}
+          reverses={reverses.filter((f) => f.endpoint_id === portsTarget.endpointId)}
+          onChanged={onForwardsChanged} />
+      )}
+      {editorTarget && (
+        <OpenInEditorDialog open onOpenChange={(next) => !next && setEditorTarget(null)}
+          connId={editorTarget.connId} endpointId={editorTarget.endpointId} deviceName={editorTarget.name} />
+      )}
+      {webIdeTarget && (
+        <OpenWebIdeDialog open onOpenChange={(next) => !next && setWebIdeTarget(null)}
+          connId={webIdeTarget.connId} endpointId={webIdeTarget.endpointId} deviceName={webIdeTarget.name}
+          onStateChanged={onForwardsChanged} />
+      )}
+      {hopTarget && (
+        <HopConnectDialog
+          open
+          onOpenChange={(next) => !next && setHopTarget(null)}
+          helperEndpointId={hopTarget.endpointId}
+          helperName={hopTarget.name}
+          ov={ov}
+          onConnected={(res) => onHopConnected?.(res)}
+        />
+      )}
       <div className="connection-sidebar-inner">
         <CollaborationSidebarStatus />
         <Accordion allowsMultipleExpanded expandedKeys={expandedSections}
@@ -315,6 +453,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
                   title={device.online ? t("连接 {{value}}", { value: deviceLabel(device) }) : t("{{value}} · 离线", { value: deviceLabel(device) })} onClick={() => onConnectLan(device)}>
                   {deviceIcon(device.endpoint_id, device.platform)}
                   <span className="min-w-0 flex-1 truncate text-left">{deviceLabel(device)}</span>
+                  {clipSyncEndpoints.includes(device.endpoint_id) && (
+                    <span className="lan-mark lend-mark" title={t("正在与这台设备双向同步剪贴板（零画面流量），右键可以停止")}>
+                      <ClipboardCopy aria-hidden="true" /><span className="sr-only">{t("剪贴板同步中")}</span>
+                    </span>
+                  )}
                 </Button>
                 </CollaborationAnchor>
                 </div>
@@ -365,6 +508,21 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
                             <House aria-hidden="true" /><span className="sr-only">{t("局域网")}</span>
                           </span>
                         )}
+                        {forwardsFor(device.endpoint_id).length > 0 && (
+                          <span className="lan-mark lend-mark" title={t("正在转发这台设备上的 {{count}} 个端口，关了终端标签也不停，右键「端口转发…」可以管理", { count: forwardsFor(device.endpoint_id).length })}>
+                            <Cable aria-hidden="true" /><span className="sr-only">{t("端口转发中")}</span>
+                          </span>
+                        )}
+                        {lendingFor(device.endpoint_id) && (
+                          <span className="lan-mark lend-mark" title={t("正在把本机代理借给这台设备，右键可以停止")}>
+                            <Globe aria-hidden="true" /><span className="sr-only">{t("借网中")}</span>
+                          </span>
+                        )}
+                        {clipSyncEndpoints.includes(device.endpoint_id) && (
+                          <span className="lan-mark lend-mark" title={t("正在与这台设备双向同步剪贴板（零画面流量），右键可以停止")}>
+                            <ClipboardCopy aria-hidden="true" /><span className="sr-only">{t("剪贴板同步中")}</span>
+                          </span>
+                        )}
                         <PresenceLabel status={status} connected={!!pathTarget} path={pathTarget ? paths[pathTarget.connId] : undefined} />
                       </Button>
                       <Accordion.Trigger className="w-8 min-w-0 flex-none justify-center rounded-lg p-2"
@@ -403,6 +561,16 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
           </Accordion.Panel>
         </Accordion.Item>
         </Accordion>
+      </div>
+      {/* 固定在侧边栏底部，不跟着列表滚：去 GitHub 点个 Star */}
+      <div className="sidebar-footer">
+        <Button variant="outline" size="sm" className="sidebar-star-button"
+          title={t("打开 GitHub 仓库，觉得好用欢迎点个 Star")}
+          onClick={() => { api.openUrl(REPO_URL).catch((e) => toast.error(String(e))); }}>
+          <GithubMark className="size-3.5" />
+          <span className="min-w-0 flex-1 truncate text-left">{t("在 GitHub 上点个 Star")}</span>
+          <Star className="sidebar-star-icon" aria-hidden="true" />
+        </Button>
       </div>
     </aside>
   );

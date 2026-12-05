@@ -101,9 +101,13 @@ test("Tauri selects one platform's sidecar and license directory", async () => {
   assert.equal(base.build.beforeDevCommand, "pnpm run dev:web");
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(pkg.scripts.dev, "node scripts/dev-desktop.mjs");
-  for (const [platform, name] of [["windows", "psmux"], ["macos", "tmux"], ["linux", "p2pcli-tmux"]]) {
+  for (const [platform, name, extra] of [
+    ["windows", "psmux", ["binaries/p2pcli-service"]],
+    ["macos", "tmux", []],
+    ["linux", "p2pcli-tmux", []],
+  ]) {
     const config = await read(`tauri.${platform}.conf.json`);
-    assert.deepEqual(config.bundle.externalBin, [`binaries/${name}`, "binaries/p2pcli"]);
+    assert.deepEqual(config.bundle.externalBin, [`binaries/${name}`, "binaries/p2pcli", ...extra]);
     assert.deepEqual(config.bundle.resources, { [`resources/session-tools/${platform}/`]: "session-tools/" });
   }
 });

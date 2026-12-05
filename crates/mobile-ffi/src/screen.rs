@@ -324,7 +324,8 @@ fn started_view(s: core::ScreenStarted) -> ScreenStartedView {
         display: s.display,
         control: s.control,
         control_note: s.control_note,
-        text_input: s.text_input,
+        // 被连方认得后加的几种输入（直接送文字、锁定鼠标）时才能直接送文字
+        text_input: s.input_v2,
     }
 }
 
@@ -365,7 +366,13 @@ pub(crate) async fn open(
         // 手机的解码器认 SPS 里的范围标记，用视频范围、sRGB、4:2:0 最稳
         color_tags: false,
         wide_gamut: false,
-        yuv444: false,
+        chroma444: false,
+        // 手机屏幕按 60 帧算，多了显示不出来还费电
+        refresh_hz: 60,
+        // 桌面端后加的这些手机先不接：剪贴板互通、声音、麦克风、快捷键转换（手机上修饰键是自己点的）、
+        // 锁定键同步、专属虚拟屏、管理员窗口提示。不带就是不要，被连方也不会发相应的消息。
+        // 弱网自动降分辨率、静止补清晰按默认开着
+        ..Default::default()
     };
     let (started, mut input, mut output) = remote.open_screen(open).await.map_err(P2pError::from_anyhow)?;
     let started = started_view(started);
@@ -430,13 +437,16 @@ pub(crate) async fn open(
                     HostMsg::Paused { reason } => listener.on_paused(reason == PauseReason::Relay),
                     HostMsg::Resumed => listener.on_resumed(),
                     HostMsg::Switched { display } => listener.on_switched(display),
-                    HostMsg::Stats { bitrate, fps } => listener.on_stats(bitrate, fps),
+                    HostMsg::Stats { bitrate, fps, .. } => listener.on_stats(bitrate, fps),
                     HostMsg::Cursor { x, y, visible } => listener.on_cursor(x, y, visible),
                     HostMsg::CursorShape { shape } => {
                         if let Some(s) = shape_view(shape) {
                             listener.on_cursor_shape(s);
                         }
                     }
+                    // 屏幕列表变了（对方换分辨率、建删虚拟屏）：手机上不换屏幕列表，切屏时以开始时的为准。
+                    // 剪贴板、锁定键、隐私屏、管理员窗口这些手机没要，被连方不会发
+                    _ => {}
                 },
                 Ok(None) => break None,
                 Err(e) => {

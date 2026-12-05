@@ -133,6 +133,9 @@ pub struct Task {
     pub version: u64,
     pub attempts: Vec<Attempt>,
     pub progress: Option<String>,
+    /// 最近一次打回重做时附带的修改意见（可选，兼容旧版数据）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requeue_note: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -184,6 +187,7 @@ pub enum Action {
     SessionRegister { name: String, mode: SessionMode, terminal: Option<TerminalRef>, cwd: Option<String> },
     SessionsList,
     SessionHeartbeat { available: bool },
+    SessionRemove { session_id: String },
     TaskCreate { spec: TaskSpec },
     TasksList,
     TaskGet { task_id: String },
@@ -194,8 +198,17 @@ pub enum Action {
     TaskCancel { task_id: String, expected_version: u64 },
     TaskStopAck { task_id: String, attempt_id: String, expected_version: u64 },
     TaskAccept { task_id: String, expected_version: u64 },
-    TaskRequeue { task_id: String, expected_version: u64 },
+    TaskRequeue {
+        task_id: String,
+        expected_version: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
     MessageSend { to: SessionRef, task_id: Option<String>, body: String },
+    MessagesList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
     Inbox,
     MessageDelivered { message_id: String },
     MessageConsume { message_id: String },
@@ -210,7 +223,7 @@ impl Action {
     pub fn is_read(&self) -> bool {
         matches!(self, Self::ProjectsList | Self::ProjectGet | Self::MembersList |
             Self::SessionsList | Self::TasksList | Self::TaskGet { .. } | Self::Inbox |
-            Self::EventsRead { .. } | Self::ArtifactsList { .. })
+            Self::MessagesList { .. } | Self::EventsRead { .. } | Self::ArtifactsList { .. })
     }
 }
 

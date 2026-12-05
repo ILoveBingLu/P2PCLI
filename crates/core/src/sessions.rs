@@ -21,7 +21,7 @@ use crate::proto::{TerminalDetails, TerminalSession};
 const SESSION_FORMAT: &str = "#{session_name}\t#{session_created}\t#{session_attached}\t#{status}\t#{window_index}\t#{window_name}\t#{session_windows}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_title}";
 const HEALTH_FORMAT: &str = "#{session_name}\t#{pid}\t#{socket_path}";
 const LAUNCHER_FORMAT: &str = "#{pane_pid}\t#{pane_current_command}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_in_mode}";
-const AGENT_INPUT_FORMAT: &str = "#{pane_pid}\t#{window_index}\t#{pane_index}\t#{pane_in_mode}\t#{bracket_paste_flag}\t#{cursor_y}\t#{pane_current_command}\t#{synchronize-panes}\t#{pane_title}";
+const AGENT_INPUT_FORMAT: &str = "#{pane_pid}\t#{window_index}\t#{pane_index}\t#{pane_in_mode}\t#{bracket_paste_flag}\t#{cursor_x}\t#{cursor_y}\t#{pane_current_command}\t#{synchronize-panes}\t#{pane_title}";
 
 /// 滚轮交给 tmux：本机终端只把滚轮（还有退出复制模式用的中键）发过来，点击、拖选、右键都留在本机。
 /// shell 里往上滚进复制模式翻历史，滚回底部自动退出；全屏程序要了鼠标就转给它；在备用屏幕又没要鼠标的（less、man）转成上下键。
@@ -324,6 +324,39 @@ impl SessionManager {
         Ok(())
     }
 
+    /// 向正在执行中的 AI 发送单个中断键（先尝试 Escape，必要时再发单次 Ctrl+C）。
+    /// 若 AI 已经回到空闲，直接返回 Ok(false)，绝不误杀已空闲的 AI CLI，也绝不向裸 shell 发送按键。
+    pub async fn interrupt_agent(&self, owner: &str, id: &str, expected: &str, hard: bool) -> Result<bool> {
+        let name = Self::name(owner, id)?;
+        let _gate = self.gate.lock().await;
+        let _approval_gate = self.approval_gate.lock().await;
+        let out = self.command(&["display-message", "-p", "-t", &name, AGENT_INPUT_FORMAT]).await?;
+        if !out.status.success() { bail!("会话已结束"); }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let fields: Vec<_> = text.trim_end_matches(['\r', '\n']).splitn(10, '\t').collect();
+        if fields.len() != 10 || fields[3] != "0" {
+            bail!("终端处于复制模式，未发送中断键");
+        }
+        if fields[7].is_empty() || crate::launchers::is_shell(fields[7]) {
+            bail!("终端前台不是 AI，未发送中断键");
+        }
+        let (pid, kind, _) = self.processes.lock().unwrap().fresh_agent_under(fields[0].parse()?)
+            .context("AI 已退出，未发送中断键")?;
+        if kind != expected { bail!("AI 类型已变化，未发送中断键"); }
+        let pane = format!("{name}:{}.{}", fields[1].parse::<u32>()?, fields[2].parse::<u32>()?);
+        let out = self.command(&["capture-pane", "-p", "-t", &pane]).await?;
+        if !out.status.success() { bail!("无法确认 AI 状态"); }
+        let screen = String::from_utf8_lossy(&out.stdout);
+        let state = agents::state(fields[9], &screen);
+        let has_approval = self.parse_approval(&pane, kind, pid, &screen).await.is_some();
+        if state == agents::AgentState::Idle && !has_approval {
+            return Ok(false);
+        }
+        let key = if hard { "C-c" } else { "Escape" };
+        self.checked(&["send-keys", "-t", &pane, key]).await?;
+        Ok(true)
+    }
+
     pub async fn send_agent_message(&self, owner: &str, id: &str, kind: &str, request_id: &str, text: &str) -> Result<()> {
         let name = Self::name(owner, id)?;
         if request_id.is_empty() || request_id.len() > 512 || text.is_empty() || text.len() > 16_000 ||
@@ -380,13 +413,13 @@ impl SessionManager {
         let out = self.command(&["display-message", "-p", "-t", target, AGENT_INPUT_FORMAT]).await?;
         if !out.status.success() { bail!("会话已结束"); }
         let text = String::from_utf8_lossy(&out.stdout);
-        let fields: Vec<_> = text.trim_end_matches(['\r', '\n']).splitn(9, '\t').collect();
+        let fields: Vec<_> = text.trim_end_matches(['\r', '\n']).splitn(10, '\t').collect();
         // psmux wraps send-paste explicitly but does not expose bracket_paste_flag.
-        if fields.len() != 9 || fields[3] != "0" || (!cfg!(windows) && fields[4] != "1") {
+        if fields.len() != 10 || fields[3] != "0" || (!cfg!(windows) && fields[4] != "1") {
             bail!("终端暂不支持安全自动接入，请退出复制模式或更新会话组件");
         }
-        if !matches!(fields[7], "0" | "off") { bail!("请关闭终端同步输入后再连接协作"); }
-        if fields[6].is_empty() || crate::launchers::is_shell(fields[6]) {
+        if !matches!(fields[8], "0" | "off") { bail!("请关闭终端同步输入后再连接协作"); }
+        if fields[7].is_empty() || crate::launchers::is_shell(fields[7]) {
             bail!("终端前台不是 AI，未发送接入请求");
         }
         let (pid, kind, _) = self.processes.lock().unwrap().fresh_agent_under(fields[0].parse()?)
@@ -397,12 +430,20 @@ impl SessionManager {
         let out = self.command(&["capture-pane", "-p", "-t", &pane]).await?;
         if !out.status.success() { bail!("无法确认 AI 输入状态"); }
         let screen = String::from_utf8_lossy(&out.stdout);
-        if agents::state(fields[8], &screen) != agents::AgentState::Idle ||
+        if agents::state(fields[9], &screen) != agents::AgentState::Idle ||
             self.parse_approval(&pane, kind, pid, &screen).await.is_some() {
             bail!("AI 正在工作或等待授权，请处理后重新连接协作");
         }
-        if empty && !empty_agent_prompt(&screen, fields[5].parse()?) {
-            bail!("AI 输入框非空或无法识别，请清空终端输入后重新连接协作");
+        if empty {
+            let cursor_x: usize = fields[5].parse()?;
+            let cursor_y: usize = fields[6].parse()?;
+            let styled = self.command(&["capture-pane", "-p", "-e", "-t", &pane]).await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+            if !empty_agent_prompt(&screen, styled.as_deref(), cursor_x, cursor_y) {
+                bail!("AI 输入框非空或无法识别，请清空终端输入后重新连接协作");
+            }
         }
         Ok((pid, pane))
     }
@@ -414,7 +455,8 @@ impl SessionManager {
     }
 
     #[cfg(feature = "host")]
-    pub async fn attach(&self, owner: &str, requested: Option<&str>, cols: u16, rows: u16) -> Result<(CommandBuilder, String)> {
+    /// env：新建会话时额外加的环境变量（借网时的代理）；恢复已有的会话时用不上，里面的 shell 早就起来了
+    pub async fn attach(&self, owner: &str, requested: Option<&str>, cols: u16, rows: u16, env: &[(String, String)]) -> Result<(CommandBuilder, String)> {
         let _gate = self.gate.lock().await;
         let id = requested.map(str::to_string).unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
         let name = Self::name(owner, &id)?;
@@ -428,7 +470,17 @@ impl SessionManager {
         } else {
             let cols = cols.max(2).to_string();
             let rows = rows.max(2).to_string();
-            self.checked(&["new-session", "-d", "-s", &name, "-x", &cols, "-y", &rows]).await?;
+            let base = ["new-session", "-d", "-s", &name, "-x", &cols, "-y", &rows];
+            let with_env: Vec<String> = env.iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]).collect();
+            let mut args: Vec<&str> = base.to_vec();
+            args.extend(with_env.iter().map(String::as_str));
+            if env.is_empty() || self.checked(&args).await.is_err() {
+                // 老 tmux（3.2 以前）、psmux 不认 -e：不带环境变量照样建
+                if !env.is_empty() {
+                    tracing::warn!(namespace = %self.namespace, terminal = %name, "会话管理器不支持 -e，这个会话不走借来的代理");
+                }
+                self.checked(&base).await?;
+            }
             self.health.lock().unwrap().sessions.insert(name.clone(), String::new());
             tracing::info!(namespace = %self.namespace, terminal = %name, "后台会话已创建");
             // Per-session options only: never change the user's unrelated tmux sessions.
@@ -469,22 +521,34 @@ impl SessionManager {
     }
 
     pub async fn installed_agents(&self, refresh: bool) -> Result<Vec<crate::launchers::InstalledAgent>> {
-        let mut cache = self.installed.lock().await;
-        if !refresh {
-            if let Some((at, agents)) = cache.as_ref() {
-                if at.elapsed() < Duration::from_secs(300) { return Ok(agents.clone()); }
+        let agents = {
+            let mut cache = self.installed.lock().await;
+            let hit = (!refresh)
+                .then(|| {
+                    cache
+                        .as_ref()
+                        .filter(|(at, _)| at.elapsed() < Duration::from_secs(300))
+                        .map(|(_, agents)| agents.clone())
+                })
+                .flatten();
+            match hit {
+                Some(agents) => agents,
+                None => {
+                    let agents = crate::launchers::scan().await?;
+                    *cache = Some((std::time::Instant::now(), agents.clone()));
+                    agents
+                }
             }
-        }
-        let agents = crate::launchers::scan().await?;
-        *cache = Some((std::time::Instant::now(), agents.clone()));
-        Ok(agents)
+        };
+        let commands = self.agent_commands.read().unwrap().clone();
+        Ok(crate::launchers::merge_configured_agents(agents, &commands))
     }
 
     async fn shell_ready(&self, name: &str, fresh: bool) -> Result<bool> {
         let out = self.command(&["display-message", "-p", "-t", name, LAUNCHER_FORMAT]).await?;
         if !out.status.success() { return Ok(false); }
         let text = String::from_utf8_lossy(&out.stdout);
-        let fields: Vec<_> = text.trim_end().split('\t').collect();
+        let fields: Vec<_> = text.trim_end_matches(['\r', '\n']).split('\t').collect();
         if fields.len() != 6 || fields[4] != "0" || fields[5] != "0" { return Ok(false); }
         let (Ok(pid), Ok(x), Ok(y)) = (fields[0].parse::<u32>(), fields[2].parse::<usize>(), fields[3].parse::<usize>()) else { return Ok(false) };
         if !self.processes.lock().unwrap().idle_shell(pid, fields[1], fresh) { return Ok(false); }
@@ -492,8 +556,8 @@ impl SessionManager {
         if !screen.status.success() { return Ok(false); }
         let text = String::from_utf8_lossy(&screen.stdout);
         let Some(line) = text.lines().nth(y) else { return Ok(false) };
-        // 宽字符占多列；光标必须在整行文字之后，不能位于已输入命令的中间。
-        Ok(x >= line.trim_end().chars().count() && crate::launchers::empty_prompt(line))
+        // 按显示列拆分后再校验：支持宽字符路径、右对齐 RPROMPT，并确保光标不处于已键入命令中间。
+        Ok(crate::launchers::empty_prompt_at_cursor(line, x))
     }
 
     pub async fn launch_agent(&self, owner: &str, id: &str, kind: &str, allow_bypass: bool) -> Result<()> {
@@ -617,11 +681,207 @@ fn status_text(value: Option<&str>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn empty_agent_prompt(screen: &str, row: usize) -> bool {
-    // Fail closed on placeholders, wrapped drafts and unrecognized input widgets.
-    screen.lines().nth(row).is_some_and(|line| {
-        matches!(line.trim().trim_matches(['│', '┃', '║']).trim(), ">" | "❯" | "›")
-    })
+/// 判断 AI 终端输入框是否为空：
+/// 1) 裸提示符行（`>`、`❯`、`›`，允许带左右框线）；
+/// 2) 带灰色/暗色占位文字（placeholder）的空输入框（如 Claude Code 的 `❯ Try "..."`、Codex 的 `› Ask...`、Gemini/Antigravity 的 `> Type...`），
+///    通过 `capture-pane -p -e` 的 ANSI SGR 样式确认剩余文字全为暗色/灰色占位符（允许首字符为反显假光标 `\x1b[7m`）；
+/// 3) 兼容 Ink 等全屏 TUI 把硬件光标停在底部状态栏的情况：仅当光标所在行下方没有输入草稿，才向上最多 6 行找最近的提示符行。
+/// 用户已输入的正常前景色草稿或多行续行一律返回 false（fail-closed）。
+fn empty_agent_prompt(screen: &str, styled: Option<&str>, cursor_x: usize, row: usize) -> bool {
+    let plain_lines: Vec<&str> = screen.lines().collect();
+    let styled_lines: Vec<&str> = styled.map(|s| s.lines().collect()).unwrap_or_default();
+    let Some(&cursor_line) = plain_lines.get(row) else { return false };
+    if is_bare_prompt_line(cursor_line) {
+        return !has_wrapped_draft(&plain_lines, row);
+    }
+    if styled_lines.get(row).is_some_and(|s| is_dim_placeholder_prompt(cursor_line, s, Some(cursor_x))) {
+        return !has_wrapped_draft(&plain_lines, row);
+    }
+    // 如果当前行本身已有非空草稿文字（且像提示符行），立刻拒绝，不向上误找
+    if looks_like_prompt_line(cursor_line) {
+        return false;
+    }
+    // 某些 TUI（如 Ink）隐藏硬件光标并停在底部状态栏：向上最多 6 行找输入框提示符
+    let start = row.saturating_sub(6);
+    for idx in (start..row).rev() {
+        let line = plain_lines[idx];
+        if !looks_like_prompt_line(line) {
+            continue;
+        }
+        if is_bare_prompt_line(line) {
+            return !has_wrapped_draft(&plain_lines, idx);
+        }
+        if styled_lines.get(idx).is_some_and(|s| is_dim_placeholder_prompt(line, s, None)) {
+            return !has_wrapped_draft(&plain_lines, idx);
+        }
+        return false;
+    }
+    false
+}
+
+fn strip_box_edges(line: &str) -> &str {
+    line.trim().trim_matches(['│', '┃', '║']).trim()
+}
+
+fn is_prompt_glyph(c: char) -> bool {
+    matches!(c, '>' | '❯' | '›')
+}
+
+fn is_bare_prompt_line(line: &str) -> bool {
+    let core = strip_box_edges(line);
+    matches!(core, ">" | "❯" | "›")
+}
+
+fn looks_like_prompt_line(line: &str) -> bool {
+    let core = strip_box_edges(line);
+    let Some(first) = core.chars().next() else { return false };
+    if !is_prompt_glyph(first) { return false; }
+    let rest = &core[first.len_utf8()..];
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+/// 提示符行紧跟着下一行若仍是输入框内的非边框、非状态栏文字，说明有多行草稿，不能发消息
+fn has_wrapped_draft(lines: &[&str], prompt_row: usize) -> bool {
+    let Some(&next) = lines.get(prompt_row + 1) else { return false };
+    let trimmed = next.trim();
+    if trimmed.is_empty() || is_rule_line(trimmed) {
+        return false;
+    }
+    // 带竖框线的续行（如 `│ second line │`）视为多行草稿
+    if (trimmed.starts_with('│') || trimmed.starts_with('┃') || trimmed.starts_with('║'))
+        && !strip_box_edges(trimmed).is_empty()
+    {
+        return true;
+    }
+    // 紧跟在提示符下方且不是底部状态栏的非空文字一律按多行草稿保守拒绝
+    !is_footer_line(trimmed)
+}
+
+fn is_rule_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━' | '═' | '-' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | ' '
+            )
+        })
+}
+
+fn is_footer_line(trimmed: &str) -> bool {
+    trimmed.contains("shift+tab")
+        || trimmed.contains("esc to")
+        || trimmed.contains("? for shortcuts")
+        || trimmed.starts_with("⏵")
+        || trimmed.starts_with("▸")
+}
+
+#[derive(Clone, Copy, Default)]
+struct SgrStyle {
+    dim: bool,
+    inverse: bool,
+    muted_fg: bool,
+}
+
+impl SgrStyle {
+    fn is_placeholder(self) -> bool {
+        self.dim || self.muted_fg
+    }
+    fn apply(&mut self, params: &str) {
+        if params.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        let nums: Vec<u16> = params.split(';').map(|p| p.parse::<u16>().unwrap_or(0)).collect();
+        let mut i = 0;
+        while i < nums.len() {
+            match nums[i] {
+                0 => *self = Self::default(),
+                2 => self.dim = true,
+                22 => self.dim = false,
+                7 => self.inverse = true,
+                27 => self.inverse = false,
+                39 => self.muted_fg = false,
+                90 => self.muted_fg = true,
+                30..=37 | 91..=97 => self.muted_fg = false,
+                38 if i + 2 < nums.len() && nums[i + 1] == 5 => {
+                    let c = nums[i + 2];
+                    self.muted_fg = c == 8 || (236..=250).contains(&c);
+                    i += 2;
+                }
+                38 if i + 4 < nums.len() && nums[i + 1] == 2 => {
+                    let (r, g, b) = (nums[i + 2], nums[i + 3], nums[i + 4]);
+                    let hi = r.max(g).max(b);
+                    let lo = r.min(g).min(b);
+                    self.muted_fg = hi <= 175 && hi - lo <= 40;
+                    i += 4;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+/// 检查带 ANSI 样式的提示符行：提示符之后若仅有暗色/灰色占位符文字（允许第 1 个字符为反显假光标），返回 true
+fn is_dim_placeholder_prompt(plain_line: &str, styled_line: &str, cursor_x: Option<usize>) -> bool {
+    if !looks_like_prompt_line(plain_line) {
+        return false;
+    }
+    // 光标位置检查：光标之前（不含空白和框线）只能是单个提示符，不能有已键入的文字
+    if let Some(cx) = cursor_x {
+        let before: String = plain_line.chars().take(cx).collect();
+        let before_core = strip_box_edges(&before);
+        if !before_core.is_empty() && !matches!(before_core, ">" | "❯" | "›") {
+            return false;
+        }
+    }
+    // 逐字符解析 ANSI SGR 样式，确认提示符之后的非空白文字全部是暗色/灰色占位符（忽略边框和首字符反显假光标）
+    let mut style = SgrStyle::default();
+    let mut chars = styled_line.chars().peekable();
+    let mut saw_prompt = false;
+    let mut non_space_after = 0usize;
+    let mut dim_after = 0usize;
+    let mut normal_after = 0usize;
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                let mut seq = String::new();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() || ch == '~' {
+                        if ch == 'm' {
+                            style.apply(&seq);
+                        }
+                        break;
+                    }
+                    seq.push(ch);
+                }
+            }
+            continue;
+        }
+        if !saw_prompt {
+            if c.is_whitespace() || matches!(c, '│' | '┃' | '║') {
+                continue;
+            }
+            if is_prompt_glyph(c) {
+                saw_prompt = true;
+                continue;
+            }
+            return false;
+        }
+        if c.is_whitespace() || matches!(c, '│' | '┃' | '║') {
+            continue;
+        }
+        non_space_after += 1;
+        if style.is_placeholder() {
+            dim_after += 1;
+        } else if non_space_after == 1 && style.inverse {
+            // Ink 在空输入框的首字母上用反显画假光标（如 `\x1b[7mT\x1b[27m\x1b[2mry...`）
+        } else {
+            normal_after += 1;
+        }
+    }
+    saw_prompt && normal_after == 0 && (non_space_after == 0 || dim_after > 0)
 }
 
 #[cfg(feature = "host")]
@@ -661,13 +921,35 @@ mod tests {
     #[test]
     fn automatic_input_requires_an_empty_recognized_prompt() {
         for screen in [">\n", "❯ \n", "│ ›   │\n"] {
-            assert!(empty_agent_prompt(screen, 0));
+            assert!(empty_agent_prompt(screen, None, 2, 0));
         }
         for screen in ["", "$ ", "PS C:\\> ", "❯ existing draft", "❯ Try something", "› 1. Yes", "unknown widget"] {
-            assert!(!empty_agent_prompt(screen, 0));
+            assert!(!empty_agent_prompt(screen, None, 2, 0));
         }
-        assert!(!empty_agent_prompt("❯\nexisting draft", 1));
-        assert!(!empty_agent_prompt("❯", 5));
+        assert!(!empty_agent_prompt("❯\nexisting draft", None, 0, 1));
+        assert!(!empty_agent_prompt("❯", None, 1, 5));
+
+        // 真实 Claude Code 空输入框：反显假光标 + 暗色 placeholder
+        let claude_plain = "────────────────────────────────────────\n❯\u{a0}Try \"how does <filepath> work?\"\n────────────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
+        let claude_styled = "────────────────────────────────────────\n❯\u{a0}\x1b[7mT\x1b[27m\x1b[2mry \"how does <filepath> work?\"\x1b[22m\n────────────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
+        assert!(empty_agent_prompt(claude_plain, Some(claude_styled), 2, 1));
+        // 即使硬件光标停在底部状态栏，也能认出上方紧邻的空输入框
+        assert!(empty_agent_prompt(claude_plain, Some(claude_styled), 0, 3));
+
+        // 真实 Codex / Gemini 灰色占位文字
+        let gemini_plain = "│ > Type your message or @path/to/file │\n";
+        let gemini_styled = "│ > \x1b[90mType your message or @path/to/file\x1b[39m │\n";
+        assert!(empty_agent_prompt(gemini_plain, Some(gemini_styled), 4, 0));
+
+        // 用户已键入的正常前景色文字，即使把光标移回开头也必须拒绝
+        let draft_plain = "❯ fix login bug\n";
+        let draft_styled = "❯ \x1b[39mfix login bug\x1b[0m\n";
+        assert!(!empty_agent_prompt(draft_plain, Some(draft_styled), 2, 0));
+        assert!(!empty_agent_prompt(draft_plain, Some(draft_styled), 15, 0));
+
+        // 多行草稿必须拒绝
+        let multiline_plain = "│ > │\n│ second line of draft │\n";
+        assert!(!empty_agent_prompt(multiline_plain, None, 4, 0));
     }
 
     #[cfg(feature = "host")]

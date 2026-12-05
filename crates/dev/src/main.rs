@@ -97,9 +97,15 @@ enum Cmd {
         /// 请对方用 H.265（对方编不了会自己退回 H.264）
         #[arg(long)]
         h265: bool,
-        /// 请对方用 4:4:4（对方做不到会自己退回 4:2:0）
+        /// 请对方用真正的 4:4:4（H.265 Main 4:4:4，要带 --h265；对方编码器不支持就是 4:2:0）
         #[arg(long)]
         yuv444: bool,
+        /// 假装本机屏幕的刷新率（Hz）：对方帧率不超过它。0 是不报，对方只看自己的屏幕
+        #[arg(long, default_value_t = 0)]
+        hz: u32,
+        /// 同时收对方的声音：每秒打印收到几包、解出来的音量
+        #[arg(long)]
+        audio: bool,
     },
     /// 网络诊断：IPv6、NAT 类型、中继
     Diag,
@@ -129,6 +135,9 @@ enum Cmd {
         /// 跑完后再观察多少秒线路（看打洞有没有从中继切到直连）
         #[arg(long, default_value_t = 0)]
         watch: u64,
+        /// 跑之前把本机代理借给对方（主机:端口，写 socks5:// 开头是 SOCKS5），对方跑的命令走它
+        #[arg(long)]
+        borrow_proxy: Option<String>,
     },
 }
 
@@ -171,9 +180,9 @@ impl HostDelegate for CliDelegate {
 
     fn approve_screen(&self, req: ScreenRequest) -> BoxFuture<ScreenDecision> {
         let d = match self.screen {
-            ScreenMode::No => ScreenDecision { allow: false, control: false },
-            ScreenMode::View => ScreenDecision { allow: true, control: false },
-            ScreenMode::Control => ScreenDecision { allow: true, control: true },
+            ScreenMode::No => ScreenDecision { allow: false, control: false, privacy: false },
+            ScreenMode::View => ScreenDecision { allow: true, control: false, privacy: false },
+            ScreenMode::Control => ScreenDecision { allow: true, control: true, privacy: false },
         };
         eprintln!("【看画面请求】{}（{}）想要操作={}，决定 {d:?}", req.name, req.platform, req.control);
         Box::pin(async move { d })
@@ -243,6 +252,7 @@ async fn main() -> Result<()> {
             agent_commands: Default::default(),
             file_lanes: None,
             custom_transport: None,
+            ..Default::default()
         },
         Arc::new(CliDelegate { approve, screen }),
     )
@@ -259,7 +269,7 @@ async fn main() -> Result<()> {
     }
 
     match cli.cmd {
-        Cmd::Screen { target, password, seconds, quality, save, h265, yuv444 } => {
+        Cmd::Screen { target, password, seconds, quality, save, h265, yuv444, hz, audio } => {
             let remote = match connect_target(&node, &target, password).await {
                 Ok(r) => r,
                 Err(ConnectError::Rejected(c)) => bail!("被拒：{}", c.describe()),
@@ -278,7 +288,7 @@ async fn main() -> Result<()> {
                 "smooth" => p2pcli_core::screen::Quality::Smooth,
                 _ => p2pcli_core::screen::Quality::Balanced,
             };
-            watch_screen(&remote, &node.endpoint, quality, seconds, save, h265, yuv444).await?;
+            watch_screen(&remote, &node.endpoint, quality, seconds, save, h265, yuv444, hz, audio).await?;
             remote.close();
             node.shutdown().await;
             Ok(())
@@ -365,6 +375,7 @@ async fn main() -> Result<()> {
             password,
             run,
             watch,
+            borrow_proxy,
         } => {
             let started = Instant::now();
             let res = if normalize_code(&target).is_some() {
@@ -390,6 +401,17 @@ async fn main() -> Result<()> {
                 started.elapsed().as_millis(),
                 remote.path()
             );
+            let remote = Arc::new(remote);
+            let _lend = match borrow_proxy {
+                Some(proxy) => {
+                    let kind = if proxy.starts_with("socks5") { p2pcli_core::reverse::ProxyKind::Socks5 } else { p2pcli_core::reverse::ProxyKind::Http };
+                    let target = proxy.split("://").last().unwrap_or(&proxy).to_string();
+                    let f = p2pcli_core::reverse::ReverseForward::start(remote.clone(), 0, target, Some(kind)).await?;
+                    eprintln!("已把本机代理借给对方：对方的 127.0.0.1:{}", f.remote_port);
+                    Some(f)
+                }
+                None => None,
+            };
             let code = run_once(&remote, &run).await?;
             for i in 0..watch {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -414,7 +436,7 @@ async fn connect_target(node: &Node, target: &str, password: Option<String>) -> 
 
 /// 只看不操作：收画面、马上回确认，每秒打印一行
 #[allow(clippy::too_many_arguments)]
-async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p2pcli_core::screen::Quality, seconds: u64, save: Option<PathBuf>, h265: bool, yuv444: bool) -> Result<()> {
+async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p2pcli_core::screen::Quality, seconds: u64, save: Option<PathBuf>, h265: bool, yuv444: bool, hz: u32, audio: bool) -> Result<()> {
     use p2pcli_core::screen::{HostMsg, ScreenEvent, ScreenOpen, ViewerMsg};
     let started = Instant::now();
     let (info, mut input, mut output) = remote.open_screen(ScreenOpen {
@@ -424,13 +446,48 @@ async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p
         codecs: if h265 { vec![p2pcli_core::screen::VideoCodec::H265, p2pcli_core::screen::VideoCodec::H264] } else { vec![] },
         color_tags: true,
         wide_gamut: false,
-        yuv444,
+        chroma444: yuv444,
+        // 只看不操作，剪贴板不互通
+        clipboard: false,
+        refresh_hz: hz,
+        keyboard: None,
+        translate_keys: false,
+        audio,
+        ..Default::default()
     }).await?;
+    if audio {
+        if info.audio_token == 0 {
+            eprintln!("对方不能传声音");
+        } else {
+            let mut rx = remote.open_screen_audio(info.audio_token).await?;
+            tokio::spawn(async move {
+                let Ok(mut decoder) = p2pcli_core::screen_audio::Decoder::new() else { return };
+                let (mut packets, mut bytes, mut sum, mut samples) = (0u32, 0usize, 0f64, 0usize);
+                let mut tick = Instant::now();
+                while let Ok(Some((_ts, packet))) = rx.next().await {
+                    packets += 1;
+                    bytes += packet.len();
+                    if let Ok(pcm) = decoder.decode(&packet) {
+                        samples += pcm.len();
+                        sum += pcm.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>();
+                    }
+                    if tick.elapsed() >= Duration::from_secs(1) {
+                        let rms = if samples > 0 { (sum / samples as f64).sqrt() } else { 0.0 };
+                        eprintln!("声音：{packets} 包/秒，{:.0} kbps，均方根 {rms:.4}", bytes as f64 * 8.0 / 1000.0);
+                        (packets, bytes, sum, samples) = (0, 0, 0.0, 0);
+                        tick = Instant::now();
+                    }
+                }
+                eprintln!("声音流结束");
+            });
+        }
+    }
     // 帧间隔：看稳不稳。整段的都留着，最后算分位数；每秒打印这一秒最长的和超过 25 毫秒的次数
     let mut last_frame: Option<Instant> = None;
     let mut gaps: Vec<f64> = Vec::new();
     let (mut sec_max, mut sec_slow) = (0f64, 0u32);
-    let mut host_stats: Option<(u32, u32)> = None;
+    let mut host_stats: Option<(u32, u32, u32)> = None;
+    let mut last_encoder = None;
     // 本机发出去的（确认）丢了多少：反方向丢包会让对方以为网络堵了
     let mut sent_lost = { let s = remote.stats(endpoint); (s.sent_packets, s.lost_packets) };
     // 单独的任务读画面：读一帧不能被超时打断，不然读了一半的字节就丢了，后面全错位
@@ -522,7 +579,13 @@ async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p
                     }
                 }
             }
-            Some(ScreenEvent::Host(HostMsg::Stats { bitrate, fps })) => host_stats = Some((fps, bitrate)),
+            Some(ScreenEvent::Host(HostMsg::Stats { bitrate, fps, target_fps, encoder, encode_us, .. })) => {
+                host_stats = Some((fps, bitrate, target_fps));
+                if encoder != last_encoder {
+                    eprintln!("对方编码器：{encoder:?}，这一秒每帧编 {:.1} ms", encode_us as f64 / 1000.0);
+                    last_encoder = encoder;
+                }
+            }
             // 指针的消息太多，不打印
             Some(ScreenEvent::Host(HostMsg::Cursor { .. } | HostMsg::CursorShape { .. })) => {}
             Some(ScreenEvent::Host(m)) => eprintln!("对方：{m:?}"),
@@ -538,7 +601,7 @@ async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p
             eprintln!(
                 "{:>4.0}s  {:>3} 帧/秒  {:>6.2} Mbps  关键帧 {}  最长间隔 {:>4.0} ms  超 25 ms {:>2} 次  对方 {:?}  线路 {:?} {}ms",
                 started.elapsed().as_secs_f64(), (frames as f64 / secs).round(), bytes as f64 * 8.0 / secs / 1e6, keys,
-                sec_max, sec_slow, host_stats.map(|(f, b)| format!("{f} 帧 {:.1} Mbps", b as f64 / 1e6)).unwrap_or_default(),
+                sec_max, sec_slow, host_stats.map(|(f, b, t)| format!("{f}/{t} 帧 {:.1} Mbps", b as f64 / 1e6)).unwrap_or_default(),
                 path.kind, path.rtt_ms.unwrap_or(0)
             );
             (frames, bytes, keys, sec_max, sec_slow) = (0, 0, 0, 0.0, 0);

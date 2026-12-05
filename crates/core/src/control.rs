@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::{debug, warn};
@@ -20,8 +20,8 @@ use crate::collaboration::{delivery, model::Request as CollaborationRequest};
 use crate::files::{InboxItem, Transfer};
 use crate::node::{KnownDevice, Node};
 
-/// 桌面端的应用标识，数据目录按它起名，要和 tauri.conf.json 里的 identifier 一致
-pub const APP_IDENTIFIER: &str = "io.github.ilovebinglu.p2pcli";
+/// 桌面端的应用标识，数据目录按它起名，要和 tauri.conf.json（或 Canary 叠加配置）里的 identifier 一致
+pub const APP_IDENTIFIER: &str = crate::channel::APP_IDENTIFIER;
 
 /// 取当前在用的节点：桌面端改了设置会换节点，每个请求现取
 pub type NodeSource = Arc<dyn Fn() -> Arc<Node> + Send + Sync>;
@@ -74,6 +74,24 @@ pub enum Request {
     ListEntries { target: String, path: String },
     /// 编辑器的其他文件操作：找文件、搜内容、新建目录、改名、移到废纸篓
     Edit { target: String, request: crate::remote_ops::EditRequest },
+    /// 截对方一张屏幕（MCP 的 p2p_screenshot 用）：对方要同意，和查看画面一样
+    Screenshot {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u32>,
+    },
+    /// 接到对方电脑 localhost 的某个端口：回 PipeOpened 以后这条控制连接上就是原样的字节（给 OpenSSH 的 ProxyCommand 用）。
+    /// ssh 为真时不看 port，接对方的 SSH 服务（由对方挑），pubkey 交给对方记下、免密码登录
+    Pipe {
+        target: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ssh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pubkey: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +105,10 @@ pub enum Reply {
     Transfers { transfers: Vec<Transfer> },
     /// 还在连对方（对方可能要点同意），每秒报一次，命令行好给出提示
     Status { message: String },
+    /// 截好的图：PNG 的 base64。relay：这次走的是中继（图缩小过）
+    Screenshot { width: u32, height: u32, display: String, relay: bool, png: String },
+    /// 端口接通了，之后是原样的字节。relay：现在走的是中继（直连优先，中继只是兜底，会比较慢）
+    PipeOpened { relay: bool },
     /// 命令的一段输出，原始字节的 base64
     ExecOut { stderr: bool, data: String },
     /// 命令结束了
@@ -118,10 +140,42 @@ pub fn decode_output(data: &str) -> Vec<u8> {
     B64.decode(data).unwrap_or_default()
 }
 
-/// 桌面端的数据目录；P2PCLI_DATA_DIR 可以指定别的（一台机器开两份测试时用）
+/// 便携版（绿色版）的标记文件：程序旁边有它，数据就放在程序旁边，不用系统的用户目录。
+/// 文件内容是数据目录（相对标记文件所在的文件夹），空的就是旁边的 data 文件夹。
+/// 便携版 zip 里自带一个空的；命令行工具拷到 data\bin 里时旁边放一个写着 ".." 的，指回同一个数据目录
+pub const PORTABLE_MARKER: &str = "portable";
+
+/// 当前程序是便携版时的数据目录
+pub fn portable_data_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    portable_data_dir_at(exe.parent()?)
+}
+
+/// dir 里有便携版标记时，它指的数据目录
+pub fn portable_data_dir_at(dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dir.join(PORTABLE_MARKER)).ok()?;
+    let rel = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("data");
+    let path = dir.join(rel);
+    // 去掉 ".."，日志、提示里好看；文件夹还没建时就用原样拼的
+    Some(std::fs::canonicalize(&path).map(strip_verbatim).unwrap_or(path))
+}
+
+/// Windows 上 canonicalize 会加 \\?\ 前缀，有的程序不认
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// 桌面端的数据目录：P2PCLI_DATA_DIR 指定的（一台机器开两份测试时用）> 便携版旁边的 > 系统的用户目录
 pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("P2PCLI_DATA_DIR") {
         return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = portable_data_dir() {
+        return Some(dir);
     }
     let home = || std::env::var_os("HOME").map(PathBuf::from);
     let base = if cfg!(target_os = "macos") {
@@ -286,6 +340,32 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, node: NodeSource) 
             let Some(remote) = connect_remote(&node, &target, &mut w).await? else { return Ok(()) };
             let reply = remote.edit(request).await.map(|reply| Reply::EditDone { reply });
             send(&mut w, &reply_or_error(reply)).await?
+        }
+        Request::Screenshot { target, display, max_width } => {
+            let Some(remote) = connect_remote(&node, &target, &mut w).await? else { return Ok(()) };
+            let reply = remote.screenshot(display, max_width.unwrap_or(1440)).await.map(|(shot, display, relay)| Reply::Screenshot {
+                width: shot.width,
+                height: shot.height,
+                display,
+                relay,
+                png: B64.encode(&shot.png),
+            });
+            send(&mut w, &reply_or_error(reply)).await?
+        }
+        Request::Pipe { target, port, ssh, pubkey } => {
+            let Some(remote) = connect_remote(&node, &target, &mut w).await? else { return Ok(()) };
+            // SSH、IDE 是持续流量：直连优先，还在中继上的话先等一会儿直连
+            let path = remote.wait_direct(crate::path::DIRECT_WAIT).await;
+            let opened = if ssh { remote.open_ssh(pubkey).await } else { remote.open_port(port).await };
+            let tunnel = match opened {
+                Ok(t) => t,
+                Err(e) => return send(&mut w, &Reply::Error { message: format!("{e:#}") }).await,
+            };
+            send(&mut w, &Reply::PipeOpened { relay: path.kind == crate::path::PathKind::Relay }).await?;
+            // reader 里可能已经缓存了命令行紧跟着发来的字节，整个 BufReader 一起接上
+            if let Err(e) = tunnel.pipe_with(tokio::io::join(&mut reader, &mut w)).await {
+                tracing::debug!(port, "管道断开：{e:#}");
+            }
         }
     }
     let _ = w.shutdown().await;
@@ -470,6 +550,49 @@ pub async fn request_while(data_dir: &Path, req: &Request, mut on_reply: impl Fn
     Ok(())
 }
 
+/// 管道接到哪：对方 localhost 的某个端口，或者对方的 SSH 服务
+pub enum PipeTo {
+    Port(u16),
+    Ssh { pubkey: Option<String> },
+}
+
+/// 开一条到对方电脑 localhost:port 的管道（给 `p2pcli pipe` 用）：发请求，等到 PipeOpened，
+/// 之后返回的流上就是原样的字节。on_status 收到“正在连接”之类的提示；relay 告诉调用方现在走的是不是中继
+pub async fn open_pipe(
+    data_dir: &Path,
+    target: &str,
+    to: PipeTo,
+    mut on_status: impl FnMut(&str),
+) -> Result<(impl AsyncRead + AsyncWrite + Unpin, bool)> {
+    let stream = connect(data_dir).await?;
+    let (r, mut w) = tokio::io::split(stream);
+    let request = match to {
+        PipeTo::Port(port) => Request::Pipe { target: target.to_string(), port, ssh: false, pubkey: None },
+        PipeTo::Ssh { pubkey } => Request::Pipe { target: target.to_string(), port: 0, ssh: true, pubkey },
+    };
+    let mut line = serde_json::to_vec(&request)?;
+    line.push(b'\n');
+    w.write_all(&line).await?;
+    w.flush().await?;
+    let mut reader = BufReader::new(r);
+    loop {
+        let mut text = String::new();
+        if reader.read_line(&mut text).await? == 0 {
+            bail!("P2PCLI 没有回结果");
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str(&text).context("P2PCLI 回的消息看不懂，命令行和 P2PCLI 的版本可能不一致")? {
+            // 读完这一行就停：后面紧跟着的已经是对方端口发来的字节，留在 reader 的缓存里一起交出去
+            Reply::PipeOpened { relay } => return Ok((tokio::io::join(reader, w), relay)),
+            Reply::Status { message } => on_status(&message),
+            Reply::Error { message } => bail!(message),
+            other => bail!("意外的回复：{other:?}"),
+        }
+    }
+}
+
 fn not_running() -> anyhow::Error {
     anyhow!("P2PCLI 没在运行，先打开 P2PCLI")
 }
@@ -508,5 +631,25 @@ mod edit_tests {
         // LF 文件、单行原文都原样
         assert_eq!(match_line_endings("a\nb\n", "a\nb".into(), "x".into()), ("a\nb".into(), "x".into()));
         assert_eq!(match_line_endings("a\r\nb", "a".into(), "x\ny".into()), ("a".into(), "x\ny".into()));
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    /// 标记文件空的：数据在旁边的 data；写着 ".."：数据在上一层（命令行工具拷进 data\bin 时）；没有标记：不是便携版
+    #[test]
+    fn portable_marker_points_to_data_dir() {
+        let root = std::env::temp_dir().join(format!("p2pcli-portable-{}", std::process::id()));
+        let bin = root.join("data").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(portable_data_dir_at(&root), None);
+        std::fs::write(root.join(PORTABLE_MARKER), "").unwrap();
+        let data = portable_data_dir_at(&root).unwrap();
+        assert!(data.ends_with("data"), "{}", data.display());
+        std::fs::write(bin.join(PORTABLE_MARKER), "..\n").unwrap();
+        assert_eq!(portable_data_dir_at(&bin).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

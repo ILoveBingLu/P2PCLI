@@ -306,6 +306,7 @@ pub fn start(node: &Arc<Node>) {
             if let Err(error) = super::inbox::sync(&node, epoch).await {
                 tracing::warn!(%error, "协作收件同步失败");
             }
+            super::bridge::tick(&node, epoch).await;
             let candidates = match paths(node.host.collaboration.data_dir()) {
                 Ok(paths) => paths,
                 Err(error) => { tracing::warn!(%error, "无法读取协作发件队列"); continue; }

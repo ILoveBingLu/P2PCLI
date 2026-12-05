@@ -1,6 +1,7 @@
 # 编译和打包产物
 /target
 /app/dist
+/app/dist-rescue
 node_modules/
 /app/src-tauri/gen/
 /.cache/session-tools/
@@ -28,3 +29,4 @@ devices.db*
 .env*
 .workbuddy/
 /.claude/launch.json
+docs/

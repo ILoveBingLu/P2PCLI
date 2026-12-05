@@ -1,12 +1,13 @@
 [package]
 name = "p2pcli-server"
-version.workspace = true
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 p2pcli-core = { workspace = true, features = ["host"] }
 iroh.workspace = true
+iroh-relay = { version = "=1.4.1", features = ["server"] }
 tokio.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
@@ -15,8 +16,16 @@ tracing-subscriber.workspace = true
 rand.workspace = true
 rusqlite = { version = "0.41", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
+hex = "0.4"
+url = "2"
+qrcode = { version = "0.14", default-features = false }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+socket2 = "0.6"
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }

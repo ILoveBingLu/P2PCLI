@@ -357,7 +357,7 @@ impl Prober {
         }
         let mut addr = EndpointAddr::new(id);
         if let Some(rdv) = &self.rdv
-            && let Ok(Ok(found)) = timeout(Duration::from_secs(8), rdv.lookup(code)).await
+            && let Ok(Ok(found)) = timeout(Duration::from_secs(8), rdv.lookup_expected(code, Some(id))).await
         {
             match found {
                 RdvResponse::Found { endpoint_id, online, addr: found, .. } if endpoint_id == id => {

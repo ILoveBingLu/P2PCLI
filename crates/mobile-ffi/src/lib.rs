@@ -251,15 +251,19 @@ impl P2p {
         self.run(async move {
             let password = password.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
             let code = normalize_code(&target);
-            let res = match &code {
-                Some(c) => node.connect_code(c, password).await,
-                None => match target.trim().parse::<iroh::EndpointId>() {
-                    Ok(id) => node.connect_endpoint(id, password).await,
-                    Err(_) => match parse_server(&target) {
-                        Ok(addr) => node.connect_addr(addr, password).await,
-                        Err(_) => return Err(P2pError::failed("设备码是 9 位数字")),
+            let res = if p2pcli_core::ticket::is_connect_ticket(&target) {
+                node.connect_ticket_str(&target, password).await
+            } else {
+                match &code {
+                    Some(c) => node.connect_code(c, password).await,
+                    None => match target.trim().parse::<iroh::EndpointId>() {
+                        Ok(id) => node.connect_endpoint(id, password).await,
+                        Err(_) => match parse_server(&target) {
+                            Ok(addr) => node.connect_addr(addr, password).await,
+                            Err(_) => return Err(P2pError::failed("设备码是 9 位数字")),
+                        },
                     },
-                },
+                }
             };
             let remote = Arc::new(res.map_err(|e| match e {
                 ConnectError::Rejected(c) => P2pError::Rejected { reason: c.into(), detail: c.describe().into() },

@@ -27,7 +27,7 @@ pub struct SyntheticBackend;
 
 impl ScreenBackend for SyntheticBackend {
     fn displays(&self) -> Result<Vec<DisplayInfo>> {
-        Ok(vec![DisplayInfo { id: DISPLAY_ID.into(), name: "合成画面".into(), width: WIDTH, height: HEIGHT, primary: true }])
+        Ok(vec![DisplayInfo { id: DISPLAY_ID.into(), name: "合成画面".into(), width: WIDTH, height: HEIGHT, primary: true, ..Default::default() }])
     }
 
     fn check_capture(&self) -> Result<()> {
@@ -45,6 +45,10 @@ impl ScreenBackend for SyntheticBackend {
     fn inject(&self, screen: &str, ev: &InputEvent) -> Result<()> {
         debug!(screen, ?ev, "合成画面不注入键鼠");
         Ok(())
+    }
+
+    fn screenshot(&self, _display: &str, max_width: u32) -> Result<p2pcli_core::screen::Screenshot> {
+        super::shot::synthetic(WIDTH, HEIGHT, max_width)
     }
 }
 

@@ -1,11 +1,11 @@
 // 和 Rust 端对应的类型与调用
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { unwrapCollaboration, type CollaborationAction, type CollaborationReply, type CollaborationDelivery } from "./lib/collaboration";
+import { unwrapCollaboration, type CollaborationAction, type CollaborationReply, type CollaborationDelivery, type CollaborationSession } from "./lib/collaboration";
 import { t } from "@/i18n";
 import { isMobile } from "./lib/platform";
 import { pickPhoneFiles, stagePhoneFiles } from "./lib/phoneFiles";
 
-export type PathKind = "ipv6" | "ipv4" | "relay" | "local" | "unknown";
+export type PathKind = "ipv6" | "ipv4" | "relay" | "hop" | "local" | "unknown";
 export interface PathInfo {
   kind: PathKind;
   rtt_ms: number | null;
@@ -209,8 +209,94 @@ export interface LspOpened { lsp_id: number; server: string; root: string }
 
 /** 对方电脑上正在监听的端口 */
 export interface ListeningPort { port: number; process?: string; pid?: number }
-/** 一个正在进行的端口转发：对方的 remote_port 接到了本机的 local_port */
-export interface ForwardView { id: number; conn_id: number; remote_port: number; local_port: number; connections: number }
+/** 一个正在进行的端口转发：对方的 remote_port 接到了本机的 local_port。按设备记，关标签、断网都不停；
+ * saved 是记住了（本机端口固定，下次打开软件自动恢复）；problem 是本机端口被占、上次没连上对方这类问题 */
+export interface ForwardView {
+  id: number; endpoint_id: string; name: string; remote_port: number; local_port: number; connections: number;
+  saved: boolean; problem: string | null;
+}
+export type ProxyKind = "http" | "socks5";
+/** 反向端口转发：本机的 target 接到对方电脑的 127.0.0.1:remote_port；proxy 有值时是借网 */
+export interface ReverseView { id: number; conn_id: number; endpoint_id: string; remote_port: number; target: string; proxy: ProxyKind | null; connections: number }
+export type WebIdeBackendKind = "vscode_serve_web";
+export type WebIdeDataMode = "reuse" | "isolated";
+export type WebIdeProxyMode = "auto" | "direct" | "controller_proxy";
+export type WebIdeOpenMode = "app_window" | "browser";
+export type ControllerProxyExit = "direct_exit" | "external_proxy";
+export type WebIdeStage =
+  | "checking"
+  | "downloading_cli"
+  | "extracting_cli"
+  | "starting_server"
+  | "downloading_server"
+  | "need_proxy_fallback"
+  | "switching_proxy"
+  | "ready";
+export interface WebIdeStatus {
+  backend: WebIdeBackendKind;
+  supported: boolean;
+  unsupported_reason?: string | null;
+  os: string;
+  arch: string;
+  cli_installed: boolean;
+  cli_source?: string | null;
+  server_cached: boolean;
+  cached_commit?: string | null;
+  running: boolean;
+  port?: number | null;
+  token?: string | null;
+  data_mode: WebIdeDataMode;
+  proxy_mode: WebIdeProxyMode;
+  using_controller_proxy: boolean;
+  shim_port?: number | null;
+}
+export interface WebIdeStatusView {
+  supported_by_remote: boolean;
+  license_accepted: boolean;
+  app_window_available: boolean;
+  app_window_browser: string | null;
+  configured_proxy: string | null;
+  status: WebIdeStatus | null;
+  local_port: number | null;
+  url: string | null;
+  proxy_exit: ControllerProxyExit;
+}
+export interface WebIdeStartParams {
+  conn_id: number;
+  folder: string | null;
+  open_mode: WebIdeOpenMode;
+  data_mode: WebIdeDataMode;
+  proxy_mode: WebIdeProxyMode;
+  proxy_exit: ControllerProxyExit;
+  external_proxy: string | null;
+  force_update: boolean;
+  accept_license: boolean;
+  allow_relay_download: boolean;
+}
+export interface WebIdeStartedView {
+  url: string;
+  local_port: number;
+  remote_port: number;
+  opened_with: WebIdeOpenMode;
+  reused: boolean;
+  using_controller_proxy: boolean;
+  proxy_mode: WebIdeProxyMode;
+  data_mode: WebIdeDataMode;
+}
+export interface WebIdeProgress {
+  stage: WebIdeStage;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
+  percent?: number | null;
+  speed_bps?: number | null;
+  using_controller_proxy: boolean;
+  message: string;
+}
+export interface WebIdeProgressEvent {
+  conn_id: number;
+  endpoint_id: string;
+  progress: WebIdeProgress;
+}
 export type LspEventView = { kind: "message"; message: string } | { kind: "closed"; reason: string | null };
 
 export interface OpenedTerminal { term_id: number; session_id: string }
@@ -260,6 +346,13 @@ export type ServerState =
   | { state: "online" }
   | { state: "offline"; error: string };
 
+export interface RdvServerState {
+  address: string;
+  primary: boolean;
+  status: ServerState;
+  code: string | null;
+}
+
 export interface Overview {
   /** 本机自己：常驻的一条连接，侧边栏的“本机”用它开本地终端、读会话 */
   local?: { conn_id: number; info: RemoteInfo } | null;
@@ -271,6 +364,8 @@ export interface Overview {
   /** 配对密码固定了，重启也不变 */
   password_fixed: boolean;
   server: ServerState;
+  /** 各牵线服务器的逐台登记状态（内置双活启用时有多条） */
+  servers?: RdvServerState[];
   sessions: SessionSummary[];
   recent: RecentDevice[];
   remarks: Record<string, { device: string; sessions: Record<string, string> }>;
@@ -304,21 +399,91 @@ export interface ScreenRequest {
   name: string;
   platform: string;
   trusted: boolean;
+  /** 输对配对密码连进来的，界面直接放行，不会弹这个窗 */
+  by_password: boolean;
   control: boolean;
   /** 设置里只允许看 */
   view_only: boolean;
+}
+
+/** 谁能让本机盖上隐私屏：只有受信设备、能操作的都能、谁都不能 */
+export type PrivacyAllow = "trusted" | "all" | "off";
+
+export interface PrivacySettings {
+  allow: PrivacyAllow;
+  /** "black"、"preset0" ~ "preset2"、"image" */
+  background: string;
+  clock_off: boolean;
+  /** 自己写的那行字，空是默认的（写着谁在操作） */
+  message: string;
+  /** 增强模式：本机屏幕整个变黑（只有 macOS 支持） */
+  blackout?: boolean;
+}
+
+export interface ScreenTabEntry {
+  endpoint_id: string;
+  name: string;
+  platform: string;
+}
+
+export interface ScreenWindowStateView {
+  window_label: string;
+  is_hub: boolean;
+  tabs: ScreenTabEntry[];
+  active_endpoint_id: string;
+  pip: boolean;
+  pip_opacity: number;
+  native_opacity_supported: boolean;
 }
 
 export interface ScreenSettings {
   supported: boolean;
   enabled: boolean;
   view_only: boolean;
+  /** 这台电脑能开隐私屏 */
+  privacy_supported: boolean;
+  /** 这台电脑能开增强隐私屏（本机屏幕整个变黑） */
+  privacy_blackout_supported: boolean;
+  privacy: PrivacySettings;
+  /** 选过自己的背景图片 */
+  privacy_has_image: boolean;
   capture_permission: boolean;
   control_permission: boolean;
   /** 录屏是这次打开以后才允许的，要重开 P2PCLI 才生效 */
   capture_needs_restart: boolean;
   /** 第一次打开时的权限引导点过“以后再说”或“完成” */
   guide_done: boolean;
+  /** Windows 远程剪贴板 CF_HDROP 实体文件落地兼容（仅 Windows 显示） */
+  clip_hdrop_supported?: boolean;
+  clip_hdrop_enabled?: boolean;
+  clip_hdrop_max_mb?: number;
+  /** 远控结束/断线超时自动锁定本机屏幕（仅桌面被控端支持，默认关闭） */
+  disconnect_lock_supported?: boolean;
+  disconnect_lock_enabled?: boolean;
+  disconnect_lock_delay_secs?: number;
+  /** 多台设备远控画面合并到单窗口分页 */
+  single_window_tabs?: boolean;
+}
+
+export type DropTargetSource = "explorer" | "desktop" | "inbox";
+
+export interface ScreenDropResult {
+  transfer_id: string;
+  conn_id: number | null;
+  mode: "inbox" | "focus";
+  target: string;
+  source: DropTargetSource | null;
+  clipboard_will_set: boolean;
+}
+
+export interface ScreenDropClipboardEvent {
+  transfer_id: string;
+  conn_id: number;
+  ok: boolean;
+  count: number;
+  target: string;
+  source: DropTargetSource;
+  error: string | null;
 }
 
 export type ScreenQuality = "sharp" | "balanced" | "smooth";
@@ -331,13 +496,153 @@ export interface ScreenDisplay {
   width: number;
   height: number;
   primary: boolean;
+  /** 刷新率（Hz），老版本不带 */
+  refresh_hz?: number;
+  /** 能换成的分辨率（能操作、对方能换时才有） */
+  modes?: ScreenDisplayMode[];
+  /** 现在的分辨率 */
+  mode?: ScreenDisplayMode;
+  /** P2PCLI 建的虚拟屏 */
+  virtual?: boolean;
 }
+
+/** 屏幕的一种分辨率，按系统界面的大小算；hidpi 是 macOS 的 HiDPI 档（像素两倍，更细） */
+export interface ScreenDisplayMode {
+  width: number;
+  height: number;
+  hidpi?: boolean;
+}
+
+export type ScreenKeyProfile = "auto" | "general" | "terminal" | "ide" | "raw";
+
+export interface ScreenLockKeys {
+  caps?: boolean;
+  num?: boolean;
+  scroll?: boolean;
+}
+
+export interface KeyGrabStatusView {
+  active: boolean;
+  supported: boolean;
+  degraded_reason: string | null;
+}
+
+export type KeyGrabEventPayload =
+  | {
+      kind: "key";
+      code: string;
+      down: boolean;
+      shift: boolean;
+      ctrl: boolean;
+      alt: boolean;
+      meta: boolean;
+    }
+  | { kind: "escaped" };
 
 export interface ScreenStarted {
   displays: ScreenDisplay[];
   display: string;
   control: boolean;
   control_note?: string | null;
+  /** 对方同意互通剪贴板；老版本没有这项 */
+  clipboard?: boolean;
+  /** 对方认得送文字、锁定鼠标这几种键鼠事件；老版本没有这项 */
+  input_v2?: boolean;
+  /** 对方替我们转换快捷键（⌘ 和 Ctrl、行首行尾这些）：发原样的键；老版本没有这项，那时自己对调 ⌘ 和 Ctrl */
+  translate_keys?: boolean;
+  /** 对方支持动态切换快捷键场景与直发组合键 */
+  key_config?: boolean;
+  /** 会话开始时被连方的锁定键状态 */
+  lock_keys?: ScreenLockKeys;
+  /** 对方能传声音；0 或者没有是不能（老版本、系统不支持） */
+  audio_token?: number;
+  /** 能让对方盖上隐私屏；老版本没有这项 */
+  privacy?: boolean;
+  /** 能换分辨率 */
+  display_modes?: boolean;
+  /** 能建、删虚拟屏 */
+  virtual_displays?: boolean;
+  /** 对方支持动态调整静止补清晰与弱网降分辨率（老版本没有这项，不能发送 adaptive_config） */
+  adaptive_quality?: boolean;
+  /** 反向麦克风接收 token（0 表示不支持，且默认不启用发送） */
+  mic_token?: number;
+  mic_driver_ready?: boolean;
+  mic_device_name?: string | null;
+  /** Windows VDD 依窗口动态匹配分辨率与比例 */
+  vdd_dynamic_match?: boolean;
+  vdd_matched_display?: string | null;
+  /** Windows 可选高权限系统服务 */
+  service_control?: boolean;
+  host_privilege?: HostPrivilegeStatus | null;
+}
+
+export interface VddMatchRequest {
+  width: number;
+  height: number;
+  scale_percent: number;
+  refresh_hz: number;
+  pause_physical: boolean;
+}
+
+export type VddDriverState = "not_installed" | "disabled" | "ready";
+
+export interface VddStatusView {
+  supported: boolean;
+  state: VddDriverState;
+  driver_name: string | null;
+  pipe_connected: boolean;
+  config_path: string | null;
+  virtual_display_ids: string[];
+  release_url: string;
+  arch: string;
+  note: string | null;
+}
+
+export interface HostPrivilegeStatus {
+  elevated: boolean;
+  service_installed: boolean;
+  service_running: boolean;
+  secure_desktop: boolean;
+  uipi_blocked: boolean;
+  blocked_process?: string | null;
+  can_install_service: boolean;
+}
+
+export interface WinServiceStatusView {
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+  auto_start: boolean;
+  helper_connected: boolean;
+  standby_active: boolean;
+  elevated: boolean;
+  bundled_available: boolean;
+  can_install: boolean;
+  data_dir: string | null;
+  note: string | null;
+}
+
+export interface WinMicCandidateView {
+  id: string;
+  name: string;
+  is_default: boolean;
+  is_virtual: boolean;
+  driver_kind: string;
+}
+
+export interface WinMicEndpointView {
+  supported: boolean;
+  driver_ready: boolean;
+  selected_device: string | null;
+  active_device: string | null;
+  devices: WinMicCandidateView[];
+  install_hint: string | null;
+}
+
+/** 对方在用的编码器 */
+export interface ScreenEncoderInfo {
+  name: string;
+  hardware: boolean;
 }
 
 export interface ScreenVideoConfig {
@@ -350,8 +655,8 @@ export interface ScreenVideoConfig {
   full_range?: boolean;
   /** 色域；没有就是 sRGB */
   primaries?: "bt709" | "p3";
-  /** 画面怎么排的；没有就是普通的 4:2:0。yuv444_stacked 是 Y、Cb、Cr 叠成三倍高的灰度图 */
-  layout?: "yuv420" | "yuv444_stacked";
+  /** 码流本身就是 4:4:4（H.265 的 4:4:4 档次）；没有就是 4:2:0 */
+  chroma444?: boolean;
 }
 
 export type ScreenMouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -360,21 +665,56 @@ export type ScreenInput =
   | { k: "button"; button: ScreenMouseButton; down: boolean; x: number; y: number }
   | { k: "wheel"; dx: number; dy: number; x: number; y: number }
   | { k: "key"; code: string; down: boolean }
-  | { k: "release_all" };
+  | { k: "release_all" }
+  // 下面几种只在对方 ScreenStarted.input_v2 为真时发
+  | { k: "text"; text: string }
+  | { k: "relative_move"; dx: number; dy: number }
+  | { k: "button_here"; button: ScreenMouseButton; down: boolean }
+  | { k: "wheel_here"; dx: number; dy: number };
 
 export type ScreenViewerMsg =
   | { t: "key_frame" }
   | { t: "switch"; display: string }
   | { t: "set_quality"; quality: ScreenQuality }
-  | { t: "input"; ev: ScreenInput };
+  | { t: "input"; ev: ScreenInput }
+  /** 只在对方 ScreenStarted.translate_keys 为真时发 */
+  | { t: "translate_keys"; on: boolean }
+  /** 只在对方 ScreenStarted.key_config 为真时发 */
+  | { t: "key_config"; profile: ScreenKeyProfile; alt_shortcuts: boolean }
+  /** 只在对方 ScreenStarted.key_config 为真时发 */
+  | { t: "send_chord"; codes: string[] }
+  /** 同步锁定键状态到被连方 */
+  | { t: "sync_lock_keys"; state: ScreenLockKeys }
+  /** 只在对方 ScreenStarted.privacy 为真时发 */
+  | { t: "privacy"; on: boolean }
+  /** 只在 ScreenStarted.display_modes 为真时发 */
+  | { t: "set_mode"; display: string; mode: ScreenDisplayMode }
+  /** 只在 ScreenStarted.virtual_displays 为真时发 */
+  | { t: "add_virtual"; mode: ScreenDisplayMode }
+  | { t: "remove_virtual"; display: string }
+  /** 只在 ScreenStarted.adaptive_quality 为真时发 */
+  | { t: "adaptive_config"; still_crisp: boolean; adaptive_resolution: boolean }
+  /** 只在 ScreenStarted.vdd_dynamic_match 为真时发 */
+  | { t: "match_virtual_display"; req: VddMatchRequest }
+  | { t: "disable_matched_virtual_display" }
+  /** 只在 ScreenStarted.service_control 为真且权限受阻时由用户手动点击触发 */
+  | { t: "prompt_service_install" };
 
 export type ScreenHostMsg =
   | { t: "paused"; reason: "relay" | "connecting" }
   | { t: "resumed" }
   | { t: "switched"; display: string }
-  | { t: "stats"; bitrate: number; fps: number }
+  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number; scale_percent?: number }
   | { t: "cursor"; x: number; y: number; visible: boolean }
-  | { t: "cursor_shape"; shape: ScreenCursorShape };
+  | { t: "cursor_shape"; shape: ScreenCursorShape }
+  /** 被连方的锁定键状态变化 */
+  | { t: "lock_keys"; state: ScreenLockKeys }
+  /** 隐私屏现在盖没盖着；note 是没盖成或被撤掉的原因 */
+  | { t: "privacy"; on: boolean; note?: string }
+  /** 屏幕列表变了（换了分辨率、建了或删了虚拟屏）；note 是没办成的原因 */
+  | { t: "displays"; displays: ScreenDisplay[]; note?: string }
+  /** 被控端遇 UIPI / UAC / 安全桌面拦截 */
+  | { t: "privilege_blocked"; status: HostPrivilegeStatus; reason?: string };
 
 /** 对方指针的样子：RGBA（base64），热点按图片像素，scale 是图片像素和屏幕点的比例 */
 export interface ScreenCursorShape {
@@ -392,7 +732,11 @@ export type ScreenStreamEvent =
   | { t: "config"; config: ScreenVideoConfig }
   | { t: "host"; msg: ScreenHostMsg }
   | { t: "closed"; reason: string | null }
-  | { t: "frame"; key: boolean; seq: number; data: Uint8Array };
+  /** 提示：剪贴板内容走中继传（中继只是兜底，会比较慢） */
+  | { t: "notice"; kind: "clip_relay" }
+  | { t: "frame"; key: boolean; seq: number; data: Uint8Array }
+  /** 一段解好的声音：48 kHz 立体声，左右交错 */
+  | { t: "audio"; pcm: Float32Array };
 
 export type PresenceState = "checking" | "online" | "offline" | "old_version";
 
@@ -459,6 +803,8 @@ export interface Transfer {
   lanes?: number;
   /** 并发分段传输的诊断：往返延迟、丢包、时间花在读盘还是等网络上，查慢的时候看 */
   diag?: string;
+  /** 现在走的是中继（直连优先，中继只是兜底，会比较慢） */
+  relay?: boolean;
 }
 
 /** 终端里用的命令行工具 p2pcli */
@@ -498,11 +844,272 @@ export type HostEvent =
 
 export type TermStatus = { type: "exited"; code: number | null } | { type: "closed"; reason: string | null };
 
+export interface RelayEntry {
+  id: string;
+  name: string;
+  url: string;
+  token?: string | null;
+  tls_fingerprint?: string | null;
+  enabled: boolean;
+  allow_screen: boolean;
+  max_screen_mbps?: number | null;
+  quic_port?: number | null;
+}
+
+export interface RelayPoolConfig {
+  include_official: boolean;
+  entries: RelayEntry[];
+  device_preferred: Record<string, string>;
+}
+
+export interface RelayProbeResult {
+  id: string;
+  name: string;
+  url: string;
+  official: boolean;
+  enabled: boolean;
+  allow_screen: boolean;
+  online: boolean;
+  rtt_ms: number | null;
+  home: boolean;
+  auth_ok: boolean | null;
+  error: string | null;
+}
+
+export interface SshDeployRequest {
+  host: string;
+  port?: number | null;
+  user?: string | null;
+  identity_file?: string | null;
+  mode?: "auto" | "sslip" | "nip" | "domain" | "self-signed";
+  domain?: string | null;
+  acme_email?: string | null;
+  https_port?: number | null;
+  quic_port?: number | null;
+  relay_name?: string | null;
+  max_conns?: number | null;
+  max_screen_mbps?: number | null;
+  mirror?: string | null;
+}
+
+export interface SshDeployResult {
+  share_link: string | null;
+  entry: RelayEntry | null;
+  log: string;
+}
+
+export interface RelayOfferCard {
+  url: string;
+  name: string;
+  token: string;
+  tls_fingerprint?: string | null;
+  allow_screen: boolean;
+  max_screen_mbps?: number | null;
+  quic_port?: number | null;
+  expires_at_unix?: number | null;
+  lender_name?: string | null;
+}
+
+export interface RelayOfferRequest {
+  id: number;
+  remote: string;
+  name: string;
+  platform: string;
+  offer: RelayOfferCard;
+}
+
+export interface HopRequest {
+  id: number;
+  requester: string;
+  requester_name: string;
+  requester_platform: string;
+  target: string;
+  target_name: string;
+}
+
+export interface RelayPinholeReport {
+  ipv6_pcp_tcp?: string | null;
+  ipv6_pcp_udp?: string | null;
+  ipv4_mapped_tcp?: string | null;
+  ipv4_mapped_udp?: string | null;
+  upnp_available: boolean;
+  nat_pmp_available: boolean;
+  pcp_v4_available: boolean;
+  pcp_v6_supported: boolean;
+  detail: string;
+}
+
+export interface FriendRelayConfig {
+  enabled: boolean;
+  display_name?: string | null;
+  https_port: number;
+  quic_port?: number | null;
+  public_host?: string | null;
+  per_client_mbps: number;
+  total_mbps: number;
+  daily_quota_mb: number;
+  monthly_quota_mb: number;
+  max_concurrent_friends: number;
+  allow_screen: boolean;
+  max_screen_mbps: number;
+  require_ac_power: boolean;
+  idle_only: boolean;
+  idle_start_hour: number;
+  idle_end_hour: number;
+  auto_portmap: boolean;
+}
+
+export interface FriendRelayPeerView {
+  endpoint_id: string;
+  name: string;
+  platform?: string | null;
+  auth_source: string;
+  token_id?: string | null;
+  rtt_ms?: number | null;
+  bytes_forwarded: number;
+  connected_at: number;
+  connection_count: number;
+}
+
+export interface IssuedTokenRecord {
+  id: string;
+  label: string;
+  bound_endpoint_id?: string | null;
+  created_at: number;
+  expires_at: number;
+  revoked_at?: number | null;
+  token: string;
+}
+
+export interface IssuedTokenView {
+  id: string;
+  label: string;
+  bound_endpoint_id?: string | null;
+  created_at: number;
+  expires_at: number;
+  revoked: boolean;
+  expired: boolean;
+  share_link?: string | null;
+  token: string;
+}
+
+export interface BlockedPeerRecord {
+  endpoint_id: string;
+  reason: string;
+  blocked_at: number;
+}
+
+export interface FriendRelayUsageView {
+  day_key: string;
+  month_key: string;
+  day_bytes: number;
+  daily_limit_bytes: number;
+  month_bytes: number;
+  monthly_limit_bytes: number;
+  total_bytes: number;
+}
+
+export interface RescueApprovalRequest {
+  id: number;
+  viewer_id: number;
+  viewer_label: string;
+  remote_ip?: string | null;
+  sas_code: string;
+  view_only_forced: boolean;
+  requested_at: number;
+}
+
+export interface RescueActiveViewer {
+  viewer_id: number;
+  viewer_label: string;
+  remote_ip?: string | null;
+  sas_code: string;
+  control: boolean;
+  connected_at: number;
+}
+
+export interface RescueStatusView {
+  active: boolean;
+  server_url?: string | null;
+  viewer_url?: string | null;
+  passcode?: string | null;
+  room_id?: string | null;
+  created_at_unix?: number | null;
+  expires_at_unix?: number | null;
+  remaining_secs: number;
+  view_only: boolean;
+  viewers: RescueActiveViewer[];
+  pending: RescueApprovalRequest[];
+  error?: string | null;
+  default_server_url: string;
+  supported: boolean;
+}
+
+export interface HopSessionView {
+  id: number;
+  peer_a: string;
+  peer_a_name: string;
+  peer_b: string;
+  peer_b_name: string;
+  bytes_a_to_b: number;
+  bytes_b_to_a: number;
+  started_at: number;
+}
+
+export interface FriendRelayStatus {
+  running: boolean;
+  paused_reason?: string | null;
+  quota_tripped_reason?: string | null;
+  listen_https_addr?: string | null;
+  listen_quic_addr?: string | null;
+  primary_url?: string | null;
+  reachable_urls: string[];
+  tls_fingerprint?: string | null;
+  effective_per_client_mbps: number;
+  pinhole: RelayPinholeReport;
+  config: FriendRelayConfig;
+  usage: FriendRelayUsageView;
+  active_peers: FriendRelayPeerView[];
+  tokens: IssuedTokenView[];
+  blocked_peers: BlockedPeerRecord[];
+  hop_sessions: HopSessionView[];
+}
+
+export interface CreateFriendRelayTokenResult {
+  record: IssuedTokenRecord;
+  share_link?: string | null;
+  offer?: RelayOfferCard | null;
+}
+
+export interface LendRelayResult {
+  accepted: boolean;
+  message?: string | null;
+  offer: RelayOfferCard;
+}
+
+export type ProxyMode = "off" | "system" | "manual";
+
+export interface SystemProxyInfo {
+  url: string | null;
+  source: string;
+}
+
 export interface SettingsView {
   proxy: string | null;
+  proxy_mode?: ProxyMode;
+  detected_system_proxy?: string | null;
+  detected_system_proxy_source?: string;
+  effective_proxy?: string | null;
+  autostart_supported?: boolean;
+  autostart_enabled?: boolean;
+  autostart_silent?: boolean;
+  autostart_registered?: boolean;
+  autostart_managed_by_service?: boolean;
   server: string | null;
   device_name: string | null;
   relay: string | null;
+  relay_pool: RelayPoolConfig;
+  official_relays: string[];
   effective_server: string | null;
   effective_relay: string | null;
   default_server: string;
@@ -514,6 +1121,44 @@ export interface SettingsView {
   inbox_dir: string;
   /** 收件目录是自己选的，不是默认的；手机上没有 */
   inbox_custom?: boolean;
+  /** 是否开启内置双活牵线（主选内置节点时同时并连另一台内置节点） */
+  dual_rendezvous?: boolean;
+  /** 当前主选服务器是否支持伴随双活 */
+  dual_rendezvous_available?: boolean;
+}
+
+function normalizeSettingsView(s: SettingsView): SettingsView {
+  const pool = s.relay_pool;
+  return {
+    ...s,
+    proxy_mode: s.proxy_mode ?? (s.proxy ? "manual" : "off"),
+    detected_system_proxy: s.detected_system_proxy ?? null,
+    detected_system_proxy_source: s.detected_system_proxy_source ?? "none",
+    effective_proxy: s.effective_proxy ?? null,
+    autostart_supported: s.autostart_supported ?? !isMobile,
+    autostart_enabled: s.autostart_enabled ?? true,
+    autostart_silent: s.autostart_silent ?? true,
+    autostart_registered: s.autostart_registered ?? false,
+    autostart_managed_by_service: s.autostart_managed_by_service ?? false,
+    relay_pool: {
+      include_official: pool?.include_official ?? true,
+      entries: pool?.entries ?? [],
+      device_preferred: pool?.device_preferred ?? {},
+    },
+  };
+}
+
+function normalizeScreenSettingsView(s: ScreenSettings): ScreenSettings {
+  return {
+    ...s,
+    clip_hdrop_supported: s.clip_hdrop_supported ?? false,
+    clip_hdrop_enabled: s.clip_hdrop_enabled ?? true,
+    clip_hdrop_max_mb: s.clip_hdrop_max_mb ?? 100,
+    disconnect_lock_supported: s.disconnect_lock_supported ?? false,
+    disconnect_lock_enabled: s.disconnect_lock_enabled ?? false,
+    disconnect_lock_delay_secs: s.disconnect_lock_delay_secs ?? 30,
+    single_window_tabs: s.single_window_tabs ?? true,
+  };
 }
 
 export type SystemPermissionStatus = "granted" | "denied" | "unknown";
@@ -531,6 +1176,10 @@ export interface UpdateView {
   version: string;
   current_version: string;
   notes: string | null;
+  /** 便携版：不能在软件里装，打开发布页下载新的 zip */
+  portable?: boolean;
+  /** 发布页 */
+  page?: string;
 }
 
 export type UpdateProgress =
@@ -544,27 +1193,282 @@ export interface ServerPreset {
 }
 
 export type NatKind = "none" | "cone" | "symmetric" | "unknown";
+export type OverlayKind = "tailscale" | "easy_tier" | "wire_guard" | "zero_tier";
+export type TunConflictKind =
+  | "fake_ip_swallowing_ipv6"
+  | "default_route_hijacked"
+  | "tun_active_coexisting";
+
+export interface RouterInfo {
+  gateway_ipv4: string | null;
+  gateway_ipv6: string | null;
+  gateway_mac: string | null;
+  admin_url: string | null;
+  brand_id: string;
+  brand_name: string;
+  detection_source: string;
+  is_virtual_gateway: boolean;
+}
+
+export interface TunConflict {
+  kind: TunConflictKind;
+  suspected_software: string;
+  tun_interfaces: string[];
+  has_fake_ip: boolean;
+  default_route_is_tun: boolean;
+  recommended_bind_iface: string | null;
+  recommended_bind_ipv4: string | null;
+  recommended_bind_ipv6: string | null;
+  clash_bypass_rules: string;
+  reason: string;
+}
+
+export interface InterfaceDiag {
+  name: string;
+  system_name: string;
+  kind: string;
+  is_default: boolean;
+  is_up: boolean;
+  is_tun: boolean;
+  overlay_kind: OverlayKind | null;
+  mac: string | null;
+  ipv4: string[];
+  ipv6_global: string[];
+  ipv6_ula: string[];
+  ipv6_link_local: string[];
+  ipv6_temp_count: number;
+  ipv6_deprecated_count: number;
+  dns_servers: string[];
+  gateway_v4: string | null;
+  gateway_v6: string | null;
+}
+
+export interface PortmapReport {
+  upnp_available: boolean;
+  nat_pmp_available: boolean;
+  pcp_v4_available: boolean;
+  pcp_v6_supported: boolean;
+  mapped_v4: string | null;
+  mapped_v6: string | null;
+  pcp_v6_lifetime_secs: number | null;
+  status: string;
+  detail: string;
+}
+
+export interface StunProbeDetail {
+  server: string;
+  family: string;
+  mapped: string | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface CheckupLayer {
+  id: string;
+  status: "ok" | "warn" | "error" | "info" | string;
+  summary: string;
+  detail: string;
+}
+
+export interface OsIpv6Status {
+  os: string;
+  state: "ok" | "disabled" | "link_local_only" | "unsupported" | string;
+  can_auto_fix: boolean;
+  issues: string[];
+  detail: string;
+}
+
+export interface Ipv6Checkup {
+  health: "green" | "yellow" | "red";
+  verdict_code: string;
+  headline: string;
+  explanation: string;
+  primary_action: "none" | "fix_os_ipv6" | "bypass_tun" | "open_router" | "use_relay" | "retry" | string;
+  layers: CheckupLayer[];
+}
+
+export interface OsFixResult {
+  ok: boolean;
+  needs_reboot: boolean;
+  applied_steps: string[];
+  message: string;
+  manual_command: string | null;
+}
+
+export interface NetworkBoostSettings {
+  bind_physical_nic: boolean;
+  trust_overlay_nics: boolean;
+}
+
 export interface Diagnosis {
   rating: "好" | "一般" | "差" | "未知";
   summary: string;
   ipv6_addrs: string[];
+  /** 网卡上只有内网 IPv6、路由器转换成公网出去时的出口地址 */
+  ipv6_outbound?: string | null;
+  /** 网卡上的内网 IPv6（fd 开头，后面括号里是网卡名） */
+  ipv6_lan?: string[];
   ipv4_public: string | null;
   nat: NatKind;
   nat_source: "stun" | "relay" | "none";
   stun_error: string | null;
+  /** IPv4 NAT 给新目标开外网端口的规律（测不出是空） */
+  port_allocation?: { kind: "same" } | { kind: "sequential"; step: number } | { kind: "random" } | null;
+  /** 依次发给几个目标时外网看到的端口 */
+  port_samples?: number[];
+  /** NAT 让哪些外面的包进来 */
+  filtering?: "open" | "address" | "address_port" | null;
   relay: string | null;
   relay_connected: boolean;
   relay_latency_ms: number | null;
+  server?: ServerState | null;
   notes: string[];
+  checkup?: Ipv6Checkup;
+  os_ipv6?: OsIpv6Status;
+  router?: RouterInfo;
+  tun_conflict?: TunConflict | null;
+  interfaces?: InterfaceDiag[];
+  portmap?: PortmapReport;
+  stun_probes?: StunProbeDetail[];
+  ipv6_nat_varies?: boolean | null;
+  birthday_punch_active?: boolean;
+  bind_physical_nic?: boolean;
+  bound_physical_ip?: string | null;
+  trust_overlay_nics?: boolean;
+  route_summary?: string[];
 }
 
-/** 解码器认不认 P3 原色（smpte432）：不认的话配置解码器会直接报错，就别请对方按 P3 传 */
-function supportsP3Video(): boolean {
-  try {
-    return typeof VideoColorSpace !== "undefined" && (new VideoColorSpace({ primaries: "smpte432" as VideoColorPrimaries }).primaries as string | null) === "smpte432";
-  } catch {
-    return false;
-  }
+/**
+ * 探测 32×32 单帧 Display P3（smpte432 / iec61966-2-1 / bt709 / fullRange）纯红 H.264 关键帧：
+ * macOS WKWebView 的 VideoColorSpace 构造函数虽然认 "smpte432"，但 VideoDecoder 实际解出来的
+ * VideoFrame 会把 primaries 丢成 "bt709"，画到 display-p3 画布上会被二次 sRGB→P3 压灰偏色。
+ * 用这一帧（40 B avcC + 25 B IDR）真解并画一次，确认解码器与画布端到端保留 smpte432 才请对方按 P3 传。
+ */
+const P3_PROBE_CODEC = "avc1.42c00a";
+const P3_PROBE_AVCC_B64 = "AULACv/hABhnQsAK3JbAW4YGgKAAAAMAIAAABkHiRPABAAVozgGcsg==";
+const P3_PROBE_IDR_B64 = "AAAAFWWIhGhGKAAPVccAASuY4AA42SddeA==";
+
+let p3VideoProbe: Promise<boolean> | null = null;
+let p3VideoBroken = false;
+
+/** 运行中发现 P3 码流解出来的帧丢了 smpte432 标记时记下来，本次运行不再要 P3 */
+export function markP3VideoBroken(): void {
+  p3VideoBroken = true;
+}
+
+function decodeBase64Bytes(s: string): Uint8Array {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** 端到端检测本机 WebView 的 VideoDecoder + display-p3 Canvas 是否真正保住 P3 原色（结果缓存一次） */
+export function supportsP3Video(): Promise<boolean> {
+  if (p3VideoBroken) return Promise.resolve(false);
+  p3VideoProbe ??= (async () => {
+    try {
+      if (typeof VideoColorSpace === "undefined" || typeof VideoDecoder === "undefined" || typeof document === "undefined") {
+        return false;
+      }
+      if ((new VideoColorSpace({ primaries: "smpte432" as VideoColorPrimaries }).primaries as string | null) !== "smpte432") {
+        return false;
+      }
+      return await new Promise<boolean>((resolve) => {
+        let settled = false;
+        let dec: VideoDecoder | null = null;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          try { dec?.close(); } catch { /* 已关闭 */ }
+          resolve(ok);
+        };
+        const timer = window.setTimeout(() => finish(false), 1500);
+        try {
+          dec = new VideoDecoder({
+            output: (frame) => {
+              try {
+                const primaries = frame.colorSpace?.primaries as string | null | undefined;
+                if (primaries !== "smpte432") {
+                  finish(false);
+                  return;
+                }
+                const canvas = document.createElement("canvas");
+                canvas.width = 32;
+                canvas.height = 32;
+                const ctx = canvas.getContext("2d", { colorSpace: "display-p3" });
+                if (!ctx) {
+                  finish(false);
+                  return;
+                }
+                ctx.drawImage(frame, 0, 0);
+                // 源帧是 Display P3 纯红 (252,0,0)；若被二次 sRGB→P3 压缩会掉到 ~(223,48,33)
+                const px = ctx.getImageData(16, 16, 1, 1, { colorSpace: "display-p3" }).data;
+                finish(px[0] >= 240 && px[1] <= 20 && px[2] <= 20);
+              } catch {
+                finish(false);
+              } finally {
+                frame.close();
+              }
+            },
+            error: () => finish(false),
+          });
+          dec.configure({
+            codec: P3_PROBE_CODEC,
+            codedWidth: 32,
+            codedHeight: 32,
+            description: decodeBase64Bytes(P3_PROBE_AVCC_B64),
+            colorSpace: {
+              primaries: "smpte432" as VideoColorPrimaries,
+              transfer: "iec61966-2-1",
+              matrix: "bt709",
+              fullRange: true,
+            },
+          });
+          dec.decode(new EncodedVideoChunk({ type: "key", timestamp: 0, data: decodeBase64Bytes(P3_PROBE_IDR_B64) }));
+          void dec.flush().then(() => finish(false)).catch(() => finish(false));
+        } catch {
+          finish(false);
+        }
+      });
+    } catch {
+      return false;
+    }
+  })();
+  return p3VideoProbe.then((ok) => ok && !p3VideoBroken);
+}
+
+/**
+ * 本机屏幕的刷新率（Hz）：连着量一小段 requestAnimationFrame 的间隔，取中位数。
+ * 量的是网页实际能画多快（系统、内核限到 60 时就是 60），对方的帧率不超过它，多了也显示不出来。
+ * 窗口看不见时它不触发，量不出来就是 0，由对方按自己的屏幕定
+ */
+let refreshProbe: Promise<number> | null = null;
+export function displayRefreshHz(): Promise<number> {
+  refreshProbe ??= new Promise<number>((resolve) => {
+    if (typeof requestAnimationFrame !== "function") return resolve(0);
+    const stamps: number[] = [];
+    const timer = window.setTimeout(() => finish(), 800);
+    const finish = () => {
+      window.clearTimeout(timer);
+      const gaps = stamps.slice(1).map((t, i) => t - stamps[i]).filter((g) => g > 0).sort((a, b) => a - b);
+      if (gaps.length < 8) return resolve(0);
+      const hz = Math.round(1000 / gaps[Math.floor(gaps.length / 2)]);
+      resolve(hz >= 20 && hz <= 1000 ? hz : 0);
+    };
+    const step = (t: number) => {
+      stamps.push(t);
+      if (stamps.length >= 40) finish();
+      else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }).then((hz) => {
+    // 量不出来（窗口还没露出来）下次再量
+    if (!hz) refreshProbe = null;
+    return hz;
+  });
+  return refreshProbe;
 }
 
 export const api = {
@@ -577,6 +1481,11 @@ export const api = {
   overview: () => invoke<Overview>("overview"),
   scanNearby: () => invoke<NearbyDevice[]>("scan_nearby"),
   diagnose: () => invoke<Diagnosis>("diagnose"),
+  repairOsIpv6: () => invoke<OsFixResult>("repair_os_ipv6"),
+  openRouterAdmin: (url: string) => invoke<void>("open_router_admin", { url }),
+  getNetworkBoost: () => invoke<NetworkBoostSettings>("get_network_boost"),
+  setNetworkBoost: (bindPhysicalNic: boolean, trustOverlayNics: boolean) =>
+    invoke<NetworkBoostSettings>("set_network_boost", { bindPhysicalNic, trustOverlayNics }),
   showLogs: () => invoke<void>("show_logs"),
   refreshPassword: () => invoke<string>("refresh_password"),
   setPasswordFixed: (fixed: boolean) => invoke("set_password_fixed", { fixed }),
@@ -596,6 +1505,19 @@ export const api = {
   /** 在后台发文件，返回传输编号；target 是设备公钥、设备码或名字 */
   sendFiles: (target: string, paths: string[]) => invoke<string>("send_files", { target, paths }),
   transfers: () => invoke<Transfer[]>("transfers"),
+  /** 生成不依赖单个牵线服务器的自包含连接票据 */
+  connectTicket: (includePassword = false) => invoke<string>("connect_ticket", { includePassword }),
+  /** 选择一个本地保存目录 */
+  pickLocalDir: (title?: string) => invoke<string | null>("pick_local_dir", { title: title ?? null }),
+  /** 从当前连接拉取远程文件/文件夹到本地目录 */
+  pullFiles: (connId: number, remotePaths: string[], localDir: string) =>
+    invoke<string>("pull_files", { connId, remotePaths, localDir }),
+  /** 通过当前连接把本地文件/文件夹推到远程指定目录 */
+  putFiles: (connId: number, localPaths: string[], remoteDir: string, overwrite = true) =>
+    invoke<string>("put_files", { connId, localPaths, remoteDir, overwrite }),
+  /** 远程画面拖放：left = inbox，right = focus（自动解析焦点目录并写入对方剪贴板） */
+  screenDropFiles: (endpointId: string, connId: number | null, paths: string[], mode: "inbox" | "focus") =>
+    invoke<ScreenDropResult>("screen_drop_files", { endpointId, connId, paths, mode }),
   /** 系统选择框，没选返回空。手机上选的文件先存进缓存目录，返回的是存好的路径；手机不能选文件夹 */
   pickPaths: async (folders: boolean): Promise<string[]> => {
     if (!isMobile) return invoke<string[]>("pick_paths", { folders });
@@ -636,6 +1558,12 @@ export const api = {
     invoke<void>("choose_agent_option", { connId, sessionId, approvalId, optionId }),
   sendAgentMessage: (connId: number, sessionId: string, kind: string, requestId: string, text: string) =>
     invoke<void>("send_agent_message", { connId, sessionId, kind, requestId, text }),
+  collabBindTerminal: (connId: number, coordinator: string | null, projectId: string, sessionId: string, name: string, agentKind: string) =>
+    invoke<CollaborationSession>("collab_bind_terminal", { connId, coordinator, projectId, sessionId, name, agentKind }),
+  collabWakeTerminal: (connId: number, projectId: string, sessionId: string) =>
+    invoke<void>("collab_wake_terminal", { connId, projectId, sessionId }),
+  collabReconcileArtifacts: (projectId: string, taskId: string) =>
+    invoke<number>("collab_reconcile_artifacts", { projectId, taskId }),
   endTerminal: (connId: number, sessionId: string) => invoke("end_terminal", { connId, sessionId }),
   /** 列出对方电脑上某个目录的子目录；path 空着是用户目录 */
   listDir: (connId: number, path: string) => invoke<DirListing>("list_dir", { connId, path }),
@@ -681,9 +1609,36 @@ export const api = {
   editorConnection: (endpointId: string) => invoke<number | null>("editor_connection", { endpointId }),
   listPorts: (connId: number) => invoke<ListeningPort[]>("list_ports", { connId }),
   /** 同一台设备的同一个端口已经在转发时返回已有的那个 */
-  forwardPort: (connId: number, remotePort: number, localPort?: number) => invoke<ForwardView>("forward_port", { connId, remotePort, localPort: localPort ?? null }),
+  forwardPort: (connId: number, remotePort: number, localPort?: number, keep?: boolean) =>
+    invoke<ForwardView>("forward_port", { connId, remotePort, localPort: localPort ?? null, keep: keep ?? null }),
+  /** 记住（或不再记住）：记住的本机端口固定，下次打开软件自动恢复 */
+  keepForward: (id: number, keep: boolean) => invoke<ForwardView>("keep_forward", { id, keep }),
   stopForward: (id: number) => invoke<void>("stop_forward", { id }),
   portForwards: () => invoke<ForwardView[]>("port_forwards"),
+  /** SSH：~/.ssh/config 里有没有 Include 了 P2PCLI 维护的 p2pcli_hosts */
+  sshStatus: () => invoke<{ include: boolean; config_path: string; hosts_path: string }>("ssh_status"),
+  sshAddInclude: () => invoke<{ include: boolean; config_path: string; hosts_path: string }>("ssh_add_include"),
+  /** 用本机 VS Code / Cursor（Remote-SSH）打开对方电脑上的文件夹；还没 Include 时报 ssh_include_missing */
+  openInEditor: (connId: number, path: string, editor: "vscode" | "cursor") =>
+    invoke<{ alias: string; path: string }>("open_in_editor", { connId, path, editor }),
+  /** 网页版 VS Code：查状态、启动并打开、运行中免重启热切代理、停止、打开微软官方许可协议 */
+  webIdeStatus: (connId: number, dataMode?: WebIdeDataMode) =>
+    invoke<WebIdeStatusView>("web_ide_status", { connId, dataMode: dataMode ?? null }),
+  webIdeStart: (params: WebIdeStartParams) => invoke<WebIdeStartedView>("web_ide_start", { params }),
+  webIdeSetProxy: (connId: number, proxyMode: WebIdeProxyMode, proxyExit?: ControllerProxyExit, externalProxy?: string | null) =>
+    invoke<[WebIdeProxyMode, boolean]>("web_ide_set_proxy", {
+      connId,
+      proxyMode,
+      proxyExit: proxyExit ?? null,
+      externalProxy: externalProxy ?? null,
+    }),
+  webIdeStop: (connId: number) => invoke<void>("web_ide_stop", { connId }),
+  webIdeOpenLicense: (which: "vscode" | "server") => invoke<void>("web_ide_open_license", { which }),
+  reverseInfo: (connId: number) => invoke<{ supported: boolean; proxy: string | null }>("reverse_info", { connId }),
+  reverseForward: (connId: number, target: string, proxy: ProxyKind | null, remotePort?: number) =>
+    invoke<ReverseView>("reverse_forward", { connId, target, proxy, remotePort: remotePort ?? null }),
+  stopReverse: (id: number) => invoke<void>("stop_reverse", { id }),
+  reverseForwards: () => invoke<ReverseView[]>("reverse_forwards"),
   /** 在浏览器里打开转发过来的端口，path 是 / 开头的路径 */
   openForward: (id: number, path = "/", https = false) => invoke<void>("open_forward", { id, path, https }),
   /** 本机自己的服务，不用转发 */
@@ -692,9 +1647,28 @@ export const api = {
   writeFile: (connId: number, path: string, text: string, bom: boolean, expected: string | null, force = false) =>
     invoke<FileMeta>("write_file", { connId, path, text, bom, expected, force }),
   /** 远程画面：本机被看时的设置 */
-  screenSettings: () => invoke<ScreenSettings>("screen_settings"),
-  setScreenSettings: (enabled: boolean, viewOnly: boolean) => invoke<ScreenSettings>("set_screen_settings", { enabled, viewOnly }),
-  screenRequestPermission: (capture: boolean) => invoke<ScreenSettings>("screen_request_permission", { capture }),
+  screenSettings: async () => normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_settings")),
+  setScreenSettings: async (enabled: boolean, viewOnly: boolean) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_settings", { enabled, viewOnly })),
+  setScreenClipSettings: async (enabled: boolean, maxMb: number) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_clip_settings", { enabled, maxMb })),
+  setScreenDisconnectLock: async (enabled: boolean, delaySecs: number) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_disconnect_lock", { enabled, delaySecs })),
+  screenSetTabbedMode: async (enabled: boolean) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_set_tabbed_mode", { enabled })),
+  setScreenPrivacy: async (privacy: PrivacySettings) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_privacy", { privacy })),
+  /** 弹选择框选背景图片；没选是 null */
+  screenPrivacyPickImage: async () => {
+    const res = await invoke<ScreenSettings | null>("screen_privacy_pick_image");
+    return res ? normalizeScreenSettingsView(res) : null;
+  },
+  /** 背景小样：内置主题按顺序，再加自己选的图片 */
+  screenPrivacyThumbnails: () => invoke<{ presets: string[]; image: string | null }>("screen_privacy_thumbnails"),
+  /** 按现在的设置在本机盖 5 秒看看 */
+  screenPrivacyPreview: () => invoke<void>("screen_privacy_preview"),
+  screenRequestPermission: async (capture: boolean) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_request_permission", { capture })),
   /** 直接打开系统设置里录屏或辅助功能那一页（macOS） */
   screenOpenPermissionSettings: (capture: boolean) => invoke<void>("screen_open_permission_settings", { capture }),
   screenGuideDone: () => invoke<void>("screen_guide_done"),
@@ -702,14 +1676,76 @@ export const api = {
   stopScreenShare: (id?: number) => invoke<void>("stop_screen_share", { id: id ?? null }),
   /** 远程画面：看别的设备 */
   remoteSupportsScreen: (connId: number) => invoke<boolean>("remote_supports_screen", { connId }),
-  openScreenWindow: (endpointId: string, deviceName: string, platform: string) => invoke<void>("open_screen_window", { endpointId, deviceName, platform }),
+  openScreenWindow: (
+    endpointId: string,
+    deviceName: string,
+    platform: string,
+    display?: string | null,
+    displayName?: string | null,
+    standalone?: boolean,
+  ) =>
+    invoke<void>("open_screen_window", {
+      endpointId,
+      deviceName,
+      platform,
+      display: display ?? null,
+      displayName: displayName ?? null,
+      standalone: standalone ?? null,
+    }),
   /** 画面窗口用哪条连接：在用的那条还活着就一直用它，断了才换成这台设备最新的一条 */
   screenConnection: (endpointId: string, current: number | null) => invoke<number | null>("screen_connection", { endpointId, current }),
+  /** 远控断线无感重连：复用或按历史设备重连后返回新连接 */
+  screenReconnect: (endpointId: string) => invoke<Connected>("screen_reconnect", { endpointId }),
   /** 画面窗口进出全屏，返回现在是不是全屏（macOS 用简单全屏，藏掉菜单栏） */
   screenSetFullscreen: (on: boolean) => invoke<boolean>("screen_set_fullscreen", { on }),
-  screenWindowInfo: () => invoke<{ endpoint_id: string; device_name: string; platform: string }>("screen_window_info"),
+  screenSetKeyGrab: (enabled: boolean, paused = false) => invoke<KeyGrabStatusView>("screen_set_key_grab", { enabled, paused }),
+  screenLocalLockKeys: () => invoke<ScreenLockKeys | null>("screen_local_lock_keys"),
+  screenWindowInfo: () =>
+    invoke<{
+      endpoint_id: string;
+      device_name: string;
+      platform: string;
+      display?: string | null;
+      display_name?: string | null;
+      window_label?: string;
+      is_hub?: boolean;
+      single_window_tabs?: boolean;
+    }>("screen_window_info"),
+  screenGetWindowTabs: () => invoke<ScreenWindowStateView>("screen_get_window_tabs"),
+  screenSetActiveTab: (endpointId: string) => invoke<ScreenWindowStateView>("screen_set_active_tab", { endpointId }),
+  screenReorderTabs: (orderedEndpointIds: string[]) =>
+    invoke<ScreenWindowStateView>("screen_reorder_tabs", { orderedEndpointIds }),
+  screenCloseTab: (endpointId: string) => invoke<ScreenWindowStateView | null>("screen_close_tab", { endpointId }),
+  screenDetachTab: (endpointId: string, screenX?: number | null, screenY?: number | null) =>
+    invoke<void>("screen_detach_tab", { endpointId, screenX: screenX ?? null, screenY: screenY ?? null }),
+  screenMergeToHub: (endpointId: string, deviceName: string, platform: string) =>
+    invoke<void>("screen_merge_to_hub", { endpointId, deviceName, platform }),
+  screenSetPip: (enabled: boolean, opacity?: number | null) =>
+    invoke<ScreenWindowStateView>("screen_set_pip", { enabled, opacity: opacity ?? null }),
+  screenSetPipOpacity: (opacity: number) => invoke<ScreenWindowStateView>("screen_set_pip_opacity", { opacity }),
+  clipSyncList: () => invoke<string[]>("clip_sync_list"),
+  clipSyncStart: (endpointId: string, connId?: number | null) =>
+    invoke<string[]>("clip_sync_start", { endpointId, connId: connId ?? null }),
+  clipSyncStop: (endpointId: string) => invoke<string[]>("clip_sync_stop", { endpointId }),
   /** 对方点了同意才返回；画面和状态从 onEvent 送来 */
-  screenOpen: (connId: number, quality: ScreenQuality, control: boolean, display: string | null, codecs: ScreenCodec[], yuv444: boolean, onEvent: (ev: ScreenStreamEvent) => void) => {
+  /** keyboard：本机键盘是 Mac 的还是 PC 的；translateKeys：一开始要不要让对方转换快捷键 */
+  screenOpen: (
+    connId: number,
+    quality: ScreenQuality,
+    control: boolean,
+    display: string | null,
+    codecs: ScreenCodec[],
+    chroma444: boolean,
+    keyboard: "mac" | "pc",
+    translateKeys: boolean,
+    keyProfile: ScreenKeyProfile,
+    altShortcuts: boolean,
+    lockSync: boolean,
+    audioOn: boolean,
+    onEvent: (ev: ScreenStreamEvent) => void,
+    adaptiveOpts?: { stillCrisp?: boolean; adaptiveResolution?: boolean },
+    vddMatch?: VddMatchRequest | null,
+  ) => {
     const events = new Channel<ArrayBuffer>();
     const decoder = new TextDecoder();
     events.onmessage = (raw) => {
@@ -717,27 +1753,142 @@ export const api = {
       if (buf[0] === 2) {
         const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
         onEvent({ t: "frame", key: buf[1] === 1, seq: Number(view.getBigUint64(2)), data: buf.subarray(10) });
+      } else if (buf[0] === 3) {
+        // 前面补了 3 个 0，样本从第 4 个字节开始，正好 4 字节对齐（不对齐就拷一份）
+        const bytes = buf.byteLength - 4;
+        const pcm = (buf.byteOffset + 4) % 4 === 0
+          ? new Float32Array(buf.buffer, buf.byteOffset + 4, bytes >> 2)
+          : new Float32Array(buf.slice(4).buffer, 0, bytes >> 2);
+        onEvent({ t: "audio", pcm });
       } else {
         onEvent(JSON.parse(decoder.decode(buf.subarray(1))) as ScreenStreamEvent);
       }
     };
-    // 认得解码配置里的范围、色域标记；屏幕是广色域就请对方按 P3 传
-    const wideGamut = typeof matchMedia === "function" && matchMedia("(color-gamut: p3)").matches && supportsP3Video();
-    return invoke<{ screen_id: number; started: ScreenStarted }>("screen_open", { connId, quality, control, display, codecs, colorTags: true, wideGamut, yuv444, events });
+    // 认得解码配置里的范围、色域标记；只有屏幕是广色域且端到端实测解码器不丢 P3 原色时才请对方按 P3 传
+    const wantP3 = typeof matchMedia === "function" && matchMedia("(color-gamut: p3)").matches;
+    return Promise.all([displayRefreshHz(), wantP3 ? supportsP3Video() : Promise.resolve(false)]).then(([refreshHz, wideGamut]) =>
+      invoke<{ screen_id: number; started: ScreenStarted }>("screen_open", {
+        connId,
+        quality,
+        control,
+        display,
+        codecs,
+        colorTags: true,
+        wideGamut,
+        chroma444,
+        clipboard: true,
+        refreshHz,
+        keyboard,
+        translateKeys,
+        keyProfile,
+        altShortcuts,
+        lockSync,
+        audioOn,
+        stillCrisp: adaptiveOpts?.stillCrisp ?? true,
+        adaptiveResolution: adaptiveOpts?.adaptiveResolution ?? true,
+        vddMatch: vddMatch ?? null,
+        events,
+      }));
   },
-  screenSend: (screenId: number, msgs: ScreenViewerMsg[]) => invoke<void>("screen_send", { screenId, msgs }),
+  /** clipboard：先看一眼本机剪贴板，变了就先把清单发过去，再发这批消息 */
+  screenSend: (screenId: number, msgs: ScreenViewerMsg[], clipboard = false) => invoke<void>("screen_send", { screenId, msgs, clipboard }),
+  screenSetClipboard: (screenId: number, on: boolean) => invoke<void>("screen_set_clipboard", { screenId, on }),
+  /** 开关对方的声音：关的时候对方就不录了 */
+  screenSetAudio: (screenId: number, on: boolean) => invoke<void>("screen_set_audio", { screenId, on }),
+  /** 开关反向麦克风发送（严格默认关闭，手动切换开启） */
+  screenSetMic: (screenId: number, on: boolean) => invoke<void>("screen_set_mic", { screenId, on }),
+  /** 推送本机采集的 48 kHz 立体声 f32 PCM（前 8 字节为小端 u64 screenId） */
+  screenPushMicPcm: (screenId: number, pcm: Float32Array) =>
+    invoke<void>("screen_push_mic_pcm", encodeMicPcmFrame(screenId, pcm)),
+  winServiceStatus: () => invoke<WinServiceStatusView>("win_service_status"),
+  winServiceInstall: () => invoke<WinServiceStatusView>("win_service_install"),
+  winServiceUninstall: () => invoke<WinServiceStatusView>("win_service_uninstall"),
+  winServiceStart: () => invoke<WinServiceStatusView>("win_service_start"),
+  winServiceStop: () => invoke<WinServiceStatusView>("win_service_stop"),
+  winVddStatus: () => invoke<VddStatusView>("win_vdd_status"),
+  winVddInstall: () => invoke<VddStatusView>("win_vdd_install"),
+  winVddSetEnabled: (enabled: boolean) => invoke<VddStatusView>("win_vdd_set_enabled", { enabled }),
+  winMicStatus: () => invoke<WinMicEndpointView>("win_mic_status"),
+  winMicSelect: (device: string | null) => invoke<WinMicEndpointView>("win_mic_select", { device }),
   screenClose: (screenId: number) => invoke<void>("screen_close", { screenId }),
   /** 每 5 秒报一次本机解码的情况，记进日志排查卡顿 */
   screenReport: (screenId: number, decoded: number, errors: number, queue: number, hardware: boolean, seconds: number) =>
     invoke<void>("screen_report", { screenId, decoded, errors, queue, hardware, seconds }),
-  getSettings: () => invoke<SettingsView>("get_settings"),
+  getSettings: async () => normalizeSettingsView(await invoke<SettingsView>("get_settings")),
+  detectSystemProxy: () => invoke<SystemProxyInfo>("detect_system_proxy"),
+  setAutostart: async (enabled: boolean, silent: boolean) =>
+    normalizeSettingsView(await invoke<SettingsView>("set_autostart", { enabled, silent })),
   systemPermissions: () => invoke<SystemPermission[]>("system_permissions"),
   requestSystemPermission: (permission: string) => invoke<SystemPermission[]>("request_system_permission", { permission }),
   openSystemSettings: (permission: string) => invoke<void>("open_system_settings", { permission }),
-  saveSettings: (server: string | null, deviceName: string | null, relay: string | null, proxy: string | null, lanVisible: boolean, agentCommands: Record<string, string>) =>
-    invoke("save_settings", { server, deviceName, relay, proxy, lanVisible, agentCommands }),
+  saveSettings: (
+    server: string | null,
+    deviceName: string | null,
+    relay: string | null,
+    proxy: string | null,
+    lanVisible: boolean,
+    agentCommands: Record<string, string>,
+    relayPool?: RelayPoolConfig | null,
+    dualRendezvous?: boolean,
+    proxyMode?: ProxyMode,
+  ) =>
+    invoke("save_settings", {
+      server,
+      deviceName,
+      relay,
+      relayPool: relayPool ?? null,
+      proxy,
+      proxyMode: proxyMode ?? null,
+      lanVisible,
+      agentCommands,
+      dualRendezvous: dualRendezvous ?? null,
+    }),
+  relayProbePool: (pool?: RelayPoolConfig | null) => invoke<RelayProbeResult[]>("relay_probe_pool", { pool: pool ?? null }),
+  relayParseLink: (text: string) => invoke<RelayEntry>("relay_parse_link", { text }),
+  relayBuildLink: (entry: RelayEntry) => invoke<string>("relay_build_link", { entry }),
+  relayPickQrImage: () => invoke<string | null>("relay_pick_qr_image"),
+  relayDecodeQrBytes: (bytes: number[]) => invoke<string>("relay_decode_qr_bytes", { bytes }),
+  relaySshDeploy: (req: SshDeployRequest) => invoke<SshDeployResult>("relay_ssh_deploy", { req }),
+  friendRelayStatus: () => invoke<FriendRelayStatus>("friend_relay_status"),
+  friendRelaySetEnabled: (enabled: boolean) => invoke<FriendRelayStatus>("friend_relay_set_enabled", { enabled }),
+  friendRelayUpdateConfig: (config: FriendRelayConfig) => invoke<FriendRelayStatus>("friend_relay_update_config", { config }),
+  friendRelayCreateToken: (label: string, boundEndpointId: string | null, ttlSecs: number) =>
+    invoke<CreateFriendRelayTokenResult>("friend_relay_create_token", { label, boundEndpointId, ttlSecs }),
+  friendRelayRevokeToken: (tokenId: string) => invoke<boolean>("friend_relay_revoke_token", { tokenId }),
+  friendRelayKickPeer: (endpointId: string, revokeTokens = true, blockPeer = false) =>
+    invoke<boolean>("friend_relay_kick_peer", { endpointId, revokeTokens, blockPeer }),
+  friendRelayUnblockPeer: (endpointId: string) => invoke<boolean>("friend_relay_unblock_peer", { endpointId }),
+  friendRelayResetQuota: () => invoke<FriendRelayStatus>("friend_relay_reset_quota"),
+  friendRelayLendToPeer: (connId: number, peerName?: string | null, ttlSecs?: number | null) =>
+    invoke<LendRelayResult>("friend_relay_lend_to_peer", { connId, peerName: peerName ?? null, ttlSecs: ttlSecs ?? null }),
+  respondRelayOffer: (id: number, accept: boolean) => invoke<void>("respond_relay_offer", { id, accept }),
+  respondHopRequest: (id: number, allow: boolean) => invoke<void>("respond_hop_request", { id, allow }),
+  friendHopStopSession: (sessionId: number) => invoke<boolean>("friend_hop_stop_session", { sessionId }),
+  friendHopRegisterStandby: (helper: string) => invoke<void>("friend_hop_register_standby", { helper }),
+  connectViaHop: (helper: string, target: string, password: string | null, mutual = false) =>
+    invoke<Connected>("connect_via_hop", { helper, target, password, mutual }),
+  rescueStatus: () => invoke<RescueStatusView>("rescue_status"),
+  rescueStart: (serverUrl: string | null, viewOnly: boolean, ttlSecs?: number | null) =>
+    invoke<RescueStatusView>("rescue_start", {
+      serverUrl,
+      viewOnly,
+      ttlSecs: ttlSecs ?? null,
+    }),
+  rescueRespond: (id: number, allow: boolean, control: boolean) =>
+    invoke<boolean>("rescue_respond", { id, allow, control }),
+  rescueKickViewer: (viewerId: number) =>
+    invoke<boolean>("rescue_kick_viewer", { viewerId }),
+  rescueRevoke: () => invoke<RescueStatusView>("rescue_revoke"),
   restart: () => invoke("restart"),
 };
+
+/** 将 screenId 与 48 kHz 立体声交错 f32 PCM 打包为 `screen_push_mic_pcm` 原始二进制负载 */
+export function encodeMicPcmFrame(screenId: number, pcm: Float32Array): ArrayBuffer {
+  const buf = new ArrayBuffer(8 + pcm.byteLength);
+  new DataView(buf).setBigUint64(0, BigInt(screenId), true);
+  new Uint8Array(buf, 8).set(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+  return buf;
+}
 
 export function formatCode(code: string | null | undefined): string {
   if (!code || code.length !== 9) return code ?? "";
@@ -750,7 +1901,7 @@ export function platformLabel(p: string): string {
 
 export function pathLabel(p: PathInfo | null | undefined): string {
   if (!p) return t("连接中");
-  const name = { ipv6: t("IPv6 直连"), ipv4: t("IPv4 直连"), relay: t("中继"), local: t("本机"), unknown: t("连接中") }[p.kind];
+  const name = { ipv6: t("IPv6 直连"), ipv4: t("IPv4 直连"), relay: t("中继"), hop: t("好友跳转"), local: t("本机"), unknown: t("连接中") }[p.kind];
   return p.rtt_ms != null && p.kind !== "unknown" ? `${name} · ${p.rtt_ms} ms` : name;
 }
 
