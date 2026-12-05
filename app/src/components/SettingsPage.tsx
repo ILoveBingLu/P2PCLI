@@ -25,7 +25,8 @@ import { isCanaryVersion } from "./useAppVersion";
 import { type useUpdater } from "./useUpdater";
 import { applyLocaleChoice, intlLocale, storedLocaleChoice, t, tr, type LocaleChoice } from "@/i18n";
 import { isMobile } from "@/lib/platform";
-import { currentAppearance, resolveTheme, setAppearance, setThemeId, themeLabel, THEME_IDS, useAppTheme, type Appearance } from "@/lib/theme";
+import { currentAppearance, resolveTheme, setAppearance, setThemeId, THEME_IDS, useAppTheme, type Appearance } from "@/lib/theme";
+import { themeLabel } from "@/lib/themeLabel";
 import { BACKDROP_KINDS, MAX_BLUR, selectBackdrop, setBackdropImage, updateBackdrop, useBackdrop, useBackdropImage, type BackdropKind } from "@/lib/backdrop";
 
 /** 牵线服务器选“自定义”时的取值，预设项的取值就是它的地址 */

@@ -4,7 +4,6 @@
 // HeroUI 的 .dark 给它整套暗色变量，下面 .terminal-scope 再盖上当前配色的暗色版。
 import { useSyncExternalStore } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { t } from "@/i18n";
 
 export type ThemeId = "default" | "midnight" | "forest" | "dusk" | "amber" | "black";
 export type Appearance = "system" | "light" | "dark";
@@ -164,17 +163,6 @@ const SPECS: Record<Exclude<ThemeId, "default">, Spec> = {
 };
 
 export const THEME_IDS: ThemeId[] = ["default", "midnight", "forest", "dusk", "amber", "black"];
-
-export function themeLabel(id: ThemeId, mode: Mode): string {
-  switch (id) {
-    case "default": return t("默认");
-    case "midnight": return t("午夜蓝");
-    case "forest": return t("森林");
-    case "dusk": return t("暮紫");
-    case "amber": return t("琥珀");
-    case "black": return mode === "dark" ? t("纯黑") : t("纯白");
-  }
-}
 
 export function resolveTheme(id: ThemeId, mode: Mode): AppTheme {
   return id === "default" ? buildDefault(mode) : build(SPECS[id], mode);
