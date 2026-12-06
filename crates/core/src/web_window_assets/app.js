@@ -1,22 +1,49 @@
+import { createReaderController, ScrollbackLruCache } from '/reader_ui.js';
+
 const PREFS_KEY = 'p2pcli_web_window_prefs_v1';
 
 const DEFAULT_PREFS = {
   qualityPreset: 'balanced',
   format: 'jpeg',
-  quality: 86,
+  quality: 82,
   hidpi: false,
   resizeMode: 'emulate',
   antiOcclusion: true,
   autoClipboard: true,
   pinToolbar: false,
   geminiOnly: false,
+  autoReaderForAi: true,
+  stillCrisp: true,
+  weakNetThrottle: true,
+  optimisticScroll: true,
   preferredTargetId: null,
 };
 
 function resolveQualityPreset(preset) {
+  if (preset === 'turbo') return { format: 'jpeg', quality: 48 };
   if (preset === 'eco') return { format: 'jpeg', quality: 60 };
   if (preset === 'lossless') return { format: 'png', quality: 100 };
-  return { format: 'jpeg', quality: 86 };
+  return { format: 'jpeg', quality: 82 };
+}
+
+function isAiChatUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    const p = u.pathname.toLowerCase();
+    return (
+      h === 'gemini.google.com' ||
+      h.endsWith('.gemini.google.com') ||
+      h === 'chatgpt.com' ||
+      h === 'chat.openai.com' ||
+      h === 'claude.ai' ||
+      h === 'grok.com' ||
+      ((h === 'x.com' || h === 'twitter.com') && p.includes('/grok'))
+    );
+  } catch {
+    return false;
+  }
 }
 
 function loadPrefs() {
@@ -34,9 +61,9 @@ function loadPrefs() {
   }
 }
 
-function savePrefs(prefs) {
+function savePrefs(prefsObj) {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefsObj));
   } catch {}
 }
 
@@ -44,11 +71,15 @@ const prefs = loadPrefs();
 
 const canvas = document.getElementById('viewport');
 const ctx = canvas.getContext('2d');
+const readerRoot = document.getElementById('reader-root');
 const imeSink = document.getElementById('ime-sink');
 const topTrigger = document.getElementById('top-trigger');
+const modePill = document.getElementById('mode-pill');
 const toolbar = document.getElementById('toolbar');
 const statusDot = document.getElementById('status-dot');
 const targetSelect = document.getElementById('target-select');
+const perfBadge = document.getElementById('perf-badge');
+const btnModeToggle = document.getElementById('btn-mode-toggle');
 const btnReload = document.getElementById('btn-reload');
 const btnOpenUrl = document.getElementById('btn-open-url');
 const btnNewChat = document.getElementById('btn-new-chat');
@@ -62,6 +93,10 @@ const btnUrlNew = document.getElementById('btn-url-new');
 const chkUrlNewtab = document.getElementById('chk-url-newtab');
 const settingsPopover = document.getElementById('settings-popover');
 const btnCloseSettings = document.getElementById('btn-close-settings');
+const chkAutoReader = document.getElementById('chk-auto-reader');
+const chkStillCrisp = document.getElementById('chk-still-crisp');
+const chkWeakThrottle = document.getElementById('chk-weak-throttle');
+const chkOptimisticScroll = document.getElementById('chk-optimistic-scroll');
 const chkAntiOcclusion = document.getElementById('chk-anti-occlusion');
 const chkAutoClipboard = document.getElementById('chk-auto-clipboard');
 const chkPinToolbar = document.getElementById('chk-pin-toolbar');
@@ -77,9 +112,12 @@ const btnRetry = document.getElementById('btn-retry');
 const toastEl = document.getElementById('toast');
 
 let ws = null;
+let ctrlWs = null;
+let currentClientId = null;
 let reconnectTimer = null;
 let reconnectDelayMs = 800;
 let cdpPollTimer = null;
+let pingTimer = null;
 let toolbarHideTimer = null;
 let resizeTimer = null;
 let toastTimer = null;
@@ -88,6 +126,10 @@ let remoteWidth = Math.max(320, Math.round(window.innerWidth));
 let remoteHeight = Math.max(240, Math.round(window.innerHeight));
 let drawnRect = { x: 0, y: 0, w: remoteWidth, h: remoteHeight };
 let lastTargets = [];
+let currentTargetUrl = '';
+let activeViewMode = 'screen';
+const manualTabMode = new Map();
+
 let lastImePos = {
   x: Math.round(window.innerWidth / 2),
   y: Math.round(window.innerHeight * 0.8),
@@ -96,26 +138,66 @@ let isComposing = false;
 let currentBitmap = null;
 let pendingFrame = null;
 let decodingFrame = false;
+let readerDecodeChain = Promise.resolve();
+let imgReqSeq = 1;
+
+const scrollCache = new ScrollbackLruCache(24);
+let virtualScrollY = 0;
+let scrollPreviewOffsetY = 0;
+let wheelAccum = null;
+let wheelFlushTimer = null;
+
+const perfStats = {
+  rttMs: null,
+  pingSentAt: 0,
+  screenBytes: 0,
+  frames: 0,
+  readerWireBytes: 0,
+  readerRawBytes: 0,
+};
+
+function formatKB(bytes) {
+  if (!bytes) return '0 KB';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function updatePerfBadge() {
+  const rttStr = perfStats.rttMs != null ? `${perfStats.rttMs}ms` : '…';
+  if (activeViewMode === 'reader') {
+    perfBadge.textContent = `⚡ ${rttStr} · ${formatKB(perfStats.readerWireBytes)}`;
+  } else {
+    perfBadge.textContent = `🖼️ ${rttStr} · ${formatKB(perfStats.screenBytes)}`;
+  }
+}
 
 function effectiveDpr() {
   if (!prefs.hidpi) return 1;
   return Math.max(2, Math.min(2, window.devicePixelRatio || 2));
 }
 
-function viewportConfig() {
+function viewportConfig(includeViewMode = false) {
   const q = resolveQualityPreset(prefs.qualityPreset);
-  return {
+  const cfg = {
     width: Math.max(320, Math.round(window.innerWidth)),
     height: Math.max(240, Math.round(window.innerHeight)),
     dpr: effectiveDpr(),
     format: q.format,
     quality: q.quality,
+    qualityPreset: prefs.qualityPreset,
     resizeMode: prefs.resizeMode,
     antiOcclusion: prefs.antiOcclusion,
     autoClipboard: prefs.autoClipboard,
+    stillCrisp: prefs.stillCrisp,
+    weakNetThrottle: prefs.weakNetThrottle,
+    autoReaderForAi: prefs.autoReaderForAi,
     preferredTargetId: prefs.preferredTargetId,
     frameAck: true,
   };
+  if (includeViewMode) {
+    cfg.viewMode = activeViewMode;
+  }
+  return cfg;
 }
 
 function showToast(msg, ms = 2200) {
@@ -127,11 +209,23 @@ function showToast(msg, ms = 2200) {
   }, ms);
 }
 
+function syncModePillVisibility() {
+  const show =
+    activeViewMode === 'screen' &&
+    overlay.classList.contains('hidden') &&
+    !prefs.pinToolbar &&
+    !toolbar.classList.contains('is-visible');
+  modePill.classList.toggle('hidden', !show);
+  modePill.classList.toggle('is-reader', activeViewMode === 'reader');
+  modePill.textContent = activeViewMode === 'reader' ? '🖼️ 完整畫面' : '⚡ 極速閱讀';
+}
+
 function setStatus(state, title, desc, showWakeBtn = false) {
   statusDot.classList.remove('is-ready', 'is-error');
   if (state === 'ready') {
     statusDot.classList.add('is-ready');
     overlay.classList.add('hidden');
+    syncModePillVisibility();
     return;
   }
   if (state === 'error' || state === 'needCdp') {
@@ -141,22 +235,27 @@ function setStatus(state, title, desc, showWakeBtn = false) {
   overlayDesc.textContent = desc || '';
   btnWakeCdp.classList.toggle('hidden', !showWakeBtn);
   overlay.classList.remove('hidden');
+  syncModePillVisibility();
 }
 
 function syncToolbarVisibility(visible) {
   if (prefs.pinToolbar) {
     toolbar.classList.add('is-pinned', 'is-visible');
-    return;
+  } else {
+    toolbar.classList.remove('is-pinned');
+    toolbar.classList.toggle('is-visible', Boolean(visible));
   }
-  toolbar.classList.remove('is-pinned');
-  toolbar.classList.toggle('is-visible', Boolean(visible));
+  syncModePillVisibility();
 }
 
 function scheduleHideToolbar() {
   if (toolbarHideTimer) clearTimeout(toolbarHideTimer);
   toolbarHideTimer = setTimeout(() => {
     if (!settingsPopover.classList.contains('hidden') || !urlPopover.classList.contains('hidden')) return;
-    if (!prefs.pinToolbar) toolbar.classList.remove('is-visible');
+    if (!prefs.pinToolbar) {
+      toolbar.classList.remove('is-visible');
+      syncModePillVisibility();
+    }
   }, 900);
 }
 
@@ -167,6 +266,10 @@ function syncPrefsUi() {
     const active = String(prefs[key]) === val;
     btn.classList.toggle('is-active', active);
   });
+  chkAutoReader.checked = Boolean(prefs.autoReaderForAi);
+  chkStillCrisp.checked = Boolean(prefs.stillCrisp);
+  chkWeakThrottle.checked = Boolean(prefs.weakNetThrottle);
+  chkOptimisticScroll.checked = Boolean(prefs.optimisticScroll);
   chkAntiOcclusion.checked = Boolean(prefs.antiOcclusion);
   chkAutoClipboard.checked = Boolean(prefs.autoClipboard);
   chkPinToolbar.checked = Boolean(prefs.pinToolbar);
@@ -182,6 +285,76 @@ function sendWs(obj) {
     return true;
   }
   return false;
+}
+
+function sendCtrlWs(obj) {
+  if (ctrlWs && ctrlWs.readyState === WebSocket.OPEN) {
+    ctrlWs.send(JSON.stringify(obj));
+    return true;
+  }
+  return sendWs(obj);
+}
+
+const readerCtrl = createReaderController({
+  rootEl: readerRoot,
+  onSendText: (text) => {
+    sendCtrlWs({ type: 'readerSend', text });
+  },
+  onStopGen: () => {
+    sendCtrlWs({ type: 'readerStop' });
+  },
+  onSelectConv: (href) => {
+    sendWs({ type: 'readerSelectConv', href });
+  },
+  onSync: () => {
+    sendWs({ type: 'readerSync' });
+  },
+  onSwitchToScreen: () => {
+    toggleViewMode('screen');
+  },
+  onFetchImage: (imgId) => {
+    const reqId = `req-${imgReqSeq++}`;
+    sendWs({ type: 'readerFetchImage', reqId, imgId });
+  },
+  onOpenRemoteUrl: (url) => {
+    sendWs({ type: 'openUrl', url, newTab: true });
+    showToast('已於遠端瀏覽器新分頁打開連結');
+  },
+  onPasteImage: (img) => {
+    sendWs({ type: 'pasteImage', ...img });
+  },
+  onShowToast: (m) => showToast(m),
+});
+
+function applyViewModeUi(mode) {
+  activeViewMode = mode === 'reader' ? 'reader' : 'screen';
+  const isReader = activeViewMode === 'reader';
+  readerRoot.classList.toggle('hidden', !isReader);
+  canvas.classList.toggle('hidden', isReader);
+  btnModeToggle.classList.toggle('is-active', isReader);
+  btnModeToggle.textContent = isReader ? '🖼️ 完整畫面' : '⚡ 極速閱讀';
+  syncModePillVisibility();
+  updatePerfBadge();
+  if (isReader) {
+    readerCtrl.focusInput();
+  } else {
+    focusImeAt(lastImePos.x, lastImePos.y);
+  }
+}
+
+function toggleViewMode(forcedMode = null) {
+  const next = forcedMode || (activeViewMode === 'reader' ? 'screen' : 'reader');
+  if (prefs.preferredTargetId) {
+    manualTabMode.set(prefs.preferredTargetId, next);
+  }
+  if (next === 'reader') {
+    readerCtrl.reset();
+  } else {
+    invalidateScrollCache();
+  }
+  applyViewModeUi(next);
+  sendWs({ type: 'setMode', viewMode: next });
+  showToast(next === 'reader' ? '已切至 ⚡ 極速閱讀模式（0ms 滾動與打字）' : '已切至 🖼️ 完整畫面模式');
 }
 
 function formatShortUrlPath(urlStr) {
@@ -224,12 +397,66 @@ function updateTargetsDropdown(targets, activeId) {
     opt.textContent = label;
     if (t.id === activeId) {
       opt.selected = true;
+      currentTargetUrl = t.url || '';
       if (t.title) {
         document.title = `${t.title} · P2PCLI`;
       }
     }
     targetSelect.appendChild(opt);
   }
+}
+
+function invalidateScrollCache() {
+  scrollCache.clear(currentBitmap);
+  virtualScrollY = 0;
+  scrollPreviewOffsetY = 0;
+}
+
+function scrollBucketKey() {
+  const bucket = Math.round(virtualScrollY / 60);
+  return `${prefs.preferredTargetId || ''}|${currentTargetUrl}|${bucket}`;
+}
+
+function drawBitmapFrame(bmp, offsetY = 0) {
+  if (!bmp) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const scale = effectiveDpr();
+  const targetW = Math.max(1, Math.round(rect.width * scale));
+  const targetH = Math.max(1, Math.round(rect.height * scale));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const cw = canvas.width;
+  const ch = canvas.height;
+  ctx.fillStyle = '#0f1117';
+  ctx.fillRect(0, 0, cw, ch);
+  const bmpRatio = bmp.width / Math.max(1, bmp.height);
+  const canvasRatio = cw / Math.max(1, ch);
+  let drawW = cw;
+  let drawH = ch;
+  let drawX = 0;
+  let drawY = 0;
+  if (Math.abs(bmpRatio - canvasRatio) > 0.01) {
+    if (bmpRatio > canvasRatio) {
+      drawW = cw;
+      drawH = Math.round(cw / bmpRatio);
+      drawY = Math.round((ch - drawH) / 2);
+    } else {
+      drawH = ch;
+      drawW = Math.round(ch * bmpRatio);
+      drawX = Math.round((cw - drawW) / 2);
+    }
+  }
+  const shiftPx = Math.round(offsetY * scale);
+  ctx.drawImage(bmp, drawX, drawY + shiftPx, drawW, drawH);
+  drawnRect = {
+    x: (drawX / Math.max(1, cw)) * rect.width,
+    y: (drawY / Math.max(1, ch)) * rect.height,
+    w: (drawW / Math.max(1, cw)) * rect.width,
+    h: (drawH / Math.max(1, ch)) * rect.height,
+  };
 }
 
 async function decodeAndDrawLoop() {
@@ -240,49 +467,24 @@ async function decodeAndDrawLoop() {
       const next = pendingFrame;
       pendingFrame = null;
       try {
-        const mime = next.format === 2 ? 'image/png' : 'image/jpeg';
+        const mime = next.format === 2 ? 'image/png' : next.format === 3 ? 'image/webp' : 'image/jpeg';
         const blob = new Blob([next.bytes], { type: mime });
         const bmp = await createImageBitmap(blob);
-        const rect = canvas.getBoundingClientRect();
-        const scale = effectiveDpr();
-        const targetW = Math.max(1, Math.round(rect.width * scale));
-        const targetH = Math.max(1, Math.round(rect.height * scale));
-        if (canvas.width !== targetW || canvas.height !== targetH) {
-          canvas.width = targetW;
-          canvas.height = targetH;
-        }
-        const cw = canvas.width;
-        const ch = canvas.height;
-        ctx.fillStyle = '#0f1117';
-        ctx.fillRect(0, 0, cw, ch);
-        const bmpRatio = bmp.width / Math.max(1, bmp.height);
-        const canvasRatio = cw / Math.max(1, ch);
-        let drawW = cw;
-        let drawH = ch;
-        let drawX = 0;
-        let drawY = 0;
-        if (Math.abs(bmpRatio - canvasRatio) > 0.01) {
-          if (bmpRatio > canvasRatio) {
-            drawW = cw;
-            drawH = Math.round(cw / bmpRatio);
-            drawY = Math.round((ch - drawH) / 2);
-          } else {
-            drawH = ch;
-            drawW = Math.round(ch * bmpRatio);
-            drawX = Math.round((cw - drawW) / 2);
-          }
-        }
-        ctx.drawImage(bmp, drawX, drawY, drawW, drawH);
-        drawnRect = {
-          x: (drawX / Math.max(1, cw)) * rect.width,
-          y: (drawY / Math.max(1, ch)) * rect.height,
-          w: (drawW / Math.max(1, cw)) * rect.width,
-          h: (drawH / Math.max(1, ch)) * rect.height,
-        };
-        if (currentBitmap) {
-          currentBitmap.close();
-        }
+        scrollPreviewOffsetY = 0;
+        drawBitmapFrame(bmp, 0);
+
+        const prev = currentBitmap;
         currentBitmap = bmp;
+        if (prefs.optimisticScroll && (next.flags === 2 || next.format === 3 || next.format === 2)) {
+          scrollCache.set(scrollBucketKey(), {
+            bmp,
+            deviceWidth: next.deviceWidth,
+            deviceHeight: next.deviceHeight,
+          }, currentBitmap);
+        }
+        if (prev && prev !== bmp && !scrollCache.owns(prev)) {
+          try { prev.close(); } catch {}
+        }
         if (next.deviceWidth > 0 && next.deviceHeight > 0) {
           remoteWidth = next.deviceWidth;
           remoteHeight = next.deviceHeight;
@@ -290,7 +492,7 @@ async function decodeAndDrawLoop() {
       } catch {
         // ignore transient corrupt frame
       } finally {
-        sendWs({ type: 'frameAck' });
+        sendCtrlWs({ type: 'frameAck' });
       }
     }
   } finally {
@@ -301,17 +503,50 @@ async function decodeAndDrawLoop() {
   }
 }
 
-function handleBinaryFrame(arrayBuffer) {
-  if (!(arrayBuffer instanceof ArrayBuffer) || arrayBuffer.byteLength <= 8) return;
+async function decodeReaderPacket(flags, bytes) {
+  let text;
+  if (flags === 1 && typeof DecompressionStream === 'function') {
+    const ds = new DecompressionStream('gzip');
+    const stream = new Blob([bytes]).stream().pipeThrough(ds);
+    text = await new Response(stream).text();
+  } else {
+    text = new TextDecoder().decode(bytes);
+  }
+  perfStats.readerRawBytes += text.length;
+  updatePerfBadge();
+  const msg = JSON.parse(text);
+  readerCtrl.handleMessage(msg);
+  if (activeViewMode === 'reader') {
+    readerCtrl.setConnectionBanner(false);
+  }
+}
+
+function handleBinaryMessage(arrayBuffer) {
+  if (!(arrayBuffer instanceof ArrayBuffer) || arrayBuffer.byteLength < 2) return;
   const view = new DataView(arrayBuffer);
-  const frameType = view.getUint8(0);
-  if (frameType !== 1) return;
-  const format = view.getUint8(1);
-  const deviceWidth = view.getUint16(2, false);
-  const deviceHeight = view.getUint16(4, false);
-  const bytes = new Uint8Array(arrayBuffer, 8);
-  pendingFrame = { format, deviceWidth, deviceHeight, bytes };
-  void decodeAndDrawLoop();
+  const pktType = view.getUint8(0);
+  if (pktType === 1) {
+    if (arrayBuffer.byteLength <= 8) return;
+    const format = view.getUint8(1);
+    const deviceWidth = view.getUint16(2, false);
+    const deviceHeight = view.getUint16(4, false);
+    const flags = view.getUint16(6, false);
+    const bytes = new Uint8Array(arrayBuffer, 8);
+    perfStats.screenBytes += arrayBuffer.byteLength;
+    perfStats.frames += 1;
+    updatePerfBadge();
+    pendingFrame = { format, deviceWidth, deviceHeight, flags, bytes };
+    void decodeAndDrawLoop();
+    return;
+  }
+  if (pktType === 2) {
+    const flags = view.getUint8(1);
+    const bytes = new Uint8Array(arrayBuffer, 2);
+    perfStats.readerWireBytes += arrayBuffer.byteLength;
+    readerDecodeChain = readerDecodeChain
+      .then(() => decodeReaderPacket(flags, bytes))
+      .catch(() => {});
+  }
 }
 
 function stopCdpPolling() {
@@ -332,7 +567,7 @@ function startCdpPolling() {
         btnWakeCdp.disabled = false;
         btnWakeCdp.textContent = '⚡ 一鍵喚起遠端 CDP 連線';
         showToast('遠端瀏覽器已就緒，正在載入畫面…');
-        sendWs({ type: 'reconnect', ...viewportConfig() });
+        sendWs({ type: 'reconnect', ...viewportConfig(true) });
       } else if (data?.relayTrigger?.message) {
         overlayDesc.textContent = data.relayTrigger.message;
       }
@@ -350,7 +585,7 @@ async function triggerWakeCdp() {
       btnWakeCdp.disabled = false;
       btnWakeCdp.textContent = '⚡ 一鍵喚起遠端 CDP 連線';
       stopCdpPolling();
-      sendWs({ type: 'reconnect', ...viewportConfig() });
+      sendWs({ type: 'reconnect', ...viewportConfig(true) });
       return;
     }
     overlayTitle.textContent = '等待遠端瀏覽器授權或就緒';
@@ -363,19 +598,66 @@ async function triggerWakeCdp() {
   }
 }
 
+function closeCtrlWs() {
+  if (pingTimer) {
+    clearInterval(pingTimer);
+    pingTimer = null;
+  }
+  if (ctrlWs) {
+    try { ctrlWs.close(); } catch {}
+    ctrlWs = null;
+  }
+}
+
+function sendPingNow() {
+  perfStats.pingSentAt = performance.now();
+  sendCtrlWs({ type: 'ping', ts: Date.now() });
+}
+
+function connectCtrlWs(clientId) {
+  if (!clientId) return;
+  closeCtrlWs();
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${proto}//${window.location.host}/ws-ctrl?clientId=${encodeURIComponent(clientId)}`;
+  const sock = new WebSocket(url);
+  ctrlWs = sock;
+  sock.onopen = () => {
+    if (ctrlWs !== sock) return;
+    sendPingNow();
+    pingTimer = setInterval(sendPingNow, 6000);
+  };
+  sock.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === 'pong' && perfStats.pingSentAt > 0) {
+        perfStats.rttMs = Math.max(1, Math.round(performance.now() - perfStats.pingSentAt));
+        updatePerfBadge();
+      }
+    } catch {}
+  };
+  sock.onclose = () => {
+    if (ctrlWs === sock) {
+      ctrlWs = null;
+    }
+  };
+}
+
 function connectWsClient() {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   stopCdpPolling();
+  closeCtrlWs();
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     ws.close();
   }
 
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${proto}//${window.location.host}/ws`;
-  setStatus('connecting', '正在連線至 P2PCLI 網頁橋接服務…', '正在建立低延遲視窗通道，請稍候。', false);
+  if (!(activeViewMode === 'reader' && readerCtrl.hasContent())) {
+    setStatus('connecting', '正在連線至 P2PCLI 網頁橋接服務…', '正在建立低延遲視窗通道，請稍候。', false);
+  }
 
   const socket = new WebSocket(url);
   socket.binaryType = 'arraybuffer';
@@ -383,12 +665,15 @@ function connectWsClient() {
 
   socket.onopen = () => {
     reconnectDelayMs = 800;
-    sendWs({ type: 'hello', ...viewportConfig() });
+    const manual = prefs.preferredTargetId ? manualTabMode.get(prefs.preferredTargetId) : null;
+    const helloCfg = viewportConfig(false);
+    if (manual) helloCfg.viewMode = manual;
+    sendWs({ type: 'hello', ...helloCfg });
   };
 
   socket.onmessage = async (event) => {
     if (event.data instanceof ArrayBuffer) {
-      handleBinaryFrame(event.data);
+      handleBinaryMessage(event.data);
       return;
     }
     let msg;
@@ -399,8 +684,19 @@ function connectWsClient() {
     }
 
     switch (msg.type) {
+      case 'sessionInit': {
+        if (msg.clientId && msg.clientId !== currentClientId) {
+          currentClientId = msg.clientId;
+          connectCtrlWs(currentClientId);
+        }
+        break;
+      }
       case 'ready': {
         stopCdpPolling();
+        if (msg.clientId && (!ctrlWs || msg.clientId !== currentClientId)) {
+          currentClientId = msg.clientId;
+          connectCtrlWs(currentClientId);
+        }
         if (msg.target?.id) {
           prefs.preferredTargetId = msg.target.id;
           savePrefs(prefs);
@@ -408,9 +704,21 @@ function connectWsClient() {
         if (msg.target?.title) {
           document.title = `${msg.target.title} · P2PCLI`;
         }
+        invalidateScrollCache();
         updateTargetsDropdown(msg.targets, msg.target?.id);
         setStatus('ready');
-        focusImeAt(window.innerWidth / 2, window.innerHeight * 0.8);
+        const mode = msg.config?.viewMode === 'reader' ? 'reader' : 'screen';
+        applyViewModeUi(mode);
+        readerCtrl.setConnectionBanner(false);
+        break;
+      }
+      case 'modeAck': {
+        const mode = msg.viewMode === 'reader' ? 'reader' : 'screen';
+        applyViewModeUi(mode);
+        break;
+      }
+      case 'readerImage': {
+        readerCtrl.handleImageResult(msg);
         break;
       }
       case 'needCdp': {
@@ -439,6 +747,8 @@ function connectWsClient() {
         break;
       }
       case 'pageMeta': {
+        if (msg.url) currentTargetUrl = msg.url;
+        invalidateScrollCache();
         sendWs({ type: 'listTargets' });
         break;
       }
@@ -461,7 +771,15 @@ function connectWsClient() {
         showToast('遠端分頁已關閉，正在重新連接…');
         prefs.preferredTargetId = null;
         savePrefs(prefs);
-        sendWs({ type: 'reconnect', ...viewportConfig() });
+        invalidateScrollCache();
+        sendWs({ type: 'reconnect', ...viewportConfig(true) });
+        break;
+      }
+      case 'pong': {
+        if (perfStats.pingSentAt > 0) {
+          perfStats.rttMs = Math.max(1, Math.round(performance.now() - perfStats.pingSentAt));
+          updatePerfBadge();
+        }
         break;
       }
       case 'error': {
@@ -475,7 +793,17 @@ function connectWsClient() {
 
   socket.onclose = () => {
     if (ws !== socket) return;
-    setStatus('connecting', '連線已中斷，正在自動重連…', `將在 ${(reconnectDelayMs / 1000).toFixed(1)} 秒後重試。`, false);
+    closeCtrlWs();
+    if (activeViewMode === 'reader' && readerCtrl.hasContent()) {
+      statusDot.classList.remove('is-ready');
+      statusDot.classList.add('is-error');
+      readerCtrl.setConnectionBanner(
+        true,
+        `🔄 網路波動自動重連中（${(reconnectDelayMs / 1000).toFixed(1)}s），已載入內容仍可繼續閱讀與複製`,
+      );
+    } else {
+      setStatus('connecting', '連線已中斷，正在自動重連…', `將在 ${(reconnectDelayMs / 1000).toFixed(1)} 秒後重試。`, false);
+    }
     reconnectTimer = setTimeout(() => {
       reconnectDelayMs = Math.min(8000, Math.round(reconnectDelayMs * 1.5));
       connectWsClient();
@@ -509,6 +837,7 @@ function eventModifiers(e) {
 }
 
 function focusImeAt(clientX, clientY) {
+  if (activeViewMode === 'reader') return;
   const maxX = Math.max(8, window.innerWidth - 230);
   const maxY = Math.max(8, window.innerHeight - 36);
   const x = Math.max(8, Math.min(maxX, Math.round(clientX)));
@@ -522,6 +851,7 @@ function focusImeAt(clientX, clientY) {
 }
 
 function ensureImeFocus() {
+  if (activeViewMode === 'reader') return;
   if (!document.hasFocus()) return;
   if (!overlay.classList.contains('hidden')) return;
   if (!settingsPopover.classList.contains('hidden') || !urlPopover.classList.contains('hidden')) return;
@@ -535,9 +865,10 @@ canvas.addEventListener('mousedown', (e) => {
   e.preventDefault();
   settingsPopover.classList.add('hidden');
   urlPopover.classList.add('hidden');
+  invalidateScrollCache();
   focusImeAt(e.clientX, e.clientY);
   const pt = mapMousePoint(e);
-  sendWs({
+  sendCtrlWs({
     type: 'mouse',
     action: 'mousePressed',
     x: pt.x,
@@ -552,7 +883,7 @@ canvas.addEventListener('mousedown', (e) => {
 window.addEventListener('mouseup', (e) => {
   if (e.target !== canvas) return;
   const pt = mapMousePoint(e);
-  sendWs({
+  sendCtrlWs({
     type: 'mouse',
     action: 'mouseReleased',
     x: pt.x,
@@ -562,18 +893,19 @@ window.addEventListener('mouseup', (e) => {
     clickCount: Math.max(1, e.detail || 1),
     modifiers: eventModifiers(e),
   });
-  if (settingsPopover.classList.contains('hidden') && urlPopover.classList.contains('hidden') && document.activeElement !== imeSink) {
+  if (activeViewMode === 'screen' && settingsPopover.classList.contains('hidden') && urlPopover.classList.contains('hidden') && document.activeElement !== imeSink) {
     focusImeAt(e.clientX, e.clientY);
   }
 });
 
 let lastMoveSent = 0;
 canvas.addEventListener('mousemove', (e) => {
+  if (prefs.weakNetThrottle && e.buttons === 0) return;
   const now = performance.now();
-  if (now - lastMoveSent < 16 && e.buttons === 0) return;
+  if (now - lastMoveSent < 24 && e.buttons === 0) return;
   lastMoveSent = now;
   const pt = mapMousePoint(e);
-  sendWs({
+  sendCtrlWs({
     type: 'mouse',
     action: 'mouseMoved',
     x: pt.x,
@@ -584,18 +916,52 @@ canvas.addEventListener('mousemove', (e) => {
   });
 });
 
+function flushWheelAccum() {
+  wheelFlushTimer = null;
+  if (!wheelAccum) return;
+  const ev = wheelAccum;
+  wheelAccum = null;
+  sendCtrlWs({
+    type: 'mouse',
+    action: 'mouseWheel',
+    x: ev.x,
+    y: ev.y,
+    deltaX: ev.dx,
+    deltaY: ev.dy,
+    modifiers: ev.modifiers,
+  });
+}
+
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   const pt = mapMousePoint(e);
-  sendWs({
-    type: 'mouse',
-    action: 'mouseWheel',
-    x: pt.x,
-    y: pt.y,
-    deltaX: e.deltaX,
-    deltaY: e.deltaY,
-    modifiers: eventModifiers(e),
-  });
+  const mods = eventModifiers(e);
+  if (!wheelAccum) {
+    wheelAccum = { x: pt.x, y: pt.y, dx: e.deltaX, dy: e.deltaY, modifiers: mods };
+  } else {
+    wheelAccum.x = pt.x;
+    wheelAccum.y = pt.y;
+    wheelAccum.dx += e.deltaX;
+    wheelAccum.dy += e.deltaY;
+    wheelAccum.modifiers = mods;
+  }
+
+  if (prefs.optimisticScroll && !e.ctrlKey && !e.altKey && !e.metaKey && currentBitmap) {
+    virtualScrollY += e.deltaY;
+    const hit = scrollCache.get(scrollBucketKey());
+    if (hit && hit.bmp) {
+      scrollPreviewOffsetY = 0;
+      drawBitmapFrame(hit.bmp, 0);
+    } else {
+      const maxShift = Math.round(canvas.clientHeight * 0.65);
+      scrollPreviewOffsetY = Math.max(-maxShift, Math.min(maxShift, scrollPreviewOffsetY - e.deltaY * 0.75));
+      drawBitmapFrame(currentBitmap, scrollPreviewOffsetY);
+    }
+  }
+
+  if (!wheelFlushTimer) {
+    wheelFlushTimer = setTimeout(flushWheelAccum, 35);
+  }
 }, { passive: false });
 
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -609,8 +975,9 @@ imeSink.addEventListener('compositionend', () => {
   isComposing = false;
   const text = imeSink.value;
   imeSink.value = '';
-  if (text) {
-    sendWs({ type: 'insertText', text });
+  if (text && activeViewMode === 'screen') {
+    invalidateScrollCache();
+    sendCtrlWs({ type: 'insertText', text });
   }
 });
 
@@ -618,14 +985,16 @@ imeSink.addEventListener('input', (e) => {
   if (isComposing || e.isComposing || e.inputType === 'insertCompositionText' || e.inputType === 'insertFromPaste') return;
   const text = imeSink.value;
   imeSink.value = '';
-  if (text) {
-    sendWs({ type: 'insertText', text });
+  if (text && activeViewMode === 'screen') {
+    invalidateScrollCache();
+    sendCtrlWs({ type: 'insertText', text });
   }
 });
 
 imeSink.addEventListener('blur', () => {
   setTimeout(() => {
     if (!imeSink.value) isComposing = false;
+    if (activeViewMode === 'reader') return;
     if (!document.hasFocus()) return;
     if (!overlay.classList.contains('hidden') || !settingsPopover.classList.contains('hidden') || !urlPopover.classList.contains('hidden')) return;
     const active = document.activeElement;
@@ -650,7 +1019,9 @@ targetSelect.addEventListener('blur', () => {
 });
 
 imeSink.addEventListener('paste', (e) => {
+  if (activeViewMode === 'reader') return;
   e.preventDefault();
+  invalidateScrollCache();
   const items = e.clipboardData?.items;
   if (items) {
     for (const item of items) {
@@ -679,7 +1050,7 @@ imeSink.addEventListener('paste', (e) => {
   }
   const text = e.clipboardData?.getData('text/plain');
   if (text) {
-    sendWs({ type: 'insertText', text });
+    sendCtrlWs({ type: 'insertText', text });
   }
 });
 
@@ -696,13 +1067,18 @@ const MODIFIER_ONLY_KEYS = new Set([
 
 window.addEventListener('keydown', (e) => {
   if (!overlay.classList.contains('hidden')) return;
-  if (e.target instanceof Element && (e.target === targetSelect || e.target.closest('#settings-popover') || e.target.closest('#url-popover') || e.target.closest('#toolbar'))) return;
 
-  // Never intercept bare modifiers or Ctrl+Space so Win 10 IME toggle (Shift / Ctrl+Space / Alt+Shift) works natively
-  if (MODIFIER_ONLY_KEYS.has(e.key)) {
+  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    toggleViewMode();
     return;
   }
-  if (e.ctrlKey && !e.altKey && !e.metaKey && (e.code === 'Space' || e.key === ' ')) {
+
+  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'm') {
+    e.preventDefault();
+    prefs.pinToolbar = !prefs.pinToolbar;
+    savePrefs(prefs);
+    syncPrefsUi();
     return;
   }
 
@@ -712,11 +1088,17 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'm') {
-    e.preventDefault();
-    prefs.pinToolbar = !prefs.pinToolbar;
-    savePrefs(prefs);
-    syncPrefsUi();
+  if (activeViewMode === 'reader') {
+    return;
+  }
+
+  if (e.target instanceof Element && (e.target === targetSelect || e.target.closest('#settings-popover') || e.target.closest('#url-popover') || e.target.closest('#toolbar'))) return;
+
+  // Never intercept bare modifiers or Ctrl+Space so Win 10 IME toggle (Shift / Ctrl+Space / Alt+Shift) works natively
+  if (MODIFIER_ONLY_KEYS.has(e.key)) {
+    return;
+  }
+  if (e.ctrlKey && !e.altKey && !e.metaKey && (e.code === 'Space' || e.key === ' ')) {
     return;
   }
 
@@ -739,6 +1121,7 @@ window.addEventListener('keydown', (e) => {
 
   if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'r') {
     e.preventDefault();
+    invalidateScrollCache();
     sendWs({ type: 'reload' });
     return;
   }
@@ -753,7 +1136,8 @@ window.addEventListener('keydown', (e) => {
   if (!shouldForward) return;
 
   e.preventDefault();
-  sendWs({
+  invalidateScrollCache();
+  sendCtrlWs({
     type: 'key',
     action: 'keyDown',
     key: e.key,
@@ -768,13 +1152,14 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('keyup', (e) => {
   if (!overlay.classList.contains('hidden')) return;
+  if (activeViewMode === 'reader') return;
   if (e.target instanceof Element && (e.target === targetSelect || e.target.closest('#settings-popover') || e.target.closest('#url-popover') || e.target.closest('#toolbar'))) return;
   if (MODIFIER_ONLY_KEYS.has(e.key)) return;
   if (e.ctrlKey && !e.altKey && !e.metaKey && (e.code === 'Space' || e.key === ' ')) return;
   if (isComposing || e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
   if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'v') return;
 
-  sendWs({
+  sendCtrlWs({
     type: 'key',
     action: 'keyUp',
     key: e.key,
@@ -791,7 +1176,8 @@ window.addEventListener('keyup', (e) => {
 window.addEventListener('resize', () => {
   if (resizeTimer) clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    const cfg = viewportConfig();
+    invalidateScrollCache();
+    const cfg = viewportConfig(false);
     sendWs({
       type: 'resize',
       width: cfg.width,
@@ -814,20 +1200,40 @@ toolbar.addEventListener('mouseleave', () => {
   scheduleHideToolbar();
 });
 
+// Mode switchers & perf badge
+btnModeToggle.addEventListener('click', () => toggleViewMode());
+modePill.addEventListener('click', () => toggleViewMode());
+perfBadge.addEventListener('click', () => {
+  const rtt = perfStats.rttMs != null ? `${perfStats.rttMs} ms` : '測速中';
+  showToast(
+    `延遲 ${rtt} · 極速流量 ${formatKB(perfStats.readerWireBytes)} (原文本 ${formatKB(perfStats.readerRawBytes)}) · 畫面流量 ${formatKB(perfStats.screenBytes)} (${perfStats.frames} 幀)`,
+    3600,
+  );
+  sendPingNow();
+});
+
 // Toolbar and settings actions
 targetSelect.addEventListener('change', () => {
   const id = targetSelect.value;
   if (id) {
     prefs.preferredTargetId = id;
     savePrefs(prefs);
-    sendWs({ type: 'switchTarget', targetId: id });
-    focusImeAt(lastImePos.x, lastImePos.y);
+    invalidateScrollCache();
+    const targetObj = lastTargets.find((t) => t.id === id);
+    const desired =
+      manualTabMode.get(id) ??
+      (prefs.autoReaderForAi && targetObj && isAiChatUrl(targetObj.url) ? 'reader' : 'screen');
+    sendWs({ type: 'switchTarget', targetId: id, viewMode: desired });
+    if (activeViewMode === 'screen') {
+      focusImeAt(lastImePos.x, lastImePos.y);
+    }
   }
 });
 
 btnReload.addEventListener('click', () => {
+  invalidateScrollCache();
   sendWs({ type: 'reload' });
-  focusImeAt(lastImePos.x, lastImePos.y);
+  ensureImeFocus();
 });
 
 function openUrlPopover() {
@@ -845,7 +1251,11 @@ function openUrlPopover() {
 
 function closeUrlPopover() {
   urlPopover.classList.add('hidden');
-  focusImeAt(lastImePos.x, lastImePos.y);
+  if (activeViewMode === 'reader') {
+    readerCtrl.focusInput();
+  } else {
+    focusImeAt(lastImePos.x, lastImePos.y);
+  }
 }
 
 function submitUrl(url, newTab) {
@@ -855,6 +1265,7 @@ function submitUrl(url, newTab) {
     urlInput.focus();
     return;
   }
+  invalidateScrollCache();
   sendWs({ type: 'openUrl', url: cleaned, newTab: Boolean(newTab) });
   showToast(newTab ? `正在遠端新開視窗前往 ${cleaned}…` : `正在前往 ${cleaned}…`);
   closeUrlPopover();
@@ -901,27 +1312,27 @@ document.querySelectorAll('.url-chip[data-url]').forEach((chip) => {
 btnNewChat.addEventListener('click', () => {
   sendWs({ type: 'newChat' });
   showToast('正在遠端開啟新 Gemini 視窗…');
-  focusImeAt(lastImePos.x, lastImePos.y);
+  ensureImeFocus();
 });
 
 btnSettings.addEventListener('click', () => {
   urlPopover.classList.add('hidden');
   settingsPopover.classList.toggle('hidden');
   if (settingsPopover.classList.contains('hidden')) {
-    focusImeAt(lastImePos.x, lastImePos.y);
+    ensureImeFocus();
   }
 });
 
 btnCloseSettings.addEventListener('click', () => {
   settingsPopover.classList.add('hidden');
-  focusImeAt(lastImePos.x, lastImePos.y);
+  ensureImeFocus();
 });
 
 btnPin.addEventListener('click', () => {
   prefs.pinToolbar = !prefs.pinToolbar;
   savePrefs(prefs);
   syncPrefsUi();
-  focusImeAt(lastImePos.x, lastImePos.y);
+  ensureImeFocus();
 });
 
 document.querySelectorAll('.seg-btn[data-pref]').forEach((btn) => {
@@ -931,8 +1342,33 @@ document.querySelectorAll('.seg-btn[data-pref]').forEach((btn) => {
     prefs[key] = rawVal === 'true' ? true : rawVal === 'false' ? false : rawVal;
     savePrefs(prefs);
     syncPrefsUi();
-    sendWs({ type: 'setConfig', ...viewportConfig() });
+    invalidateScrollCache();
+    sendWs({ type: 'setConfig', ...viewportConfig(false) });
   });
+});
+
+chkAutoReader.addEventListener('change', () => {
+  prefs.autoReaderForAi = chkAutoReader.checked;
+  savePrefs(prefs);
+  sendWs({ type: 'setConfig', autoReaderForAi: prefs.autoReaderForAi });
+});
+
+chkStillCrisp.addEventListener('change', () => {
+  prefs.stillCrisp = chkStillCrisp.checked;
+  savePrefs(prefs);
+  sendWs({ type: 'setConfig', stillCrisp: prefs.stillCrisp });
+});
+
+chkWeakThrottle.addEventListener('change', () => {
+  prefs.weakNetThrottle = chkWeakThrottle.checked;
+  savePrefs(prefs);
+  sendWs({ type: 'setConfig', weakNetThrottle: prefs.weakNetThrottle });
+});
+
+chkOptimisticScroll.addEventListener('change', () => {
+  prefs.optimisticScroll = chkOptimisticScroll.checked;
+  savePrefs(prefs);
+  if (!prefs.optimisticScroll) invalidateScrollCache();
 });
 
 chkAntiOcclusion.addEventListener('change', () => {
@@ -963,7 +1399,7 @@ btnPopCloseTab.addEventListener('click', () => {
   if (!prefs.preferredTargetId) return;
   settingsPopover.classList.add('hidden');
   sendWs({ type: 'closeTarget', targetId: prefs.preferredTargetId });
-  focusImeAt(lastImePos.x, lastImePos.y);
+  ensureImeFocus();
 });
 
 btnPopCdp.addEventListener('click', () => {
@@ -991,4 +1427,5 @@ btnRetry.addEventListener('click', () => {
 });
 
 syncPrefsUi();
+updatePerfBadge();
 connectWsClient();

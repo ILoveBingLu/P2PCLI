@@ -11,6 +11,50 @@
   <div id="app">
     <canvas id="viewport"></canvas>
 
+    <section id="reader-root" class="reader-root hidden" aria-label="極速對話閱讀模式">
+      <div id="reader-header" class="reader-header">
+        <div class="reader-header-left">
+          <button id="btn-reader-sidebar" class="tb-btn tb-icon hidden" type="button" title="顯示或隱藏歷史對話列表">☰</button>
+          <span id="reader-site-badge" class="reader-badge">✦ Gemini</span>
+          <span id="reader-model-badge" class="reader-model-badge hidden"></span>
+        </div>
+        <div class="reader-header-actions">
+          <button id="btn-reader-copy-md" class="tb-btn" type="button" title="將目前對話匯出複製為 Markdown">📋 複製 MD</button>
+          <button id="btn-reader-sync" class="tb-btn" type="button" title="重新從遠端頁面同步全文">🔄 同步</button>
+          <button id="btn-reader-to-screen" class="tb-btn is-active" type="button" title="切回完整遠端畫面（Ctrl+Shift+F）">🖼️ 切到完整畫面</button>
+        </div>
+      </div>
+
+      <div id="reader-offline-banner" class="reader-offline-banner hidden" role="status">
+        🔄 連線波動自動重連中，已載入的對話內容仍可流暢閱讀與複製…
+      </div>
+
+      <div id="reader-main" class="reader-main">
+        <aside id="reader-sidebar" class="reader-sidebar hidden" aria-label="遠端歷史對話">
+          <div class="reader-sidebar-title">歷史對話（遠端即時同步）</div>
+          <div id="reader-conv-list" class="reader-conv-list"></div>
+        </aside>
+
+        <div id="reader-scroll" class="reader-scroll">
+          <div id="reader-content" class="reader-content">
+            <div class="reader-empty"><p>正在從遠端頁面抽取語義內容…</p></div>
+          </div>
+        </div>
+      </div>
+
+      <footer id="reader-composer" class="reader-composer">
+        <textarea
+          id="reader-input"
+          class="reader-input"
+          rows="1"
+          placeholder="在此輸入或貼上問題（Win 10 原生輸入法 0ms · Enter 送出 · Shift+Enter 換行 · Ctrl+V 貼圖）"
+          aria-label="極速模式輸入框"
+        ></textarea>
+        <button id="reader-stop" class="pop-btn danger hidden" type="button" title="停止遠端 AI 生成">⏹ 停止</button>
+        <button id="reader-send" class="cta-btn primary reader-send-btn" type="button" title="發送至遠端網頁">發送 ↵</button>
+      </footer>
+    </section>
+
     <textarea
       id="ime-sink"
       autocomplete="off"
@@ -22,18 +66,22 @@
 
     <div id="top-trigger" title="移到頂端顯示工具列（Ctrl+Shift+M 固定）"></div>
 
+    <button id="mode-pill" class="mode-pill hidden" type="button" title="熱切換極速閱讀與完整畫面（Ctrl+Shift+F）">⚡ 極速</button>
+
     <header id="toolbar" class="toolbar" role="toolbar" aria-label="遠端視窗控制列">
       <div class="toolbar-left">
         <span id="status-dot" class="status-dot is-connecting" title="連線狀態"></span>
         <span class="brand-name">遠端網頁 · P2PCLI</span>
         <select id="target-select" class="target-select" title="切換遠端瀏覽器分頁" aria-label="切換分頁"></select>
+        <span id="perf-badge" class="perf-badge" title="即時連線延遲與省流狀態（點擊重置統計）">測速中</span>
       </div>
 
       <div class="toolbar-actions">
+        <button id="btn-mode-toggle" class="tb-btn" type="button" title="切換「⚡ 極速閱讀」與「🖼️ 完整畫面」（Ctrl+Shift+F）">⚡ 極速閱讀</button>
         <button id="btn-reload" class="tb-btn" type="button" title="重新整理目前頁面">🔄 刷新</button>
         <button id="btn-open-url" class="tb-btn" type="button" title="打開任意網頁或快速切換 AI 站點（Ctrl+L）">🌐 網頁</button>
         <button id="btn-new-chat" class="tb-btn" type="button" title="在遠端新開獨立 Gemini 視窗">➕ 新對話</button>
-        <button id="btn-settings" class="tb-btn" type="button" title="畫質、防遮擋與剪貼簿開關">⚙️ 開關</button>
+        <button id="btn-settings" class="tb-btn" type="button" title="畫質、極速模式與互動開關">⚙️ 開關</button>
         <button id="btn-pin" class="tb-btn tb-icon" type="button" title="常駐頂部工具欄（Ctrl+Shift+M）" aria-pressed="false">📌</button>
       </div>
     </header>
@@ -62,16 +110,17 @@
 
     <aside id="settings-popover" class="settings-popover hidden" role="dialog" aria-label="視窗與串流開關">
       <div class="pop-header">
-        <span>串流與互動開關</span>
+        <span>串流與極速模式開關</span>
         <button id="btn-close-settings" class="pop-close" type="button" aria-label="關閉">✕</button>
       </div>
 
       <div class="setting-row">
         <span class="setting-label">畫質模式</span>
         <div class="seg" role="group" aria-label="畫質模式">
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="turbo">極速</button>
           <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="eco">省流</button>
           <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="balanced">流暢</button>
-          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="lossless">無損 PNG</button>
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="lossless">無損</button>
         </div>
       </div>
 
@@ -90,6 +139,38 @@
           <button type="button" class="seg-btn" data-pref="resizeMode" data-val="window">原生視窗</button>
         </div>
       </div>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">AI 對話頁預設開啟極速模式</div>
+          <div class="setting-desc">開啟 Gemini/ChatGPT/Claude/Grok 自動進 0ms 閱讀</div>
+        </div>
+        <input id="chk-auto-reader" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">靜止自動補清晰 WebP</div>
+          <div class="setting-desc">完整畫面滾停 260ms 後補一幀銳利 WebP</div>
+        </div>
+        <input id="chk-still-crisp" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">弱網滑鼠節流</div>
+          <div class="setting-desc">未按鍵移動滑鼠時不傳 hover 封包</div>
+        </div>
+        <input id="chk-weak-throttle" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">本地滾輪預滾動＋回滾快取</div>
+          <div class="setting-desc">滾動即刻先平移預覽並快取已看畫面</div>
+        </div>
+        <input id="chk-optimistic-scroll" type="checkbox">
+      </label>
 
       <label class="switch-row">
         <div>
@@ -128,7 +209,7 @@
         <button id="btn-pop-wake" class="pop-btn" type="button">🪟 喚醒遠端視窗</button>
         <button id="btn-pop-close-tab" class="pop-btn danger" type="button">✕ 關閉目前分頁</button>
       </div>
-      <div class="pop-tip">提示：<code>Ctrl+L</code> 開任意網頁 · <code>Ctrl+Shift+M</code> 切換頂欄 · <code>Ctrl+V</code> 貼圖</div>
+      <div class="pop-tip">提示：<code>Ctrl+Shift+F</code> 切換極速/完整畫面 · <code>Ctrl+L</code> 開網頁 · <code>Ctrl+Shift+M</code> 頂欄</div>
     </aside>
 
     <section id="overlay" class="overlay hidden" aria-live="polite">

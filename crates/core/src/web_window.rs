@@ -173,11 +173,32 @@ pub fn is_gemini_url(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 判断目标 URL 是否为适合「极速对话/阅读模式」的 AI 对话站点
+pub fn is_ai_chat_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = u.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let path = u.path().to_ascii_lowercase();
+    host == "gemini.google.com"
+        || host.ends_with(".gemini.google.com")
+        || host == "chatgpt.com"
+        || host == "chat.openai.com"
+        || host == "claude.ai"
+        || host == "grok.com"
+        || ((host == "x.com" || host == "twitter.com") && path.contains("/grok"))
+}
+
 #[cfg(feature = "host")]
 mod host_impl {
     use super::*;
     use std::collections::{HashMap, HashSet};
-    use std::io;
+    use std::io::{self, Write};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
@@ -188,6 +209,8 @@ mod host_impl {
 
     use anyhow::{Context, Result, anyhow, bail};
     use base64::Engine;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
     use futures_util::stream::{SplitSink, SplitStream};
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -201,10 +224,12 @@ mod host_impl {
     use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
     use tracing::debug;
 
-    const VERSION: &str = "1.0.0";
+    const VERSION: &str = "1.1.0";
     const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
     const INDEX_HTML: &str = include_str!("web_window_assets/index.html");
     const APP_JS: &str = include_str!("web_window_assets/app.js");
+    const READER_UI_JS: &str = include_str!("web_window_assets/reader_ui.js");
+    const READER_PROBE_JS: &str = include_str!("web_window_assets/reader_probe.js");
     const STYLE_CSS: &str = include_str!("web_window_assets/style.css");
     const FAVICON_SVG: &str = include_str!("web_window_assets/favicon.svg");
 
@@ -340,6 +365,7 @@ mod host_impl {
         pending_initial_url: Arc<StdMutex<Option<String>>>,
         relay_state: Arc<StdMutex<RelayState>>,
         relay_running: Arc<StdMutex<bool>>,
+        ctrl_routes: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>>>,
     }
 
     impl ManagerCore {
@@ -349,6 +375,7 @@ mod host_impl {
                 pending_initial_url: Arc::new(StdMutex::new(None)),
                 relay_state: Arc::new(StdMutex::new(RelayState::idle())),
                 relay_running: Arc::new(StdMutex::new(false)),
+                ctrl_routes: Arc::new(StdMutex::new(HashMap::new())),
             }
         }
 
@@ -1163,14 +1190,40 @@ mod host_impl {
     }
 
     pub fn encode_frame_packet(format: &str, width: u16, height: u16, flags: u16, payload: &[u8]) -> Vec<u8> {
+        let fmt_byte = match format {
+            "png" => 0x02,
+            "webp" => 0x03,
+            _ => 0x01,
+        };
         let mut packet = Vec::with_capacity(8 + payload.len());
         packet.push(0x01);
-        packet.push(if format == "png" { 0x02 } else { 0x01 });
+        packet.push(fmt_byte);
         packet.extend_from_slice(&width.to_be_bytes());
         packet.extend_from_slice(&height.to_be_bytes());
         packet.extend_from_slice(&flags.to_be_bytes());
         packet.extend_from_slice(payload);
         packet
+    }
+
+    pub fn encode_reader_packet(json_bytes: &[u8]) -> (Vec<u8>, bool) {
+        if json_bytes.len() > 512 {
+            let mut encoder = GzEncoder::new(Vec::with_capacity(json_bytes.len() / 3), Compression::fast());
+            if encoder.write_all(json_bytes).is_ok()
+                && let Ok(gz) = encoder.finish()
+                && gz.len() < json_bytes.len()
+            {
+                let mut packet = Vec::with_capacity(2 + gz.len());
+                packet.push(0x02);
+                packet.push(0x01);
+                packet.extend_from_slice(&gz);
+                return (packet, true);
+            }
+        }
+        let mut packet = Vec::with_capacity(2 + json_bytes.len());
+        packet.push(0x02);
+        packet.push(0x00);
+        packet.extend_from_slice(json_bytes);
+        (packet, false)
     }
 
     #[derive(Debug, Clone, Deserialize)]
@@ -1546,9 +1599,13 @@ mod host_impl {
         dpr: f64,
         format: String,
         quality: u8,
+        quality_preset: String,
         resize_mode: String,
         anti_occlusion: bool,
         auto_clipboard: bool,
+        still_crisp: bool,
+        weak_net_throttle: bool,
+        view_mode: String,
     }
 
     impl StreamConfig {
@@ -1558,10 +1615,14 @@ mod host_impl {
                 height: 800,
                 dpr: 1.0,
                 format: "jpeg".into(),
-                quality: 85,
+                quality: 82,
+                quality_preset: "balanced".into(),
                 resize_mode: "emulate".into(),
                 anti_occlusion: true,
                 auto_clipboard: true,
+                still_crisp: true,
+                weak_net_throttle: true,
+                view_mode: "screen".into(),
             };
             cfg.apply_patch(v);
             cfg
@@ -1587,6 +1648,16 @@ mod host_impl {
                 let nd = d.clamp(1.0, 3.0);
                 if (nd - self.dpr).abs() > 0.01 {
                     self.dpr = nd;
+                    stream_changed = true;
+                }
+            }
+            if let Some(qp) = v.get("qualityPreset").and_then(|x| x.as_str()) {
+                let nqp = match qp {
+                    "turbo" | "eco" | "lossless" => qp,
+                    _ => "balanced",
+                };
+                if nqp != self.quality_preset {
+                    self.quality_preset = nqp.into();
                     stream_changed = true;
                 }
             }
@@ -1617,7 +1688,68 @@ mod host_impl {
             if let Some(ac) = v.get("autoClipboard").and_then(|x| x.as_bool()) {
                 self.auto_clipboard = ac;
             }
+            if let Some(sc) = v.get("stillCrisp").and_then(|x| x.as_bool()) {
+                self.still_crisp = sc;
+            }
+            if let Some(wt) = v.get("weakNetThrottle").and_then(|x| x.as_bool()) {
+                self.weak_net_throttle = wt;
+            }
+            if let Some(vm) = v.get("viewMode").and_then(|x| x.as_str()) {
+                let nvm = if vm == "reader" { "reader" } else { "screen" };
+                if nvm != self.view_mode {
+                    self.view_mode = nvm.into();
+                }
+            }
             stream_changed
+        }
+
+        fn screencast_dimensions(&self) -> (u16, u16) {
+            let full_w = ((f64::from(self.width) * self.dpr).round() as u16).clamp(200, 4096);
+            let full_h = ((f64::from(self.height) * self.dpr).round() as u16).clamp(200, 4096);
+            if self.quality_preset == "turbo" && self.format != "png" {
+                let long_edge = full_w.max(full_h);
+                if long_edge > 1280 {
+                    let scale = 1280.0 / f64::from(long_edge);
+                    let sw = ((f64::from(full_w) * scale).round() as u16).max(200);
+                    let sh = ((f64::from(full_h) * scale).round() as u16).max(200);
+                    return (sw, sh);
+                }
+            }
+            (full_w, full_h)
+        }
+
+        fn screencast_params(&self) -> serde_json::Value {
+            let (max_w, max_h) = self.screencast_dimensions();
+            let is_png = self.format == "png";
+            let (every_nth, quality) = if is_png {
+                (1, None)
+            } else if self.quality_preset == "turbo" {
+                (2, Some(48u8))
+            } else if self.quality_preset == "eco" {
+                (2, Some(self.quality.min(65)))
+            } else {
+                (1, Some(self.quality))
+            };
+            let mut params = serde_json::json!({
+                "format": if is_png { "png" } else { "jpeg" },
+                "everyNthFrame": every_nth,
+                "maxWidth": max_w,
+                "maxHeight": max_h,
+            });
+            if let Some(q) = quality {
+                params["quality"] = serde_json::json!(q);
+            }
+            params
+        }
+
+        fn still_webp_quality(&self) -> u8 {
+            if self.quality_preset == "eco" {
+                68
+            } else if self.quality_preset == "turbo" {
+                75
+            } else {
+                80
+            }
         }
 
         fn to_json(&self) -> serde_json::Value {
@@ -1627,9 +1759,13 @@ mod host_impl {
                 "dpr": self.dpr,
                 "format": self.format,
                 "quality": self.quality,
+                "qualityPreset": self.quality_preset,
                 "resizeMode": self.resize_mode,
                 "antiOcclusion": self.anti_occlusion,
                 "autoClipboard": self.auto_clipboard,
+                "stillCrisp": self.still_crisp,
+                "weakNetThrottle": self.weak_net_throttle,
+                "viewMode": self.view_mode,
             })
         }
     }
@@ -1637,6 +1773,7 @@ mod host_impl {
     #[derive(Debug)]
     enum SessionCmd {
         SetConfig(serde_json::Value, oneshot::Sender<serde_json::Value>),
+        SetMode(String, oneshot::Sender<serde_json::Value>),
         Mouse(serde_json::Value),
         Key(serde_json::Value),
         InsertText(String),
@@ -1644,6 +1781,12 @@ mod host_impl {
         PasteImage(serde_json::Value),
         Reload,
         Navigate(String, oneshot::Sender<Result<()>>),
+        ReaderSync,
+        ReaderSend(String),
+        ReaderStopGen,
+        ReaderSelectConv(String),
+        ReaderNewChat,
+        ReaderFetchImage { req_id: String, img_id: String },
         FrameAck,
         Stop,
     }
@@ -1667,7 +1810,7 @@ mod host_impl {
         ack_enabled: bool,
         in_flight: u8,
         in_flight_since: Option<Instant>,
-        pending_packet: Option<Vec<u8>>,
+        pending_packet: Option<(Vec<u8>, bool)>,
         last_frame_at: Option<Instant>,
         any_frame_received: bool,
     }
@@ -1684,19 +1827,30 @@ mod host_impl {
             }
         }
 
+        fn max_in_flight(pkt_len: usize) -> u8 {
+            if pkt_len < 64 * 1024 { 3 } else { 2 }
+        }
+
         fn emit(&mut self, packet: Vec<u8>, flags: u16, client_tx: &mpsc::UnboundedSender<Message>) {
-            let _ = flags;
+            let is_crisp = (flags & 0x02) != 0;
+            let cap = Self::max_in_flight(packet.len());
             if self.ack_enabled {
-                if self.in_flight >= 2
+                if self.in_flight >= cap
                     && self
                         .in_flight_since
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(2500))
                 {
                     self.in_flight = 0;
                     self.in_flight_since = None;
                 }
-                if self.in_flight >= 2 {
-                    self.pending_packet = Some(packet);
+                if self.in_flight >= cap {
+                    if let Some((_, prev_crisp)) = self.pending_packet
+                        && prev_crisp
+                        && !is_crisp
+                    {
+                        return;
+                    }
+                    self.pending_packet = Some((packet, is_crisp));
                     return;
                 }
             }
@@ -1716,13 +1870,17 @@ mod host_impl {
             if self.in_flight == 0 {
                 self.in_flight_since = None;
             }
-            if self.in_flight < 2
-                && let Some(pkt) = self.pending_packet.take()
-                && client_tx.send(Message::Binary(pkt.into())).is_ok()
-            {
-                self.in_flight = self.in_flight.saturating_add(1);
-                if self.in_flight_since.is_none() {
-                    self.in_flight_since = Some(Instant::now());
+            if let Some((pkt, _)) = self.pending_packet.take() {
+                let cap = Self::max_in_flight(pkt.len());
+                if self.in_flight < cap {
+                    if client_tx.send(Message::Binary(pkt.into())).is_ok() {
+                        self.in_flight = self.in_flight.saturating_add(1);
+                        if self.in_flight_since.is_none() {
+                            self.in_flight_since = Some(Instant::now());
+                        }
+                    }
+                } else {
+                    self.pending_packet = Some((pkt, false));
                 }
             }
         }
@@ -1864,24 +2022,29 @@ mod host_impl {
         }
         let max_w = ((f64::from(cfg.width) * cfg.dpr).round() as u16).clamp(200, 4096);
         let max_h = ((f64::from(cfg.height) * cfg.dpr).round() as u16).clamp(200, 4096);
-        let mut sc_params = serde_json::json!({
-            "format": cfg.format,
-            "everyNthFrame": 1,
-            "maxWidth": max_w,
-            "maxHeight": max_h,
-        });
-        if cfg.format == "jpeg" {
-            sc_params["quality"] = serde_json::json!(cfg.quality);
+        let _ = (max_w, max_h);
+        if cfg.view_mode != "reader" {
+            let sc_params = cfg.screencast_params();
+            handshake_cdp_rpc(sink, stream, next_id, "Page.startScreencast", sc_params, 4000).await?;
         }
-        handshake_cdp_rpc(sink, stream, next_id, "Page.startScreencast", sc_params, 4000).await?;
         Ok(())
     }
 
     enum PendingAction {
         CopySelection { use_os_fallback: bool },
         CursorProbe,
-        FallbackCapture { w: u16, h: u16, fmt: String },
+        FallbackCapture { w: u16, h: u16, fmt: String, flags: u16 },
         AckNav(oneshot::Sender<Result<()>>),
+        ReaderCheckSync,
+        ReaderFocusBeforeInsert { text: String },
+        ReaderAfterClickSend,
+        ReaderPrepareImage { req_id: String, img_id: String },
+        ReaderCaptureImage {
+            req_id: String,
+            img_id: String,
+            prev_scroll_top: f64,
+            is_window_scroll: bool,
+        },
         None,
     }
 
@@ -1906,19 +2069,25 @@ mod host_impl {
     ) {
         let mut pace = FramePace::new(frame_ack);
         let mut pending: HashMap<u64, PendingCall> = HashMap::new();
-        let mut screencast_running = true;
+        let mut screencast_running = cfg.view_mode != "reader";
+        let mut runtime_enabled = false;
         let started_at = Instant::now();
         let mut watchdog_armed_at = Some(started_at);
-        let mut watchdog_due = if cfg.anti_occlusion {
+        let mut watchdog_due = if cfg.anti_occlusion && screencast_running {
             Some(started_at + Duration::from_millis(450))
         } else {
             None
         };
+        let mut still_crisp_due: Option<Instant> = None;
+        let mut last_frame_hash: Option<blake3::Hash> = None;
         let mut last_capture_at: Option<Instant> = None;
         let mut capture_in_flight = false;
         let mut last_cursor_style = String::from("default");
         let mut cursor_probe_due: Option<(Instant, i64, i64)> = None;
         let mut mac_clip_sync_due: Option<Instant> = None;
+        let mut reader_click_send_due: Option<Instant> = None;
+        let mut reader_reinject_due: Option<Instant> = None;
+        let mut reader_resync_due: Option<Instant> = None;
 
         let mut tick = tokio::time::interval(Duration::from_millis(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1954,13 +2123,117 @@ mod host_impl {
         }
 
         fn schedule_watchdog(cfg: &StreamConfig, armed_at: &mut Option<Instant>, due: &mut Option<Instant>) {
-            if !cfg.anti_occlusion {
+            if !cfg.anti_occlusion || cfg.view_mode == "reader" {
                 *due = None;
                 return;
             }
             let now = Instant::now();
             *armed_at = Some(now);
             *due = Some(now + Duration::from_millis(450));
+        }
+
+        fn schedule_still_crisp(cfg: &StreamConfig, still_due: &mut Option<Instant>) {
+            if cfg.view_mode == "reader" || !cfg.still_crisp || cfg.format == "png" {
+                *still_due = None;
+                return;
+            }
+            *still_due = Some(Instant::now() + Duration::from_millis(260));
+        }
+
+        async fn enter_reader_mode(
+            sink: &mut SplitSink<CdpWsStream, Message>,
+            next_id: &mut u64,
+            pending: &mut HashMap<u64, PendingCall>,
+            screencast_running: &mut bool,
+            runtime_enabled: &mut bool,
+            watchdog_due: &mut Option<Instant>,
+            still_crisp_due: &mut Option<Instant>,
+        ) -> bool {
+            *watchdog_due = None;
+            *still_crisp_due = None;
+            if *screencast_running {
+                if !dispatch_cdp(sink, next_id, pending, "Page.stopScreencast", serde_json::json!({}), PendingAction::None, 2000).await {
+                    return false;
+                }
+                *screencast_running = false;
+            }
+            if !*runtime_enabled {
+                if !dispatch_cdp(sink, next_id, pending, "Runtime.enable", serde_json::json!({}), PendingAction::None, 3000).await {
+                    return false;
+                }
+                *runtime_enabled = true;
+            }
+            if !dispatch_cdp(
+                sink,
+                next_id,
+                pending,
+                "Runtime.addBinding",
+                serde_json::json!({ "name": "__p2pcliReaderPush" }),
+                PendingAction::None,
+                3000,
+            ).await {
+                return false;
+            }
+            dispatch_cdp(
+                sink,
+                next_id,
+                pending,
+                "Runtime.evaluate",
+                serde_json::json!({ "expression": READER_PROBE_JS, "returnByValue": false }),
+                PendingAction::None,
+                5000,
+            ).await
+        }
+
+        async fn exit_reader_mode(
+            cfg: &StreamConfig,
+            sink: &mut SplitSink<CdpWsStream, Message>,
+            next_id: &mut u64,
+            pending: &mut HashMap<u64, PendingCall>,
+            screencast_running: &mut bool,
+            last_frame_hash: &mut Option<blake3::Hash>,
+            pace: &mut FramePace,
+            watchdog_armed_at: &mut Option<Instant>,
+            watchdog_due: &mut Option<Instant>,
+            still_crisp_due: &mut Option<Instant>,
+            reader_reinject_due: &mut Option<Instant>,
+        ) -> bool {
+            *reader_reinject_due = None;
+            *last_frame_hash = None;
+            pace.pending_packet = None;
+            pace.last_frame_at = None;
+            let _ = dispatch_cdp(
+                sink,
+                next_id,
+                pending,
+                "Runtime.evaluate",
+                serde_json::json!({ "expression": "window.__p2pcliReaderStop && window.__p2pcliReaderStop()", "returnByValue": false }),
+                PendingAction::None,
+                2000,
+            ).await;
+            if !*screencast_running {
+                if !dispatch_cdp(sink, next_id, pending, "Page.startScreencast", cfg.screencast_params(), PendingAction::None, 4000).await {
+                    return false;
+                }
+                *screencast_running = true;
+            }
+            schedule_watchdog(cfg, watchdog_armed_at, watchdog_due);
+            if cfg.still_crisp && cfg.format != "png" {
+                *still_crisp_due = Some(Instant::now() + Duration::from_millis(120));
+            }
+            true
+        }
+
+        if cfg.view_mode == "reader" {
+            let _ = enter_reader_mode(
+                &mut sink,
+                &mut next_id,
+                &mut pending,
+                &mut screencast_running,
+                &mut runtime_enabled,
+                &mut watchdog_due,
+                &mut still_crisp_due,
+            ).await;
         }
 
         loop {
@@ -1974,50 +2247,111 @@ mod host_impl {
                             match call.action {
                                 PendingAction::FallbackCapture { .. } => { capture_in_flight = false; }
                                 PendingAction::AckNav(tx) => { let _ = tx.send(Err(anyhow!("导航超时"))); }
+                                PendingAction::ReaderPrepareImage { req_id, img_id } | PendingAction::ReaderCaptureImage { req_id, img_id, .. } => {
+                                    let _ = client_tx.send(Message::Text(
+                                        serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": "截取图片超时" }).to_string().into(),
+                                    ));
+                                }
                                 _ => {}
                             }
                         }
                     }
 
-                    // Watchdog fallback frame
-                    if let Some(due) = watchdog_due
-                        && now >= due
-                    {
-                        watchdog_due = None;
-                        let covered = watchdog_armed_at
-                            .zip(pace.last_frame_at)
-                            .is_some_and(|(armed, last)| last >= armed);
-                        if !covered
+                    // Watchdog fallback frame or still crisp WebP frame
+                    let due_fallback = watchdog_due.is_some_and(|d| now >= d);
+                    let due_crisp = still_crisp_due.is_some_and(|d| now >= d);
+                    if cfg.view_mode != "reader" && (due_fallback || due_crisp) {
+                        let is_crisp_req = due_crisp && !due_fallback;
+                        if due_fallback {
+                            watchdog_due = None;
+                        }
+                        if due_crisp {
+                            still_crisp_due = None;
+                        }
+                        let covered = due_fallback
+                            && !due_crisp
+                            && watchdog_armed_at
+                                .zip(pace.last_frame_at)
+                                .is_some_and(|(armed, last)| last >= armed);
+                        if (!covered || is_crisp_req)
                             && !capture_in_flight
-                            && last_capture_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300))
+                            && last_capture_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(240))
                         {
                             capture_in_flight = true;
                             last_capture_at = Some(now);
-                            let fmt = if cfg.format == "png" { "png" } else { "jpeg" }.to_string();
+                            let fmt = if cfg.format == "png" { "png" } else { "webp" }.to_string();
                             let mut params = serde_json::json!({ "format": fmt });
-                            if fmt == "jpeg" {
-                                params["quality"] = serde_json::json!(cfg.quality);
+                            if fmt == "webp" {
+                                params["quality"] = serde_json::json!(cfg.still_webp_quality());
                             }
-                            if cfg.resize_mode == "emulate" {
-                                params["clip"] = serde_json::json!({
-                                    "x": 0,
-                                    "y": 0,
-                                    "width": cfg.width,
-                                    "height": cfg.height,
-                                    "scale": cfg.dpr,
-                                });
-                            }
+                            let flags = if is_crisp_req { 2 } else { 1 };
                             if !dispatch_cdp(
                                 &mut sink,
                                 &mut next_id,
                                 &mut pending,
                                 "Page.captureScreenshot",
                                 params,
-                                PendingAction::FallbackCapture { w: cfg.width, h: cfg.height, fmt },
+                                PendingAction::FallbackCapture { w: cfg.width, h: cfg.height, fmt, flags },
                                 5000,
                             ).await {
                                 break;
                             }
+                        }
+                    }
+
+                    if let Some(due) = reader_click_send_due
+                        && now >= due
+                    {
+                        reader_click_send_due = None;
+                        let _ = dispatch_cdp(
+                            &mut sink,
+                            &mut next_id,
+                            &mut pending,
+                            "Runtime.evaluate",
+                            serde_json::json!({
+                                "expression": "window.__p2pcliReaderClickSend ? window.__p2pcliReaderClickSend() : '{\"clicked\":false,\"fallbackEnter\":true}'",
+                                "returnByValue": true
+                            }),
+                            PendingAction::ReaderAfterClickSend,
+                            2500,
+                        ).await;
+                    }
+
+                    if let Some(due) = reader_reinject_due
+                        && now >= due
+                    {
+                        reader_reinject_due = None;
+                        if cfg.view_mode == "reader" {
+                            let _ = enter_reader_mode(
+                                &mut sink,
+                                &mut next_id,
+                                &mut pending,
+                                &mut screencast_running,
+                                &mut runtime_enabled,
+                                &mut watchdog_due,
+                                &mut still_crisp_due,
+                            ).await;
+                            reader_resync_due = Some(now + Duration::from_millis(900));
+                        }
+                    }
+
+                    if let Some(due) = reader_resync_due
+                        && now >= due
+                    {
+                        reader_resync_due = None;
+                        if cfg.view_mode == "reader" {
+                            let _ = dispatch_cdp(
+                                &mut sink,
+                                &mut next_id,
+                                &mut pending,
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": "typeof window.__p2pcliReaderSync === 'function' ? (window.__p2pcliReaderSync(), 'ok') : 'missing'",
+                                    "returnByValue": true
+                                }),
+                                PendingAction::ReaderCheckSync,
+                                2500,
+                            ).await;
                         }
                     }
 
@@ -2026,18 +2360,20 @@ mod host_impl {
                         && now >= due
                     {
                         cursor_probe_due = None;
-                        let expr = format!(
-                            "(() => {{ const el = document.elementFromPoint({px}, {py}); if (!el) return 'default'; const c = getComputedStyle(el).cursor || 'default'; if (c === 'auto') {{ if (el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return 'text'; if (el.closest('a,button,[role=button]')) return 'pointer'; return 'default'; }} return c; }})()"
-                        );
-                        let _ = dispatch_cdp(
-                            &mut sink,
-                            &mut next_id,
-                            &mut pending,
-                            "Runtime.evaluate",
-                            serde_json::json!({ "expression": expr, "returnByValue": true }),
-                            PendingAction::CursorProbe,
-                            1200,
-                        ).await;
+                        if cfg.view_mode != "reader" {
+                            let expr = format!(
+                                "(() => {{ const el = document.elementFromPoint({px}, {py}); if (!el) return 'default'; const c = getComputedStyle(el).cursor || 'default'; if (c === 'auto') {{ if (el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return 'text'; if (el.closest('a,button,[role=button]')) return 'pointer'; return 'default'; }} return c; }})()"
+                            );
+                            let _ = dispatch_cdp(
+                                &mut sink,
+                                &mut next_id,
+                                &mut pending,
+                                "Runtime.evaluate",
+                                serde_json::json!({ "expression": expr, "returnByValue": true }),
+                                PendingAction::CursorProbe,
+                                1200,
+                            ).await;
+                        }
                     }
 
                     // Delayed macOS clipboard sync
@@ -2059,17 +2395,103 @@ mod host_impl {
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break; };
                     match cmd {
-                        SessionCmd::Stop => break,
+                        SessionCmd::Stop => {
+                            if cfg.view_mode == "reader" {
+                                let _ = dispatch_cdp(
+                                    &mut sink,
+                                    &mut next_id,
+                                    &mut pending,
+                                    "Runtime.evaluate",
+                                    serde_json::json!({ "expression": "window.__p2pcliReaderStop && window.__p2pcliReaderStop()", "returnByValue": false }),
+                                    PendingAction::None,
+                                    1000,
+                                ).await;
+                            }
+                            break;
+                        }
                         SessionCmd::FrameAck => pace.ack(&client_tx),
+                        SessionCmd::SetMode(mode, reply_tx) => {
+                            let target_mode = if mode == "reader" { "reader" } else { "screen" };
+                            if target_mode != cfg.view_mode {
+                                cfg.view_mode = target_mode.into();
+                                if cfg.view_mode == "reader" {
+                                    let _ = enter_reader_mode(
+                                        &mut sink,
+                                        &mut next_id,
+                                        &mut pending,
+                                        &mut screencast_running,
+                                        &mut runtime_enabled,
+                                        &mut watchdog_due,
+                                        &mut still_crisp_due,
+                                    ).await;
+                                } else {
+                                    let _ = exit_reader_mode(
+                                        &cfg,
+                                        &mut sink,
+                                        &mut next_id,
+                                        &mut pending,
+                                        &mut screencast_running,
+                                        &mut last_frame_hash,
+                                        &mut pace,
+                                        &mut watchdog_armed_at,
+                                        &mut watchdog_due,
+                                        &mut still_crisp_due,
+                                        &mut reader_reinject_due,
+                                    ).await;
+                                }
+                            } else if cfg.view_mode == "reader" {
+                                let _ = dispatch_cdp(
+                                    &mut sink,
+                                    &mut next_id,
+                                    &mut pending,
+                                    "Runtime.evaluate",
+                                    serde_json::json!({
+                                        "expression": "typeof window.__p2pcliReaderSync === 'function' ? (window.__p2pcliReaderSync(), 'ok') : 'missing'",
+                                        "returnByValue": true
+                                    }),
+                                    PendingAction::ReaderCheckSync,
+                                    2500,
+                                ).await;
+                            }
+                            let _ = reply_tx.send(cfg.to_json());
+                        }
                         SessionCmd::SetConfig(patch, reply_tx) => {
+                            let prev_mode = cfg.view_mode.clone();
                             let stream_changed = cfg.apply_patch(&patch);
-                            if stream_changed {
+                            if cfg.view_mode != prev_mode {
+                                if cfg.view_mode == "reader" {
+                                    let _ = enter_reader_mode(
+                                        &mut sink,
+                                        &mut next_id,
+                                        &mut pending,
+                                        &mut screencast_running,
+                                        &mut runtime_enabled,
+                                        &mut watchdog_due,
+                                        &mut still_crisp_due,
+                                    ).await;
+                                } else {
+                                    let _ = exit_reader_mode(
+                                        &cfg,
+                                        &mut sink,
+                                        &mut next_id,
+                                        &mut pending,
+                                        &mut screencast_running,
+                                        &mut last_frame_hash,
+                                        &mut pace,
+                                        &mut watchdog_armed_at,
+                                        &mut watchdog_due,
+                                        &mut still_crisp_due,
+                                        &mut reader_reinject_due,
+                                    ).await;
+                                }
+                            } else if stream_changed {
                                 if screencast_running {
                                     let _ = dispatch_cdp(&mut sink, &mut next_id, &mut pending, "Page.stopScreencast", serde_json::json!({}), PendingAction::None, 2000).await;
                                     screencast_running = false;
                                 }
                                 pace.pending_packet = None;
                                 pace.last_frame_at = None;
+                                last_frame_hash = None;
                                 if cfg.resize_mode == "window" {
                                     let _ = dispatch_cdp(&mut sink, &mut next_id, &mut pending, "Emulation.clearDeviceMetricsOverride", serde_json::json!({}), PendingAction::None, 2000).await;
                                     let _ = core.set_window_bounds_for_target(&ep, &target_id, cfg.width, cfg.height, false, false).await;
@@ -2090,29 +2512,29 @@ mod host_impl {
                                         4000,
                                     ).await;
                                 }
-                                let max_w = ((f64::from(cfg.width) * cfg.dpr).round() as u16).clamp(200, 4096);
-                                let max_h = ((f64::from(cfg.height) * cfg.dpr).round() as u16).clamp(200, 4096);
-                                let mut sc_params = serde_json::json!({
-                                    "format": cfg.format,
-                                    "everyNthFrame": 1,
-                                    "maxWidth": max_w,
-                                    "maxHeight": max_h,
-                                });
-                                if cfg.format == "jpeg" {
-                                    sc_params["quality"] = serde_json::json!(cfg.quality);
+                                if cfg.view_mode != "reader" {
+                                    if dispatch_cdp(&mut sink, &mut next_id, &mut pending, "Page.startScreencast", cfg.screencast_params(), PendingAction::None, 4000).await {
+                                        screencast_running = true;
+                                    }
+                                    schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
+                                    schedule_still_crisp(&cfg, &mut still_crisp_due);
                                 }
-                                if dispatch_cdp(&mut sink, &mut next_id, &mut pending, "Page.startScreencast", sc_params, PendingAction::None, 4000).await {
-                                    screencast_running = true;
+                            } else {
+                                if !cfg.anti_occlusion {
+                                    watchdog_due = None;
                                 }
-                                schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
-                            } else if !cfg.anti_occlusion {
-                                watchdog_due = None;
+                                if !cfg.still_crisp {
+                                    still_crisp_due = None;
+                                }
                             }
                             let _ = reply_tx.send(cfg.to_json());
                         }
                         SessionCmd::Mouse(ev) => {
-                            schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
                             let action = ev.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                            if action != "mouseMoved" {
+                                schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
+                                schedule_still_crisp(&cfg, &mut still_crisp_due);
+                            }
                             let x = ev.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i64;
                             let y = ev.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as i64;
                             let modifiers = ev.get("modifiers").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2136,7 +2558,7 @@ mod host_impl {
                             if !dispatch_cdp(&mut sink, &mut next_id, &mut pending, "Input.dispatchMouseEvent", params, PendingAction::None, 3000).await {
                                 break;
                             }
-                            if action == "mouseMoved" && cursor_probe_due.is_none() {
+                            if action == "mouseMoved" && !cfg.weak_net_throttle && cursor_probe_due.is_none() {
                                 cursor_probe_due = Some((Instant::now() + Duration::from_millis(120), x, y));
                             } else if action == "mouseReleased" && cfg.auto_clipboard {
                                 mac_clip_sync_due = Some(Instant::now() + Duration::from_millis(150));
@@ -2144,6 +2566,7 @@ mod host_impl {
                         }
                         SessionCmd::Key(ev) => {
                             schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
+                            schedule_still_crisp(&cfg, &mut still_crisp_due);
                             if let Ok(parsed) = serde_json::from_value::<KeyInputMsg>(ev) {
                                 let mapped = map_win_shortcut_to_mac(&parsed);
                                 let copy_sel = mapped.copy_selection;
@@ -2174,6 +2597,7 @@ mod host_impl {
                         SessionCmd::InsertText(text) => {
                             if !text.is_empty() {
                                 schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
+                                schedule_still_crisp(&cfg, &mut still_crisp_due);
                                 if !dispatch_cdp(&mut sink, &mut next_id, &mut pending, "Input.insertText", serde_json::json!({ "text": text }), PendingAction::None, 3000).await {
                                     break;
                                 }
@@ -2197,13 +2621,19 @@ mod host_impl {
                             let b64 = ev.get("dataBase64").and_then(|x| x.as_str()).unwrap_or("");
                             if !b64.is_empty() {
                                 schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
+                                schedule_still_crisp(&cfg, &mut still_crisp_due);
                                 let mime = ev.get("mimeType").and_then(|x| x.as_str()).unwrap_or("image/png");
                                 let name = ev.get("fileName").and_then(|x| x.as_str()).unwrap_or("clipboard.png");
                                 let safe_mime = serde_json::to_string(mime).unwrap_or_else(|_| "\"image/png\"".into());
                                 let safe_name = serde_json::to_string(name).unwrap_or_else(|_| "\"clipboard.png\"".into());
                                 let safe_data = serde_json::to_string(b64).unwrap_or_else(|_| "\"\"".into());
+                                let focus_prefix = if cfg.view_mode == "reader" {
+                                    "if (typeof window.__p2pcliReaderFocusInput === 'function') window.__p2pcliReaderFocusInput(false); "
+                                } else {
+                                    ""
+                                };
                                 let expression = format!(
-                                    "(() => {{ try {{ const b64 = {safe_data}; const bin = atob(b64); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); const file = new File([bytes], {safe_name}, {{ type: {safe_mime} }}); const dt = new DataTransfer(); dt.items.add(file); const target = document.activeElement || document.body; const ev = new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }}); target.dispatchEvent(ev); return true; }} catch (e) {{ return false; }} }})()"
+                                    "(() => {{ try {{ {focus_prefix}const b64 = {safe_data}; const bin = atob(b64); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); const file = new File([bytes], {safe_name}, {{ type: {safe_mime} }}); const dt = new DataTransfer(); dt.items.add(file); const target = document.activeElement || document.body; const ev = new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }}); target.dispatchEvent(ev); return true; }} catch (e) {{ return false; }} }})()"
                                 );
                                 let _ = dispatch_cdp(
                                     &mut sink,
@@ -2217,6 +2647,7 @@ mod host_impl {
                             }
                         }
                         SessionCmd::Reload => {
+                            last_frame_hash = None;
                             schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
                             let _ = dispatch_cdp(&mut sink, &mut next_id, &mut pending, "Page.reload", serde_json::json!({}), PendingAction::None, 5000).await;
                         }
@@ -2225,6 +2656,7 @@ mod host_impl {
                                 let _ = reply_tx.send(Err(anyhow!("仅允许打开 http:// 或 https:// 网页")));
                                 continue;
                             };
+                            last_frame_hash = None;
                             schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
                             let _ = dispatch_cdp(
                                 &mut sink,
@@ -2234,6 +2666,98 @@ mod host_impl {
                                 serde_json::json!({ "url": norm }),
                                 PendingAction::AckNav(reply_tx),
                                 6000,
+                            ).await;
+                        }
+                        SessionCmd::ReaderSync => {
+                            if cfg.view_mode == "reader" {
+                                let _ = dispatch_cdp(
+                                    &mut sink,
+                                    &mut next_id,
+                                    &mut pending,
+                                    "Runtime.evaluate",
+                                    serde_json::json!({
+                                        "expression": "typeof window.__p2pcliReaderSync === 'function' ? (window.__p2pcliReaderSync(), 'ok') : 'missing'",
+                                        "returnByValue": true
+                                    }),
+                                    PendingAction::ReaderCheckSync,
+                                    2500,
+                                ).await;
+                            }
+                        }
+                        SessionCmd::ReaderSend(text) => {
+                            if !text.is_empty() {
+                                let _ = dispatch_cdp(
+                                    &mut sink,
+                                    &mut next_id,
+                                    &mut pending,
+                                    "Runtime.evaluate",
+                                    serde_json::json!({
+                                        "expression": "window.__p2pcliReaderFocusInput ? window.__p2pcliReaderFocusInput() : '{\"ok\":false}'",
+                                        "returnByValue": true
+                                    }),
+                                    PendingAction::ReaderFocusBeforeInsert { text },
+                                    3000,
+                                ).await;
+                            }
+                        }
+                        SessionCmd::ReaderStopGen => {
+                            let _ = dispatch_cdp(
+                                &mut sink,
+                                &mut next_id,
+                                &mut pending,
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": "window.__p2pcliReaderStopGen && window.__p2pcliReaderStopGen()",
+                                    "returnByValue": false
+                                }),
+                                PendingAction::None,
+                                2000,
+                            ).await;
+                        }
+                        SessionCmd::ReaderSelectConv(href) => {
+                            let safe_href = serde_json::to_string(&href).unwrap_or_else(|_| "\"\"".into());
+                            let _ = dispatch_cdp(
+                                &mut sink,
+                                &mut next_id,
+                                &mut pending,
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": format!("window.__p2pcliReaderSelectConv && window.__p2pcliReaderSelectConv({safe_href})"),
+                                    "returnByValue": false
+                                }),
+                                PendingAction::None,
+                                3000,
+                            ).await;
+                            reader_resync_due = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                        SessionCmd::ReaderNewChat => {
+                            let _ = dispatch_cdp(
+                                &mut sink,
+                                &mut next_id,
+                                &mut pending,
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": "window.__p2pcliReaderNewChatInPlace && window.__p2pcliReaderNewChatInPlace()",
+                                    "returnByValue": false
+                                }),
+                                PendingAction::None,
+                                3000,
+                            ).await;
+                            reader_resync_due = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                        SessionCmd::ReaderFetchImage { req_id, img_id } => {
+                            let safe_id = serde_json::to_string(&img_id).unwrap_or_else(|_| "\"\"".into());
+                            let _ = dispatch_cdp(
+                                &mut sink,
+                                &mut next_id,
+                                &mut pending,
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": format!("window.__p2pcliReaderPrepareImage ? window.__p2pcliReaderPrepareImage({safe_id}) : '{{\"error\":\"probe_missing\"}}'"),
+                                    "returnByValue": true
+                                }),
+                                PendingAction::ReaderPrepareImage { req_id, img_id },
+                                4000,
                             ).await;
                         }
                     }
@@ -2261,7 +2785,7 @@ mod host_impl {
                                         .to_string();
                                     let result = v.get("result");
                                     match call.action {
-                                        PendingAction::FallbackCapture { w, h, fmt } => {
+                                        PendingAction::FallbackCapture { w, h, fmt, flags } => {
                                             capture_in_flight = false;
                                             if !is_err
                                                 && let Some(b64) = result.and_then(|r| r.get("data")).and_then(|d| d.as_str())
@@ -2269,8 +2793,12 @@ mod host_impl {
                                             {
                                                 pace.any_frame_received = true;
                                                 pace.last_frame_at = Some(Instant::now());
-                                                let pkt = encode_frame_packet(&fmt, w, h, 1, &bytes);
-                                                pace.emit(pkt, 1, &client_tx);
+                                                let hsh = blake3::hash(&bytes);
+                                                if last_frame_hash != Some(hsh) {
+                                                    last_frame_hash = Some(hsh);
+                                                    let pkt = encode_frame_packet(&fmt, w, h, flags, &bytes);
+                                                    pace.emit(pkt, flags, &client_tx);
+                                                }
                                             }
                                         }
                                         PendingAction::CursorProbe => {
@@ -2310,6 +2838,144 @@ mod host_impl {
                                                 let _ = tx.send(Ok(()));
                                             }
                                         }
+                                        PendingAction::ReaderCheckSync => {
+                                            let val = result.and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(|x| x.as_str());
+                                            if (is_err || val == Some("missing")) && cfg.view_mode == "reader" {
+                                                let _ = enter_reader_mode(
+                                                    &mut sink,
+                                                    &mut next_id,
+                                                    &mut pending,
+                                                    &mut screencast_running,
+                                                    &mut runtime_enabled,
+                                                    &mut watchdog_due,
+                                                    &mut still_crisp_due,
+                                                ).await;
+                                            }
+                                        }
+                                        PendingAction::ReaderFocusBeforeInsert { text } => {
+                                            let raw_json = result.and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(|x| x.as_str()).unwrap_or("{}");
+                                            let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
+                                            if !is_err && parsed.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                                                let _ = dispatch_cdp(
+                                                    &mut sink,
+                                                    &mut next_id,
+                                                    &mut pending,
+                                                    "Input.insertText",
+                                                    serde_json::json!({ "text": text }),
+                                                    PendingAction::None,
+                                                    3000,
+                                                ).await;
+                                                reader_click_send_due = Some(Instant::now() + Duration::from_millis(120));
+                                            } else {
+                                                let _ = client_tx.send(Message::Text(
+                                                    serde_json::json!({ "type": "error", "message": "目前页面未找到对话输入框，请切换「完整画面」操作" }).to_string().into(),
+                                                ));
+                                            }
+                                        }
+                                        PendingAction::ReaderAfterClickSend => {
+                                            let raw_json = result.and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(|x| x.as_str()).unwrap_or("{}");
+                                            let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
+                                            if parsed.get("clicked").and_then(|x| x.as_bool()) != Some(true)
+                                                && parsed.get("fallbackEnter").and_then(|x| x.as_bool()) == Some(true)
+                                            {
+                                                let _ = dispatch_cdp(
+                                                    &mut sink,
+                                                    &mut next_id,
+                                                    &mut pending,
+                                                    "Input.dispatchKeyEvent",
+                                                    serde_json::json!({
+                                                        "type": "keyDown",
+                                                        "key": "Enter",
+                                                        "code": "Enter",
+                                                        "windowsVirtualKeyCode": 13,
+                                                        "nativeVirtualKeyCode": 13,
+                                                        "text": "\r",
+                                                        "unmodifiedText": "\r",
+                                                    }),
+                                                    PendingAction::None,
+                                                    2000,
+                                                ).await;
+                                                let _ = dispatch_cdp(
+                                                    &mut sink,
+                                                    &mut next_id,
+                                                    &mut pending,
+                                                    "Input.dispatchKeyEvent",
+                                                    serde_json::json!({
+                                                        "type": "keyUp",
+                                                        "key": "Enter",
+                                                        "code": "Enter",
+                                                        "windowsVirtualKeyCode": 13,
+                                                        "nativeVirtualKeyCode": 13,
+                                                    }),
+                                                    PendingAction::None,
+                                                    2000,
+                                                ).await;
+                                            }
+                                            reader_resync_due = Some(Instant::now() + Duration::from_millis(350));
+                                        }
+                                        PendingAction::ReaderPrepareImage { req_id, img_id } => {
+                                            let raw_json = result.and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(|x| x.as_str()).unwrap_or("{}");
+                                            let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
+                                            if let Some(err) = parsed.get("error").and_then(|x| x.as_str()) {
+                                                let _ = client_tx.send(Message::Text(
+                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": err }).to_string().into(),
+                                                ));
+                                            } else if let Some(data_url) = parsed.get("dataUrl").and_then(|x| x.as_str()) {
+                                                let _ = client_tx.send(Message::Text(
+                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "dataUrl": data_url, "bytes": data_url.len() }).to_string().into(),
+                                                ));
+                                            } else if parsed.get("needClip").and_then(|x| x.as_bool()) == Some(true)
+                                                && let Some(clip) = parsed.get("clip").cloned()
+                                            {
+                                                let prev_top = parsed.get("prevScrollTop").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                                let is_win = parsed.get("isWindowScroll").and_then(|x| x.as_bool()).unwrap_or(false);
+                                                let _ = dispatch_cdp(
+                                                    &mut sink,
+                                                    &mut next_id,
+                                                    &mut pending,
+                                                    "Page.captureScreenshot",
+                                                    serde_json::json!({ "format": "webp", "quality": 78, "clip": clip }),
+                                                    PendingAction::ReaderCaptureImage {
+                                                        req_id,
+                                                        img_id,
+                                                        prev_scroll_top: prev_top,
+                                                        is_window_scroll: is_win,
+                                                    },
+                                                    5000,
+                                                ).await;
+                                            } else {
+                                                let _ = client_tx.send(Message::Text(
+                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": "无法读取图片" }).to_string().into(),
+                                                ));
+                                            }
+                                        }
+                                        PendingAction::ReaderCaptureImage { req_id, img_id, prev_scroll_top, is_window_scroll } => {
+                                            let _ = dispatch_cdp(
+                                                &mut sink,
+                                                &mut next_id,
+                                                &mut pending,
+                                                "Runtime.evaluate",
+                                                serde_json::json!({
+                                                    "expression": format!("window.__p2pcliReaderRestoreScroll && window.__p2pcliReaderRestoreScroll({prev_scroll_top}, {is_window_scroll})"),
+                                                    "returnByValue": false
+                                                }),
+                                                PendingAction::None,
+                                                2000,
+                                            ).await;
+                                            if !is_err
+                                                && let Some(b64) = result.and_then(|r| r.get("data")).and_then(|d| d.as_str())
+                                            {
+                                                let data_url = format!("data:image/webp;base64,{b64}");
+                                                let approx_bytes = b64.len() * 3 / 4;
+                                                let _ = client_tx.send(Message::Text(
+                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "dataUrl": data_url, "bytes": approx_bytes }).to_string().into(),
+                                                ));
+                                            } else {
+                                                let _ = client_tx.send(Message::Text(
+                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": err_msg }).to_string().into(),
+                                                ));
+                                            }
+                                        }
                                         PendingAction::None => {}
                                     }
                                 }
@@ -2317,7 +2983,16 @@ mod host_impl {
                             }
 
                             let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
-                            if method == "Page.screencastFrame"
+                            if method == "Runtime.bindingCalled"
+                                && cfg.view_mode == "reader"
+                                && let Some(params) = v.get("params")
+                                && params.get("name").and_then(|x| x.as_str()) == Some("__p2pcliReaderPush")
+                                && let Some(payload) = params.get("payload").and_then(|x| x.as_str())
+                            {
+                                let (pkt, _) = encode_reader_packet(payload.as_bytes());
+                                let _ = client_tx.send(Message::Binary(pkt.into()));
+                            } else if method == "Page.screencastFrame"
+                                && cfg.view_mode != "reader"
                                 && let Some(params) = v.get("params")
                             {
                                 if let Some(sid) = params.get("sessionId").cloned() {
@@ -2350,20 +3025,29 @@ mod host_impl {
                                     pace.last_frame_at = Some(Instant::now());
                                     watchdog_due = None;
                                 }
+                                schedule_still_crisp(&cfg, &mut still_crisp_due);
                                 if let Some(b64) = params.get("data").and_then(|x| x.as_str())
                                     && let Ok(bytes) = decode_b64.decode(b64)
                                 {
-                                    let pkt = encode_frame_packet(&cfg.format, fw, fh, 0, &bytes);
-                                    pace.emit(pkt, 0, &client_tx);
+                                    let hsh = blake3::hash(&bytes);
+                                    if last_frame_hash != Some(hsh) {
+                                        last_frame_hash = Some(hsh);
+                                        let pkt = encode_frame_packet(&cfg.format, fw, fh, 0, &bytes);
+                                        pace.emit(pkt, 0, &client_tx);
+                                    }
                                 }
                             } else if method == "Page.frameNavigated"
                                 && let Some(frame) = v.get("params").and_then(|p| p.get("frame"))
                                 && frame.get("parentId").is_none()
                             {
+                                last_frame_hash = None;
                                 let u = frame.get("url").and_then(|x| x.as_str()).unwrap_or("");
                                 let _ = client_tx.send(Message::Text(
                                     serde_json::json!({ "type": "pageMeta", "url": u, "targetId": target_id }).to_string().into(),
                                 ));
+                                if cfg.view_mode == "reader" {
+                                    reader_reinject_due = Some(Instant::now() + Duration::from_millis(500));
+                                }
                             }
                         }
                         Message::Close(_) => {
@@ -2387,8 +3071,10 @@ mod host_impl {
     struct HttpHead {
         method: String,
         path: String,
+        query: String,
         host: String,
         origin: Option<String>,
+        if_none_match: Option<String>,
         is_ws: bool,
     }
 
@@ -2399,10 +3085,11 @@ mod host_impl {
         let mut parts = req_line.split_whitespace();
         let method = parts.next().ok_or_else(|| anyhow!("缺少 HTTP 方法"))?.to_ascii_uppercase();
         let target = parts.next().ok_or_else(|| anyhow!("缺少 HTTP 路径"))?;
-        let (path, _) = target.split_once('?').unwrap_or((target, ""));
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
         let mut host = String::new();
         let mut origin: Option<String> = None;
+        let mut if_none_match: Option<String> = None;
         let mut is_ws = false;
         for line in lines {
             if line.is_empty() {
@@ -2415,6 +3102,8 @@ mod host_impl {
                     host = value.to_string();
                 } else if name.eq_ignore_ascii_case("origin") {
                     origin = Some(value.to_string());
+                } else if name.eq_ignore_ascii_case("if-none-match") {
+                    if_none_match = Some(value.to_string());
                 } else if name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket") {
                     is_ws = true;
                 }
@@ -2423,10 +3112,56 @@ mod host_impl {
         Ok(HttpHead {
             method,
             path: path.to_string(),
+            query: query.to_string(),
             host,
             origin,
+            if_none_match,
             is_ws,
         })
+    }
+
+    fn compute_etag(body: &[u8]) -> String {
+        let hash = blake3::hash(body);
+        let hex = hash.to_hex();
+        format!("\"{}\"", &hex[..16])
+    }
+
+    fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+        let Some(raw) = if_none_match else {
+            return false;
+        };
+        raw.split(',').any(|part| {
+            let t = part.trim().trim_start_matches("W/");
+            t == "*" || t == etag
+        })
+    }
+
+    async fn write_static_asset_response<S: AsyncWrite + Unpin>(
+        stream: &mut S,
+        content_type: &str,
+        body: &[u8],
+        if_none_match: Option<&str>,
+        head_only: bool,
+    ) -> Result<()> {
+        let etag = compute_etag(body);
+        if etag_matches(if_none_match, &etag) {
+            let head = format!(
+                "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: public, max-age=0, must-revalidate\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nETag: {etag}\r\nCache-Control: public, max-age=0, must-revalidate\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        if !head_only && !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await?;
+        Ok(())
     }
 
     async fn write_http_response<S: AsyncWrite + Unpin>(
@@ -2500,32 +3235,54 @@ mod host_impl {
         }
 
         if head.is_ws {
-            if head.path != "/ws" {
-                let _ = write_http_response(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"not found", false).await;
+            if head.path == "/ws" {
+                let prefixed = PrefixedStream::new(buf, stream);
+                let Ok(ws) = tokio_tungstenite::accept_hdr_async(prefixed, verify_ws_upgrade).await else {
+                    return;
+                };
+                serve_client_ws(core, ws).await;
                 return;
             }
-            let prefixed = PrefixedStream::new(buf, stream);
-            let Ok(ws) = tokio_tungstenite::accept_hdr_async(prefixed, verify_ws_upgrade).await else {
+            if head.path == "/ws-ctrl" {
+                let client_id = url::form_urlencoded::parse(head.query.as_bytes())
+                    .find_map(|(k, v)| (k == "clientId").then(|| v.into_owned()))
+                    .unwrap_or_default();
+                let route = (!client_id.is_empty())
+                    .then(|| core.ctrl_routes.lock().unwrap().get(&client_id).cloned())
+                    .flatten();
+                let Some(ctrl_tx) = route else {
+                    let _ = write_http_response(&mut stream, 403, "Forbidden", "text/plain; charset=utf-8", b"invalid clientId", false).await;
+                    return;
+                };
+                let prefixed = PrefixedStream::new(buf, stream);
+                let Ok(ws) = tokio_tungstenite::accept_hdr_async(prefixed, verify_ws_upgrade).await else {
+                    return;
+                };
+                serve_ctrl_ws(ctrl_tx, ws).await;
                 return;
-            };
-            serve_client_ws(core, ws).await;
+            }
+            let _ = write_http_response(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"not found", false).await;
             return;
         }
 
         let head_only = head.method == "HEAD";
+        let inm = head.if_none_match.as_deref();
         if matches!(head.method.as_str(), "GET" | "HEAD") {
             match head.path.as_str() {
                 "/" | "/index.html" => {
-                    let _ = write_http_response(&mut stream, 200, "OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes(), head_only).await;
+                    let _ = write_static_asset_response(&mut stream, "text/html; charset=utf-8", INDEX_HTML.as_bytes(), inm, head_only).await;
                 }
                 "/app.js" => {
-                    let _ = write_http_response(&mut stream, 200, "OK", "application/javascript; charset=utf-8", APP_JS.as_bytes(), head_only).await;
+                    let _ = write_static_asset_response(&mut stream, "application/javascript; charset=utf-8", APP_JS.as_bytes(), inm, head_only).await;
+                }
+                "/reader_ui.js" => {
+                    let _ = write_static_asset_response(&mut stream, "application/javascript; charset=utf-8", READER_UI_JS.as_bytes(), inm, head_only).await;
                 }
                 "/style.css" => {
-                    let _ = write_http_response(&mut stream, 200, "OK", "text/css; charset=utf-8", STYLE_CSS.as_bytes(), head_only).await;
+                    let _ = write_static_asset_response(&mut stream, "text/css; charset=utf-8", STYLE_CSS.as_bytes(), inm, head_only).await;
                 }
                 "/favicon.svg" => {
-                    let _ = write_http_response(&mut stream, 200, "OK", "image/svg+xml", FAVICON_SVG.as_bytes(), head_only).await;
+                    let _ = write_static_asset_response(&mut stream, "image/svg+xml", FAVICON_SVG.as_bytes(), inm, head_only).await;
                 }
                 "/api/health" => {
                     let ep = core.detect_cdp_endpoint(None).await;
@@ -2607,6 +3364,407 @@ mod host_impl {
         }
     }
 
+    struct CtrlRouteGuard {
+        routes: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>>>,
+        id: String,
+    }
+
+    impl Drop for CtrlRouteGuard {
+        fn drop(&mut self) {
+            self.routes.lock().unwrap().remove(&self.id);
+        }
+    }
+
+    async fn serve_ctrl_ws(ctrl_tx: mpsc::UnboundedSender<serde_json::Value>, ws: ClientWsStream) {
+        let (mut sink, mut stream) = ws.split();
+        while let Some(Ok(ws_msg)) = stream.next().await {
+            match ws_msg {
+                Message::Text(text) => {
+                    let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if msg.get("type").and_then(|x| x.as_str()) == Some("ping") {
+                        let ts = msg
+                            .get("ts")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!(crate::store::now_secs() * 1000));
+                        let reply = serde_json::json!({ "type": "pong", "ts": ts, "channel": "ctrl" }).to_string();
+                        if sink.send(Message::Text(reply.into())).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if ctrl_tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        let _ = sink.close().await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attach_target_for_client(
+        core: &ManagerCore,
+        out_tx: &mpsc::UnboundedSender<Message>,
+        client_id: &str,
+        active_session: &mut Option<PageSessionHandle>,
+        current_target: &mut Option<TargetItem>,
+        last_opts: &mut serde_json::Map<String, serde_json::Value>,
+        opts: &serde_json::Value,
+        initial_url_override: Option<String>,
+        preferred_override: Option<String>,
+        force_new_override: Option<bool>,
+    ) {
+        let explicit_mode = opts.get("viewMode").and_then(|x| x.as_str()).map(ToString::to_string);
+        merge_json_opts(last_opts, opts);
+        last_opts.remove("viewMode");
+        if let Some(p) = preferred_override {
+            last_opts.insert("preferredTargetId".into(), serde_json::Value::String(p));
+        }
+        if let Some(fnw) = force_new_override {
+            last_opts.insert("forceNew".into(), serde_json::Value::Bool(fnw));
+        }
+        let send_json = |v: serde_json::Value| {
+            let _ = out_tx.send(Message::Text(v.to_string().into()));
+        };
+
+        let ep = core.detect_cdp_endpoint(None).await;
+        if !ep.running || !ep.upstream_connected {
+            if let Some(old) = active_session.take() {
+                old.stop().await;
+            }
+            *current_target = None;
+            let rs = core.relay_state.lock().unwrap().clone();
+            send_json(serde_json::json!({
+                "type": "needCdp",
+                "message": ep.detail,
+                "canTriggerRelay": ep.can_trigger_cdp_relay,
+                "status": {
+                    "running": ep.running,
+                    "upstreamConnected": ep.upstream_connected,
+                    "backend": ep.backend,
+                    "port": ep.port,
+                },
+                "relayTrigger": rs,
+            }));
+            return;
+        }
+
+        let force_new = last_opts.get("forceNew").and_then(|x| x.as_bool()).unwrap_or(false);
+        let pref_id = last_opts
+            .get("preferredTargetId")
+            .and_then(|x| x.as_str())
+            .map(ToString::to_string);
+
+        let (target, targets) = match core
+            .ensure_target(&ep, force_new, pref_id.as_deref(), initial_url_override.as_deref())
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") }));
+                return;
+            }
+        };
+
+        let auto_reader = last_opts.get("autoReaderForAi").and_then(|x| x.as_bool()).unwrap_or(false);
+        let effective_mode = explicit_mode.unwrap_or_else(|| {
+            if auto_reader && is_ai_chat_url(&target.url) {
+                "reader".into()
+            } else {
+                "screen".into()
+            }
+        });
+        let mut merged_map = last_opts.clone();
+        merged_map.insert("viewMode".into(), serde_json::Value::String(effective_mode));
+        let merged_val = serde_json::Value::Object(merged_map);
+
+        let mut next_res = start_page_session(core.clone(), ep.clone(), target.clone(), &merged_val, 2500, out_tx.clone()).await;
+        if let Err(ref first_err) = next_res {
+            let is_timeout = first_err.to_string().to_ascii_lowercase().contains("timeout");
+            if is_timeout && is_switchable_target_url(&target.url) {
+                let woke = wake_tab_by_url(&target.url).await;
+                if woke.ok {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    next_res = start_page_session(core.clone(), ep.clone(), target.clone(), &merged_val, 5000, out_tx.clone()).await;
+                    if next_res.is_err() && woke.changed {
+                        let _ = restore_active_tab(woke.window_id, woke.prev_index).await;
+                    }
+                }
+            }
+        }
+
+        let next_session = match next_res {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(cur) = active_session.as_ref() {
+                    let arr: Vec<_> = targets.iter().map(TargetItem::to_json).collect();
+                    send_json(serde_json::json!({
+                        "type": "switchFailed",
+                        "failedTargetId": target.id,
+                        "activeTargetId": cur.target_id,
+                        "targets": arr,
+                        "message": format!("无法切换至「{}」（该分页在远端浏览器处于休眠或无回应状态，若需操作请先在远端刷新该分页）：{err:#}", target.title),
+                    }));
+                } else {
+                    send_json(serde_json::json!({
+                        "type": "error",
+                        "message": format!("连线网页分页失败：{err:#}"),
+                    }));
+                }
+                return;
+            }
+        };
+
+        let cfg_json = next_session.config.to_json();
+        last_opts.insert("preferredTargetId".into(), serde_json::Value::String(target.id.clone()));
+        last_opts.insert("forceNew".into(), serde_json::Value::Bool(false));
+
+        if let Some(prev) = active_session.replace(next_session) {
+            prev.stop().await;
+        }
+        *current_target = Some(target.clone());
+
+        let arr: Vec<_> = targets.iter().map(TargetItem::to_json).collect();
+        send_json(serde_json::json!({
+            "type": "ready",
+            "clientId": client_id,
+            "target": target.to_json(),
+            "targets": arr,
+            "config": cfg_json,
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_client_json(
+        core: &ManagerCore,
+        out_tx: &mpsc::UnboundedSender<Message>,
+        client_id: &str,
+        active_session: &mut Option<PageSessionHandle>,
+        current_target: &mut Option<TargetItem>,
+        last_opts: &mut serde_json::Map<String, serde_json::Value>,
+        msg: serde_json::Value,
+    ) {
+        let send_json = |v: serde_json::Value| {
+            let _ = out_tx.send(Message::Text(v.to_string().into()));
+        };
+        let ty = msg.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        match ty {
+            "hello" => {
+                let initial = core.pending_initial_url.lock().unwrap().take();
+                attach_target_for_client(core, out_tx, client_id, active_session, current_target, last_opts, &msg, initial, None, None).await;
+            }
+            "reconnect" => {
+                attach_target_for_client(core, out_tx, client_id, active_session, current_target, last_opts, &msg, None, None, None).await;
+            }
+            "switchTarget" => {
+                if let Some(tid) = msg.get("targetId").and_then(|x| x.as_str()) {
+                    attach_target_for_client(core, out_tx, client_id, active_session, current_target, last_opts, &msg, None, Some(tid.to_string()), Some(false)).await;
+                }
+            }
+            "newChat" => {
+                attach_target_for_client(core, out_tx, client_id, active_session, current_target, last_opts, &serde_json::Value::Null, None, None, Some(true)).await;
+            }
+            "openUrl" => {
+                let raw = msg.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                let Some(norm) = normalize_web_url(raw) else {
+                    send_json(serde_json::json!({ "type": "error", "message": "请输入有效的 http:// 或 https:// 网址" }));
+                    return;
+                };
+                let open_in_new = msg.get("newTab").and_then(|x| x.as_bool()).unwrap_or(false) || active_session.is_none();
+                let ep = core.detect_cdp_endpoint(None).await;
+                if !ep.running || !ep.upstream_connected {
+                    send_json(serde_json::json!({ "type": "error", "message": ep.detail }));
+                    return;
+                }
+                if open_in_new {
+                    match core.open_url_target(&ep, &norm, true).await {
+                        Ok((created, _)) => {
+                            attach_target_for_client(core, out_tx, client_id, active_session, current_target, last_opts, &serde_json::Value::Null, None, Some(created.id), Some(false)).await;
+                        }
+                        Err(e) => send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") })),
+                    }
+                } else if let Some(sess) = active_session.as_ref() {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = sess.cmd_tx.send(SessionCmd::Navigate(norm, tx));
+                    match rx.await {
+                        Ok(Ok(())) => {
+                            if let Ok(updated) = core.list_targets(&ep).await {
+                                let arr: Vec<_> = updated.iter().map(TargetItem::to_json).collect();
+                                send_json(serde_json::json!({ "type": "targets", "targets": arr }));
+                            }
+                        }
+                        Ok(Err(e)) => send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") })),
+                        Err(_) => send_json(serde_json::json!({ "type": "error", "message": "导航命令失败" })),
+                    }
+                }
+            }
+            "closeTarget" => {
+                let tid = msg
+                    .get("targetId")
+                    .and_then(|x| x.as_str())
+                    .map(ToString::to_string)
+                    .or_else(|| current_target.as_ref().map(|t| t.id.clone()))
+                    .unwrap_or_default();
+                if tid.is_empty() {
+                    return;
+                }
+                let ep = core.detect_cdp_endpoint(None).await;
+                let targets = match core.list_targets(&ep).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") }));
+                        return;
+                    }
+                };
+                if targets.len() < 2 {
+                    send_json(serde_json::json!({ "type": "error", "message": "至少保留一个分页，避免关闭远端浏览器" }));
+                    return;
+                }
+                if current_target.as_ref().is_some_and(|t| t.id == tid)
+                    && let Some(next) = targets.iter().find(|t| t.id != tid && t.is_gemini).or_else(|| targets.iter().find(|t| t.id != tid))
+                {
+                    attach_target_for_client(core, out_tx, client_id, active_session, current_target, last_opts, &serde_json::Value::Null, None, Some(next.id.clone()), Some(false)).await;
+                }
+                if let Err(e) = core.close_target(&ep, &tid).await {
+                    send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") }));
+                    return;
+                }
+                if let Ok(updated) = core.list_targets(&ep).await {
+                    let arr: Vec<_> = updated.iter().map(TargetItem::to_json).collect();
+                    send_json(serde_json::json!({ "type": "targets", "targets": arr }));
+                }
+            }
+            "listTargets" => {
+                let ep = core.detect_cdp_endpoint(None).await;
+                if let Ok(targets) = core.list_targets(&ep).await {
+                    let arr: Vec<_> = targets.iter().map(TargetItem::to_json).collect();
+                    send_json(serde_json::json!({ "type": "targets", "targets": arr }));
+                }
+            }
+            "setMode" => {
+                let mode = msg.get("viewMode").and_then(|x| x.as_str()).unwrap_or("screen");
+                if let Some(sess) = active_session.as_ref() {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = sess.cmd_tx.send(SessionCmd::SetMode(mode.to_string(), tx));
+                    if let Ok(cfg) = rx.await {
+                        send_json(serde_json::json!({ "type": "modeAck", "viewMode": cfg.get("viewMode"), "config": cfg }));
+                    }
+                }
+            }
+            "setConfig" | "resize" => {
+                for key in ["width", "height", "dpr", "format", "quality", "qualityPreset", "resizeMode", "antiOcclusion", "autoClipboard", "stillCrisp", "weakNetThrottle", "autoReaderForAi"] {
+                    if let Some(v) = msg.get(key) {
+                        last_opts.insert(key.into(), v.clone());
+                    }
+                }
+                if let Some(sess) = active_session.as_ref() {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = sess.cmd_tx.send(SessionCmd::SetConfig(msg.clone(), tx));
+                    if let Ok(cfg) = rx.await {
+                        send_json(serde_json::json!({ "type": "configAck", "config": cfg }));
+                    }
+                }
+            }
+            "mouse" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::Mouse(msg));
+                }
+            }
+            "key" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::Key(msg));
+                }
+            }
+            "insertText" => {
+                if let Some(sess) = active_session.as_ref()
+                    && let Some(t) = msg.get("text").and_then(|x| x.as_str())
+                {
+                    let _ = sess.cmd_tx.send(SessionCmd::InsertText(t.to_string()));
+                }
+            }
+            "copySelection" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::CopySelection);
+                }
+            }
+            "pasteImage" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::PasteImage(msg));
+                }
+            }
+            "reload" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::Reload);
+                }
+            }
+            "navigate" => {
+                if let Some(sess) = active_session.as_ref()
+                    && let Some(u) = msg.get("url").and_then(|x| x.as_str())
+                {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = sess.cmd_tx.send(SessionCmd::Navigate(u.to_string(), tx));
+                    if let Ok(Err(e)) = rx.await {
+                        send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") }));
+                    }
+                }
+            }
+            "readerSync" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::ReaderSync);
+                }
+            }
+            "readerSend" => {
+                if let Some(sess) = active_session.as_ref()
+                    && let Some(t) = msg.get("text").and_then(|x| x.as_str())
+                {
+                    let _ = sess.cmd_tx.send(SessionCmd::ReaderSend(t.to_string()));
+                }
+            }
+            "readerStop" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::ReaderStopGen);
+                }
+            }
+            "readerSelectConv" => {
+                if let Some(sess) = active_session.as_ref()
+                    && let Some(href) = msg.get("href").and_then(|x| x.as_str())
+                {
+                    let _ = sess.cmd_tx.send(SessionCmd::ReaderSelectConv(href.to_string()));
+                }
+            }
+            "readerNewChat" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::ReaderNewChat);
+                }
+            }
+            "readerFetchImage" => {
+                if let Some(sess) = active_session.as_ref()
+                    && let Some(img_id) = msg.get("imgId").and_then(|x| x.as_str())
+                {
+                    let req_id = msg.get("reqId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let _ = sess.cmd_tx.send(SessionCmd::ReaderFetchImage {
+                        req_id,
+                        img_id: img_id.to_string(),
+                    });
+                }
+            }
+            "ping" => {
+                let ts = msg.get("ts").cloned().unwrap_or_else(|| serde_json::json!(crate::store::now_secs() * 1000));
+                send_json(serde_json::json!({ "type": "pong", "ts": ts, "channel": "main" }));
+            }
+            "frameAck" => {
+                if let Some(sess) = active_session.as_ref() {
+                    let _ = sess.cmd_tx.send(SessionCmd::FrameAck);
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn serve_client_ws(core: ManagerCore, ws: ClientWsStream) {
         let (mut client_sink, mut client_stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
@@ -2620,9 +3778,17 @@ mod host_impl {
             let _ = client_sink.close().await;
         });
 
-        let send_json = |v: serde_json::Value| {
-            let _ = out_tx.send(Message::Text(v.to_string().into()));
+        let client_id = format!("{:032x}", rand::random::<u128>());
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<serde_json::Value>();
+        core.ctrl_routes.lock().unwrap().insert(client_id.clone(), ctrl_tx);
+        let _route_guard = CtrlRouteGuard {
+            routes: core.ctrl_routes.clone(),
+            id: client_id.clone(),
         };
+
+        let _ = out_tx.send(Message::Text(
+            serde_json::json!({ "type": "sessionInit", "clientId": client_id }).to_string().into(),
+        ));
 
         let mut active_session: Option<PageSessionHandle> = None;
         let mut current_target: Option<TargetItem> = None;
@@ -2633,128 +3799,15 @@ mod host_impl {
         );
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        #[allow(clippy::too_many_arguments)]
-        async fn attach_target(
-            core: &ManagerCore,
-            out_tx: &mpsc::UnboundedSender<Message>,
-            active_session: &mut Option<PageSessionHandle>,
-            current_target: &mut Option<TargetItem>,
-            last_opts: &mut serde_json::Map<String, serde_json::Value>,
-            opts: &serde_json::Value,
-            initial_url_override: Option<String>,
-            preferred_override: Option<String>,
-            force_new_override: Option<bool>,
-        ) {
-            merge_json_opts(last_opts, opts);
-            if let Some(p) = preferred_override {
-                last_opts.insert("preferredTargetId".into(), serde_json::Value::String(p));
-            }
-            if let Some(fnw) = force_new_override {
-                last_opts.insert("forceNew".into(), serde_json::Value::Bool(fnw));
-            }
-            let send_json = |v: serde_json::Value| {
-                let _ = out_tx.send(Message::Text(v.to_string().into()));
-            };
-
-            let ep = core.detect_cdp_endpoint(None).await;
-            if !ep.running || !ep.upstream_connected {
-                if let Some(old) = active_session.take() {
-                    old.stop().await;
-                }
-                *current_target = None;
-                let rs = core.relay_state.lock().unwrap().clone();
-                send_json(serde_json::json!({
-                    "type": "needCdp",
-                    "message": ep.detail,
-                    "canTriggerRelay": ep.can_trigger_cdp_relay,
-                    "status": {
-                        "running": ep.running,
-                        "upstreamConnected": ep.upstream_connected,
-                        "backend": ep.backend,
-                        "port": ep.port,
-                    },
-                    "relayTrigger": rs,
-                }));
-                return;
-            }
-
-            let force_new = last_opts.get("forceNew").and_then(|x| x.as_bool()).unwrap_or(false);
-            let pref_id = last_opts
-                .get("preferredTargetId")
-                .and_then(|x| x.as_str())
-                .map(ToString::to_string);
-
-            let (target, targets) = match core
-                .ensure_target(&ep, force_new, pref_id.as_deref(), initial_url_override.as_deref())
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") }));
-                    return;
-                }
-            };
-
-            let merged_val = serde_json::Value::Object(last_opts.clone());
-            let mut next_res = start_page_session(core.clone(), ep.clone(), target.clone(), &merged_val, 2500, out_tx.clone()).await;
-            if let Err(ref first_err) = next_res {
-                let is_timeout = first_err.to_string().to_ascii_lowercase().contains("timeout");
-                if is_timeout && is_switchable_target_url(&target.url) {
-                    let woke = wake_tab_by_url(&target.url).await;
-                    if woke.ok {
-                        tokio::time::sleep(Duration::from_millis(350)).await;
-                        next_res = start_page_session(core.clone(), ep.clone(), target.clone(), &merged_val, 5000, out_tx.clone()).await;
-                        if next_res.is_err() && woke.changed {
-                            let _ = restore_active_tab(woke.window_id, woke.prev_index).await;
-                        }
-                    }
-                }
-            }
-
-            let next_session = match next_res {
-                Ok(s) => s,
-                Err(err) => {
-                    if let Some(cur) = active_session.as_ref() {
-                        let arr: Vec<_> = targets.iter().map(TargetItem::to_json).collect();
-                        send_json(serde_json::json!({
-                            "type": "switchFailed",
-                            "failedTargetId": target.id,
-                            "activeTargetId": cur.target_id,
-                            "targets": arr,
-                            "message": format!("无法切换至「{}」（该分页在远端浏览器处于休眠或无回应状态，若需操作请先在远端刷新该分页）：{err:#}", target.title),
-                        }));
-                    } else {
-                        send_json(serde_json::json!({
-                            "type": "error",
-                            "message": format!("连线网页分页失败：{err:#}"),
-                        }));
-                    }
-                    return;
-                }
-            };
-
-            let cfg_json = next_session.config.to_json();
-            last_opts.insert("preferredTargetId".into(), serde_json::Value::String(target.id.clone()));
-            last_opts.insert("forceNew".into(), serde_json::Value::Bool(false));
-
-            if let Some(prev) = active_session.replace(next_session) {
-                prev.stop().await;
-            }
-            *current_target = Some(target.clone());
-
-            let arr: Vec<_> = targets.iter().map(TargetItem::to_json).collect();
-            send_json(serde_json::json!({
-                "type": "ready",
-                "target": target.to_json(),
-                "targets": arr,
-                "config": cfg_json,
-            }));
-        }
-
         loop {
             tokio::select! {
                 _ = ping_tick.tick() => {
                     let _ = out_tx.send(Message::Ping(Vec::new().into()));
+                }
+                maybe_ctrl = ctrl_rx.recv() => {
+                    if let Some(msg) = maybe_ctrl {
+                        handle_client_json(&core, &out_tx, &client_id, &mut active_session, &mut current_target, &mut last_opts, msg).await;
+                    }
                 }
                 maybe_msg = client_stream.next() => {
                     let Some(Ok(ws_msg)) = maybe_msg else { break; };
@@ -2763,168 +3816,7 @@ mod host_impl {
                             let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) else {
                                 continue;
                             };
-                            let ty = msg.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                            match ty {
-                                "hello" => {
-                                    let initial = core.pending_initial_url.lock().unwrap().take();
-                                    attach_target(&core, &out_tx, &mut active_session, &mut current_target, &mut last_opts, &msg, initial, None, None).await;
-                                }
-                                "reconnect" => {
-                                    attach_target(&core, &out_tx, &mut active_session, &mut current_target, &mut last_opts, &msg, None, None, None).await;
-                                }
-                                "switchTarget" => {
-                                    if let Some(tid) = msg.get("targetId").and_then(|x| x.as_str()) {
-                                        attach_target(&core, &out_tx, &mut active_session, &mut current_target, &mut last_opts, &serde_json::Value::Null, None, Some(tid.to_string()), Some(false)).await;
-                                    }
-                                }
-                                "newChat" => {
-                                    attach_target(&core, &out_tx, &mut active_session, &mut current_target, &mut last_opts, &serde_json::Value::Null, None, None, Some(true)).await;
-                                }
-                                "openUrl" => {
-                                    let raw = msg.get("url").and_then(|x| x.as_str()).unwrap_or("");
-                                    let Some(norm) = normalize_web_url(raw) else {
-                                        send_json(serde_json::json!({ "type": "error", "message": "请输入有效的 http:// 或 https:// 网址" }));
-                                        continue;
-                                    };
-                                    let open_in_new = msg.get("newTab").and_then(|x| x.as_bool()).unwrap_or(false) || active_session.is_none();
-                                    let ep = core.detect_cdp_endpoint(None).await;
-                                    if !ep.running || !ep.upstream_connected {
-                                        send_json(serde_json::json!({ "type": "error", "message": ep.detail }));
-                                        continue;
-                                    }
-                                    if open_in_new {
-                                        match core.open_url_target(&ep, &norm, true).await {
-                                            Ok((created, _)) => {
-                                                attach_target(&core, &out_tx, &mut active_session, &mut current_target, &mut last_opts, &serde_json::Value::Null, None, Some(created.id), Some(false)).await;
-                                            }
-                                            Err(e) => send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") })),
-                                        }
-                                    } else if let Some(sess) = active_session.as_ref() {
-                                        let (tx, rx) = oneshot::channel();
-                                        let _ = sess.cmd_tx.send(SessionCmd::Navigate(norm, tx));
-                                        match rx.await {
-                                            Ok(Ok(())) => {
-                                                if let Ok(updated) = core.list_targets(&ep).await {
-                                                    let arr: Vec<_> = updated.iter().map(TargetItem::to_json).collect();
-                                                    send_json(serde_json::json!({ "type": "targets", "targets": arr }));
-                                                }
-                                            }
-                                            Ok(Err(e)) => send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") })),
-                                            Err(_) => send_json(serde_json::json!({ "type": "error", "message": "导航命令失败" })),
-                                        }
-                                    }
-                                }
-                                "closeTarget" => {
-                                    let tid = msg
-                                        .get("targetId")
-                                        .and_then(|x| x.as_str())
-                                        .map(ToString::to_string)
-                                        .or_else(|| current_target.as_ref().map(|t| t.id.clone()))
-                                        .unwrap_or_default();
-                                    if tid.is_empty() {
-                                        continue;
-                                    }
-                                    let ep = core.detect_cdp_endpoint(None).await;
-                                    let targets = match core.list_targets(&ep).await {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") }));
-                                            continue;
-                                        }
-                                    };
-                                    if targets.len() < 2 {
-                                        send_json(serde_json::json!({ "type": "error", "message": "至少保留一个分页，避免关闭远端浏览器" }));
-                                        continue;
-                                    }
-                                    if current_target.as_ref().is_some_and(|t| t.id == tid)
-                                        && let Some(next) = targets.iter().find(|t| t.id != tid && t.is_gemini).or_else(|| targets.iter().find(|t| t.id != tid))
-                                    {
-                                        attach_target(&core, &out_tx, &mut active_session, &mut current_target, &mut last_opts, &serde_json::Value::Null, None, Some(next.id.clone()), Some(false)).await;
-                                    }
-                                    if let Err(e) = core.close_target(&ep, &tid).await {
-                                        send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") }));
-                                        continue;
-                                    }
-                                    if let Ok(updated) = core.list_targets(&ep).await {
-                                        let arr: Vec<_> = updated.iter().map(TargetItem::to_json).collect();
-                                        send_json(serde_json::json!({ "type": "targets", "targets": arr }));
-                                    }
-                                }
-                                "listTargets" => {
-                                    let ep = core.detect_cdp_endpoint(None).await;
-                                    if let Ok(targets) = core.list_targets(&ep).await {
-                                        let arr: Vec<_> = targets.iter().map(TargetItem::to_json).collect();
-                                        send_json(serde_json::json!({ "type": "targets", "targets": arr }));
-                                    }
-                                }
-                                "setConfig" | "resize" => {
-                                    for key in ["width", "height", "dpr", "format", "quality", "resizeMode", "antiOcclusion", "autoClipboard"] {
-                                        if let Some(v) = msg.get(key) {
-                                            last_opts.insert(key.into(), v.clone());
-                                        }
-                                    }
-                                    if let Some(sess) = active_session.as_ref() {
-                                        let (tx, rx) = oneshot::channel();
-                                        let _ = sess.cmd_tx.send(SessionCmd::SetConfig(msg.clone(), tx));
-                                        if let Ok(cfg) = rx.await {
-                                            send_json(serde_json::json!({ "type": "configAck", "config": cfg }));
-                                        }
-                                    }
-                                }
-                                "mouse" => {
-                                    if let Some(sess) = active_session.as_ref() {
-                                        let _ = sess.cmd_tx.send(SessionCmd::Mouse(msg));
-                                    }
-                                }
-                                "key" => {
-                                    if let Some(sess) = active_session.as_ref() {
-                                        let _ = sess.cmd_tx.send(SessionCmd::Key(msg));
-                                    }
-                                }
-                                "insertText" => {
-                                    if let Some(sess) = active_session.as_ref()
-                                        && let Some(t) = msg.get("text").and_then(|x| x.as_str())
-                                    {
-                                        let _ = sess.cmd_tx.send(SessionCmd::InsertText(t.to_string()));
-                                    }
-                                }
-                                "copySelection" => {
-                                    if let Some(sess) = active_session.as_ref() {
-                                        let _ = sess.cmd_tx.send(SessionCmd::CopySelection);
-                                    }
-                                }
-                                "pasteImage" => {
-                                    if let Some(sess) = active_session.as_ref() {
-                                        let _ = sess.cmd_tx.send(SessionCmd::PasteImage(msg));
-                                    }
-                                }
-                                "reload" => {
-                                    if let Some(sess) = active_session.as_ref() {
-                                        let _ = sess.cmd_tx.send(SessionCmd::Reload);
-                                    }
-                                }
-                                "navigate" => {
-                                    if let Some(sess) = active_session.as_ref()
-                                        && let Some(u) = msg.get("url").and_then(|x| x.as_str())
-                                    {
-                                        let (tx, rx) = oneshot::channel();
-                                        let _ = sess.cmd_tx.send(SessionCmd::Navigate(u.to_string(), tx));
-                                        if let Ok(Err(e)) = rx.await {
-                                            send_json(serde_json::json!({ "type": "error", "message": format!("{e:#}") }));
-                                        }
-                                    }
-                                }
-                                "ping" => {
-                                    let ts = msg.get("ts").cloned().unwrap_or_else(|| serde_json::json!(crate::store::now_secs() * 1000));
-                                    send_json(serde_json::json!({ "type": "pong", "ts": ts }));
-                                }
-                                "frameAck" => {
-                                    if let Some(sess) = active_session.as_ref() {
-                                        let _ = sess.cmd_tx.send(SessionCmd::FrameAck);
-                                    }
-                                }
-                                _ => {}
-                            }
+                            handle_client_json(&core, &out_tx, &client_id, &mut active_session, &mut current_target, &mut last_opts, msg).await;
                         }
                         Message::Close(_) => break,
                         _ => {}
@@ -3102,10 +3994,48 @@ mod host_impl {
         }
 
         #[test]
-        fn frame_packet_and_shortcut_mapping_match_spec() {
+        fn frame_packet_reader_packet_and_config_match_spec() {
             let pkt = encode_frame_packet("png", 1280, 720, 1, &[0x89, 0x50, 0x4e, 0x47]);
             assert_eq!(pkt.len(), 12);
             assert_eq!(&pkt[..8], &[1, 2, 0x05, 0x00, 0x02, 0xd0, 0, 1]);
+
+            let webp_pkt = encode_frame_packet("webp", 1920, 1080, 2, &[0x52, 0x49, 0x46, 0x46]);
+            assert_eq!(&webp_pkt[..8], &[1, 3, 0x07, 0x80, 0x04, 0x38, 0, 2]);
+
+            let small = br#"{"kind":"delta","ok":true}"#;
+            let (raw_pkt, compressed) = encode_reader_packet(small);
+            assert!(!compressed);
+            assert_eq!(&raw_pkt[..2], &[2, 0]);
+            assert_eq!(&raw_pkt[2..], small);
+
+            let big = serde_json::json!({
+                "kind": "snapshot",
+                "text": "这是一段可以高比例压缩的重复对话文本。".repeat(80),
+            })
+            .to_string();
+            let (gz_pkt, is_gz) = encode_reader_packet(big.as_bytes());
+            assert!(is_gz);
+            assert_eq!(&gz_pkt[..2], &[2, 1]);
+            assert!(gz_pkt.len() < big.len() / 4);
+            let mut dec = flate2::read::GzDecoder::new(&gz_pkt[2..]);
+            let mut out = String::new();
+            std::io::Read::read_to_string(&mut dec, &mut out).unwrap();
+            assert_eq!(out, big);
+
+            let cfg = StreamConfig::from_json(&serde_json::json!({
+                "width": 1920,
+                "height": 1080,
+                "dpr": 2.0,
+                "qualityPreset": "turbo",
+                "stillCrisp": true,
+                "weakNetThrottle": true,
+                "viewMode": "reader",
+            }));
+            assert_eq!(cfg.quality_preset, "turbo");
+            assert_eq!(cfg.view_mode, "reader");
+            assert!(cfg.still_crisp);
+            assert!(cfg.weak_net_throttle);
+            assert_eq!(cfg.screencast_dimensions(), (1280, 720));
 
             let copy = map_win_shortcut_to_mac(&KeyInputMsg {
                 action: "keyDown".into(),
@@ -3153,13 +4083,35 @@ mod host_impl {
                 Some("https://chatgpt.com/")
             );
 
-            // Good Host GET / and GET /api/health
+            // Good Host GET /, /reader_ui.js with ETag -> 304 Not Modified
             let client = ManagerCore::build_http_client().unwrap();
             let root = client.get(format!("http://127.0.0.1:{}/", info.port)).send().await.unwrap();
             assert_eq!(root.status(), reqwest::StatusCode::OK);
+            let etag = root
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+                .to_string();
             let html = root.text().await.unwrap();
             assert!(html.contains("P2PCLI"));
-            assert!(html.contains("url-popover"));
+            assert!(html.contains("reader-root"));
+
+            let root_304 = client
+                .get(format!("http://127.0.0.1:{}/", info.port))
+                .header("If-None-Match", etag)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(root_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+            let reader_js = client
+                .get(format!("http://127.0.0.1:{}/reader_ui.js", info.port))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reader_js.status(), reqwest::StatusCode::OK);
+            assert!(reader_js.text().await.unwrap().contains("sanitizeHtmlToFragment"));
 
             let health = client.get(format!("http://127.0.0.1:{}/api/health", info.port)).send().await.unwrap();
             assert_eq!(health.status(), reqwest::StatusCode::OK);
@@ -3180,9 +4132,25 @@ mod host_impl {
             let _ = tokio::io::AsyncReadExt::read_to_string(&mut bad_sock, &mut bad_resp).await;
             assert!(bad_resp.starts_with("HTTP/1.1 403"), "expected 403, got: {bad_resp}");
 
-            // Valid WS upgrade + ping/pong
+            // Invalid /ws-ctrl without registered clientId -> 403
+            let bad_ctrl = connect_local_ws(&format!("ws://127.0.0.1:{}/ws-ctrl?clientId=missing", info.port), "").await;
+            assert!(bad_ctrl.is_err());
+
+            // Valid /ws upgrade -> sessionInit -> ping/pong -> paired /ws-ctrl ping/pong
             let ws_url = format!("ws://127.0.0.1:{}/ws", info.port);
             let mut ws = connect_local_ws(&ws_url, "").await.unwrap();
+            let init_msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(init_txt) = init_msg else {
+                panic!("expected sessionInit text");
+            };
+            let init_val: serde_json::Value = serde_json::from_str(&init_txt).unwrap();
+            assert_eq!(init_val.get("type").and_then(|x| x.as_str()), Some("sessionInit"));
+            let client_id = init_val.get("clientId").and_then(|x| x.as_str()).unwrap().to_string();
+
             ws.send(Message::Text(r#"{"type":"ping","ts":12345}"#.into()))
                 .await
                 .unwrap();
@@ -3197,6 +4165,27 @@ mod host_impl {
             let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
             assert_eq!(v.get("type").and_then(|x| x.as_str()), Some("pong"));
             assert_eq!(v.get("ts").and_then(|x| x.as_u64()), Some(12345));
+
+            let ctrl_url = format!("ws://127.0.0.1:{}/ws-ctrl?clientId={client_id}", info.port);
+            let mut ctrl_ws = connect_local_ws(&ctrl_url, "").await.unwrap();
+            ctrl_ws
+                .send(Message::Text(r#"{"type":"ping","ts":67890}"#.into()))
+                .await
+                .unwrap();
+            let ctrl_reply = tokio::time::timeout(Duration::from_secs(3), ctrl_ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(ctrl_txt) = ctrl_reply else {
+                panic!("expected ctrl text pong");
+            };
+            let ctrl_v: serde_json::Value = serde_json::from_str(&ctrl_txt).unwrap();
+            assert_eq!(ctrl_v.get("type").and_then(|x| x.as_str()), Some("pong"));
+            assert_eq!(ctrl_v.get("ts").and_then(|x| x.as_u64()), Some(67890));
+            assert_eq!(ctrl_v.get("channel").and_then(|x| x.as_str()), Some("ctrl"));
+
+            let _ = ctrl_ws.close(None).await;
             let _ = ws.close(None).await;
 
             mgr.stop().await.unwrap();
@@ -3245,5 +4234,11 @@ mod tests {
         assert!(!is_switchable_target_url("about:blank"));
         assert!(is_gemini_url("https://gemini.google.com/app"));
         assert!(!is_gemini_url("https://chatgpt.com"));
+        assert!(is_ai_chat_url("https://gemini.google.com/app/123"));
+        assert!(is_ai_chat_url("https://chatgpt.com/c/abc"));
+        assert!(is_ai_chat_url("https://claude.ai/chat/abc"));
+        assert!(is_ai_chat_url("https://grok.com/"));
+        assert!(is_ai_chat_url("https://x.com/i/grok"));
+        assert!(!is_ai_chat_url("https://tushare.pro/home"));
     }
 }
