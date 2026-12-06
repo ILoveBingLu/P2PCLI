@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>遠端網頁視窗 · P2PCLI</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app">
+    <canvas id="viewport"></canvas>
+
+    <textarea
+      id="ime-sink"
+      autocomplete="off"
+      autocorrect="off"
+      autocapitalize="off"
+      spellcheck="false"
+      aria-label="輸入法代理"
+    ></textarea>
+
+    <div id="top-trigger" title="移到頂端顯示工具列（Ctrl+Shift+M 固定）"></div>
+
+    <header id="toolbar" class="toolbar" role="toolbar" aria-label="遠端視窗控制列">
+      <div class="toolbar-left">
+        <span id="status-dot" class="status-dot is-connecting" title="連線狀態"></span>
+        <span class="brand-name">遠端網頁 · P2PCLI</span>
+        <select id="target-select" class="target-select" title="切換遠端瀏覽器分頁" aria-label="切換分頁"></select>
+      </div>
+
+      <div class="toolbar-actions">
+        <button id="btn-reload" class="tb-btn" type="button" title="重新整理目前頁面">🔄 刷新</button>
+        <button id="btn-open-url" class="tb-btn" type="button" title="打開任意網頁或快速切換 AI 站點（Ctrl+L）">🌐 網頁</button>
+        <button id="btn-new-chat" class="tb-btn" type="button" title="在遠端新開獨立 Gemini 視窗">➕ 新對話</button>
+        <button id="btn-settings" class="tb-btn" type="button" title="畫質、防遮擋與剪貼簿開關">⚙️ 開關</button>
+        <button id="btn-pin" class="tb-btn tb-icon" type="button" title="常駐頂部工具欄（Ctrl+Shift+M）" aria-pressed="false">📌</button>
+      </div>
+    </header>
+
+    <aside id="url-popover" class="url-popover hidden" role="dialog" aria-label="打開任意網頁">
+      <div class="pop-header">
+        <span>打開任意網頁</span>
+        <button id="btn-close-url" class="pop-close" type="button" aria-label="關閉">✕</button>
+      </div>
+      <form id="url-form" class="url-form">
+        <input id="url-input" class="url-input" type="text" placeholder="輸入網址，如 chatgpt.com / claude.ai / grok.com" autocomplete="off" spellcheck="false">
+        <button id="btn-url-go" class="pop-btn primary" type="submit">前往</button>
+        <button id="btn-url-new" class="pop-btn" type="button" title="在遠端新開獨立視窗（Ctrl/Shift+Enter）">新開視窗</button>
+      </form>
+      <div class="url-quick-row">
+        <span class="setting-desc">快捷站點</span>
+        <label class="url-newtab-opt"><input id="chk-url-newtab" type="checkbox" checked> 快捷站點開新視窗</label>
+      </div>
+      <div class="url-chips">
+        <button type="button" class="url-chip" data-url="https://gemini.google.com/app">✦ Gemini</button>
+        <button type="button" class="url-chip" data-url="https://chatgpt.com">ChatGPT</button>
+        <button type="button" class="url-chip" data-url="https://claude.ai">Claude</button>
+        <button type="button" class="url-chip" data-url="https://grok.com">Grok</button>
+      </div>
+    </aside>
+
+    <aside id="settings-popover" class="settings-popover hidden" role="dialog" aria-label="視窗與串流開關">
+      <div class="pop-header">
+        <span>串流與互動開關</span>
+        <button id="btn-close-settings" class="pop-close" type="button" aria-label="關閉">✕</button>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">畫質模式</span>
+        <div class="seg" role="group" aria-label="畫質模式">
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="eco">省流</button>
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="balanced">流暢</button>
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="lossless">無損 PNG</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">解析度</span>
+        <div class="seg" role="group" aria-label="解析度">
+          <button type="button" class="seg-btn" data-pref="hidpi" data-val="false">標準 1×</button>
+          <button type="button" class="seg-btn" data-pref="hidpi" data-val="true">HiDPI 超清</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">視窗適配</span>
+        <div class="seg" role="group" aria-label="視窗適配">
+          <button type="button" class="seg-btn" data-pref="resizeMode" data-val="emulate">自適應重排</button>
+          <button type="button" class="seg-btn" data-pref="resizeMode" data-val="window">原生視窗</button>
+        </div>
+      </div>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">防遮擋自動補幀</div>
+          <div class="setting-desc">遠端視窗被蓋住停幀時自動補畫面</div>
+        </div>
+        <input id="chk-anti-occlusion" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">剪貼簿自動同步</div>
+          <div class="setting-desc">點網頁「複製」或 Ctrl+C 自動帶回本機</div>
+        </div>
+        <input id="chk-auto-clipboard" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">常駐頂部工具欄</div>
+          <div class="setting-desc">關閉時僅滑鼠移到頂端才滑出</div>
+        </div>
+        <input id="chk-pin-toolbar" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">只顯示 Gemini 分頁</div>
+          <div class="setting-desc">隱藏遠端瀏覽器上的其他網頁分頁</div>
+        </div>
+        <input id="chk-gemini-only" type="checkbox">
+      </label>
+
+      <div class="pop-footer">
+        <button id="btn-pop-cdp" class="pop-btn primary" type="button">⚡ 喚起 / 重連 CDP</button>
+        <button id="btn-pop-wake" class="pop-btn" type="button">🪟 喚醒遠端視窗</button>
+        <button id="btn-pop-close-tab" class="pop-btn danger" type="button">✕ 關閉目前分頁</button>
+      </div>
+      <div class="pop-tip">提示：<code>Ctrl+L</code> 開任意網頁 · <code>Ctrl+Shift+M</code> 切換頂欄 · <code>Ctrl+V</code> 貼圖</div>
+    </aside>
+
+    <section id="overlay" class="overlay hidden" aria-live="polite">
+      <div class="overlay-card">
+        <div class="overlay-badge">
+          <img src="/favicon.svg" alt="" width="28" height="28">
+          <span>P2PCLI 遠端網頁視窗</span>
+        </div>
+        <h1 id="overlay-title">正在連線至遠端瀏覽器…</h1>
+        <p id="overlay-desc">請稍候，正在檢查遠端瀏覽器 CDP 連線狀態。</p>
+        <div id="overlay-actions" class="overlay-actions">
+          <button id="btn-wake-cdp" class="cta-btn primary" type="button">⚡ 一鍵喚起遠端 CDP 連線</button>
+          <button id="btn-retry" class="cta-btn" type="button">🔄 重新連線</button>
+        </div>
+        <details class="overlay-help">
+          <summary>遠端瀏覽器 CDP 連線說明</summary>
+          <ol>
+            <li>P2PCLI 會自動探測遠端本機的 <code>cdp-share (9333)</code> 或瀏覽器遠端偵錯 <code>9222</code>。</li>
+            <li>若遠端裝有 <code>cdp-relay</code>，可點擊上方按鈕喚起並於遠端 Chrome 點一次 <strong>允許 / Allow</strong>。</li>
+            <li>若於一般電腦使用 Chrome/Edge，請確認啟動參數含 <code>--remote-debugging-port=9222</code>（或已開啟 <code>chrome://inspect/#remote-debugging</code>）。</li>
+          </ol>
+        </details>
+      </div>
+    </section>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

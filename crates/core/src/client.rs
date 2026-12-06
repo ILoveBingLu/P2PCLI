@@ -18,8 +18,9 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, WEB_WINDOW_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
 use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
+use crate::web_window::{WebWindowReadyInfo, WebWindowStartRequest, WebWindowStatus};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::{ALPN_TERM, PROTO_VERSION};
@@ -791,6 +792,69 @@ impl RemoteHost {
                 self.require_web_ide()?;
                 match self.session_request(Msg::WebIdeStop).await? {
                     Msg::WebIdeStopped => Ok(()),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    /// 对方支不支持远程网页窗口（内置 CDP 单标签页串流）
+    pub fn supports_web_window(&self) -> bool {
+        match &self.link {
+            Link::Local { .. } => cfg!(feature = "host"),
+            Link::Net { capabilities, .. } => capabilities.iter().any(|c| c == WEB_WINDOW_V1),
+        }
+    }
+
+    fn require_web_window(&self) -> Result<()> {
+        if !self.supports_web_window() {
+            bail!("对方的 P2PCLI 版本较旧，不支持远程网页窗口，请更新对方的 P2PCLI");
+        }
+        Ok(())
+    }
+
+    pub async fn web_window_status(&self) -> Result<WebWindowStatus> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => Ok(host.web_window.status().await),
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_window()?;
+                match self.session_request(Msg::WebWindowStatus).await? {
+                    Msg::WebWindowStatusReply { status } => Ok(status),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn web_window_start(&self, request: WebWindowStartRequest) -> Result<WebWindowReadyInfo> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => host.web_window.start(request).await,
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_window()?;
+                match self.session_request(Msg::WebWindowStart { request }).await? {
+                    Msg::WebWindowReady { info } => Ok(info),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn web_window_stop(&self) -> Result<()> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => host.web_window.stop().await,
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_window()?;
+                match self.session_request(Msg::WebWindowStop).await? {
+                    Msg::WebWindowStopped => Ok(()),
                     other => bail!("意外的回复：{other:?}"),
                 }
             }

@@ -31,6 +31,8 @@ pub const REVERSE_FORWARD_V1: &str = "reverse_forward_v1";
 pub const SSH_V1: &str = "ssh_v1";
 /// 网页版 IDE（code serve-web）：按需下载官方 CLI 并在受控端托管 Web IDE 服务
 pub const WEB_IDE_V1: &str = "web_ide_v1";
+/// 远程网页窗口（CDP 单标签页串流）：自动探测浏览器调试/cdp-share 并在本地加密端口转发窗口打开
+pub const WEB_WINDOW_V1: &str = "web_window_v1";
 /// 远控拖放落点感知：查询当前焦点资源管理器/桌面落点、将落地文件填入远程系统剪贴板
 pub const SMART_DROP_V1: &str = "smart_drop_v1";
 /// 好友中继一键借出与采纳名片
@@ -319,6 +321,19 @@ pub enum Msg {
     },
     WebIdeStop,
     WebIdeStopped,
+    /// 远程网页窗口（CDP 单标签页串流）：查询状态、启动/复用本地服务、停止。需要 web_window_v1
+    WebWindowStatus,
+    WebWindowStatusReply {
+        status: crate::web_window::WebWindowStatus,
+    },
+    WebWindowStart {
+        request: crate::web_window::WebWindowStartRequest,
+    },
+    WebWindowReady {
+        info: crate::web_window::WebWindowReadyInfo,
+    },
+    WebWindowStop,
+    WebWindowStopped,
     /// P2P 好友圈推送中继授权名片，对方点击“立即采用”后直接入池并解锁画面
     OfferRelay {
         offer: crate::relay::RelayOfferCard,
@@ -528,6 +543,34 @@ mod tests {
             },
             Msg::WebIdeStop,
             Msg::WebIdeStopped,
+            Msg::WebWindowStatus,
+            Msg::WebWindowStatusReply {
+                status: crate::web_window::WebWindowStatus {
+                    cdp_backend: "cdp-share".into(),
+                    cdp_port: Some(9333),
+                    cdp_running: true,
+                    cdp_connected: true,
+                    can_trigger_cdp_relay: true,
+                    server_running: false,
+                    server_port: None,
+                    detail: "已就绪".into(),
+                },
+            },
+            Msg::WebWindowStart {
+                request: crate::web_window::WebWindowStartRequest {
+                    initial_url: Some("https://chatgpt.com".into()),
+                    cdp_port: Some(9333),
+                },
+            },
+            Msg::WebWindowReady {
+                info: crate::web_window::WebWindowReadyInfo {
+                    port: 49200,
+                    cdp_backend: "cdp-share".into(),
+                    cdp_connected: true,
+                },
+            },
+            Msg::WebWindowStop,
+            Msg::WebWindowStopped,
             Msg::ResolveDropTarget,
             Msg::DropTargetResolved {
                 dir: r"C:\Users\alice\Desktop".into(),

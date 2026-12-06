@@ -297,6 +297,39 @@ export interface WebIdeProgressEvent {
   endpoint_id: string;
   progress: WebIdeProgress;
 }
+export type WebWindowOpenMode = "app_window" | "browser";
+export interface WebWindowStatus {
+  cdp_backend: string;
+  cdp_port?: number | null;
+  cdp_running: boolean;
+  cdp_connected: boolean;
+  can_trigger_cdp_relay: boolean;
+  server_running: boolean;
+  server_port?: number | null;
+  detail: string;
+}
+export interface WebWindowStatusView {
+  supported_by_remote: boolean;
+  app_window_available: boolean;
+  app_window_browser: string | null;
+  status: WebWindowStatus | null;
+  local_port: number | null;
+  url: string | null;
+}
+export interface WebWindowStartParams {
+  conn_id: number;
+  initial_url?: string | null;
+  cdp_port?: number | null;
+  open_mode: WebWindowOpenMode;
+}
+export interface WebWindowStartedView {
+  url: string;
+  local_port: number;
+  remote_port: number;
+  opened_with: WebWindowOpenMode;
+  cdp_backend: string;
+  cdp_connected: boolean;
+}
 export type LspEventView = { kind: "message"; message: string } | { kind: "closed"; reason: string | null };
 
 export interface OpenedTerminal { term_id: number; session_id: string }
@@ -1634,6 +1667,10 @@ export const api = {
     }),
   webIdeStop: (connId: number) => invoke<void>("web_ide_stop", { connId }),
   webIdeOpenLicense: (which: "vscode" | "server") => invoke<void>("web_ide_open_license", { which }),
+  /** 远程网页窗口（内置 CDP 单标签页串流）：查状态、启动并打开独立窗口、停止 */
+  webWindowStatus: (connId: number) => invoke<WebWindowStatusView>("web_window_status", { connId }),
+  webWindowStart: (params: WebWindowStartParams) => invoke<WebWindowStartedView>("web_window_start", { params }),
+  webWindowStop: (connId: number) => invoke<void>("web_window_stop", { connId }),
   reverseInfo: (connId: number) => invoke<{ supported: boolean; proxy: string | null }>("reverse_info", { connId }),
   reverseForward: (connId: number, target: string, proxy: ProxyKind | null, remotePort?: number) =>
     invoke<ReverseView>("reverse_forward", { connId, target, proxy, remotePort: remotePort ?? null }),
