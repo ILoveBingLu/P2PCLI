@@ -1782,7 +1782,11 @@ mod host_impl {
         Reload,
         Navigate(String, oneshot::Sender<Result<()>>),
         ReaderSync,
-        ReaderSend(String),
+        ReaderSend {
+            send_id: String,
+            text: String,
+            allow_empty: bool,
+        },
         ReaderStopGen,
         ReaderSelectConv(String),
         ReaderNewChat,
@@ -2035,9 +2039,19 @@ mod host_impl {
         CursorProbe,
         FallbackCapture { w: u16, h: u16, fmt: String, flags: u16 },
         AckNav(oneshot::Sender<Result<()>>),
+        PasteImageResult { paste_id: String },
         ReaderCheckSync,
-        ReaderFocusBeforeInsert { text: String },
-        ReaderAfterClickSend,
+        ReaderFocusBeforeInsert {
+            send_id: String,
+            text: String,
+            allow_empty: bool,
+        },
+        ReaderAfterClickSend {
+            send_id: String,
+            before_turns: i64,
+            allow_empty: bool,
+        },
+        ReaderVerifySend { send_id: String },
         ReaderPrepareImage { req_id: String, img_id: String },
         ReaderCaptureImage {
             req_id: String,
@@ -2085,7 +2099,8 @@ mod host_impl {
         let mut last_cursor_style = String::from("default");
         let mut cursor_probe_due: Option<(Instant, i64, i64)> = None;
         let mut mac_clip_sync_due: Option<Instant> = None;
-        let mut reader_click_send_due: Option<Instant> = None;
+        let mut reader_click_send_due: Option<(Instant, String, i64, bool)> = None;
+        let mut reader_verify_send_due: Option<(Instant, String, i64, bool)> = None;
         let mut reader_reinject_due: Option<Instant> = None;
         let mut reader_resync_due: Option<Instant> = None;
 
@@ -2247,6 +2262,29 @@ mod host_impl {
                             match call.action {
                                 PendingAction::FallbackCapture { .. } => { capture_in_flight = false; }
                                 PendingAction::AckNav(tx) => { let _ = tx.send(Err(anyhow!("导航超时"))); }
+                                PendingAction::PasteImageResult { paste_id } => {
+                                    let _ = client_tx.send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "pasteImageResult",
+                                            "pasteId": paste_id,
+                                            "ok": false,
+                                            "status": "timeout",
+                                            "reason": "远端粘贴图片超时"
+                                        }).to_string().into(),
+                                    ));
+                                }
+                                PendingAction::ReaderFocusBeforeInsert { send_id, .. }
+                                | PendingAction::ReaderAfterClickSend { send_id, .. }
+                                | PendingAction::ReaderVerifySend { send_id } => {
+                                    let _ = client_tx.send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "readerSendAck",
+                                            "sendId": send_id,
+                                            "ok": false,
+                                            "reason": "timeout"
+                                        }).to_string().into(),
+                                    ));
+                                }
                                 PendingAction::ReaderPrepareImage { req_id, img_id } | PendingAction::ReaderCaptureImage { req_id, img_id, .. } => {
                                     let _ = client_tx.send(Message::Text(
                                         serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": "截取图片超时" }).to_string().into(),
@@ -2299,21 +2337,53 @@ mod host_impl {
                         }
                     }
 
-                    if let Some(due) = reader_click_send_due
-                        && now >= due
+                    if let Some((due, send_id, before_turns, allow_empty)) = reader_click_send_due.as_ref()
+                        && now >= *due
                     {
+                        let send_id = send_id.clone();
+                        let before_turns = *before_turns;
+                        let allow_empty = *allow_empty;
                         reader_click_send_due = None;
+                        let expr = format!(
+                            "(async () => typeof window.__p2pcliReaderClickSend === 'function' ? await window.__p2pcliReaderClickSend({before_turns}, {allow_empty}) : JSON.stringify({{ ok: false, clicked: false, fallbackEnter: true }}))()"
+                        );
                         let _ = dispatch_cdp(
                             &mut sink,
                             &mut next_id,
                             &mut pending,
                             "Runtime.evaluate",
                             serde_json::json!({
-                                "expression": "window.__p2pcliReaderClickSend ? window.__p2pcliReaderClickSend() : '{\"clicked\":false,\"fallbackEnter\":true}'",
+                                "expression": expr,
+                                "awaitPromise": true,
                                 "returnByValue": true
                             }),
-                            PendingAction::ReaderAfterClickSend,
-                            2500,
+                            PendingAction::ReaderAfterClickSend { send_id, before_turns, allow_empty },
+                            8000,
+                        ).await;
+                    }
+
+                    if let Some((due, send_id, before_turns, allow_empty)) = reader_verify_send_due.as_ref()
+                        && now >= *due
+                    {
+                        let send_id = send_id.clone();
+                        let before_turns = *before_turns;
+                        let allow_empty = *allow_empty;
+                        reader_verify_send_due = None;
+                        let expr = format!(
+                            "(async () => typeof window.__p2pcliReaderVerifySend === 'function' ? await window.__p2pcliReaderVerifySend({before_turns}, {allow_empty}) : JSON.stringify({{ ok: false, reason: 'probe_missing' }}))()"
+                        );
+                        let _ = dispatch_cdp(
+                            &mut sink,
+                            &mut next_id,
+                            &mut pending,
+                            "Runtime.evaluate",
+                            serde_json::json!({
+                                "expression": expr,
+                                "awaitPromise": true,
+                                "returnByValue": true
+                            }),
+                            PendingAction::ReaderVerifySend { send_id },
+                            3000,
                         ).await;
                     }
 
@@ -2618,6 +2688,11 @@ mod host_impl {
                             ).await;
                         }
                         SessionCmd::PasteImage(ev) => {
+                            let paste_id = ev
+                                .get("pasteId")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             let b64 = ev.get("dataBase64").and_then(|x| x.as_str()).unwrap_or("");
                             if !b64.is_empty() {
                                 schedule_watchdog(&cfg, &mut watchdog_armed_at, &mut watchdog_due);
@@ -2627,23 +2702,55 @@ mod host_impl {
                                 let safe_mime = serde_json::to_string(mime).unwrap_or_else(|_| "\"image/png\"".into());
                                 let safe_name = serde_json::to_string(name).unwrap_or_else(|_| "\"clipboard.png\"".into());
                                 let safe_data = serde_json::to_string(b64).unwrap_or_else(|_| "\"\"".into());
-                                let focus_prefix = if cfg.view_mode == "reader" {
-                                    "if (typeof window.__p2pcliReaderFocusInput === 'function') window.__p2pcliReaderFocusInput(false); "
-                                } else {
-                                    ""
-                                };
                                 let expression = format!(
-                                    "(() => {{ try {{ {focus_prefix}const b64 = {safe_data}; const bin = atob(b64); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); const file = new File([bytes], {safe_name}, {{ type: {safe_mime} }}); const dt = new DataTransfer(); dt.items.add(file); const target = document.activeElement || document.body; const ev = new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }}); target.dispatchEvent(ev); return true; }} catch (e) {{ return false; }} }})()"
+                                    "(async () => {{ \
+                                      if (typeof window.__p2pcliReaderPasteImage === 'function') {{ \
+                                        return await window.__p2pcliReaderPasteImage({safe_data}, {safe_mime}, {safe_name}); \
+                                      }} \
+                                      try {{ \
+                                        const dlg = document.querySelector('[role=\"dialog\"], [role=\"alertdialog\"], mat-dialog-container'); \
+                                        if (dlg && dlg.getBoundingClientRect().width > 0 && dlg.getBoundingClientRect().height > 0 && (dlg.innerText || '').trim().length >= 4) {{ \
+                                          return JSON.stringify({{ ok: false, status: 'dialog_required', dialogText: (dlg.innerText || '').trim().slice(0, 160) }}); \
+                                        }} \
+                                        const b64 = {safe_data}; \
+                                        const bin = atob(b64); \
+                                        const bytes = new Uint8Array(bin.length); \
+                                        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); \
+                                        const file = new File([bytes], {safe_name}, {{ type: {safe_mime} }}); \
+                                        const dt = new DataTransfer(); \
+                                        dt.items.add(file); \
+                                        const target = document.querySelector('.text-input-field[xapfileselectordropzone], .text-input-field, rich-textarea .ql-editor') || document.activeElement || document.body; \
+                                        const ev = new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }}); \
+                                        target.dispatchEvent(ev); \
+                                        return JSON.stringify({{ ok: true, status: 'dispatched' }}); \
+                                      }} catch (e) {{ \
+                                        return JSON.stringify({{ ok: false, status: 'error', reason: String(e) }}); \
+                                      }} \
+                                    }})()"
                                 );
                                 let _ = dispatch_cdp(
                                     &mut sink,
                                     &mut next_id,
                                     &mut pending,
                                     "Runtime.evaluate",
-                                    serde_json::json!({ "expression": expression, "returnByValue": true }),
-                                    PendingAction::None,
-                                    4000,
+                                    serde_json::json!({
+                                        "expression": expression,
+                                        "awaitPromise": true,
+                                        "returnByValue": true
+                                    }),
+                                    PendingAction::PasteImageResult { paste_id },
+                                    7500,
                                 ).await;
+                            } else if !paste_id.is_empty() {
+                                let _ = client_tx.send(Message::Text(
+                                    serde_json::json!({
+                                        "type": "pasteImageResult",
+                                        "pasteId": paste_id,
+                                        "ok": false,
+                                        "status": "error",
+                                        "reason": "empty_image_data"
+                                    }).to_string().into(),
+                                ));
                             }
                         }
                         SessionCmd::Reload => {
@@ -2684,18 +2791,31 @@ mod host_impl {
                                 ).await;
                             }
                         }
-                        SessionCmd::ReaderSend(text) => {
-                            if !text.is_empty() {
+                        SessionCmd::ReaderSend { send_id, text, allow_empty } => {
+                            if text.is_empty() && !allow_empty {
+                                let _ = client_tx.send(Message::Text(
+                                    serde_json::json!({
+                                        "type": "readerSendAck",
+                                        "sendId": send_id,
+                                        "ok": false,
+                                        "reason": "empty_text"
+                                    }).to_string().into(),
+                                ));
+                            } else {
+                                let clear_existing = !text.is_empty();
+                                let expr = format!(
+                                    "window.__p2pcliReaderFocusInput ? window.__p2pcliReaderFocusInput({clear_existing}) : '{{\"ok\":false,\"reason\":\"probe_missing\"}}'"
+                                );
                                 let _ = dispatch_cdp(
                                     &mut sink,
                                     &mut next_id,
                                     &mut pending,
                                     "Runtime.evaluate",
                                     serde_json::json!({
-                                        "expression": "window.__p2pcliReaderFocusInput ? window.__p2pcliReaderFocusInput() : '{\"ok\":false}'",
+                                        "expression": expr,
                                         "returnByValue": true
                                     }),
-                                    PendingAction::ReaderFocusBeforeInsert { text },
+                                    PendingAction::ReaderFocusBeforeInsert { send_id, text, allow_empty },
                                     3000,
                                 ).await;
                             }
@@ -2852,32 +2972,119 @@ mod host_impl {
                                                 ).await;
                                             }
                                         }
-                                        PendingAction::ReaderFocusBeforeInsert { text } => {
-                                            let raw_json = result.and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(|x| x.as_str()).unwrap_or("{}");
+                                        PendingAction::PasteImageResult { paste_id } => {
+                                            let has_exc = result.and_then(|r| r.get("exceptionDetails")).is_some();
+                                            let raw_json = result
+                                                .and_then(|r| r.get("result"))
+                                                .and_then(|r| r.get("value"))
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("{}");
                                             let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
-                                            if !is_err && parsed.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-                                                let _ = dispatch_cdp(
-                                                    &mut sink,
-                                                    &mut next_id,
-                                                    &mut pending,
-                                                    "Input.insertText",
-                                                    serde_json::json!({ "text": text }),
-                                                    PendingAction::None,
-                                                    3000,
-                                                ).await;
-                                                reader_click_send_due = Some(Instant::now() + Duration::from_millis(120));
-                                            } else {
-                                                let _ = client_tx.send(Message::Text(
-                                                    serde_json::json!({ "type": "error", "message": "目前页面未找到对话输入框，请切换「完整画面」操作" }).to_string().into(),
+                                            let ok = !is_err
+                                                && !has_exc
+                                                && parsed.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                                            let status = parsed
+                                                .get("status")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or(if is_err || has_exc {
+                                                    "error"
+                                                } else if ok {
+                                                    "attached"
+                                                } else {
+                                                    "rejected"
+                                                });
+                                            let count = parsed.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                                            let dialog_text = parsed.get("dialogText").and_then(|x| x.as_str());
+                                            let reason = parsed
+                                                .get("reason")
+                                                .and_then(|x| x.as_str())
+                                                .or_else(|| (is_err || has_exc).then_some(err_msg.as_str()));
+                                            let mut out = serde_json::json!({
+                                                "type": "pasteImageResult",
+                                                "pasteId": paste_id,
+                                                "ok": ok,
+                                                "status": status,
+                                                "count": count,
+                                            });
+                                            if let Some(dt) = dialog_text {
+                                                out["dialogText"] = serde_json::json!(dt);
+                                            }
+                                            if let Some(r) = reason {
+                                                out["reason"] = serde_json::json!(r);
+                                            }
+                                            let _ = client_tx.send(Message::Text(out.to_string().into()));
+                                        }
+                                        PendingAction::ReaderFocusBeforeInsert { send_id, text, allow_empty } => {
+                                            let has_exc = result.and_then(|r| r.get("exceptionDetails")).is_some();
+                                            let raw_json = result
+                                                .and_then(|r| r.get("result"))
+                                                .and_then(|r| r.get("value"))
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("{}");
+                                            let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
+                                            if !is_err && !has_exc && parsed.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                                                let before_turns = parsed.get("beforeTurns").and_then(|x| x.as_i64()).unwrap_or(-1);
+                                                if !text.is_empty() {
+                                                    let _ = dispatch_cdp(
+                                                        &mut sink,
+                                                        &mut next_id,
+                                                        &mut pending,
+                                                        "Input.insertText",
+                                                        serde_json::json!({ "text": text }),
+                                                        PendingAction::None,
+                                                        3000,
+                                                    ).await;
+                                                }
+                                                reader_click_send_due = Some((
+                                                    Instant::now() + Duration::from_millis(80),
+                                                    send_id,
+                                                    before_turns,
+                                                    allow_empty,
                                                 ));
+                                            } else {
+                                                let reason = parsed
+                                                    .get("reason")
+                                                    .and_then(|x| x.as_str())
+                                                    .unwrap_or(if is_err || has_exc { "cdp_error" } else { "input_not_found" });
+                                                let mut ack = serde_json::json!({
+                                                    "type": "readerSendAck",
+                                                    "sendId": send_id,
+                                                    "ok": false,
+                                                    "reason": reason,
+                                                });
+                                                if let Some(dt) = parsed.get("dialogText").and_then(|x| x.as_str()) {
+                                                    ack["dialogText"] = serde_json::json!(dt);
+                                                }
+                                                let _ = client_tx.send(Message::Text(ack.to_string().into()));
+                                                if reason != "dialog_open" {
+                                                    let _ = client_tx.send(Message::Text(
+                                                        serde_json::json!({ "type": "error", "message": "目前页面未找到对话输入框，请切换「完整画面」操作" }).to_string().into(),
+                                                    ));
+                                                }
                                             }
                                         }
-                                        PendingAction::ReaderAfterClickSend => {
-                                            let raw_json = result.and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(|x| x.as_str()).unwrap_or("{}");
+                                        PendingAction::ReaderAfterClickSend { send_id, before_turns, allow_empty } => {
+                                            let has_exc = result.and_then(|r| r.get("exceptionDetails")).is_some();
+                                            let raw_json = result
+                                                .and_then(|r| r.get("result"))
+                                                .and_then(|r| r.get("value"))
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("{}");
                                             let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
-                                            if parsed.get("clicked").and_then(|x| x.as_bool()) != Some(true)
-                                                && parsed.get("fallbackEnter").and_then(|x| x.as_bool()) == Some(true)
-                                            {
+                                            let ok_or_clicked = !is_err
+                                                && !has_exc
+                                                && (parsed.get("ok").and_then(|x| x.as_bool()) == Some(true)
+                                                    || parsed.get("clicked").and_then(|x| x.as_bool()) == Some(true));
+                                            if ok_or_clicked {
+                                                let _ = client_tx.send(Message::Text(
+                                                    serde_json::json!({
+                                                        "type": "readerSendAck",
+                                                        "sendId": send_id,
+                                                        "ok": true,
+                                                    }).to_string().into(),
+                                                ));
+                                                reader_resync_due = Some(Instant::now() + Duration::from_millis(350));
+                                            } else if parsed.get("fallbackEnter").and_then(|x| x.as_bool()) == Some(true) {
                                                 let _ = dispatch_cdp(
                                                     &mut sink,
                                                     &mut next_id,
@@ -2910,7 +3117,55 @@ mod host_impl {
                                                     PendingAction::None,
                                                     2000,
                                                 ).await;
+                                                reader_verify_send_due = Some((
+                                                    Instant::now() + Duration::from_millis(120),
+                                                    send_id,
+                                                    before_turns,
+                                                    allow_empty,
+                                                ));
+                                            } else {
+                                                let reason = parsed
+                                                    .get("reason")
+                                                    .and_then(|x| x.as_str())
+                                                    .unwrap_or(if is_err || has_exc { "cdp_error" } else { "send_failed" });
+                                                let mut ack = serde_json::json!({
+                                                    "type": "readerSendAck",
+                                                    "sendId": send_id,
+                                                    "ok": false,
+                                                    "reason": reason,
+                                                });
+                                                if let Some(dt) = parsed.get("dialogText").and_then(|x| x.as_str()) {
+                                                    ack["dialogText"] = serde_json::json!(dt);
+                                                }
+                                                let _ = client_tx.send(Message::Text(ack.to_string().into()));
+                                                reader_resync_due = Some(Instant::now() + Duration::from_millis(350));
                                             }
+                                        }
+                                        PendingAction::ReaderVerifySend { send_id } => {
+                                            let has_exc = result.and_then(|r| r.get("exceptionDetails")).is_some();
+                                            let raw_json = result
+                                                .and_then(|r| r.get("result"))
+                                                .and_then(|r| r.get("value"))
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("{}");
+                                            let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
+                                            let ok = !is_err
+                                                && !has_exc
+                                                && parsed.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                                            let reason = parsed
+                                                .get("reason")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or(if is_err || has_exc { "cdp_error" } else if ok { "ok" } else { "send_not_confirmed" });
+                                            let mut ack = serde_json::json!({
+                                                "type": "readerSendAck",
+                                                "sendId": send_id,
+                                                "ok": ok,
+                                                "reason": reason,
+                                            });
+                                            if let Some(dt) = parsed.get("dialogText").and_then(|x| x.as_str()) {
+                                                ack["dialogText"] = serde_json::json!(dt);
+                                            }
+                                            let _ = client_tx.send(Message::Text(ack.to_string().into()));
                                             reader_resync_due = Some(Instant::now() + Duration::from_millis(350));
                                         }
                                         PendingAction::ReaderPrepareImage { req_id, img_id } => {
@@ -3718,10 +3973,11 @@ mod host_impl {
                 }
             }
             "readerSend" => {
-                if let Some(sess) = active_session.as_ref()
-                    && let Some(t) = msg.get("text").and_then(|x| x.as_str())
-                {
-                    let _ = sess.cmd_tx.send(SessionCmd::ReaderSend(t.to_string()));
+                if let Some(sess) = active_session.as_ref() {
+                    let send_id = msg.get("sendId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let text = msg.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let allow_empty = msg.get("allowEmpty").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let _ = sess.cmd_tx.send(SessionCmd::ReaderSend { send_id, text, allow_empty });
                 }
             }
             "readerStop" => {

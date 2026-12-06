@@ -253,6 +253,14 @@ class MiniElement {
     }
     return null;
   }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   querySelectorAll(selector) {
     const sels = selector.split(",").map((s) => s.trim()).filter(Boolean);
     const out = [];
@@ -584,4 +592,127 @@ test("buildDeltaOrSnapshot, applyReaderUpdate, conversationToMarkdown, and Scrol
   assert.ok(cache.owns(b3));
   cache.clear();
   assert.equal(cache.size, 0);
+});
+
+test("Gemini user-query file-preview-container images, dialog detection, attachments, and delta propagation work", () => {
+  const html = `
+    <div class="cdk-overlay-container">
+      <div class="cdk-overlay-pane">
+        <mat-dialog-container role="dialog">
+          <p>你添加的照片：允许将上传图片用于此对话吗？</p>
+        </mat-dialog-container>
+      </div>
+    </div>
+    <user-query>
+      <user-query-content>
+        <div class="file-preview-container">
+          <img src="https://lh3.googleusercontent.com/user-shot-1" alt="Claude 截圖" data-mock-w="800" data-mock-h="600" />
+        </div>
+        <div class="query-text">
+          <h5 class="cdk-visually-hidden">你说</h5>
+          <p class="query-text-line">請看這張圖</p>
+        </div>
+      </user-query-content>
+    </user-query>
+    <input-area-v2>
+      <div class="text-input-field">
+        <uploader-file-preview-container>
+          <uploader-file-preview><span>clipboard.png</span></uploader-file-preview>
+          <mat-progress-spinner></mat-progress-spinner>
+        </uploader-file-preview-container>
+        <rich-textarea><div class="ql-editor" contenteditable="true" aria-label="为 Gemini 输入提示"></div></rich-textarea>
+      </div>
+    </input-area-v2>
+  `;
+  const doc = parseMiniHtml(html, "Gemini 對話");
+  const snap = probe.extractPageSnapshot(doc, {
+    hostname: "gemini.google.com",
+    pathname: "/app/test1",
+    href: "https://gemini.google.com/app/test1",
+  });
+
+  assert.equal(snap.turns.length, 1);
+  assert.equal(snap.turns[0].role, "user");
+  assert.ok(snap.turns[0].html.includes('class="p2p-img-ph"'));
+  assert.ok(snap.turns[0].html.includes("Claude 截圖"));
+  assert.ok(!snap.turns[0].html.includes("<img"));
+  assert.ok(snap.turns[0].html.includes("請看這張圖"));
+
+  assert.ok(snap.activeDialog);
+  assert.ok(snap.activeDialog.text.includes("你添加的照片"));
+  assert.equal(snap.composerAttachments, 1);
+  assert.equal(snap.composerUploading, true);
+
+  // Delta propagation when dialog closes and upload finishes
+  const nextDoc = parseMiniHtml(`
+    <user-query>
+      <user-query-content>
+        <div class="file-preview-container">
+          <img src="https://lh3.googleusercontent.com/user-shot-1" alt="Claude 截圖" data-mock-w="800" data-mock-h="600" />
+        </div>
+        <div class="query-text"><p class="query-text-line">請看這張圖</p></div>
+      </user-query-content>
+    </user-query>
+    <input-area-v2>
+      <uploader-file-preview><span>clipboard.png</span></uploader-file-preview>
+      <rich-textarea><div class="ql-editor" contenteditable="true" aria-label="为 Gemini 输入提示"></div></rich-textarea>
+    </input-area-v2>
+  `, "Gemini 對話");
+  const snap2 = probe.extractPageSnapshot(nextDoc, {
+    hostname: "gemini.google.com",
+    pathname: "/app/test1",
+    href: "https://gemini.google.com/app/test1",
+  });
+  assert.equal(snap2.activeDialog, null);
+  assert.equal(snap2.composerAttachments, 1);
+  assert.equal(snap2.composerUploading, false);
+
+  const delta = probe.buildDeltaOrSnapshot(snap, snap2);
+  assert.equal(delta.kind, "delta");
+  assert.equal(delta.activeDialog, null);
+  assert.equal(delta.composerUploading, false);
+
+  const merged = applyReaderUpdate(snap, delta);
+  assert.equal(merged.activeDialog, null);
+  assert.equal(merged.composerAttachments, 1);
+  assert.equal(merged.composerUploading, false);
+
+  // Hidden dialog must be ignored
+  const hiddenDlgDoc = parseMiniHtml(`<mat-dialog-container role="dialog" style="display:none"><p>隱藏視窗</p></mat-dialog-container>`);
+  assert.equal(probe.detectActiveDialog(hiddenDlgDoc), null);
+});
+
+test("findSendButton ignores sidebar submit buttons and disabled buttons, matching enabled composer send button", () => {
+  const doc = parseMiniHtml(`
+    <nav>
+      <button type="submit" aria-label="搜索对话内容"><mat-icon fonticon="send"></mat-icon></button>
+    </nav>
+    <input-area-v2>
+      <button class="send-button" disabled aria-label="发送"><mat-icon fonticon="send"></mat-icon></button>
+      <button class="send-button" aria-disabled="true" aria-label="发送"><mat-icon fonticon="send"></mat-icon></button>
+      <button class="send-button" aria-label="发送"><mat-icon fonticon="send"></mat-icon></button>
+      <button type="submit" aria-label="语音输入"><mat-icon fonticon="mic"></mat-icon></button>
+    </input-area-v2>
+  `);
+  const btn = probe.findSendButton("gemini", doc);
+  assert.ok(btn);
+  assert.equal(btn.getAttribute("aria-label"), "发送");
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.getAttribute("aria-disabled"), null);
+
+  const docOnlySidebarAndVoice = parseMiniHtml(`
+    <aside><button type="submit" aria-label="更多选项">More</button></aside>
+    <input-area-v2><button type="submit" aria-label="语音输入"><mat-icon fonticon="mic"></mat-icon></button></input-area-v2>
+  `);
+  assert.equal(probe.findSendButton("gemini", docOnlySidebarAndVoice), null);
+});
+
+test("index.html renders unambiguous 2-segment mode switcher, dialog banner, and attachment strip", () => {
+  const html = readFileSync(new URL("../crates/core/src/web_window_assets/index.html", import.meta.url), "utf8");
+  assert.ok(html.includes('id="mode-switch"'));
+  assert.ok(html.includes('id="btn-mode-reader"'));
+  assert.ok(html.includes('id="btn-mode-screen"'));
+  assert.ok(html.includes('id="reader-dialog-banner"'));
+  assert.ok(html.includes('id="reader-attachments"'));
+  assert.ok(!html.includes('id="btn-mode-toggle"'));
 });

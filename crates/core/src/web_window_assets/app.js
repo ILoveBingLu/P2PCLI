@@ -79,7 +79,8 @@ const toolbar = document.getElementById('toolbar');
 const statusDot = document.getElementById('status-dot');
 const targetSelect = document.getElementById('target-select');
 const perfBadge = document.getElementById('perf-badge');
-const btnModeToggle = document.getElementById('btn-mode-toggle');
+const btnModeReader = document.getElementById('btn-mode-reader');
+const btnModeScreen = document.getElementById('btn-mode-screen');
 const btnReload = document.getElementById('btn-reload');
 const btnOpenUrl = document.getElementById('btn-open-url');
 const btnNewChat = document.getElementById('btn-new-chat');
@@ -140,6 +141,8 @@ let pendingFrame = null;
 let decodingFrame = false;
 let readerDecodeChain = Promise.resolve();
 let imgReqSeq = 1;
+let screenPasteSeq = 1;
+const pendingScreenPastes = new Set();
 
 const scrollCache = new ScrollbackLruCache(24);
 let virtualScrollY = 0;
@@ -216,8 +219,8 @@ function syncModePillVisibility() {
     !prefs.pinToolbar &&
     !toolbar.classList.contains('is-visible');
   modePill.classList.toggle('hidden', !show);
-  modePill.classList.toggle('is-reader', activeViewMode === 'reader');
-  modePill.textContent = activeViewMode === 'reader' ? '🖼️ 完整畫面' : '⚡ 極速閱讀';
+  modePill.classList.toggle('is-reader', false);
+  modePill.textContent = '⚡ 切到極速閱讀';
 }
 
 function setStatus(state, title, desc, showWakeBtn = false) {
@@ -297,8 +300,10 @@ function sendCtrlWs(obj) {
 
 const readerCtrl = createReaderController({
   rootEl: readerRoot,
-  onSendText: (text) => {
-    sendCtrlWs({ type: 'readerSend', text });
+  onSendText: ({ sendId, text, allowEmpty }) => {
+    if (!sendWs({ type: 'readerSend', sendId, text, allowEmpty: Boolean(allowEmpty) })) {
+      readerCtrl.handleSendAck({ sendId, ok: false, reason: 'ws_disconnected' });
+    }
   },
   onStopGen: () => {
     sendCtrlWs({ type: 'readerStop' });
@@ -320,8 +325,10 @@ const readerCtrl = createReaderController({
     sendWs({ type: 'openUrl', url, newTab: true });
     showToast('已於遠端瀏覽器新分頁打開連結');
   },
-  onPasteImage: (img) => {
-    sendWs({ type: 'pasteImage', ...img });
+  onPasteImage: ({ pasteId, mimeType, fileName, dataBase64 }) => {
+    if (!sendWs({ type: 'pasteImage', pasteId, mimeType, fileName, dataBase64 })) {
+      readerCtrl.handlePasteImageResult({ pasteId, ok: false, status: 'error', reason: 'ws_disconnected' });
+    }
   },
   onShowToast: (m) => showToast(m),
 });
@@ -331,8 +338,10 @@ function applyViewModeUi(mode) {
   const isReader = activeViewMode === 'reader';
   readerRoot.classList.toggle('hidden', !isReader);
   canvas.classList.toggle('hidden', isReader);
-  btnModeToggle.classList.toggle('is-active', isReader);
-  btnModeToggle.textContent = isReader ? '🖼️ 完整畫面' : '⚡ 極速閱讀';
+  btnModeReader.classList.toggle('is-active', isReader);
+  btnModeReader.setAttribute('aria-pressed', isReader ? 'true' : 'false');
+  btnModeScreen.classList.toggle('is-active', !isReader);
+  btnModeScreen.setAttribute('aria-pressed', !isReader ? 'true' : 'false');
   syncModePillVisibility();
   updatePerfBadge();
   if (isReader) {
@@ -721,6 +730,24 @@ function connectWsClient() {
         readerCtrl.handleImageResult(msg);
         break;
       }
+      case 'pasteImageResult': {
+        if (pendingScreenPastes.delete(msg.pasteId)) {
+          if (msg.ok) {
+            showToast('截圖已貼上到遠端網頁');
+          } else if (msg.status === 'dialog_required') {
+            showToast('遠端網頁彈出確認視窗，請在畫面中點擊允許', 3600);
+          } else {
+            showToast(msg.reason ? `遠端貼圖未成功（${msg.reason}）` : '遠端貼圖未成功，請點擊輸入框後重試', 3200);
+          }
+        } else {
+          readerCtrl.handlePasteImageResult(msg);
+        }
+        break;
+      }
+      case 'readerSendAck': {
+        readerCtrl.handleSendAck(msg);
+        break;
+      }
       case 'needCdp': {
         const canWake = msg.canTriggerRelay !== false;
         const msgText =
@@ -1033,13 +1060,22 @@ imeSink.addEventListener('paste', (e) => {
             const dataUrl = String(reader.result || '');
             const idx = dataUrl.indexOf(',');
             if (idx > 0) {
-              sendWs({
-                type: 'pasteImage',
-                mimeType: item.type,
-                fileName: file.name || 'clipboard.png',
-                dataBase64: dataUrl.slice(idx + 1),
-              });
-              showToast('已貼上截圖至遠端網頁');
+              const pasteId = `screen-paste-${screenPasteSeq++}`;
+              pendingScreenPastes.add(pasteId);
+              if (
+                sendWs({
+                  type: 'pasteImage',
+                  pasteId,
+                  mimeType: item.type,
+                  fileName: file.name || 'clipboard.png',
+                  dataBase64: dataUrl.slice(idx + 1),
+                })
+              ) {
+                showToast('正在傳送截圖至遠端…');
+              } else {
+                pendingScreenPastes.delete(pasteId);
+                showToast('連線尚未就緒，無法貼上截圖');
+              }
             }
           };
           reader.readAsDataURL(file);
@@ -1201,7 +1237,12 @@ toolbar.addEventListener('mouseleave', () => {
 });
 
 // Mode switchers & perf badge
-btnModeToggle.addEventListener('click', () => toggleViewMode());
+btnModeReader.addEventListener('click', () => {
+  if (activeViewMode !== 'reader') toggleViewMode('reader');
+});
+btnModeScreen.addEventListener('click', () => {
+  if (activeViewMode !== 'screen') toggleViewMode('screen');
+});
 modePill.addEventListener('click', () => toggleViewMode());
 perfBadge.addEventListener('click', () => {
   const rtt = perfStats.rttMs != null ? `${perfStats.rttMs} ms` : '測速中';

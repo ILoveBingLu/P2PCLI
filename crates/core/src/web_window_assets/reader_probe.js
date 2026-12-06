@@ -29,6 +29,9 @@
 
   function isElementVisible(el) {
     if (!el) return false;
+    if (el.hidden || el.getAttribute?.('hidden') !== null) return false;
+    const inlineStyle = String(el.getAttribute?.('style') || '');
+    if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(inlineStyle)) return false;
     if (typeof el.getBoundingClientRect === 'function') {
       const r = el.getBoundingClientRect();
       if (r && r.width === 0 && r.height === 0) return false;
@@ -40,6 +43,99 @@
       } catch {}
     }
     return true;
+  }
+
+  function detectActiveDialog(doc) {
+    const d = doc || document;
+    const sels = [
+      '[role="dialog"]',
+      '[role="alertdialog"]',
+      'mat-dialog-container',
+      '.cdk-overlay-pane [role="dialog"]',
+    ];
+    let nodes = [];
+    try {
+      nodes = d.querySelectorAll(sels.join(', '));
+    } catch {
+      return null;
+    }
+    for (const el of nodes) {
+      if (!isElementVisible(el)) continue;
+      if (el.getAttribute?.('aria-hidden') === 'true') continue;
+      const text = safeAttrText(el.innerText || el.textContent || '', 160);
+      if (text.length >= 4) {
+        return { text };
+      }
+    }
+    return null;
+  }
+
+  function findComposerRoot(site, doc) {
+    const d = doc || document;
+    if (site === 'gemini') {
+      return d.querySelector('input-area-v2') || d.querySelector('input-container') || null;
+    }
+    const inp = findInputElement(site, d);
+    if (inp) {
+      return inp.closest?.('form') || d.querySelector('form') || inp.parentElement || null;
+    }
+    return d.querySelector('form');
+  }
+
+  function detectComposerAttachmentState(site, doc) {
+    const d = doc || document;
+    const composer = findComposerRoot(site, d);
+    if (!composer) return { count: 0, uploading: false };
+
+    let count = 0;
+    if (site === 'gemini') {
+      const previews = [...composer.querySelectorAll('uploader-file-preview')].filter((el) => isElementVisible(el));
+      if (previews.length > 0) {
+        count = previews.length;
+      } else {
+        const altPreviews = [
+          ...composer.querySelectorAll(
+            'uploader-file-preview-container [class*="preview"], .file-preview-container img, [data-test-id*="file-preview"]',
+          ),
+        ].filter((el) => isElementVisible(el));
+        if (altPreviews.length > 0) {
+          count = altPreviews.length;
+        } else {
+          const removeBtns = [
+            ...composer.querySelectorAll('button[aria-label*="移除"], button[aria-label*="Remove" i]'),
+          ].filter((el) => isElementVisible(el));
+          count = removeBtns.length;
+        }
+      }
+    } else {
+      const chips = [
+        ...composer.querySelectorAll('[data-testid*="attachment"], [data-testid*="file-thumbnail"]'),
+      ].filter((el) => isElementVisible(el));
+      if (chips.length > 0) {
+        count = chips.length;
+      } else {
+        const imgs = [...composer.querySelectorAll('img[src]')].filter((im) => {
+          const src = String(im.getAttribute?.('src') || '');
+          return (src.startsWith('blob:') || src.startsWith('data:')) && isElementVisible(im);
+        });
+        count = imgs.length;
+      }
+    }
+
+    let uploading = false;
+    try {
+      const spinners = composer.querySelectorAll(
+        'mat-progress-spinner, mat-progress-bar, [role="progressbar"], [aria-busy="true"], .uploading, .upload-spinner',
+      );
+      for (const sp of spinners) {
+        if (isElementVisible(sp)) {
+          uploading = true;
+          break;
+        }
+      }
+    } catch {}
+
+    return { count, uploading };
   }
 
   function getImgId(liveImg) {
@@ -295,14 +391,24 @@
       const tag = String(el.tagName || '').toUpperCase();
       if (tag === 'USER-QUERY') {
         const qBox = el.querySelector('.query-text') || el;
-        const html = cloneAndCleanElement(qBox, doc, { extraRemoveSelectors: ['.cdk-visually-hidden', 'h5'] });
+        const filePrev = el.querySelector('.file-preview-container');
+        const rawFileHtml =
+          filePrev && qBox !== el && !qBox.contains?.(filePrev)
+            ? cloneAndCleanElement(filePrev, doc, { extraRemoveSelectors: ['.cdk-visually-hidden'] })
+            : '';
+        const hasFileContent =
+          Boolean(rawFileHtml) &&
+          (rawFileHtml.includes('p2p-img-ph') ||
+            rawFileHtml.replace(/<!--[\s\S]*?-->|<[^>]+>/g, '').trim().length > 0);
+        const qHtml = cloneAndCleanElement(qBox, doc, { extraRemoveSelectors: ['.cdk-visually-hidden', 'h5'] });
         const textLines = [...el.querySelectorAll('.query-text-line')].map((p) => (p.innerText || p.textContent || '').trim()).filter(Boolean);
         const text = textLines.length > 0 ? textLines.join('\n') : (qBox.innerText || qBox.textContent || '').trim();
+        const html = `${hasFileContent ? rawFileHtml : ''}${qHtml || `<p>${escapeHtml(text)}</p>`}`;
         turns.push({
           index: idx++,
           id: `u-${idx}`,
           role: 'user',
-          html: html || `<p>${escapeHtml(text)}</p>`,
+          html,
           textLen: text.length,
           thoughtsHtml: '',
         });
@@ -331,10 +437,12 @@
     const modelBtn = doc.querySelector('button.input-area-switch, [data-test-id="bard-mode-menu-button"]');
     const modelLabel = modelBtn ? safeAttrText(modelBtn.innerText || modelBtn.textContent || '', 40) : '';
     const stopBtn = findButtonByHints(doc, ['button.send-button.stop', 'button[aria-label*="停止"]', 'button[aria-label*="Stop" i]'], ['stop']);
-    const isGenerating = Boolean(stopBtn) || Boolean(doc.querySelector('[aria-busy="true"], .stop-icon'));
+    const isGenerating = Boolean(stopBtn) || Boolean(doc.querySelector('.stop-icon, model-response [aria-busy="true"]'));
     const curPath = (loc && loc.pathname) || '';
     const conversations = collectSideLinks(doc, 'a[href^="/app/"], a[href*="/app/"]', (h) => curPath && h.endsWith(curPath));
     const hasInput = Boolean(findInputElement('gemini', doc));
+    const activeDialog = detectActiveDialog(doc);
+    const attState = detectComposerAttachmentState('gemini', doc);
 
     return {
       site: 'gemini',
@@ -345,6 +453,9 @@
       modelLabel,
       isGenerating,
       hasInput,
+      activeDialog,
+      composerAttachments: attState.count,
+      composerUploading: attState.uploading,
       turns,
       conversations,
     };
@@ -384,6 +495,8 @@
     const curPath = (loc && loc.pathname) || '';
     const conversations = collectSideLinks(doc, 'nav a[href^="/c/"]', (h) => curPath && h === curPath);
     const hasInput = Boolean(findInputElement('chatgpt', doc));
+    const activeDialog = detectActiveDialog(doc);
+    const attState = detectComposerAttachmentState('chatgpt', doc);
 
     return {
       site: 'chatgpt',
@@ -394,6 +507,9 @@
       modelLabel: safeAttrText(doc.querySelector('[data-testid="model-switcher-dropdown-button"]')?.innerText || '', 40),
       isGenerating,
       hasInput,
+      activeDialog,
+      composerAttachments: attState.count,
+      composerUploading: attState.uploading,
       turns,
       conversations,
     };
@@ -423,6 +539,8 @@
     const curPath = (loc && loc.pathname) || '';
     const conversations = collectSideLinks(doc, 'a[href^="/chat/"]', (h) => curPath && h === curPath);
     const hasInput = Boolean(findInputElement('claude', doc));
+    const activeDialog = detectActiveDialog(doc);
+    const attState = detectComposerAttachmentState('claude', doc);
 
     return {
       site: 'claude',
@@ -433,6 +551,9 @@
       modelLabel: '',
       isGenerating,
       hasInput,
+      activeDialog,
+      composerAttachments: attState.count,
+      composerUploading: attState.uploading,
       turns,
       conversations,
     };
@@ -461,6 +582,8 @@
     }
     const stopBtn = findButtonByHints(doc, ['button[aria-label*="Stop" i]', 'button[aria-label*="停止"]'], ['stop']);
     const hasInput = Boolean(findInputElement('grok', doc));
+    const activeDialog = detectActiveDialog(doc);
+    const attState = detectComposerAttachmentState('grok', doc);
     return {
       site: 'grok',
       isChatSite: true,
@@ -470,6 +593,9 @@
       modelLabel: '',
       isGenerating: Boolean(stopBtn),
       hasInput,
+      activeDialog,
+      composerAttachments: attState.count,
+      composerUploading: attState.uploading,
       turns,
       conversations: [],
     };
@@ -511,6 +637,9 @@
       modelLabel: '',
       isGenerating: false,
       hasInput: false,
+      activeDialog: detectActiveDialog(doc),
+      composerAttachments: 0,
+      composerUploading: false,
       turns: readable
         ? [
             {
@@ -545,14 +674,27 @@
     };
     const sels = bySite[site] || ['textarea', '[contenteditable="true"]'];
     for (const sel of sels) {
-      const el = d.querySelector(sel);
-      if (el && isElementVisible(el)) return el;
+      let list;
+      try {
+        list = d.querySelectorAll(sel);
+      } catch {
+        continue;
+      }
+      for (const el of list) {
+        if (!el || !isElementVisible(el)) continue;
+        if (el.classList?.contains('ql-clipboard')) continue;
+        if (el.closest?.('user-query, model-response')) continue;
+        if (el.disabled || el.getAttribute?.('disabled') !== null || el.getAttribute?.('aria-disabled') === 'true') {
+          continue;
+        }
+        return el;
+      }
     }
     return null;
   }
 
-  function findButtonByHints(doc, selectors, iconHints) {
-    const d = doc || document;
+  function findButtonByHints(root, selectors, iconHints) {
+    const d = root || document;
     for (const sel of selectors) {
       let list;
       try {
@@ -561,18 +703,100 @@
         continue;
       }
       for (const b of list) {
-        if (!b.disabled && isElementVisible(b)) return b;
+        if (!b || b.disabled || b.getAttribute?.('disabled') !== null || b.getAttribute?.('aria-disabled') === 'true') {
+          continue;
+        }
+        if (b.closest?.('nav, aside, user-query, model-response')) continue;
+        if (isElementVisible(b)) return b;
       }
     }
     if (Array.isArray(iconHints) && iconHints.length > 0) {
       for (const b of d.querySelectorAll('button')) {
-        if (b.disabled || !isElementVisible(b)) continue;
+        if (!b || b.disabled || b.getAttribute?.('disabled') !== null || b.getAttribute?.('aria-disabled') === 'true') {
+          continue;
+        }
+        if (b.closest?.('nav, aside, user-query, model-response')) continue;
+        if (!isElementVisible(b)) continue;
         const icon = b.querySelector('mat-icon');
         const iconName = (icon?.getAttribute('fonticon') || icon?.textContent || '').trim().toLowerCase();
         if (iconHints.includes(iconName)) return b;
       }
     }
     return null;
+  }
+
+  const SEND_BUTTON_SELECTORS = [
+    'button.send-button:not(.stop)',
+    'button[data-testid="send-button"]',
+    'button[aria-label*="发送"]',
+    'button[aria-label*="傳送"]',
+    'button[aria-label*="提交"]',
+    'button[aria-label*="Send" i]',
+  ];
+
+  function findSendButton(site, doc) {
+    const d = doc || document;
+    const composer = findComposerRoot(site, d);
+    if (composer) {
+      const btn = findButtonByHints(composer, SEND_BUTTON_SELECTORS, ['send', 'arrow_upward']);
+      if (btn) return btn;
+    }
+    return findButtonByHints(d, SEND_BUTTON_SELECTORS, composer ? [] : ['send', 'arrow_upward']);
+  }
+
+  function countUserTurns(site, doc) {
+    const d = doc || document;
+    if (site === 'gemini') return d.querySelectorAll('user-query').length;
+    if (site === 'chatgpt') return d.querySelectorAll('[data-message-author-role="user"]').length;
+    if (site === 'claude') return d.querySelectorAll('[data-testid="user-message"]').length;
+    if (site === 'grok') {
+      let n = 0;
+      for (const el of d.querySelectorAll('.message-bubble, [data-testid*="message"]')) {
+        const cls = String(el.className || '').toLowerCase();
+        const tid = String(el.getAttribute?.('data-testid') || '').toLowerCase();
+        if (cls.includes('user') || tid.includes('user') || el.closest?.('[class*="user"]') !== null) n++;
+      }
+      return n;
+    }
+    return 0;
+  }
+
+  function getInputTextLen(el) {
+    if (!el) return 0;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      return String(el.value || '').trim().length;
+    }
+    return String(el.textContent || el.innerText || '')
+      .replace(/\u200b/g, '')
+      .trim().length;
+  }
+
+  function isGeneratingNow(site, doc) {
+    const d = doc || document;
+    if (site === 'gemini') {
+      const stopBtn = findButtonByHints(
+        d,
+        ['button.send-button.stop', 'button[aria-label*="停止"]', 'button[aria-label*="Stop" i]'],
+        ['stop'],
+      );
+      return Boolean(stopBtn) || Boolean(d.querySelector('.stop-icon, model-response [aria-busy="true"]'));
+    }
+    if (site === 'chatgpt') {
+      const stopBtn = d.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]');
+      return Boolean(stopBtn && isElementVisible(stopBtn));
+    }
+    if (site === 'claude') {
+      const stopBtn = findButtonByHints(d, ['button[aria-label*="Stop" i]', 'button[aria-label*="停止"]'], ['stop']);
+      return Boolean(stopBtn) || Boolean(d.querySelector('[data-is-streaming="true"]'));
+    }
+    if (site === 'grok') {
+      return Boolean(findButtonByHints(d, ['button[aria-label*="Stop" i]', 'button[aria-label*="停止"]'], ['stop']));
+    }
+    return false;
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   function extractPageSnapshot(doc, loc) {
@@ -602,11 +826,19 @@
     const prevLast = prev.turns[lastIdx];
     const nextLast = next.turns[lastIdx];
     const convChanged = JSON.stringify(prev.conversations) !== JSON.stringify(next.conversations);
+    const prevDialogText = prev.activeDialog?.text || '';
+    const nextDialogText = next.activeDialog?.text || '';
+    const dialogChanged = prevDialogText !== nextDialogText;
+    const attChanged =
+      (prev.composerAttachments || 0) !== (next.composerAttachments || 0) ||
+      Boolean(prev.composerUploading) !== Boolean(next.composerUploading);
     const metaChanged =
       prev.isGenerating !== next.isGenerating ||
       prev.modelLabel !== next.modelLabel ||
       prev.title !== next.title ||
       prev.hasInput !== next.hasInput ||
+      dialogChanged ||
+      attChanged ||
       convChanged;
     const lastChanged = prevLast.html !== nextLast.html || prevLast.thoughtsHtml !== nextLast.thoughtsHtml;
 
@@ -622,6 +854,9 @@
       modelLabel: next.modelLabel,
       isGenerating: next.isGenerating,
       hasInput: next.hasInput,
+      activeDialog: next.activeDialog || null,
+      composerAttachments: next.composerAttachments || 0,
+      composerUploading: Boolean(next.composerUploading),
       turnCount: next.turns.length,
     };
     if (lastChanged) {
@@ -689,12 +924,23 @@
     return true;
   };
 
+  let lastBeforeAttCount = 0;
+
   globalScope.__p2pcliReaderFocusInput = (clearExisting = true) => {
+    const dlg = detectActiveDialog(document);
+    if (dlg) {
+      return JSON.stringify({ ok: false, reason: 'dialog_open', dialogText: dlg.text });
+    }
     const site = detectSite(location.hostname, location.pathname);
     const el = findInputElement(site, document);
     if (!el) return JSON.stringify({ ok: false, reason: 'input_not_found' });
+    lastBeforeAttCount = detectComposerAttachmentState(site, document).count;
     try {
       el.focus();
+      if (document.activeElement !== el && !el.contains(document.activeElement)) {
+        if (typeof el.click === 'function') el.click();
+        el.focus();
+      }
       if (clearExisting) {
         if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
           el.value = '';
@@ -710,31 +956,245 @@
           }
         }
       }
-      return JSON.stringify({ ok: true, tag: el.tagName });
+      return JSON.stringify({
+        ok: true,
+        tag: el.tagName,
+        beforeTurns: countUserTurns(site, document),
+      });
     } catch (err) {
       return JSON.stringify({ ok: false, reason: String(err) });
     }
   };
 
-  globalScope.__p2pcliReaderClickSend = () => {
-    const btn = findButtonByHints(
-      document,
-      [
-        'button.send-button:not(.stop)',
-        'button[data-testid="send-button"]',
-        'button[aria-label*="发送"]',
-        'button[aria-label*="傳送"]',
-        'button[aria-label*="提交"]',
-        'button[aria-label*="Send" i]',
-        'button[type="submit"]',
-      ],
-      ['send', 'arrow_upward'],
-    );
-    if (btn) {
-      btn.click();
-      return JSON.stringify({ clicked: true });
+  globalScope.__p2pcliReaderPasteImage = async (b64, mimeType, fileName) => {
+    const dlg0 = detectActiveDialog(document);
+    if (dlg0) {
+      return JSON.stringify({ ok: false, status: 'dialog_required', dialogText: dlg0.text });
     }
-    return JSON.stringify({ clicked: false, fallbackEnter: true });
+    const site = detectSite(location.hostname, location.pathname);
+    let dt;
+    try {
+      const bin = atob(String(b64 || ''));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const file = new File([bytes], fileName || 'clipboard.png', { type: mimeType || 'image/png' });
+      dt = new DataTransfer();
+      dt.items.add(file);
+    } catch (err) {
+      return JSON.stringify({ ok: false, status: 'error', reason: String(err) });
+    }
+
+    const inputEl = findInputElement(site, document);
+    const pasteTarget =
+      site === 'gemini'
+        ? document.querySelector('.text-input-field[xapfileselectordropzone]') ||
+          document.querySelector('.text-input-field') ||
+          document.querySelector('rich-textarea .ql-editor') ||
+          inputEl ||
+          document.activeElement ||
+          document.body
+        : inputEl || document.activeElement || document.body;
+
+    const before = detectComposerAttachmentState(site, document);
+
+    async function pollOutcome(maxWaitMs) {
+      const started = Date.now();
+      while (Date.now() - started < maxWaitMs) {
+        const dlg = detectActiveDialog(document);
+        if (dlg) {
+          pushNow(false);
+          return { kind: 'dialog', dialogText: dlg.text };
+        }
+        const cur = detectComposerAttachmentState(site, document);
+        if (cur.count > before.count || cur.uploading) {
+          const uploadStart = Date.now();
+          let latest = cur;
+          while (latest.uploading && Date.now() - uploadStart < 2400) {
+            const dlg2 = detectActiveDialog(document);
+            if (dlg2) {
+              pushNow(false);
+              return { kind: 'dialog', dialogText: dlg2.text };
+            }
+            await sleepMs(150);
+            latest = detectComposerAttachmentState(site, document);
+          }
+          pushNow(false);
+          return {
+            kind: 'attached',
+            uploading: latest.uploading,
+            count: latest.count,
+          };
+        }
+        await sleepMs(150);
+      }
+      return null;
+    }
+
+    try {
+      const ev = new ClipboardEvent('paste', {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      });
+      pasteTarget.dispatchEvent(ev);
+    } catch (err) {
+      return JSON.stringify({ ok: false, status: 'error', reason: String(err) });
+    }
+
+    let outcome = await pollOutcome(1600);
+    if (outcome?.kind === 'dialog') {
+      return JSON.stringify({ ok: false, status: 'dialog_required', dialogText: outcome.dialogText });
+    }
+    if (outcome?.kind === 'attached') {
+      return JSON.stringify({
+        ok: true,
+        status: outcome.uploading ? 'uploading' : 'attached',
+        count: outcome.count,
+      });
+    }
+
+    // Drop fallback if synthetic paste wasn't picked up
+    const dropTarget =
+      document.querySelector('.text-input-field[xapfileselectordropzone], .xap-uploader-dropzone') || pasteTarget;
+    if (dropTarget && typeof DragEvent === 'function') {
+      try {
+        const dragEv = new DragEvent('drop', {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        });
+        dropTarget.dispatchEvent(dragEv);
+      } catch {}
+      outcome = await pollOutcome(1400);
+      if (outcome?.kind === 'dialog') {
+        return JSON.stringify({ ok: false, status: 'dialog_required', dialogText: outcome.dialogText });
+      }
+      if (outcome?.kind === 'attached') {
+        return JSON.stringify({
+          ok: true,
+          status: outcome.uploading ? 'uploading' : 'attached',
+          count: outcome.count,
+        });
+      }
+    }
+
+    pushNow(false);
+    return JSON.stringify({ ok: false, status: 'rejected', reason: 'no_preview_detected' });
+  };
+
+  globalScope.__p2pcliReaderClickSend = async (beforeTurns = -1, allowEmpty = false) => {
+    const dlg0 = detectActiveDialog(document);
+    if (dlg0) {
+      pushNow(false);
+      return JSON.stringify({
+        ok: false,
+        clicked: false,
+        fallbackEnter: false,
+        reason: 'dialog_open',
+        dialogText: dlg0.text,
+      });
+    }
+    const site = detectSite(location.hostname, location.pathname);
+    const el = findInputElement(site, document);
+    const beforeAttCount = detectComposerAttachmentState(site, document).count;
+    let kicked = false;
+    const startAt = Date.now();
+
+    while (true) {
+      const dlg = detectActiveDialog(document);
+      if (dlg) {
+        pushNow(false);
+        return JSON.stringify({
+          ok: false,
+          clicked: false,
+          fallbackEnter: false,
+          reason: 'dialog_open',
+          dialogText: dlg.text,
+        });
+      }
+      const btn = findSendButton(site, document);
+      if (btn) {
+        btn.click();
+        let confirmed = false;
+        const confStart = Date.now();
+        while (Date.now() - confStart < 900) {
+          const dlg2 = detectActiveDialog(document);
+          if (dlg2) {
+            pushNow(false);
+            return JSON.stringify({
+              ok: false,
+              clicked: true,
+              fallbackEnter: false,
+              reason: 'dialog_open',
+              dialogText: dlg2.text,
+            });
+          }
+          const curTurns = countUserTurns(site, document);
+          const curEl = findInputElement(site, document) || el;
+          const emptyNow = !allowEmpty && getInputTextLen(curEl) === 0;
+          const attCleared = allowEmpty && beforeAttCount > 0 && detectComposerAttachmentState(site, document).count < beforeAttCount;
+          if ((beforeTurns >= 0 && curTurns > beforeTurns) || isGeneratingNow(site, document) || emptyNow || attCleared) {
+            confirmed = true;
+            break;
+          }
+          await sleepMs(100);
+        }
+        pushNow(false);
+        return JSON.stringify({ ok: true, clicked: true, confirmed });
+      }
+
+      if (!kicked && el && getInputTextLen(el) > 0) {
+        kicked = true;
+        try {
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch {}
+      }
+
+      const att = detectComposerAttachmentState(site, document);
+      const maxWait = att.uploading ? 5500 : 2200;
+      if (Date.now() - startAt >= maxWait) {
+        if (att.uploading) {
+          pushNow(false);
+          return JSON.stringify({
+            ok: false,
+            clicked: false,
+            fallbackEnter: false,
+            reason: 'still_uploading',
+          });
+        }
+        return JSON.stringify({
+          ok: false,
+          clicked: false,
+          fallbackEnter: true,
+          reason: 'send_btn_not_ready',
+        });
+      }
+      await sleepMs(120);
+    }
+  };
+
+  globalScope.__p2pcliReaderVerifySend = async (beforeTurns = -1, allowEmpty = false) => {
+    const site = detectSite(location.hostname, location.pathname);
+    const refAttCount = Math.max(lastBeforeAttCount, detectComposerAttachmentState(site, document).count);
+    const startAt = Date.now();
+    while (Date.now() - startAt < 700) {
+      const dlg = detectActiveDialog(document);
+      if (dlg) {
+        pushNow(false);
+        return JSON.stringify({ ok: false, reason: 'dialog_open', dialogText: dlg.text });
+      }
+      const curTurns = countUserTurns(site, document);
+      const curEl = findInputElement(site, document);
+      const emptyNow = !allowEmpty && getInputTextLen(curEl) === 0;
+      const attCleared = allowEmpty && refAttCount > 0 && detectComposerAttachmentState(site, document).count < refAttCount;
+      if ((beforeTurns >= 0 && curTurns > beforeTurns) || isGeneratingNow(site, document) || emptyNow || attCleared) {
+        pushNow(false);
+        return JSON.stringify({ ok: true, reason: 'ok' });
+      }
+      await sleepMs(100);
+    }
+    pushNow(false);
+    return JSON.stringify({ ok: false, reason: 'send_not_confirmed' });
   };
 
   globalScope.__p2pcliReaderStopGen = () => {
@@ -877,7 +1337,15 @@
     cloneAndCleanElement,
     normalizeCodeBlocks,
     normalizeMathBlocks,
+    detectActiveDialog,
+    detectComposerAttachmentState,
+    findSendButton,
+    countUserTurns,
   };
+
+  if (typeof module !== 'undefined' && module && module.exports) {
+    module.exports = globalScope.__p2pcliReaderTestExports;
+  }
 
   if (!globalScope.__P2PCLI_READER_TEST_ONLY__ && typeof document !== 'undefined') {
     startObserver();

@@ -42,6 +42,12 @@
         </div>
       </div>
 
+      <div id="reader-dialog-banner" class="reader-dialog-banner hidden" role="alert">
+        <span id="reader-dialog-text">⚠️ 遠端網頁彈出確認視窗，請切換至完整畫面處理</span>
+        <button id="btn-reader-dialog-screen" class="tb-btn is-active" type="button">🖼️ 切到完整畫面處理</button>
+      </div>
+      <div id="reader-attachments" class="reader-attachments hidden" aria-live="polite"></div>
+
       <footer id="reader-composer" class="reader-composer">
         <textarea
           id="reader-input"
@@ -66,7 +72,7 @@
 
     <div id="top-trigger" title="移到頂端顯示工具列（Ctrl+Shift+M 固定）"></div>
 
-    <button id="mode-pill" class="mode-pill hidden" type="button" title="熱切換極速閱讀與完整畫面（Ctrl+Shift+F）">⚡ 極速</button>
+    <button id="mode-pill" class="mode-pill hidden" type="button" title="熱切換極速閱讀與完整畫面（Ctrl+Shift+F）">⚡ 切到極速閱讀</button>
 
     <header id="toolbar" class="toolbar" role="toolbar" aria-label="遠端視窗控制列">
       <div class="toolbar-left">
@@ -77,7 +83,10 @@
       </div>
 
       <div class="toolbar-actions">
-        <button id="btn-mode-toggle" class="tb-btn" type="button" title="切換「⚡ 極速閱讀」與「🖼️ 完整畫面」（Ctrl+Shift+F）">⚡ 極速閱讀</button>
+        <div id="mode-switch" class="tb-seg" role="group" aria-label="檢視模式" title="切換「⚡ 極速閱讀」與「🖼️ 完整畫面」（Ctrl+Shift+F）">
+          <button id="btn-mode-reader" class="tb-seg-btn" type="button" data-mode="reader" aria-pressed="false">⚡ 極速</button>
+          <button id="btn-mode-screen" class="tb-seg-btn" type="button" data-mode="screen" aria-pressed="false">🖼️ 完整</button>
+        </div>
         <button id="btn-reload" class="tb-btn" type="button" title="重新整理目前頁面">🔄 刷新</button>
         <button id="btn-open-url" class="tb-btn" type="button" title="打開任意網頁或快速切換 AI 站點（Ctrl+L）">🌐 網頁</button>
         <button id="btn-new-chat" class="tb-btn" type="button" title="在遠端新開獨立 Gemini 視窗">➕ 新對話</button>

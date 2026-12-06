@@ -155,6 +155,9 @@ export function applyReaderUpdate(prevState, msg) {
     modelLabel: '',
     isGenerating: false,
     hasInput: false,
+    activeDialog: null,
+    composerAttachments: 0,
+    composerUploading: false,
     turns: [],
     conversations: [],
   };
@@ -169,6 +172,9 @@ export function applyReaderUpdate(prevState, msg) {
       modelLabel: msg.modelLabel || '',
       isGenerating: Boolean(msg.isGenerating),
       hasInput: Boolean(msg.hasInput),
+      activeDialog: msg.activeDialog || null,
+      composerAttachments: Number(msg.composerAttachments || 0),
+      composerUploading: Boolean(msg.composerUploading),
       turns: Array.isArray(msg.turns) ? msg.turns.slice() : [],
       conversations: Array.isArray(msg.conversations) ? msg.conversations.slice() : base.conversations,
     };
@@ -192,6 +198,11 @@ export function applyReaderUpdate(prevState, msg) {
       modelLabel: msg.modelLabel ?? base.modelLabel,
       isGenerating: typeof msg.isGenerating === 'boolean' ? msg.isGenerating : base.isGenerating,
       hasInput: typeof msg.hasInput === 'boolean' ? msg.hasInput : base.hasInput,
+      activeDialog: msg.activeDialog !== undefined ? msg.activeDialog : base.activeDialog,
+      composerAttachments:
+        typeof msg.composerAttachments === 'number' ? msg.composerAttachments : base.composerAttachments,
+      composerUploading:
+        typeof msg.composerUploading === 'boolean' ? msg.composerUploading : base.composerUploading,
       turns: nextTurns,
       conversations: Array.isArray(msg.conversations) ? msg.conversations.slice() : base.conversations,
     };
@@ -336,6 +347,55 @@ function saveConvCache(url, state) {
   } catch {}
 }
 
+function readBlobAsBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const idx = dataUrl.indexOf(',');
+      if (idx > 0) resolve(dataUrl.slice(idx + 1));
+      else reject(new Error('invalid_data_url'));
+    };
+    reader.onerror = () => reject(reader.error || new Error('read_failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function compressPastedImage(file) {
+  const rawMime = file.type || 'image/png';
+  const rawName = file.name || 'clipboard.png';
+  const rawB64 = await readBlobAsBase64(file);
+  if ((file.size || 0) <= 220 * 1024 || typeof createImageBitmap !== 'function' || typeof document === 'undefined') {
+    return { mimeType: rawMime, fileName: rawName, dataBase64: rawB64 };
+  }
+  let bmp = null;
+  try {
+    bmp = await createImageBitmap(file);
+    const maxDim = Math.max(bmp.width, bmp.height);
+    const scale = maxDim > 1920 ? 1920 / maxDim : 1;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bmp.width * scale));
+    canvas.height = Math.max(1, Math.round(bmp.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { mimeType: rawMime, fileName: rawName, dataBase64: rawB64 };
+    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+
+    for (const [mime, ext] of [['image/webp', 'webp'], ['image/jpeg', 'jpg']]) {
+      const blob = await new Promise((res) => canvas.toBlob(res, mime, 0.86));
+      if (blob && blob.size > 0 && blob.size < file.size) {
+        const b64 = await readBlobAsBase64(blob);
+        const stem = rawName.replace(/\.[^.]+$/, '') || 'clipboard';
+        return { mimeType: mime, fileName: `${stem}.${ext}`, dataBase64: b64 };
+      }
+    }
+  } catch {
+    // Fallback to raw bytes
+  } finally {
+    try { bmp?.close?.(); } catch {}
+  }
+  return { mimeType: rawMime, fileName: rawName, dataBase64: rawB64 };
+}
+
 export function createReaderController({
   rootEl,
   onSendText,
@@ -359,6 +419,10 @@ export function createReaderController({
   const convListEl = rootEl.querySelector('#reader-conv-list');
   const scrollEl = rootEl.querySelector('#reader-scroll');
   const contentEl = rootEl.querySelector('#reader-content');
+  const dialogBannerEl = rootEl.querySelector('#reader-dialog-banner');
+  const dialogTextEl = rootEl.querySelector('#reader-dialog-text');
+  const btnDialogScreen = rootEl.querySelector('#btn-reader-dialog-screen');
+  const attachmentsEl = rootEl.querySelector('#reader-attachments');
   const composerEl = rootEl.querySelector('#reader-composer');
   const inputEl = rootEl.querySelector('#reader-input');
   const btnSend = rootEl.querySelector('#reader-send');
@@ -367,8 +431,127 @@ export function createReaderController({
   let state = null;
   let sidebarOpen = false;
   let pendingStickyBottom = false;
+  let pasteSeq = 1;
+  let sendSeq = 1;
+  let dialogOverrideText = '';
+  let attChips = [];
+  let queuedSend = false;
+  let pendingSend = null;
   const imageCache = new Map();
   const pendingImageEls = new Map();
+  const handledPasteEvents = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+  function renderDialogBanner() {
+    if (!dialogBannerEl || !dialogTextEl) return;
+    const text = state?.activeDialog?.text || dialogOverrideText || '';
+    dialogBannerEl.classList.toggle('hidden', !text);
+    if (text) {
+      dialogTextEl.textContent = `⚠️ 遠端彈出確認視窗：「${text}」— 請切到完整畫面點擊允許`;
+    }
+  }
+
+  function renderAttachments() {
+    if (!attachmentsEl) return;
+    const remoteCount = Number(state?.composerAttachments || 0);
+    attachmentsEl.innerHTML = '';
+
+    if (attChips.length === 0 && remoteCount <= 0) {
+      attachmentsEl.classList.add('hidden');
+      return;
+    }
+    attachmentsEl.classList.remove('hidden');
+
+    if (attChips.length === 0 && remoteCount > 0) {
+      const chip = document.createElement('div');
+      chip.className = `reader-att-chip ${state?.composerUploading ? 'is-uploading' : 'is-ready'}`;
+      const meta = document.createElement('div');
+      meta.className = 'reader-att-meta';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'reader-att-name';
+      nameEl.textContent = `遠端對話框已有 ${remoteCount} 個附件`;
+      const stEl = document.createElement('span');
+      stEl.className = 'reader-att-status';
+      stEl.textContent = state?.composerUploading ? '⏳ 遠端上傳中…' : '✅ 已附加，可連同文字或直接發送';
+      meta.append(nameEl, stEl);
+      chip.appendChild(meta);
+      attachmentsEl.appendChild(chip);
+      return;
+    }
+
+    for (const c of attChips) {
+      const chip = document.createElement('div');
+      const cls =
+        c.phase === 'ready'
+          ? 'is-ready'
+          : c.phase === 'warn'
+            ? 'is-warn'
+            : c.phase === 'error'
+              ? 'is-error'
+              : 'is-uploading';
+      chip.className = `reader-att-chip ${cls}`;
+
+      if (c.thumbUrl) {
+        const img = document.createElement('img');
+        img.src = c.thumbUrl;
+        img.alt = c.name;
+        img.className = 'reader-att-thumb';
+        chip.appendChild(img);
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'reader-att-meta';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'reader-att-name';
+      nameEl.textContent = c.name;
+      const stEl = document.createElement('span');
+      stEl.className = 'reader-att-status';
+      stEl.textContent = c.statusText;
+      meta.append(nameEl, stEl);
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'reader-att-close';
+      closeBtn.textContent = '✕';
+      closeBtn.title = '移除此貼圖狀態條';
+      closeBtn.addEventListener('click', () => {
+        if (c.thumbUrl) {
+          try { URL.revokeObjectURL(c.thumbUrl); } catch {}
+        }
+        attChips = attChips.filter((x) => x.pasteId !== c.pasteId);
+        renderAttachments();
+      });
+
+      chip.append(meta, closeBtn);
+      attachmentsEl.appendChild(chip);
+    }
+  }
+
+  function clearAttachments() {
+    for (const c of attChips) {
+      if (c.thumbUrl) {
+        try { URL.revokeObjectURL(c.thumbUrl); } catch {}
+      }
+    }
+    attChips = [];
+    renderAttachments();
+  }
+
+  function isAnyImageUploading() {
+    if (attChips.some((c) => c.phase === 'preparing' || c.phase === 'sending' || c.phase === 'uploading')) {
+      return true;
+    }
+    return Boolean(state?.composerUploading);
+  }
+
+  function hasReadyAttachment() {
+    if (attChips.some((c) => c.phase === 'ready')) return true;
+    return Number(state?.composerAttachments || 0) > 0;
+  }
+
+  function setComposerBusy(busy, label = '發送 ↵') {
+    btnSend.disabled = Boolean(busy);
+    btnSend.textContent = busy ? label : '發送 ↵';
+  }
 
   function isNearBottom() {
     return scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
@@ -529,6 +712,8 @@ export function createReaderController({
     btnSend.classList.toggle('is-streaming', Boolean(state.isGenerating));
 
     renderConversations();
+    renderDialogBanner();
+    renderAttachments();
 
     if (!state.readable) {
       contentEl.innerHTML = '';
@@ -595,10 +780,48 @@ export function createReaderController({
   }
 
   function handleMessage(msg) {
+    const hadRemoteDialog = Boolean(state?.activeDialog);
     const next = applyReaderUpdate(state, msg);
+    if (next.activeDialog) {
+      dialogOverrideText = next.activeDialog.text || dialogOverrideText;
+    } else if (hadRemoteDialog && !next.activeDialog) {
+      dialogOverrideText = '';
+    }
+
+    if (!next.composerUploading) {
+      let changed = false;
+      for (const c of attChips) {
+        if (c.phase === 'uploading') {
+          c.phase = 'ready';
+          c.statusText = '✅ 已附加';
+          changed = true;
+        }
+      }
+      if (changed) {
+        onShowToast?.('圖片已成功上傳至遠端對話框');
+      }
+    }
+
     renderState(next, true, msg?.kind === 'delta');
     if (next.url && next.turns.length > 0) {
       saveConvCache(next.url, next);
+    }
+
+    if (queuedSend && !isAnyImageUploading() && !pendingSend) {
+      if (attChips.some((c) => c.phase === 'warn' || c.phase === 'error')) {
+        queuedSend = false;
+        setComposerBusy(false);
+      } else {
+        const curText = inputEl.value.trim();
+        const allowEmpty = !curText && hasReadyAttachment();
+        if (curText || allowEmpty) {
+          queuedSend = false;
+          dispatchVerifiedSend(curText, allowEmpty);
+        } else {
+          queuedSend = false;
+          setComposerBusy(false);
+        }
+      }
     }
   }
 
@@ -632,18 +855,143 @@ export function createReaderController({
     }
   }
 
-  function submitCurrentInput() {
-    const text = inputEl.value.trim();
-    if (!text) return;
+  function dispatchVerifiedSend(text, allowEmpty) {
+    const sendId = `send-${sendSeq++}`;
+    if (pendingSend?.timer) clearTimeout(pendingSend.timer);
+    const timer = setTimeout(() => {
+      if (pendingSend?.sendId === sendId) {
+        handleSendAck({ sendId, ok: false, reason: 'timeout' });
+      }
+    }, 12000);
+    pendingSend = { sendId, text, allowEmpty, timer };
     inputEl.value = '';
     inputEl.style.height = 'auto';
-    pendingStickyBottom = true;
-    onSendText?.(text);
+    setComposerBusy(true, '發送中…');
+    onSendText?.({ sendId, text, allowEmpty });
+  }
+
+  function submitCurrentInput() {
+    if (pendingSend) {
+      onShowToast?.('上一則訊息仍在等待遠端確認，請稍候…');
+      return;
+    }
+    const text = inputEl.value.trim();
+    if (isAnyImageUploading()) {
+      queuedSend = true;
+      setComposerBusy(true, '等待圖片上傳…');
+      onShowToast?.('圖片仍在傳送／上傳，完成後將自動發送…');
+      return;
+    }
+    const allowEmpty = !text && hasReadyAttachment();
+    if (!text && !allowEmpty) return;
+    dispatchVerifiedSend(text, allowEmpty);
+  }
+
+  function handlePasteImageResult({ pasteId, ok, status, count, dialogText, reason }) {
+    const chip = attChips.find((c) => c.pasteId === pasteId);
+    if (ok && (status === 'attached' || status === 'uploading' || status === 'dispatched')) {
+      if (status === 'uploading') {
+        if (chip) {
+          chip.phase = 'uploading';
+          chip.statusText = '⏳ 遠端上傳中…';
+        }
+        onShowToast?.('圖片已送達，正在等待遠端完成上傳…');
+      } else {
+        if (chip) {
+          chip.phase = 'ready';
+          chip.statusText = '✅ 已附加';
+        }
+        dialogOverrideText = '';
+        onShowToast?.(count > 1 ? `已附加 ${count} 張圖片至遠端對話框` : '圖片已成功附加至遠端對話框');
+      }
+    } else if (status === 'dialog_required') {
+      if (chip) {
+        chip.phase = 'warn';
+        chip.statusText = '⚠️ 需遠端確認';
+      }
+      dialogOverrideText = dialogText || '遠端網頁彈出圖片上傳隱私確認視窗';
+      renderDialogBanner();
+      onShowToast?.('遠端彈出隱私／權限確認框，請切到完整畫面點擊允許', 3800);
+      if (queuedSend) {
+        queuedSend = false;
+        setComposerBusy(false);
+      }
+    } else {
+      if (chip) {
+        chip.phase = 'error';
+        chip.statusText = '❌ 附加失敗';
+      }
+      const errDetail = reason && reason !== 'no_preview_detected' ? `（${reason}）` : '';
+      onShowToast?.(`遠端未接收圖片${errDetail}，請切到完整畫面貼上或重試`, 3600);
+      if (queuedSend) {
+        queuedSend = false;
+        setComposerBusy(false);
+      }
+    }
+    renderAttachments();
+
+    if (queuedSend && !isAnyImageUploading() && !pendingSend) {
+      if (attChips.some((c) => c.phase === 'warn' || c.phase === 'error')) {
+        queuedSend = false;
+        setComposerBusy(false);
+      } else {
+        const curText = inputEl.value.trim();
+        const allowEmpty = !curText && hasReadyAttachment();
+        queuedSend = false;
+        if (curText || allowEmpty) {
+          dispatchVerifiedSend(curText, allowEmpty);
+        } else {
+          setComposerBusy(false);
+        }
+      }
+    }
+  }
+
+  function handleSendAck({ sendId, ok, reason, dialogText }) {
+    if (!pendingSend || (sendId && pendingSend.sendId !== sendId)) {
+      return;
+    }
+    const saved = pendingSend;
+    if (saved.timer) clearTimeout(saved.timer);
+    pendingSend = null;
+    setComposerBusy(false);
+
+    if (ok) {
+      dialogOverrideText = '';
+      renderDialogBanner();
+      clearAttachments();
+      pendingStickyBottom = true;
+      requestAnimationFrame(() => {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      });
+      return;
+    }
+
+    if (saved.text && !inputEl.value.trim()) {
+      inputEl.value = saved.text;
+      inputEl.style.height = 'auto';
+      inputEl.style.height = `${Math.min(180, Math.max(42, inputEl.scrollHeight))}px`;
+    }
+    inputEl.focus();
+
+    if (reason === 'dialog_open') {
+      dialogOverrideText = dialogText || '遠端網頁彈出確認視窗';
+      renderDialogBanner();
+      onShowToast?.('⚠️ 遠端有確認彈窗未處理，文字已為您保留，請切到完整畫面確認', 4200);
+    } else if (reason === 'still_uploading') {
+      onShowToast?.('⏳ 遠端圖片仍在處理中，文字已為您保留，請稍候重按發送', 3600);
+    } else {
+      onShowToast?.('❌ 遠端未確認送出，已為您保留輸入文字，請重試或切到完整畫面', 3800);
+    }
   }
 
   btnSidebar.addEventListener('click', () => {
     sidebarOpen = !sidebarOpen;
     sidebarEl.classList.toggle('hidden', !sidebarOpen);
+  });
+
+  btnDialogScreen?.addEventListener('click', () => {
+    onSwitchToScreen?.();
   });
 
   btnCopyMd.addEventListener('click', async () => {
@@ -687,37 +1035,66 @@ export function createReaderController({
     }
   });
 
-  inputEl.addEventListener('paste', (e) => {
+  async function handleImagePasteEvent(e) {
+    if (handledPasteEvents) {
+      if (handledPasteEvents.has(e)) return;
+      handledPasteEvents.add(e);
+    }
+    if (rootEl.classList.contains('hidden')) return;
+    const t = e.target;
+    if (t instanceof Element && t !== inputEl && t.closest('#url-popover, #settings-popover, #toolbar')) {
+      return;
+    }
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of items) {
       if (item.type && item.type.startsWith('image/')) {
         e.preventDefault();
         const file = item.getAsFile();
-        if (file) {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const dataUrl = String(reader.result || '');
-            const idx = dataUrl.indexOf(',');
-            if (idx > 0) {
-              onPasteImage?.({
-                mimeType: item.type,
-                fileName: file.name || 'clipboard.png',
-                dataBase64: dataUrl.slice(idx + 1),
-              });
-              onShowToast?.('已貼上圖片至遠端對話');
-            }
-          };
-          reader.readAsDataURL(file);
+        if (!file) return;
+        const pasteId = `paste-${pasteSeq++}`;
+        let thumbUrl = '';
+        try {
+          if (typeof URL?.createObjectURL === 'function') {
+            thumbUrl = URL.createObjectURL(file);
+          }
+        } catch {}
+        const chip = {
+          pasteId,
+          name: file.name || '剪貼簿截圖',
+          thumbUrl,
+          phase: 'preparing',
+          statusText: '壓縮傳送中…',
+        };
+        attChips.push(chip);
+        renderAttachments();
+        try {
+          const payload = await compressPastedImage(file);
+          const cur = attChips.find((x) => x.pasteId === pasteId);
+          if (cur) {
+            cur.phase = 'sending';
+            cur.statusText = '等待遠端確認…';
+            renderAttachments();
+          }
+          onPasteImage?.({ pasteId, ...payload });
+        } catch (err) {
+          handlePasteImageResult({ pasteId, ok: false, status: 'error', reason: String(err) });
         }
         return;
       }
     }
-  });
+  }
+
+  rootEl.addEventListener('paste', handleImagePasteEvent);
+  if (rootEl.ownerDocument && rootEl.ownerDocument !== rootEl) {
+    rootEl.ownerDocument.addEventListener('paste', handleImagePasteEvent);
+  }
 
   return {
     handleMessage,
     handleImageResult,
+    handlePasteImageResult,
+    handleSendAck,
     setConnectionBanner(offline, text) {
       bannerEl.classList.toggle('hidden', !offline);
       if (text) bannerEl.textContent = text;
@@ -732,6 +1109,13 @@ export function createReaderController({
     },
     reset() {
       state = null;
+      queuedSend = false;
+      dialogOverrideText = '';
+      if (pendingSend?.timer) clearTimeout(pendingSend.timer);
+      pendingSend = null;
+      setComposerBusy(false);
+      renderDialogBanner();
+      clearAttachments();
       imageCache.clear();
       pendingImageEls.clear();
       contentEl.innerHTML = '<div class="reader-empty"><p>正在從遠端頁面抽取語義內容…</p></div>';
