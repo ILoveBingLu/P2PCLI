@@ -146,8 +146,8 @@ impl ScreenRelayPolicy {
 
     pub fn check(&self, info: &PathInfo) -> std::result::Result<ScreenPathAllowance, PauseReason> {
         match info.kind {
-            PathKind::Ipv4 | PathKind::Ipv6 => Ok(ScreenPathAllowance::Direct),
-            PathKind::Local | PathKind::Unknown => Err(PauseReason::Connecting),
+            PathKind::Ipv4 | PathKind::Ipv6 | PathKind::Local => Ok(ScreenPathAllowance::Direct),
+            PathKind::Unknown => Err(PauseReason::Connecting),
             PathKind::Relay => {
                 let Some(remote) = info.remote.as_deref() else {
                     return Err(PauseReason::Relay);
@@ -1312,6 +1312,14 @@ mod tests {
     #[test]
     fn screen_policy_allows_hop_and_adopts_relay_offer_card() {
         let policy = ScreenRelayPolicy::default();
+        assert_eq!(
+            policy.check(&PathInfo {
+                kind: PathKind::Local,
+                rtt_ms: Some(1),
+                remote: Some("127.0.0.1".into()),
+            }),
+            Ok(ScreenPathAllowance::Direct)
+        );
         assert_eq!(
             policy.check(&PathInfo {
                 kind: PathKind::Hop,
