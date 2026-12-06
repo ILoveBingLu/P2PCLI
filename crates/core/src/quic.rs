@@ -27,7 +27,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{Controller, ControllerFactory, ControllerMetrics, QuicTransportConfig};
+use iroh::endpoint::{AckFrequencyConfig, Controller, ControllerFactory, ControllerMetrics, QuicTransportConfig, VarInt};
 use noq_proto::RttEstimator;
 use noq_proto::congestion::{Bbr3Config, CubicConfig};
 
@@ -73,8 +73,15 @@ pub fn transport_config() -> QuicTransportConfig {
 /// 指定拥塞控制的做法，测试对比用
 pub fn transport_config_with(mode: Mode) -> QuicTransportConfig {
     let config = AdaptiveConfig { mode, ..Default::default() };
+    // 高丢包跨境链路上缩短延迟确认并立刻回报乱序空洞，减少单次重传额外等待（旧对端不支持该扩展时自动忽略）
+    let mut ack_freq = AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(VarInt::from_u32(1))
+        .reordering_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(5)));
     QuicTransportConfig::builder()
         .congestion_controller_factory(Arc::new(config))
+        .ack_frequency_config(Some(ack_freq))
         .build()
 }
 

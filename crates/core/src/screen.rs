@@ -57,6 +57,8 @@ pub const VIDEO_PRIORITY: i32 = -10;
 /// 高往返跨境链路上还会按 1.5 倍最小延迟放宽到上限 `MAX_QUEUE_CAP`，容忍单次 QUIC 快速重传
 const MAX_QUEUE: Duration = Duration::from_millis(200);
 const MAX_QUEUE_CAP: Duration = Duration::from_millis(600);
+/// 跨境随机丢包且 QUIC srtt 平稳、带宽裕量充足时允许的排队上限（覆盖 2-RTT 连续丢包重传，避免卡停抓屏并拖慢 QUIC 3 包快速重传）
+const FLAT_RTT_MAX_QUEUE_CAP: Duration = Duration::from_millis(900);
 /// 一段时间里连最快的确认都排队超过这么久，才算真的堵了
 const CONGESTED_QUEUE: Duration = Duration::from_millis(60);
 /// 单流丢包重传容忍上限：仅当 QUIC 自身未见排队膨胀且带宽裕量充足时生效（覆盖 180~250ms 跨境 1~2 次快速重传）
@@ -1149,6 +1151,8 @@ struct RateControl {
     /// 这一段里排队最少的一次，和确认了几次
     best_queue: Option<Duration>,
     samples: usize,
+    /// 至少收到过一次观看方帧确认后才允许跨境平 RTT 放宽排队窗口（防止观看方失联/不回确认时持续往外塞帧）
+    has_acked: bool,
     /// 屏幕协商目标帧率：高于 60 时码率上限同比放大
     fps: u32,
     /// 当前生效发帧节奏（干净链路等于 fps；高延迟持续积压时阶梯下调以保单帧清晰度、压低队头排队）
@@ -1177,6 +1181,7 @@ impl RateControl {
             flat_rtt_bad_ticks: 0,
             best_queue: None,
             samples: 0,
+            has_acked: false,
             fps: DEFAULT_REFRESH_HZ,
             effective_fps: DEFAULT_REFRESH_HZ,
             pace_bad_ticks: 0,
@@ -1277,10 +1282,16 @@ impl RateControl {
         self.min_delay = self.min_delay.max(min_rtt);
     }
 
-    /// 随 RTT 缩放的排队窗口上限：近距离维持 200 ms，高往返跨境链路至少容忍约 1.5 倍 min_delay（封顶 600 ms），
-    /// 避免丢一个包走 1 RTT 快速重传就把抓屏流水线卡停
+    /// 随 RTT 缩放的排队窗口上限：
+    /// - 常规/真拥堵/尚未收到确认的链路维持 1.5 倍 min_delay（200..=600 ms）；
+    /// - 跨境高往返（>= 80ms）随机丢包且 QUIC srtt 平稳、带宽充裕时放宽到 3.5 倍 min_delay（封顶 900 ms），
+    ///   吸收 20%~30% 丢包下偶发的 2-RTT 连续丢包重传，避免 `may_send` 卡停抓屏反过来拖慢 QUIC 快速重传
     fn max_queue(&self) -> Duration {
-        self.min_delay.mul_f64(1.5).clamp(MAX_QUEUE, MAX_QUEUE_CAP)
+        if self.has_acked && self.floor >= Duration::from_millis(80) && self.is_flat_rtt_lossy() {
+            self.min_delay.mul_f64(3.5).clamp(MAX_QUEUE, FLAT_RTT_MAX_QUEUE_CAP)
+        } else {
+            self.min_delay.mul_f64(1.5).clamp(MAX_QUEUE, MAX_QUEUE_CAP)
+        }
     }
 
     /// 本周期的拥堵排队阈值：若 QUIC 自身 srtt 没有明显膨胀且链路带宽裕量充足（>= 1.5 倍当前码率），
@@ -1308,6 +1319,7 @@ impl RateControl {
         let queue = base.saturating_sub(self.min_delay);
         self.best_queue = Some(self.best_queue.map_or(queue, |q| q.min(queue)));
         self.samples += 1;
+        self.has_acked = true;
     }
 
     /// 最早没确认的帧发出去这么久了：已经超过最小延迟加上排队上限就别再要新帧
@@ -1320,7 +1332,7 @@ impl RateControl {
         let flat_rtt = self.is_flat_rtt_lossy();
         let max_q = self.max_queue();
         let stalled_limit = if flat_rtt {
-            self.min_delay + max_q.mul_f64(2.5)
+            self.min_delay + max_q.mul_f64(2.0).min(Duration::from_millis(1500))
         } else {
             self.min_delay + max_q * 2
         };
@@ -1380,11 +1392,18 @@ impl RateControl {
         inflight_len: usize,
         oldest_age: Option<Duration>,
     ) -> Option<u32> {
-        let under_pressure = blocked_this_tick
-            || (self.floor >= Duration::from_millis(80)
-                && inflight_len >= 6
-                && oldest_age.is_some_and(|a| a > self.min_delay + Duration::from_millis(120)))
-            || (self.is_congested_recently(now) && self.bitrate <= 2_500_000);
+        let flat_lossy_with_headroom = self.is_flat_rtt_lossy() && self.bitrate > 2_500_000;
+        let under_pressure = if flat_lossy_with_headroom {
+            // 带宽充裕、仅因跨境随机丢包产生单流重传尾延迟时，主动降帧率既损失流畅度，
+            // 又会拉长 QUIC 3 包快速重传触发间隔；仅在确实触发 may_send 阻塞时才退让
+            blocked_this_tick
+        } else {
+            blocked_this_tick
+                || (self.floor >= Duration::from_millis(80)
+                    && inflight_len >= 6
+                    && oldest_age.is_some_and(|a| a > self.min_delay + Duration::from_millis(120)))
+                || (self.is_congested_recently(now) && self.bitrate <= 2_500_000)
+        };
         if under_pressure {
             self.pace_good_since = None;
             self.pace_bad_ticks = self.pace_bad_ticks.saturating_add(1);
@@ -1400,7 +1419,9 @@ impl RateControl {
         self.pace_bad_ticks = 0;
         let target = self.fps.max(1);
         let healthy = !self.is_congested_recently(now)
-            && (inflight_len <= 3 || oldest_age.is_none_or(|a| a <= self.min_delay + CONGESTED_QUEUE));
+            && (flat_lossy_with_headroom
+                || inflight_len <= 3
+                || oldest_age.is_none_or(|a| a <= self.min_delay + CONGESTED_QUEUE));
         if self.effective_fps < target && healthy {
             let since = *self.pace_good_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= Duration::from_secs(4) {
@@ -3656,9 +3677,12 @@ mod tests {
         let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(190));
         rate.set_link(Duration::from_millis(190), Duration::from_millis(205), 30_000_000);
         let start = rate.bitrate;
-        // 190ms + 1.5*190ms = 475ms：单次重传导致的 420ms 在途年龄不卡停抓屏
+        // 收到至少一次正常确认后进入高 RTT 平稳丢包放宽窗口：190 + 3.5*190 = 855ms，容忍 1~2 次快速重传不卡停抓屏
+        rate.on_ack(Duration::from_millis(200), 8_000);
+        let _ = rate.tick(None);
         assert!(rate.may_send(Some(Duration::from_millis(420))));
-        assert!(!rate.may_send(Some(Duration::from_millis(500))));
+        assert!(rate.may_send(Some(Duration::from_millis(750))));
+        assert!(!rate.may_send(Some(Duration::from_millis(900))));
         // 本周期 4 帧都在单次重传后面，确认耗时 390 ms（queue = 200 ms <= 190+60），不应触发降码率
         for _ in 0..4 {
             rate.on_ack(Duration::from_millis(390), 8_000);
@@ -3666,8 +3690,9 @@ mod tests {
         assert!(rate.tick(Some(Duration::from_millis(400))).is_none(), "单次重传不应误杀码率");
         assert_eq!(rate.bitrate, start);
 
-        // 一旦 QUIC 自身 srtt 膨胀（真排队拥塞），即使同样 390 ms 确认也必须立刻降码率
+        // 一旦 QUIC 自身 srtt 膨胀（真排队拥塞），排队上限立即收紧回 190 + 1.5*190 = 475ms 且立刻降码率
         rate.set_link(Duration::from_millis(190), Duration::from_millis(310), 30_000_000);
+        assert!(!rate.may_send(Some(Duration::from_millis(500))));
         for _ in 0..4 {
             rate.on_ack(Duration::from_millis(390), 8_000);
         }
@@ -3851,6 +3876,37 @@ mod tests {
         assert_eq!(rate.update_effective_fps(t_ok + Duration::from_secs(4), false, 4, Some(Duration::from_millis(200))), Some(30));
         assert_eq!(rate.update_effective_fps(t_ok + Duration::from_secs(5), false, 2, Some(Duration::from_millis(190))), None);
         assert_eq!(rate.update_effective_fps(t_ok + Duration::from_secs(9), false, 2, Some(Duration::from_millis(190))), Some(60));
+    }
+
+    #[test]
+    fn flat_rtt_lossy_link_with_headroom_keeps_fps_and_absorbs_double_retransmit() {
+        let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(200));
+        rate.set_fps(60);
+        rate.bitrate = 6_000_000;
+        rate.set_link(Duration::from_millis(200), Duration::from_millis(215), 12_000_000);
+        // 尚未收到任何确认时保持保守上限（防止观看方失联时无脑堆帧）
+        assert_eq!(rate.max_queue(), Duration::from_millis(300));
+        rate.on_ack(Duration::from_millis(210), 4_000);
+        // 收到确认后 200ms 跨境平 RTT 随机丢包下：max_queue = 700ms，总窗口 900ms，容忍 2-RTT 连续丢包不卡停抓屏
+        assert_eq!(rate.max_queue(), Duration::from_millis(700));
+        assert!(rate.may_send(Some(Duration::from_millis(750))));
+        assert!(!rate.may_send(Some(Duration::from_millis(950))));
+        // 仅因随机丢包重传导致的在途 8 帧 / 550ms 尾延迟，不应主动压低帧率
+        let t0 = Instant::now();
+        for i in 0..8 {
+            assert_eq!(
+                rate.update_effective_fps(t0 + Duration::from_millis(250 * i), false, 8, Some(Duration::from_millis(550))),
+                None
+            );
+        }
+        assert_eq!(rate.effective_fps, 60);
+        // 若此前因短暂黑洞降过档，链路回到带宽充裕的平 RTT 丢包态后也能正常回升，不被 45ms 严格阈值锁死
+        rate.effective_fps = 20;
+        let t_rec = t0 + Duration::from_secs(3);
+        assert_eq!(rate.update_effective_fps(t_rec, false, 6, Some(Duration::from_millis(450))), None);
+        assert_eq!(rate.update_effective_fps(t_rec + Duration::from_secs(4), false, 6, Some(Duration::from_millis(450))), Some(30));
+        assert_eq!(rate.update_effective_fps(t_rec + Duration::from_secs(5), false, 6, Some(Duration::from_millis(450))), None);
+        assert_eq!(rate.update_effective_fps(t_rec + Duration::from_secs(9), false, 6, Some(Duration::from_millis(450))), Some(60));
     }
 
     #[test]
