@@ -59,8 +59,8 @@ const MAX_QUEUE: Duration = Duration::from_millis(200);
 const MAX_QUEUE_CAP: Duration = Duration::from_millis(600);
 /// 一段时间里连最快的确认都排队超过这么久，才算真的堵了
 const CONGESTED_QUEUE: Duration = Duration::from_millis(60);
-/// 单流丢包重传容忍上限：仅当 QUIC 自身未见排队膨胀且带宽裕量充足时生效
-const RETRANSMIT_QUEUE_CAP: Duration = Duration::from_millis(300);
+/// 单流丢包重传容忍上限：仅当 QUIC 自身未见排队膨胀且带宽裕量充足时生效（覆盖 180~250ms 跨境 1~2 次快速重传）
+const RETRANSMIT_QUEUE_CAP: Duration = Duration::from_millis(550);
 /// 一段时间里至少有这么多次确认，才按最快的那次判断
 const MIN_SAMPLES: usize = 3;
 /// 多久读一次指针：60 帧每秒
@@ -649,6 +649,8 @@ pub trait ScreenCapture: Send + Sync {
     fn set_max_long_edge(&self, _max_long_edge: u32) -> bool {
         false
     }
+    /// 动态告知编码器当前期望发帧率，使低延迟码控按真实发帧节奏分配每帧预算，避免高丢包降帧时码率饥饿
+    fn set_expected_fps(&self, _fps: u32) {}
     /// 实际出的颜色格式（范围、色域）；老实现不管这个，就是视频范围、sRGB
     fn color(&self) -> ColorFormat {
         ColorFormat::default()
@@ -1120,7 +1122,11 @@ pub struct ScreenViewerSummary {
 /// 码率压低以后按码率估的传输时间远比实际长，扣多了“最小延迟”就掉到真实往返的一半，
 /// 之后每个小帧都像在排队，码率越降越低，最后贴着下限出不来（跨境 80 ms 的线路上实测过）。
 /// 最小延迟也不会低于 QUIC 量到的最小往返
+/// 高延迟或持续积压时的发帧节奏阶梯（始终不超过屏幕原生目标帧率，干净链路零介入）
+const FPS_LADDER: [u32; 5] = [120, 60, 30, 20, 15];
+
 struct RateControl {
+    quality: Quality,
     bitrate: u32,
     max: u32,
     relay_cap: Option<u32>,
@@ -1129,24 +1135,33 @@ struct RateControl {
     floor: Duration,
     /// QUIC 当前平滑往返：与 floor 对比可区分「路由器真排队」和「单流丢包重传」
     srtt: Duration,
-    /// 链路大概能跑多快（拥塞窗口 / 往返），比特每秒；还不知道时为 0
+    /// 链路大概能跑多快（优先取 QUIC 可交付带宽估计，Cubic 回退拥塞窗口 / 往返），比特每秒；还不知道时为 0
     link_bps: u64,
     min_delay_at: Instant,
     last_decrease: Instant,
     last_congested: Instant,
-    /// 最近一次真实发生排队拥塞/卡顿的时刻（区别于新建或爬坡期重置的 last_congested）
+    /// 最近一次发生拥塞/重传退让的时刻（区分于新建或爬坡期重置的 last_congested）
     last_real_congested: Option<Instant>,
+    /// 最近一次发生真实排队拥塞（非平 RTT 随机丢包）的时刻，供自适应分辨率控制器判断是否需要缩分
+    last_queue_congested: Option<Instant>,
+    /// 平 RTT 丢包链路下连续触发超阈值的周期计数（满 3 周期才退让，避开单次重传毛刺）
+    flat_rtt_bad_ticks: u8,
     /// 这一段里排队最少的一次，和确认了几次
     best_queue: Option<Duration>,
     samples: usize,
-    /// 现在的帧率：高于 60 时码率上限同比放大
+    /// 屏幕协商目标帧率：高于 60 时码率上限同比放大
     fps: u32,
+    /// 当前生效发帧节奏（干净链路等于 fps；高延迟持续积压时阶梯下调以保单帧清晰度、压低队头排队）
+    effective_fps: u32,
+    pace_bad_ticks: u8,
+    pace_good_since: Option<Instant>,
 }
 
 impl RateControl {
     fn new(quality: Quality, rtt: Duration) -> Self {
         let now = Instant::now();
         RateControl {
+            quality,
             bitrate: quality.start_bitrate(),
             max: quality.max_bitrate(),
             relay_cap: None,
@@ -1158,9 +1173,14 @@ impl RateControl {
             last_decrease: now - DECREASE_GAP,
             last_congested: now,
             last_real_congested: None,
+            last_queue_congested: None,
+            flat_rtt_bad_ticks: 0,
             best_queue: None,
             samples: 0,
             fps: DEFAULT_REFRESH_HZ,
+            effective_fps: DEFAULT_REFRESH_HZ,
+            pace_bad_ticks: 0,
+            pace_good_since: None,
         }
     }
 
@@ -1168,8 +1188,47 @@ impl RateControl {
         self.last_real_congested.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3))
     }
 
+    fn is_queue_congested_recently(&self, now: Instant) -> bool {
+        self.last_queue_congested.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3))
+    }
+
     fn effective_max(&self) -> u32 {
         self.relay_cap.map_or(self.max, |cap| self.max.min(cap))
+    }
+
+    /// 判断当前是否为「平 RTT 跨境随机丢包」：QUIC 自身延迟平稳且可交付带宽估计有充足裕量
+    fn is_flat_rtt_lossy(&self) -> bool {
+        !self.floor.is_zero()
+            && !self.srtt.is_zero()
+            && self.srtt.saturating_sub(self.floor) <= CONGESTED_QUEUE
+            && self.link_bps >= (self.bitrate as u64).saturating_mul(3) / 2
+    }
+
+    /// 文本可读码率保底：直连场景避免把 1080p/原生画面压进 300 kbps 糊泥；
+    /// 中继限速时旁路档位保底，确保 1 Mbps 自定义中继仍能正常拥塞退让与自适应降分
+    fn min_bitrate(&self) -> u32 {
+        if self.relay_cap.is_some() {
+            return MIN_BITRATE.min(self.effective_max());
+        }
+        let base = if self.is_flat_rtt_lossy() {
+            match self.quality {
+                Quality::Sharp => 2_000_000,
+                Quality::Balanced => 1_200_000,
+                Quality::Smooth => MIN_BITRATE,
+            }
+        } else {
+            match self.quality {
+                Quality::Sharp => 1_000_000,
+                Quality::Balanced => 400_000,
+                Quality::Smooth => MIN_BITRATE,
+            }
+        };
+        base.min(self.effective_max())
+    }
+
+    fn is_degraded_for_crisp(&self, scale_tier: ScaleTier) -> bool {
+        (self.floor >= Duration::from_millis(80) && self.bitrate < self.effective_max() / 4)
+            || scale_tier != ScaleTier::Full
     }
 
     fn set_relay_cap(&mut self, cap: Option<u32>) -> Option<u32> {
@@ -1185,6 +1244,7 @@ impl RateControl {
 
     /// 码率上限：4:4:4 的颜色多一倍数据，放宽一半，但不超过 80 Mbps（家用宽带的直连一般就这么多）；帧率高于 60 再同比放大
     fn set_max(&mut self, quality: Quality, yuv444: bool) {
+        self.quality = quality;
         let base = if yuv444 { (quality.max_bitrate() / 2 * 3).min(80_000_000).max(quality.max_bitrate()) } else { quality.max_bitrate() };
         self.max = scaled_bitrate(base, self.fps);
         self.bitrate = self.bitrate.min(self.effective_max());
@@ -1194,18 +1254,22 @@ impl RateControl {
     fn set_fps(&mut self, fps: u32) {
         let base = self.max as u64 * DEFAULT_REFRESH_HZ as u64 / self.fps.max(DEFAULT_REFRESH_HZ) as u64;
         self.fps = fps;
+        self.effective_fps = fps.max(1);
+        self.pace_bad_ticks = 0;
+        self.pace_good_since = None;
         self.max = scaled_bitrate(base as u32, fps);
         self.bitrate = self.bitrate.min(self.effective_max());
     }
 
     fn set_quality(&mut self, quality: Quality) {
+        self.quality = quality;
         self.max = scaled_bitrate(quality.max_bitrate(), self.fps);
         // 切到清晰档马上拉满（仍受中继上限约束）；切到别的档不超过它的上限
         let cap = self.effective_max();
         self.bitrate = if quality == Quality::Sharp { quality.start_bitrate().min(cap) } else { self.bitrate.min(cap) };
     }
 
-    /// QUIC 那边的链路情况：最小往返、当前平滑往返、拥塞窗口能撑起的速度
+    /// QUIC 那边的链路情况：最小往返、当前平滑往返、可交付链路速度
     fn set_link(&mut self, min_rtt: Duration, srtt: Duration, link_bps: u64) {
         self.floor = min_rtt;
         self.srtt = srtt;
@@ -1219,15 +1283,11 @@ impl RateControl {
         self.min_delay.mul_f64(1.5).clamp(MAX_QUEUE, MAX_QUEUE_CAP)
     }
 
-    /// 本周期的拥堵排队阈值：若 QUIC 自身 srtt 没有明显膨胀且链路带宽裕量充足（>= 2 倍当前码率），
-    /// 视频流上大约 1 个 RTT 的确认晚到通常是单流丢包重传而非带宽耗尽，放宽阈值避免把码率误杀到下限
+    /// 本周期的拥堵排队阈值：若 QUIC 自身 srtt 没有明显膨胀且链路带宽裕量充足（>= 1.5 倍当前码率），
+    /// 视频流上 1~2 个 RTT 的确认晚到通常是单流随机丢包重传而非带宽耗尽，放宽阈值避免把码率误杀到下限
     fn congested_threshold(&self) -> Duration {
-        if !self.floor.is_zero()
-            && !self.srtt.is_zero()
-            && self.srtt.saturating_sub(self.floor) <= CONGESTED_QUEUE
-            && self.link_bps >= (self.bitrate as u64).saturating_mul(2)
-        {
-            (self.floor + CONGESTED_QUEUE).clamp(CONGESTED_QUEUE, RETRANSMIT_QUEUE_CAP)
+        if self.is_flat_rtt_lossy() {
+            (self.floor.saturating_mul(2) + CONGESTED_QUEUE).clamp(CONGESTED_QUEUE, RETRANSMIT_QUEUE_CAP)
         } else {
             CONGESTED_QUEUE
         }
@@ -1257,22 +1317,42 @@ impl RateControl {
 
     /// 定时调；返回新码率（有变化时）
     fn tick(&mut self, oldest_age: Option<Duration>) -> Option<u32> {
+        let flat_rtt = self.is_flat_rtt_lossy();
         let max_q = self.max_queue();
-        let stalled = oldest_age.is_some_and(|age| age > self.min_delay + max_q * 2);
+        let stalled_limit = if flat_rtt {
+            self.min_delay + max_q.mul_f64(2.5)
+        } else {
+            self.min_delay + max_q * 2
+        };
+        let stalled = oldest_age.is_some_and(|age| age > stalled_limit);
         let queue = self.best_queue.take().unwrap_or_default();
         let samples = std::mem::take(&mut self.samples);
         let threshold = self.congested_threshold();
         // 确认太少（屏幕几乎不动）时，要排得更久才算堵
         let congested = if samples >= MIN_SAMPLES { queue > threshold } else { queue > threshold * 3 };
-        tracing::trace!(?queue, samples, stalled, ?oldest_age, min_delay = ?self.min_delay, bitrate = self.bitrate, "码率控制");
+        tracing::trace!(?queue, samples, stalled, flat_rtt, ?oldest_age, min_delay = ?self.min_delay, bitrate = self.bitrate, "码率控制");
         let now = Instant::now();
         if congested || stalled {
+            let trigger_backoff = if flat_rtt {
+                self.flat_rtt_bad_ticks = self.flat_rtt_bad_ticks.saturating_add(1);
+                self.flat_rtt_bad_ticks >= 3
+            } else {
+                self.flat_rtt_bad_ticks = 0;
+                true
+            };
             self.last_congested = now;
+            if !trigger_backoff {
+                return None;
+            }
             self.last_real_congested = Some(now);
+            if !flat_rtt {
+                self.last_queue_congested = Some(now);
+            }
             if now - self.last_decrease >= DECREASE_GAP {
                 self.last_decrease = now;
+                let floor = self.min_bitrate();
                 let next = ((self.bitrate as f64) * 0.75) as u32;
-                let next = next.max(MIN_BITRATE);
+                let next = next.max(floor).min(self.bitrate);
                 if next != self.bitrate {
                     self.bitrate = next;
                     return Some(next);
@@ -1280,6 +1360,7 @@ impl RateControl {
             }
             return None;
         }
+        self.flat_rtt_bad_ticks = 0;
         let cap = self.effective_max();
         if now - self.last_congested >= INCREASE_AFTER && self.bitrate < cap {
             // 每个周期加 15%，从最低涨到均衡档的最高大概十几秒
@@ -1289,12 +1370,69 @@ impl RateControl {
         }
         None
     }
+
+    /// 高延迟/持续积压时阶梯下调发帧节奏（不改屏幕目标 `self.fps`），让单帧分到更多码率并压低 QUIC 队头排队；
+    /// 连续 4 秒健康后逐档回升，干净局域网与低延迟链路零介入
+    fn update_effective_fps(
+        &mut self,
+        now: Instant,
+        blocked_this_tick: bool,
+        inflight_len: usize,
+        oldest_age: Option<Duration>,
+    ) -> Option<u32> {
+        let under_pressure = blocked_this_tick
+            || (self.floor >= Duration::from_millis(80)
+                && inflight_len >= 6
+                && oldest_age.is_some_and(|a| a > self.min_delay + Duration::from_millis(120)))
+            || (self.is_congested_recently(now) && self.bitrate <= 2_500_000);
+        if under_pressure {
+            self.pace_good_since = None;
+            self.pace_bad_ticks = self.pace_bad_ticks.saturating_add(1);
+            if self.pace_bad_ticks >= 4 {
+                self.pace_bad_ticks = 0;
+                if let Some(&next) = FPS_LADDER.iter().find(|&&step| step < self.effective_fps) {
+                    self.effective_fps = next;
+                    return Some(next);
+                }
+            }
+            return None;
+        }
+        self.pace_bad_ticks = 0;
+        let target = self.fps.max(1);
+        let healthy = !self.is_congested_recently(now)
+            && (inflight_len <= 3 || oldest_age.is_none_or(|a| a <= self.min_delay + CONGESTED_QUEUE));
+        if self.effective_fps < target && healthy {
+            let since = *self.pace_good_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Duration::from_secs(4) {
+                self.pace_good_since = None;
+                let next = FPS_LADDER
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&step| step > self.effective_fps && step < target)
+                    .unwrap_or(target);
+                if next != self.effective_fps {
+                    self.effective_fps = next;
+                    return Some(next);
+                }
+            }
+        } else {
+            self.pace_good_since = None;
+        }
+        None
+    }
 }
 
 /// 静止补清晰：画面与键鼠输入静止 400ms 后触发一次高画质关键帧
 const STILL_CRISP_IDLE: Duration = Duration::from_millis(400);
 /// 两次补清晰之间至少隔 2 秒，避免高画质帧频繁冲击带宽
 const STILL_CRISP_COOLDOWN: Duration = Duration::from_secs(2);
+/// 弱网/跨境限速态下将补清晰冷却拉长到 5 秒，避免反复轰大关键帧
+const STILL_CRISP_DEGRADED_COOLDOWN: Duration = Duration::from_secs(5);
+/// 拥塞或在途积压时将补清晰推迟 250ms（同步推进 next_deadline，杜绝 select 忙等）
+const STILL_CRISP_DEFER: Duration = Duration::from_millis(250);
+/// 刚补完清晰后，小于此字节数的极小 P 帧（如光标闪烁）不重新触发下一轮补清晰
+const STILL_CRISP_REARM_MIN_BYTES: usize = 2048;
 
 /// 控制画面静止后的高画质关键帧补刷（默认开启，可热开关）
 #[derive(Debug, Clone)]
@@ -1304,6 +1442,8 @@ struct StillCrispController {
     needs_crisp: bool,
     last_triggered: Option<Instant>,
     crisp_in_flight: bool,
+    defer_until: Option<Instant>,
+    post_crisp_quiet: bool,
 }
 
 impl StillCrispController {
@@ -1314,6 +1454,8 @@ impl StillCrispController {
             needs_crisp: false,
             last_triggered: None,
             crisp_in_flight: false,
+            defer_until: None,
+            post_crisp_quiet: false,
         }
     }
 
@@ -1328,17 +1470,20 @@ impl StillCrispController {
         self.idle_since = None;
         self.needs_crisp = false;
         self.crisp_in_flight = false;
+        self.defer_until = None;
+        self.post_crisp_quiet = false;
     }
 
-    /// 收到新的远控键鼠输入时推迟静止补刷新计时，防止边操作边刷大帧
+    /// 收到新的远控键鼠输入时解除刚补完清晰的静默期，并推迟静止补刷新计时
     fn on_input(&mut self, now: Instant) {
+        self.post_crisp_quiet = false;
         if self.enabled && self.needs_crisp && !self.crisp_in_flight {
             self.idle_since = Some(now);
         }
     }
 
     /// 每发出一帧后更新静止等待状态：只有非高码率帧/降分辨率帧才需要静止补清晰，且收到目标关键帧后立即收手
-    fn on_frame_sent(&mut self, now: Instant, key: bool, bitrate: u32, quality: Quality, scale_percent: u8) {
+    fn on_frame_sent(&mut self, now: Instant, key: bool, bitrate: u32, quality: Quality, scale_percent: u8, frame_bytes: usize) {
         if !self.enabled {
             return;
         }
@@ -1346,12 +1491,21 @@ impl StillCrispController {
             self.crisp_in_flight = false;
             self.needs_crisp = false;
             self.idle_since = None;
+            self.defer_until = None;
+            self.post_crisp_quiet = true;
             return;
+        }
+        if self.post_crisp_quiet && !key && frame_bytes < STILL_CRISP_REARM_MIN_BYTES {
+            return;
+        }
+        if !key && frame_bytes >= STILL_CRISP_REARM_MIN_BYTES {
+            self.post_crisp_quiet = false;
         }
         let compressed = !key || scale_percent < 100 || bitrate < quality.max_bitrate() / 2;
         if key && !compressed {
             self.needs_crisp = false;
             self.idle_since = None;
+            self.defer_until = None;
             return;
         }
         if scale_percent < 100 || bitrate <= 20_000_000 {
@@ -1364,24 +1518,48 @@ impl StillCrispController {
         }
     }
 
-    fn next_deadline(&self, paused: bool) -> Option<Instant> {
+    fn next_deadline(&self, paused: bool, degraded: bool) -> Option<Instant> {
         if paused || !self.enabled || !self.needs_crisp || self.crisp_in_flight {
             return None;
         }
-        let idle_at = self.idle_since? + STILL_CRISP_IDLE;
-        Some(self.last_triggered.map_or(idle_at, |t| idle_at.max(t + STILL_CRISP_COOLDOWN)))
+        let cooldown = if degraded { STILL_CRISP_DEGRADED_COOLDOWN } else { STILL_CRISP_COOLDOWN };
+        let mut dl = self.idle_since? + STILL_CRISP_IDLE;
+        if let Some(t) = self.last_triggered {
+            dl = dl.max(t + cooldown);
+        }
+        if let Some(d) = self.defer_until {
+            dl = dl.max(d);
+        }
+        Some(dl)
     }
 
-    fn poll(&mut self, now: Instant, paused: bool, bitrate: u32, effective_max: u32) -> Option<u32> {
-        let deadline = self.next_deadline(paused)?;
+    fn poll(
+        &mut self,
+        now: Instant,
+        paused: bool,
+        bitrate: u32,
+        effective_max: u32,
+        congested_or_backlogged: bool,
+        degraded: bool,
+    ) -> Option<u32> {
+        let deadline = self.next_deadline(paused, degraded)?;
         if now < deadline {
             return None;
         }
+        if congested_or_backlogged {
+            self.defer_until = Some(now + STILL_CRISP_DEFER);
+            return None;
+        }
+        self.defer_until = None;
         self.crisp_in_flight = true;
         self.needs_crisp = false;
         self.idle_since = None;
         self.last_triggered = Some(now);
-        Some(bitrate.max(effective_max))
+        if degraded {
+            Some(bitrate.saturating_mul(3).clamp(3_000_000, effective_max).max(bitrate))
+        } else {
+            Some(bitrate.max(effective_max))
+        }
     }
 }
 
@@ -1416,8 +1594,8 @@ impl ScaleTier {
 }
 
 const ADAPTIVE_MIN_LONG_EDGE: u32 = 640;
-const ADAPTIVE_DOWN_CONGESTED_FOR: Duration = Duration::from_secs(4);
-const ADAPTIVE_UP_HEALTHY_FOR: Duration = Duration::from_secs(10);
+const ADAPTIVE_DOWN_CONGESTED_FOR: Duration = Duration::from_secs(8);
+const ADAPTIVE_UP_HEALTHY_FOR: Duration = Duration::from_secs(6);
 const ADAPTIVE_STEP_COOLDOWN: Duration = Duration::from_secs(6);
 
 /// 弱网自适应分辨率控制器：持续低码率拥塞时按 100% -> 75% -> 55% 阶梯降长边，带宽稳定恢复后按滞回窗口自动回升
@@ -1479,12 +1657,14 @@ impl AdaptiveScaleController {
     fn tick(
         &mut self,
         now: Instant,
+        quality: Quality,
         bitrate: u32,
         effective_max: u32,
-        congested_recently: bool,
+        queue_congested_recently: bool,
         paused: bool,
     ) -> Option<ScaleTier> {
-        if !self.enabled || paused {
+        // 清晰档明确以原生分辨率看小字为目标，永不自动缩小分辨率
+        if !self.enabled || paused || quality == Quality::Sharp {
             self.congested_since = None;
             self.healthy_since = None;
             return None;
@@ -1494,17 +1674,17 @@ impl AdaptiveScaleController {
         {
             return None;
         }
-        let low_threshold = (effective_max / 4)
-            .min(3_000_000)
-            .max(MIN_BITRATE * 2)
+        let low_threshold = (effective_max / 16)
+            .clamp(500_000, 900_000)
             .min(effective_max.saturating_mul(3) / 4)
             .max(MIN_BITRATE);
         let recover_threshold = (low_threshold.saturating_mul(3) / 2)
+            .clamp(900_000, 1_500_000)
             .min(effective_max.saturating_mul(4) / 5)
             .max(low_threshold.saturating_add(100_000))
             .min(effective_max);
 
-        if congested_recently && bitrate <= low_threshold {
+        if queue_congested_recently && bitrate <= low_threshold {
             self.healthy_since = None;
             let since = *self.congested_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= ADAPTIVE_DOWN_CONGESTED_FOR
@@ -1519,7 +1699,7 @@ impl AdaptiveScaleController {
         }
         self.congested_since = None;
 
-        if self.tier != ScaleTier::Full && !congested_recently && bitrate >= recover_threshold {
+        if self.tier != ScaleTier::Full && !queue_congested_recently && bitrate >= recover_threshold {
             let since = *self.healthy_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= ADAPTIVE_UP_HEALTHY_FOR
                 && let Some(next) = self.tier.step_up()
@@ -1536,18 +1716,21 @@ impl AdaptiveScaleController {
     }
 }
 
-/// 选中那条路的最小往返、当前平滑往返，和拥塞窗口按平滑往返折算的速度
+/// 选中那条路的最小往返、当前平滑往返，以及可交付链路速度（Brutal/BBR3 优先取真实带宽估计，Cubic 回退窗口/往返）
 fn link_info(conn: &iroh::endpoint::Connection) -> Option<(Duration, Duration, u64)> {
     let paths = conn.paths();
     let p = path::active(paths.iter())?;
     let srtt = p.rtt();
-    let controller = conn.congestion_state(p.id())?;
-    let window = controller.window();
-    let min_rtt = crate::quic::min_rtt(controller)?;
     if srtt.is_zero() {
         return None;
     }
-    Some((min_rtt, srtt, (window as f64 * 8.0 / srtt.as_secs_f64()) as u64))
+    let controller = conn.congestion_state(p.id())?;
+    let bw_est = controller.metrics().bandwidth_estimate;
+    let window = controller.window();
+    let min_rtt = crate::quic::min_rtt(controller)?;
+    let cwnd_bps = (window as f64 * 8.0 / srtt.as_secs_f64()) as u64;
+    let link_bps = bw_est.unwrap_or(cwnd_bps);
+    Some((min_rtt, srtt, link_bps))
 }
 
 struct Inflight {
@@ -1761,6 +1944,7 @@ impl Running {
         let next = Self::start(backend, display, quality, max_long_edge, rate.bitrate, show_cursor, format).await?;
         drop(std::mem::replace(self, next));
         rate.set_fps(self.fps);
+        self.capture.set_expected_fps(rate.effective_fps);
         Ok(())
     }
 }
@@ -1971,7 +2155,10 @@ where
             return Err(e);
         }
     };
-    rate.set_fps(running.as_ref().unwrap().fps);
+    if let Some(r) = running.as_ref() {
+        rate.set_fps(r.fps);
+        r.capture.set_expected_fps(rate.effective_fps);
+    }
 
     // 能操作时带上能选的分辨率、锁定键、VDD 与权限状态
     let shown = blocking(&backend, move |b| describe(b, control)).await.unwrap_or_else(|_| displays.clone());
@@ -2249,30 +2436,48 @@ where
         .filter(|p| p.uipi_blocked || p.secure_desktop)
         .map(|p| (p.uipi_blocked, p.secure_desktop, p.blocked_process.clone()));
     let mut last_priv_check = Instant::now();
+    let mut next_demand_at: Option<Instant> = None;
 
     let result: Result<()> = loop {
-        // 能发就要下一帧
+        // 能发就要下一帧（单次采样 loop_now，保证就绪判断与 pace_sleep 定时一致，无 250ms 空转缝隙）
+        let loop_now = Instant::now();
         let oldest = inflight.front().map(|f| f.sent.elapsed());
-        if let Some(r) = running.as_mut()
-            && paused.is_none()
-            && !r.waiting
-            && rate.may_send(oldest)
-        {
-            if need_key {
-                r.capture.request_keyframe();
-                need_key = false;
+        if let Some(r) = running.as_mut() {
+            if rate.effective_fps >= r.fps {
+                next_demand_at = None;
             }
-            if r.demand.try_send(()).is_ok() {
-                r.waiting = true;
+            let pace_ready = next_demand_at.is_none_or(|t| loop_now >= t);
+            if paused.is_none() && !r.waiting && rate.may_send(oldest) && pace_ready {
+                if need_key {
+                    r.capture.request_keyframe();
+                    need_key = false;
+                }
+                if r.demand.try_send(()).is_ok() {
+                    r.waiting = true;
+                    if rate.effective_fps < r.fps {
+                        next_demand_at = Some(loop_now + Duration::from_secs_f64(1.0 / rate.effective_fps.max(1) as f64));
+                    }
+                }
             }
         }
         let cur_input = last_input_us.load(Ordering::Relaxed);
         if cur_input != last_seen_input_us {
             last_seen_input_us = cur_input;
-            still_crisp.on_input(Instant::now());
+            still_crisp.on_input(loop_now);
         }
+        let pace_wait_until = running
+            .as_ref()
+            .filter(|r| paused.is_none() && !r.waiting && rate.may_send(oldest) && rate.effective_fps < r.fps)
+            .and_then(|_| next_demand_at.filter(|&dl| dl > loop_now));
+        let pace_sleep = async {
+            match pace_wait_until {
+                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let crisp_degraded = rate.is_degraded_for_crisp(adaptive_scale.tier());
         let crisp_sleep = async {
-            match still_crisp.next_deadline(paused.is_some()) {
+            match still_crisp.next_deadline(paused.is_some(), crisp_degraded) {
                 Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
                 None => std::future::pending::<()>().await,
             }
@@ -2284,6 +2489,7 @@ where
             }
         };
         tokio::select! {
+            _ = pace_sleep => {}
             _ = crisp_sleep => {
                 let now = Instant::now();
                 let cur_input = last_input_us.load(Ordering::Relaxed);
@@ -2291,10 +2497,13 @@ where
                     last_seen_input_us = cur_input;
                     still_crisp.on_input(now);
                 }
-                if let Some(boost) = still_crisp.poll(now, paused.is_some(), rate.bitrate, rate.effective_max())
+                let oldest_now = inflight.front().map(|f| f.sent.elapsed());
+                let backlogged = rate.is_congested_recently(now) || inflight.len() > 2 || !rate.may_send(oldest_now);
+                let degraded = rate.is_degraded_for_crisp(adaptive_scale.tier());
+                if let Some(boost) = still_crisp.poll(now, paused.is_some(), rate.bitrate, rate.effective_max(), backlogged, degraded)
                     && let Some(r) = running.as_ref()
                 {
-                    debug!(boost, "画面静止补清晰关键帧");
+                    debug!(boost, degraded, "画面静止补清晰关键帧");
                     r.capture.request_crisp_frame(boost);
                 }
             }
@@ -2343,11 +2552,13 @@ where
                 diag.frame(frame.key, bytes);
                 inflight.push_back(Inflight { seq, sent: Instant::now(), bytes });
                 frames_this_second += 1;
+                let now = Instant::now();
                 let cur_input = last_input_us.load(Ordering::Relaxed);
                 if cur_input != last_seen_input_us {
                     last_seen_input_us = cur_input;
+                    still_crisp.on_input(now);
                 }
-                still_crisp.on_frame_sent(Instant::now(), frame.key, rate.bitrate, quality, adaptive_scale.tier().percent());
+                still_crisp.on_frame_sent(now, frame.key, rate.bitrate, quality, adaptive_scale.tier().percent(), bytes);
             }
             msg = msg_rx.recv() => match msg {
                 Some(ViewerMsg::Ack { seq: acked }) => {
@@ -2393,6 +2604,7 @@ where
                             Err(e) => break Err(e),
                         };
                         rate.set_fps(next.fps);
+                        next.capture.set_expected_fps(rate.effective_fps);
                         running = Some(next);
                     }
                     last_capture = None;
@@ -2473,6 +2685,7 @@ where
                                 None => match Running::start(&backend, &id, quality, next_edge, rate.bitrate, !separate_cursor, format).await {
                                     Ok(r) => {
                                         rate.set_fps(r.fps);
+                                        r.capture.set_expected_fps(rate.effective_fps);
                                         running = Some(r);
                                         Ok(())
                                     }
@@ -2530,6 +2743,7 @@ where
                                     None => match Running::start(&backend, &to.id, quality, next_max_edge, rate.bitrate, !separate_cursor, format).await {
                                         Ok(r) => {
                                             rate.set_fps(r.fps);
+                                            r.capture.set_expected_fps(rate.effective_fps);
                                             running = Some(r);
                                             Ok(())
                                         }
@@ -2607,6 +2821,7 @@ where
                             Err(e) => {
                                 if let Ok(r) = Running::start(&backend, &display, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
                                     rate.set_fps(r.fps);
+                                    r.capture.set_expected_fps(rate.effective_fps);
                                     running = Some(r);
                                 }
                                 Some(format!("{e:#}"))
@@ -2626,12 +2841,14 @@ where
                                         matched_vdd_display = None;
                                         if let Ok(r) = Running::start(&backend, &display, quality, current_max_long_edge, rate.bitrate, !separate_cursor, format).await {
                                             rate.set_fps(r.fps);
+                                            r.capture.set_expected_fps(rate.effective_fps);
                                             running = Some(r);
                                         }
                                         Some(format!("动态虚拟屏已建立但无法抓屏：{e:#}"))
                                     }
                                     Ok(r) => {
                                         rate.set_fps(r.fps);
+                                        r.capture.set_expected_fps(rate.effective_fps);
                                         running = Some(r);
                                         host_long_edge = next_edge;
                                         adaptive_scale = next_adaptive;
@@ -2681,6 +2898,7 @@ where
                                 Err(e) => Some(format!("已恢复实体桌面但抓屏失败：{e:#}")),
                                 Ok(r) => {
                                     rate.set_fps(r.fps);
+                                    r.capture.set_expected_fps(rate.effective_fps);
                                     running = Some(r);
                                     host_long_edge = to_edge;
                                     adaptive_scale = next_adaptive;
@@ -2830,7 +3048,8 @@ where
                 if let Some(age) = oldest {
                     diag.max_oldest = diag.max_oldest.max(age);
                 }
-                if paused.is_none() && !rate.may_send(oldest) {
+                let blocked_this_tick = paused.is_none() && !rate.may_send(oldest);
+                if blocked_this_tick {
                     diag.blocked += 1;
                 }
                 if diag.since.elapsed() >= HOST_DIAG_EVERY {
@@ -2848,8 +3067,25 @@ where
                     r.capture.set_bitrate(b);
                 }
                 let now = Instant::now();
+                if paused.is_none()
+                    && let Some(efps) = rate.update_effective_fps(now, blocked_this_tick, inflight.len(), oldest)
+                    && let Some(r) = running.as_ref()
+                {
+                    debug!(effective_fps = efps, target_fps = r.fps, inflight = inflight.len(), "远程画面动态调整期望帧率");
+                    r.capture.set_expected_fps(efps);
+                    if efps >= r.fps {
+                        next_demand_at = None;
+                    }
+                }
                 if let Some(r) = running.as_mut()
-                    && let Some(new_tier) = adaptive_scale.tick(now, rate.bitrate, rate.effective_max(), rate.is_congested_recently(now), paused.is_some())
+                    && let Some(new_tier) = adaptive_scale.tick(
+                        now,
+                        quality,
+                        rate.bitrate,
+                        rate.effective_max(),
+                        rate.is_queue_congested_recently(now),
+                        paused.is_some(),
+                    )
                 {
                     info!(percent = new_tier.percent(), bitrate = rate.bitrate, "弱网自适应调整捕获分辨率");
                     if let Err(e) = apply_adaptive_scale(
@@ -3448,33 +3684,60 @@ mod tests {
     fn still_crisp_waits_for_idle_and_input_debounce() {
         let mut ctrl = StillCrispController::new(true);
         let t0 = Instant::now();
-        ctrl.on_frame_sent(t0, false, 2_000_000, Quality::Balanced, 100);
+        ctrl.on_frame_sent(t0, false, 2_000_000, Quality::Balanced, 100, 8_000);
         // 200ms 时还没满 400ms
-        assert_eq!(ctrl.poll(t0 + Duration::from_millis(200), false, 2_000_000, 16_000_000), None);
+        assert_eq!(ctrl.poll(t0 + Duration::from_millis(200), false, 2_000_000, 16_000_000, false, false), None);
         // 键鼠操作重置静止计时
         let t_input = t0 + Duration::from_millis(250);
         ctrl.on_input(t_input);
-        assert_eq!(ctrl.poll(t0 + Duration::from_millis(450), false, 2_000_000, 16_000_000), None);
+        assert_eq!(ctrl.poll(t0 + Duration::from_millis(450), false, 2_000_000, 16_000_000, false, false), None);
         // 暂停期间不触发
-        assert_eq!(ctrl.poll(t_input + STILL_CRISP_IDLE + Duration::from_millis(10), true, 2_000_000, 16_000_000), None);
+        assert_eq!(ctrl.poll(t_input + STILL_CRISP_IDLE + Duration::from_millis(10), true, 2_000_000, 16_000_000, false, false), None);
         // 恢复后满静止窗口，触发一次且给出增强码率
-        let boost = ctrl.poll(t_input + STILL_CRISP_IDLE + Duration::from_millis(20), false, 2_000_000, 16_000_000);
+        let boost = ctrl.poll(t_input + STILL_CRISP_IDLE + Duration::from_millis(20), false, 2_000_000, 16_000_000, false, false);
         assert_eq!(boost, Some(16_000_000));
         // 在途未完成前、及补清晰关键帧发出后，不再重复触发
-        assert_eq!(ctrl.poll(t_input + Duration::from_secs(5), false, 2_000_000, 16_000_000), None);
-        ctrl.on_frame_sent(t_input + Duration::from_millis(450), true, 16_000_000, Quality::Balanced, 100);
-        assert_eq!(ctrl.poll(t_input + Duration::from_secs(6), false, 2_000_000, 16_000_000), None);
+        assert_eq!(ctrl.poll(t_input + Duration::from_secs(5), false, 2_000_000, 16_000_000, false, false), None);
+        ctrl.on_frame_sent(t_input + Duration::from_millis(450), true, 16_000_000, Quality::Balanced, 100, 40_000);
+        assert_eq!(ctrl.poll(t_input + Duration::from_secs(6), false, 2_000_000, 16_000_000, false, false), None);
     }
 
     #[test]
     fn still_crisp_skips_when_disabled() {
         let mut ctrl = StillCrispController::new(false);
         let t0 = Instant::now();
-        ctrl.on_frame_sent(t0, false, 1_000_000, Quality::Smooth, 100);
-        assert_eq!(ctrl.poll(t0 + Duration::from_secs(5), false, 1_000_000, 4_000_000), None);
+        ctrl.on_frame_sent(t0, false, 1_000_000, Quality::Smooth, 100, 8_000);
+        assert_eq!(ctrl.poll(t0 + Duration::from_secs(5), false, 1_000_000, 4_000_000, false, false), None);
         ctrl.set_enabled(true);
-        ctrl.on_frame_sent(t0 + Duration::from_secs(6), false, 1_000_000, Quality::Smooth, 100);
-        assert!(ctrl.poll(t0 + Duration::from_secs(7), false, 1_000_000, 4_000_000).is_some());
+        ctrl.on_frame_sent(t0 + Duration::from_secs(6), false, 1_000_000, Quality::Smooth, 100, 8_000);
+        assert!(ctrl.poll(t0 + Duration::from_secs(7), false, 1_000_000, 4_000_000, false, false).is_some());
+    }
+
+    #[test]
+    fn still_crisp_defers_without_busy_spin_and_ignores_cursor_blink() {
+        let mut ctrl = StillCrispController::new(true);
+        let t0 = Instant::now();
+        ctrl.on_frame_sent(t0, false, 1_500_000, Quality::Balanced, 100, 8_000);
+        let ready_at = t0 + STILL_CRISP_IDLE + Duration::from_millis(10);
+        // 拥塞/积压时推迟触发，且必须把 next_deadline 推进到未来，防止 select 100% 忙等
+        assert_eq!(ctrl.poll(ready_at, false, 1_500_000, 16_000_000, true, true), None);
+        let deferred = ctrl.next_deadline(false, true).expect("应存在推迟后的截止时间");
+        assert!(deferred >= ready_at + STILL_CRISP_DEFER, "推迟后 next_deadline 必须严格前进");
+
+        // 链路恢复干净后触发，弱网/高往返限速态封顶 3x (4.5M) 而不是 16M
+        let boost = ctrl.poll(deferred + Duration::from_millis(1), false, 1_500_000, 16_000_000, false, true);
+        assert_eq!(boost, Some(4_500_000));
+        ctrl.on_frame_sent(deferred + Duration::from_millis(50), true, 4_500_000, Quality::Balanced, 100, 35_000);
+
+        // 刚补完清晰后，光标闪烁（<2048 字节微小 P 帧）不应重新武装补清晰循环
+        ctrl.on_frame_sent(deferred + Duration::from_secs(1), false, 1_500_000, Quality::Balanced, 100, 400);
+        assert_eq!(ctrl.next_deadline(false, true), None);
+
+        // 收到键鼠输入后即使随后画面只变动 500 字节，也重新武装
+        let t_in = deferred + Duration::from_secs(2);
+        ctrl.on_input(t_in);
+        ctrl.on_frame_sent(t_in + Duration::from_millis(50), false, 1_500_000, Quality::Balanced, 100, 500);
+        assert!(ctrl.next_deadline(false, true).is_some());
     }
 
     #[test]
@@ -3482,32 +3745,112 @@ mod tests {
         let mut ctrl = AdaptiveScaleController::new(true);
         assert_eq!(ctrl.tier(), ScaleTier::Full);
         let mut now = Instant::now();
-        // 初态拥塞未满 4 秒不降
-        assert_eq!(ctrl.tick(now, 1_000_000, 16_000_000, true, false), None);
+        // 初态拥塞未满 8 秒不降
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 700_000, 16_000_000, true, false), None);
         now += ADAPTIVE_DOWN_CONGESTED_FOR;
-        assert_eq!(ctrl.tick(now, 1_000_000, 16_000_000, true, false), Some(ScaleTier::Reduced75));
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 700_000, 16_000_000, true, false), Some(ScaleTier::Reduced75));
         // 冷却期内即使持续拥塞也不连跳
         now += Duration::from_secs(2);
-        assert_eq!(ctrl.tick(now, 800_000, 16_000_000, true, false), None);
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 600_000, 16_000_000, true, false), None);
         // 冷却+持续窗口后降到 55%
         now += ADAPTIVE_STEP_COOLDOWN;
-        assert_eq!(ctrl.tick(now, 800_000, 16_000_000, true, false), None);
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 600_000, 16_000_000, true, false), None);
         now += ADAPTIVE_DOWN_CONGESTED_FOR;
-        assert_eq!(ctrl.tick(now, 800_000, 16_000_000, true, false), Some(ScaleTier::Half55));
-        // 带宽恢复不足 10 秒不回升
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 600_000, 16_000_000, true, false), Some(ScaleTier::Half55));
+        // 带宽恢复不足 6 秒不回升
         now += ADAPTIVE_STEP_COOLDOWN + Duration::from_secs(3);
-        assert_eq!(ctrl.tick(now, 12_000_000, 16_000_000, false, false), None);
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 1_500_000, 16_000_000, false, false), None);
         // 满恢复窗口回升到 75%，再满窗口回到 100%
         now += ADAPTIVE_UP_HEALTHY_FOR;
-        assert_eq!(ctrl.tick(now, 12_000_000, 16_000_000, false, false), Some(ScaleTier::Reduced75));
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 1_500_000, 16_000_000, false, false), Some(ScaleTier::Reduced75));
         now += ADAPTIVE_STEP_COOLDOWN;
-        assert_eq!(ctrl.tick(now, 12_000_000, 16_000_000, false, false), None);
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 1_500_000, 16_000_000, false, false), None);
         now += ADAPTIVE_UP_HEALTHY_FOR;
-        assert_eq!(ctrl.tick(now, 12_000_000, 16_000_000, false, false), Some(ScaleTier::Full));
+        assert_eq!(ctrl.tick(now, Quality::Balanced, 1_500_000, 16_000_000, false, false), Some(ScaleTier::Full));
         // 关闭开关时立即重置回 Full
         ctrl.tier = ScaleTier::Half55;
         assert_eq!(ctrl.set_enabled(false, now), Some(ScaleTier::Full));
         assert_eq!(ctrl.tier(), ScaleTier::Full);
+    }
+
+    #[test]
+    fn adaptive_scale_never_downscales_sharp_or_flat_rtt_loss() {
+        let mut ctrl = AdaptiveScaleController::new(true);
+        let t0 = Instant::now();
+        // 清晰档无论码率多低都维持 100% 原生分辨率
+        assert_eq!(ctrl.tick(t0, Quality::Sharp, 400_000, 60_000_000, true, false), None);
+        assert_eq!(ctrl.tick(t0 + Duration::from_secs(20), Quality::Sharp, 400_000, 60_000_000, true, false), None);
+        assert_eq!(ctrl.tier(), ScaleTier::Full);
+
+        // 均衡档在 1.2 Mbps（> 900 kbps）或无真排队拥塞（平 RTT 随机丢包）下不缩分辨率
+        assert_eq!(ctrl.tick(t0, Quality::Balanced, 1_200_000, 16_000_000, true, false), None);
+        assert_eq!(ctrl.tick(t0 + Duration::from_secs(20), Quality::Balanced, 1_200_000, 16_000_000, true, false), None);
+        assert_eq!(ctrl.tick(t0 + Duration::from_secs(40), Quality::Balanced, 500_000, 16_000_000, false, false), None);
+        assert_eq!(ctrl.tier(), ScaleTier::Full);
+    }
+
+    #[test]
+    fn flat_rtt_retransmit_requires_three_ticks_and_1m_relay_can_still_back_off() {
+        let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(180));
+        rate.set_link(Duration::from_millis(180), Duration::from_millis(195), 16_000_000);
+        let start = rate.bitrate;
+        // 2 RTT 重传（delay 560ms -> queue ~380ms <= 420ms）：不算拥堵
+        for _ in 0..4 {
+            rate.on_ack(Duration::from_millis(560), 8_000);
+        }
+        assert!(rate.tick(Some(Duration::from_millis(560))).is_none());
+        assert_eq!(rate.bitrate, start);
+
+        // 超过 2 RTT 容忍上限（delay 800ms -> queue ~620ms）：前两周期只累加不砍速，第 3 周期才降速且不标真排队拥塞
+        for round in 0..3 {
+            rate.last_decrease = Instant::now() - DECREASE_GAP;
+            for _ in 0..4 {
+                rate.on_ack(Duration::from_millis(800), 8_000);
+            }
+            let res = rate.tick(None);
+            if round < 2 {
+                assert!(res.is_none(), "第 {} 个平 RTT 超阈值周期不应立刻砍码率", round + 1);
+            } else {
+                assert!(res.is_some(), "连续第 3 个周期应温和退让");
+                assert!(rate.is_congested_recently(Instant::now()));
+                assert!(!rate.is_queue_congested_recently(Instant::now()), "平 RTT 丢包不应触发真排队降分");
+            }
+        }
+
+        // 1 Mbps 自定义中继：即使在清晰档下也必须旁路直连保底，允许真排队拥塞正常降速且绝不反向拉高
+        let mut relay_rate = RateControl::new(Quality::Sharp, Duration::from_millis(40));
+        relay_rate.set_relay_cap(Some(1_000_000));
+        assert_eq!(relay_rate.bitrate, 1_000_000);
+        for _ in 0..5 {
+            relay_rate.on_ack(Duration::from_millis(300), 4_000);
+        }
+        let next = relay_rate.tick(None).expect("1M 中继真拥堵必须允许降码率");
+        assert!(next < 1_000_000 && next >= MIN_BITRATE, "1M 中继退让结果异常：{next}");
+    }
+
+    #[test]
+    fn effective_fps_paces_down_on_backlog_and_recovers() {
+        let mut rate = RateControl::new(Quality::Balanced, Duration::from_millis(180));
+        rate.set_fps(60);
+        rate.set_link(Duration::from_millis(180), Duration::from_millis(190), 16_000_000);
+        let t0 = Instant::now();
+        // 连续 4 个阻塞周期（1 秒）：60 -> 30
+        for i in 0..3 {
+            assert_eq!(rate.update_effective_fps(t0 + Duration::from_millis(250 * i), true, 8, Some(Duration::from_millis(400))), None);
+        }
+        assert_eq!(rate.update_effective_fps(t0 + Duration::from_millis(750), true, 8, Some(Duration::from_millis(400))), Some(30));
+        assert_eq!(rate.fps, 60, "屏幕目标帧率不变，避免破坏高刷码率上限");
+        // 再持续阻塞 4 周期：30 -> 20
+        for i in 0..3 {
+            assert_eq!(rate.update_effective_fps(t0 + Duration::from_millis(1000 + 250 * i), true, 8, Some(Duration::from_millis(400))), None);
+        }
+        assert_eq!(rate.update_effective_fps(t0 + Duration::from_millis(1750), true, 8, Some(Duration::from_millis(400))), Some(20));
+        // 连续 4 秒健康（即使在途 4 帧但延迟平稳）回升：20 -> 30 -> 60
+        let t_ok = t0 + Duration::from_secs(3);
+        assert_eq!(rate.update_effective_fps(t_ok, false, 4, Some(Duration::from_millis(200))), None);
+        assert_eq!(rate.update_effective_fps(t_ok + Duration::from_secs(4), false, 4, Some(Duration::from_millis(200))), Some(30));
+        assert_eq!(rate.update_effective_fps(t_ok + Duration::from_secs(5), false, 2, Some(Duration::from_millis(190))), None);
+        assert_eq!(rate.update_effective_fps(t_ok + Duration::from_secs(9), false, 2, Some(Duration::from_millis(190))), Some(60));
     }
 
     #[test]

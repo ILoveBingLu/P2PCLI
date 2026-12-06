@@ -48,6 +48,9 @@ impl ScreenCapture for KeepAwake {
     fn set_max_long_edge(&self, max_long_edge: u32) -> bool {
         self.inner.set_max_long_edge(max_long_edge)
     }
+    fn set_expected_fps(&self, fps: u32) {
+        self.inner.set_expected_fps(fps);
+    }
     fn set_bitrate(&self, bps: u32) {
         self.inner.set_bitrate(bps)
     }
@@ -154,3 +157,42 @@ mod imp {
 }
 
 use imp::Guard;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    struct DummyCapture {
+        expected_fps: AtomicU32,
+        bitrate: AtomicU32,
+    }
+
+    impl ScreenCapture for DummyCapture {
+        fn next_frame(&self) -> BoxFuture<Result<EncodedFrame>> {
+            Box::pin(async { anyhow::bail!("unused") })
+        }
+        fn request_keyframe(&self) {}
+        fn set_bitrate(&self, bps: u32) {
+            self.bitrate.store(bps, Ordering::SeqCst);
+        }
+        fn set_expected_fps(&self, fps: u32) {
+            self.expected_fps.store(fps, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn keep_awake_forwards_expected_fps_and_bitrate() {
+        let inner = Arc::new(DummyCapture {
+            expected_fps: AtomicU32::new(60),
+            bitrate: AtomicU32::new(8_000_000),
+        });
+        let probe = inner.clone();
+        let wrapped = KeepAwake::start_holding(move || Ok(inner as Arc<dyn ScreenCapture>), None).unwrap();
+        wrapped.set_expected_fps(20);
+        wrapped.set_bitrate(2_000_000);
+        assert_eq!(probe.expected_fps.load(Ordering::SeqCst), 20);
+        assert_eq!(probe.bitrate.load(Ordering::SeqCst), 2_000_000);
+    }
+}

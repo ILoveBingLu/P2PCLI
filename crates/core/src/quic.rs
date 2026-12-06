@@ -268,12 +268,19 @@ struct Brutal {
     pkts: PktWindow,
     last_adapt: Instant,
     last_ecn_backoff: Instant,
-    /// 近期交付速率统计窗口
+    /// 近期交付速率与发送饱和度统计窗口
     delivery_since: Instant,
     delivery_bytes: u64,
+    sent_bytes_in_window: u64,
     saturated_in_window: bool,
+    cwnd_limited_in_window: bool,
     last_delivered_bps: u64,
+    last_sent_bps: u64,
     last_delivered_saturated: bool,
+    /// 连续命中浅队列瓶颈条件的刷新窗口数（需连续 2 窗确认，消除静止→突发首窗的 1-RTT 管线滞后假阳性）
+    shallow_bad_windows: u8,
+    /// 最近一次事件时间戳（单调递增，供 window()/metrics() 使用以保持时间确定性）
+    last_now: Instant,
 }
 
 impl Brutal {
@@ -291,9 +298,14 @@ impl Brutal {
             last_ecn_backoff: now,
             delivery_since: now,
             delivery_bytes: 0,
+            sent_bytes_in_window: 0,
             saturated_in_window: false,
+            cwnd_limited_in_window: false,
             last_delivered_bps: 0,
+            last_sent_bps: 0,
             last_delivered_saturated: false,
+            shallow_bad_windows: 0,
+            last_now: now,
         }
     }
 
@@ -307,9 +319,23 @@ impl Brutal {
         self.last_adapt = now;
         self.delivery_since = now;
         self.delivery_bytes = 0;
+        self.sent_bytes_in_window = 0;
         self.saturated_in_window = false;
+        self.cwnd_limited_in_window = false;
         self.last_delivered_bps = 0;
+        self.last_sent_bps = 0;
         self.last_delivered_saturated = false;
+        self.shallow_bad_windows = 0;
+        self.last_now = now;
+    }
+
+    fn touch_now(&mut self, now: Instant) {
+        self.last_now = self.last_now.max(now);
+    }
+
+    fn on_sent(&mut self, now: Instant, bytes: u64) {
+        self.touch_now(now);
+        self.sent_bytes_in_window = self.sent_bytes_in_window.saturating_add(bytes);
     }
 
     fn pacing_bytes_per_sec(&self, now: Instant) -> u64 {
@@ -326,6 +352,7 @@ impl Brutal {
     }
 
     fn adapt(&mut self, now: Instant) {
+        self.touch_now(now);
         if self.fixed_bps.is_some() || self.min_rtt.is_zero() {
             return;
         }
@@ -335,46 +362,74 @@ impl Brutal {
         }
         self.last_adapt = now;
 
-        // 每 0.8 秒以上刷新一次实测交付速率
+        // 统计窗口随 RTT 伸缩（至少 0.8 秒或 4 个 RTT），避免单帧突发受 1-RTT 管线滞后影响
+        let mut delivery_refreshed = false;
+        let min_span = Duration::from_millis(800).max(self.srtt.saturating_mul(4));
         let del_span = now.saturating_duration_since(self.delivery_since);
-        if del_span >= Duration::from_millis(800) {
+        if del_span >= min_span {
+            let pacing_bytes_s = self.pacing_bytes_per_sec(now);
+            let pacing_bps = pacing_bytes_s.saturating_mul(8);
+            let srtt_s = self.srtt.max(Duration::from_millis(10)).as_secs_f64();
+            let cwnd_bps = (self.cwnd_for(pacing_bytes_s) as f64 * 8.0 / srtt_s) as u64;
+            let send_cap_bps = pacing_bps.min(cwnd_bps).max(BRUTAL_MIN_BPS);
+
             self.last_delivered_bps = (self.delivery_bytes as f64 * 8.0 / del_span.as_secs_f64()) as u64;
-            self.last_delivered_saturated = self.saturated_in_window;
+            self.last_sent_bps = (self.sent_bytes_in_window as f64 * 8.0 / del_span.as_secs_f64()) as u64;
+
+            // 仅凭单次多包帧的 !app_limited 不足以判定链路打满：需窗口内真实发包速率逼近当前发送上限
+            let pacing_saturated =
+                self.saturated_in_window && self.last_sent_bps >= (send_cap_bps as f64 * 0.78) as u64;
+            let cwnd_saturated =
+                self.cwnd_limited_in_window && self.last_sent_bps >= (cwnd_bps as f64 * 0.75) as u64;
+            self.last_delivered_saturated = pacing_saturated || cwnd_saturated;
+
             self.delivery_since = now;
             self.delivery_bytes = 0;
+            self.sent_bytes_in_window = 0;
             self.saturated_in_window = false;
+            self.cwnd_limited_in_window = false;
+            delivery_refreshed = true;
         }
 
         let queue = self.srtt.saturating_sub(self.min_rtt);
         let queue_high = (self.min_rtt / 3).clamp(Duration::from_millis(25), Duration::from_millis(80));
-        let queue_low = (self.min_rtt / 8).clamp(Duration::from_millis(10), Duration::from_millis(25));
+        let queue_low = (self.min_rtt / 5).clamp(Duration::from_millis(12), Duration::from_millis(45));
         let ack_rate = self.pkts.ack_rate(now, BRUTAL_MIN_SAMPLES);
 
         if queue > queue_high {
-            // 队列明显膨胀：真拥塞，主动回退目标速率
-            let mut next = (self.target_bps as f64 * 0.80) as u64;
-            if self.last_delivered_bps > 0 {
+            // 队列明显膨胀：真拥塞，主动回退目标速率；未打满发送上限时仅温和回退 15%，避免低码率视频抖动一刀跌回 2 Mbps
+            self.shallow_bad_windows = 0;
+            let mut next = (self.target_bps as f64 * 0.85) as u64;
+            if self.last_delivered_saturated && self.last_delivered_bps > 0 {
                 next = next.min((self.last_delivered_bps as f64 * 1.15) as u64);
             }
             self.target_bps = next.max(BRUTAL_MIN_BPS);
             return;
         }
 
-        // 浅队列瓶颈防风暴：若链路饱和发包且持续丢包，但实测交付速率远低于目标有效带宽，
-        // 说明并非大管道上的随机丢包，而是撞上了小缓冲的物理带宽上限（随机丢包下发送 target/ack_rate 应交付接近 target）
+        if !delivery_refreshed {
+            return;
+        }
+
+        // 浅队列瓶颈防风暴：若链路持续打满发送上限且丢包明显，但实测交付速率远低于目标有效带宽，
+        // 说明撞上了小缓冲的物理带宽上限。连续 2 个统计窗口确认后再钳回实测交付速率，避开静止→突发首窗的 1-RTT 管线滞后
         if self.last_delivered_saturated
             && self.last_delivered_bps > 0
             && ack_rate < 0.90
             && (self.last_delivered_bps as f64) < (self.target_bps as f64) * 0.72
         {
-            let clamped = (self.last_delivered_bps as f64 * 1.15) as u64;
-            self.target_bps = clamped.clamp(BRUTAL_MIN_BPS, self.target_bps);
+            self.shallow_bad_windows = self.shallow_bad_windows.saturating_add(1);
+            if self.shallow_bad_windows >= 2 {
+                let clamped = (self.last_delivered_bps as f64 * 1.15) as u64;
+                self.target_bps = clamped.clamp(BRUTAL_MIN_BPS, self.target_bps);
+                self.shallow_bad_windows = 0;
+            }
             return;
         }
+        self.shallow_bad_windows = 0;
 
-        // 延迟平稳且确实在用满当前额度（非 app 受限）：温和上探带宽
-        let active_enough = self.saturated_in_window
-            || self.last_delivered_saturated
+        // 延迟平稳且确实在用满当前额度（非 app 受限）：温和上探带宽，且上探分支绝不反向压低 target_bps
+        let active_enough = self.last_delivered_saturated
             || (self.last_delivered_bps > 0 && (self.last_delivered_bps as f64) >= (self.target_bps as f64) * 0.65);
         if queue <= queue_low && active_enough {
             let mut next = (self.target_bps as f64 * 1.15) as u64;
@@ -382,15 +437,18 @@ impl Brutal {
                 let probe_cap = ((self.last_delivered_bps as f64 * 1.45) as u64).max(BRUTAL_MIN_PROBED_BPS);
                 next = next.min(probe_cap);
             }
+            next = next.max(self.target_bps);
             self.target_bps = next.clamp(BRUTAL_MIN_BPS, BRUTAL_MAX_TARGET_BPS);
         }
     }
 
     fn on_cwnd_limited(&mut self) {
+        self.cwnd_limited_in_window = true;
         self.saturated_in_window = true;
     }
 
     fn on_ack(&mut self, now: Instant, bytes: u64, app_limited: bool, rtt: &RttEstimator) {
+        self.touch_now(now);
         self.pkts.on_ack(now);
         self.delivery_bytes = self.delivery_bytes.saturating_add(bytes);
         if !app_limited {
@@ -411,10 +469,12 @@ impl Brutal {
     }
 
     fn on_packet_lost(&mut self, now: Instant) {
+        self.touch_now(now);
         self.pkts.on_loss(now);
     }
 
     fn on_congestion_event(&mut self, now: Instant, is_persistent_congestion: bool, is_ecn: bool) {
+        self.touch_now(now);
         if self.fixed_bps.is_some() {
             return;
         }
@@ -432,14 +492,12 @@ impl Brutal {
     }
 
     fn window(&self) -> u64 {
-        let now = Instant::now();
-        let pacing = self.pacing_bytes_per_sec(now);
+        let pacing = self.pacing_bytes_per_sec(self.last_now);
         self.cwnd_for(pacing)
     }
 
     fn metrics(&self) -> ControllerMetrics {
-        let now = Instant::now();
-        let pacing = self.pacing_bytes_per_sec(now);
+        let pacing = self.pacing_bytes_per_sec(self.last_now);
         let cwnd = self.cwnd_for(pacing);
         let mut m = ControllerMetrics::default();
         m.congestion_window = cwnd;
@@ -527,6 +585,9 @@ impl Controller for Adaptive {
         if self.feed_bbr() {
             self.bbr.on_sent(now, bytes, largest_pn);
         }
+        if self.feed_brutal() {
+            self.brutal.on_sent(now, bytes);
+        }
     }
 
     fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {
@@ -535,6 +596,9 @@ impl Controller for Adaptive {
         }
         if self.feed_bbr() {
             self.bbr.on_packet_sent(now, bytes, pn);
+        }
+        if self.feed_brutal() {
+            self.brutal.touch_now(now);
         }
     }
 
@@ -578,6 +642,9 @@ impl Controller for Adaptive {
         }
         if self.feed_bbr() {
             self.bbr.on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        }
+        if self.feed_brutal() {
+            self.brutal.touch_now(now);
         }
     }
 
@@ -750,21 +817,122 @@ mod tests {
         b.adapt(t0 + Duration::from_millis(600));
         assert!(b.target_bps < before, "RTT 膨胀时应主动降速");
 
-        // 浅队列瓶颈：RTT 没膨胀，但饱和发包交付远低于目标带宽且在丢包 → 应钳回交付速率附近
+        // 浅队列瓶颈：RTT 没膨胀，但连续 2 个统计窗口都打满发送上限却交付远低于目标带宽且在丢包 → 钳回实测交付速率附近
         let t1 = t0 + Duration::from_secs(2);
         let mut b2 = Brutal::new(t1, 1452, None);
         b2.target_bps = 60_000_000;
         b2.min_rtt = Duration::from_millis(80);
         b2.srtt = Duration::from_millis(86); // 浅队列仅涨 6ms
-        b2.last_delivered_bps = 20_000_000;
-        b2.last_delivered_saturated = true;
-        for _ in 0..70 {
-            b2.pkts.on_ack(t1);
+        for w in 0..2 {
+            let tw = t1 + Duration::from_millis(900 * (w + 1));
+            for _ in 0..70 {
+                b2.pkts.on_ack(tw);
+            }
+            for _ in 0..30 {
+                b2.pkts.on_loss(tw);
+            }
+            // 目标 60M / ack_rate 0.70 ≈ 85.7M 发包，但受 768 KB cwnd (≈71.5M) 限速，打满 70M 发送仅交付 20M
+            b2.on_sent(tw, 7_875_000); // 70 Mbps * 0.9s / 8
+            b2.delivery_bytes = 2_250_000; // 20 Mbps * 0.9s / 8
+            b2.saturated_in_window = true;
+            b2.adapt(tw);
+            if w == 0 {
+                assert_eq!(b2.target_bps, 60_000_000, "首个异常窗口只累加确认，不立刻砍速");
+            }
         }
-        for _ in 0..30 {
-            b2.pkts.on_loss(t1);
+        assert!(b2.target_bps <= 25_000_000, "连续两窗命中浅队列瓶颈应钳回实测交付速率附近，实际 {}", b2.target_bps);
+    }
+
+    #[test]
+    fn brutal_bursty_desktop_video_does_not_pin_to_min_bps() {
+        // 模拟上海↔新加坡 190ms / 30% 随机丢包下的突发桌面视频（1~8.5 Mbps），
+        // 即使每帧多包突发都会把 app_limited 拉成 false，也不得误触发浅队列钳制把带宽估计砍死到 2 Mbps
+        let t0 = Instant::now();
+        let mut b = Brutal::new(t0, 1452, None);
+        b.target_bps = 16_000_000;
+        b.min_rtt = Duration::from_millis(180);
+        b.srtt = Duration::from_millis(190);
+        for w in 0..12 {
+            let tw = t0 + Duration::from_millis(900 * (w + 1));
+            for _ in 0..70 {
+                b.pkts.on_ack(tw);
+            }
+            for _ in 0..30 {
+                b.pkts.on_loss(tw);
+            }
+            let delivered_bps = if w % 3 == 0 { 8_500_000.0 } else { 1_800_000.0 };
+            let sent_bps = delivered_bps / 0.70;
+            b.on_sent(tw, (sent_bps * 0.9 / 8.0) as u64);
+            b.delivery_bytes = (delivered_bps * 0.9 / 8.0) as u64;
+            b.saturated_in_window = true; // 模拟 noq PathBlocked::Pacing 锁存
+            b.adapt(tw);
         }
-        b2.adapt(t1 + Duration::from_millis(600));
-        assert!(b2.target_bps <= 25_000_000, "浅队列瓶颈应钳回实测交付速率附近，实际 {}", b2.target_bps);
+        assert!(
+            b.target_bps >= 16_000_000,
+            "突发桌面视频不应把 Brutal 带宽估计压垮到 2 Mbps，实际 {}",
+            b.target_bps
+        );
+    }
+
+    #[test]
+    fn brutal_idle_to_burst_single_window_does_not_false_clamp() {
+        // 静止→突发首窗因 1-RTT 管线滞后，可能出现 sent 接近满载但 delivered 暂低于 0.72*target；
+        // 次窗在途 ACK 补齐后交付回正，绝不误砍 target_bps
+        let t0 = Instant::now();
+        let mut b = Brutal::new(t0, 1452, None);
+        b.target_bps = 16_000_000;
+        b.min_rtt = Duration::from_millis(185);
+        b.srtt = Duration::from_millis(190);
+        // 窗口 1：刚从静止起步，sent ≈ 0.94 * pacing_bps (20M)，但末尾 190ms 仍在途导致 delivered 只有 11M (< 11.52M)
+        let t1 = t0 + Duration::from_millis(900);
+        for _ in 0..75 {
+            b.pkts.on_ack(t1);
+        }
+        for _ in 0..25 {
+            b.pkts.on_loss(t1);
+        }
+        b.on_sent(t1, (20_000_000.0 * 0.9 / 8.0) as u64);
+        b.delivery_bytes = (11_000_000.0 * 0.9 / 8.0) as u64;
+        b.saturated_in_window = true;
+        b.adapt(t1);
+        assert_eq!(b.target_bps, 16_000_000);
+        assert_eq!(b.shallow_bad_windows, 1);
+
+        // 窗口 2：管线稳定，delivered 达到 15M (>= 11.52M)，清零计数器且保持 target_bps 不降
+        let t2 = t1 + Duration::from_millis(900);
+        for _ in 0..75 {
+            b.pkts.on_ack(t2);
+        }
+        for _ in 0..25 {
+            b.pkts.on_loss(t2);
+        }
+        b.on_sent(t2, (20_000_000.0 * 0.9 / 8.0) as u64);
+        b.delivery_bytes = (15_000_000.0 * 0.9 / 8.0) as u64;
+        b.saturated_in_window = true;
+        b.adapt(t2);
+        assert!(b.target_bps >= 16_000_000);
+        assert_eq!(b.shallow_bad_windows, 0);
+    }
+
+    #[test]
+    fn brutal_probe_up_never_reduces_target_bps_and_unsaturated_rtt_spike_is_gentle() {
+        let t0 = Instant::now();
+        let mut b = Brutal::new(t0, 1452, None);
+        b.target_bps = 16_000_000;
+        b.min_rtt = Duration::from_millis(180);
+        b.srtt = Duration::from_millis(190);
+        // 触发上探（delivered = 10.5M >= 0.65*16M），但 probe_cap = 10.5M*1.45 = 15.225M < 16M：不得反向降速
+        let t1 = t0 + Duration::from_millis(900);
+        b.on_sent(t1, (10_500_000.0 * 0.9 / 8.0) as u64);
+        b.delivery_bytes = (10_500_000.0 * 0.9 / 8.0) as u64;
+        b.adapt(t1);
+        assert_eq!(b.target_bps, 16_000_000, "上探分支绝不应把 target_bps 压低");
+
+        // 低负载（非饱和）时遇到偶发 RTT 毛刺：温和退 15%，不按低视频交付率一刀跌回 2 Mbps
+        b.last_delivered_bps = 800_000;
+        b.last_delivered_saturated = false;
+        b.srtt = Duration::from_millis(280); // queue = 100ms > queue_high (60ms)
+        b.adapt(t1 + Duration::from_millis(600));
+        assert!(b.target_bps >= 13_000_000, "非饱和 RTT 毛刺不应跌回 2 Mbps，实际 {}", b.target_bps);
     }
 }
