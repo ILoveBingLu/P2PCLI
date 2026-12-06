@@ -39,6 +39,24 @@ pub const SMART_DROP_V1: &str = "smart_drop_v1";
 pub const RELAY_OFFER_V1: &str = "relay_offer_v1";
 /// 不开远程画面，仅经由低开销控制流独立双向同步剪贴板
 pub const CLIPBOARD_SYNC_V1: &str = "clipboard_sync_v1";
+/// 桌面受控端无条件支持的能力列表（握手时由 `client::handshake` 宣告、`host::serves` 匹配，避免两端清单漂移）
+pub const HOST_CAPABILITIES: &[&str] = &[
+    COLLABORATION_V1,
+    AGENT_MESSAGE_V1,
+    COLLAB_BRIDGE_V1,
+    DIR_PICKER_V1,
+    REMOTE_EDIT_V1,
+    REMOTE_EDIT_V2,
+    REMOTE_LSP_V1,
+    PORT_FORWARD_V1,
+    GIT_V1,
+    REVERSE_FORWARD_V1,
+    RELAY_OFFER_V1,
+    SMART_DROP_V1,
+    SSH_V1,
+    WEB_IDE_V1,
+    WEB_WINDOW_V1,
+];
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
 pub const MAX_FRAME: usize = 1 << 20;
