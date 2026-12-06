@@ -339,13 +339,17 @@ impl Encoder {
         }
     }
 
+    pub fn set_expected_fps(&mut self, fps: u32) {
+        self.fps = fps.max(1);
+    }
+
     pub fn set_crisp(&mut self, on: bool) {
         if on == self.crisp {
             return;
         }
         self.crisp = on;
         if let Some(c) = &self.codec {
-            set_u32(c, &CODECAPI_AVEncCommonQuality, if on { 92 } else { 70 });
+            set_u32(c, &CODECAPI_AVEncCommonQuality, if on { 92 } else { 80 });
             set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, if on { 90 } else { 33 });
         }
     }
