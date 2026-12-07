@@ -545,11 +545,15 @@ impl HostDelegate for UiDelegate {
         Box::pin(friend_relay::withdraw(self.app.clone(), remote, url))
     }
 
-    /// 开着“让好友借用我的网络”时，两边都是受信任设备的加密跳板直接放行
+    /// 开着“让好友借用我的网络”时，两边都是受信任设备的加密跳板直接放行（只有桌面版能开这个开关）
     fn auto_allow_hop(&self) -> bool {
-        self.app
+        #[cfg(desktop)]
+        return self
+            .app
             .try_state::<AppState>()
-            .is_some_and(|state| state.settings.lock().unwrap().friend_relay.as_ref().is_some_and(|c| c.enabled))
+            .is_some_and(|state| state.settings.lock().unwrap().friend_relay.as_ref().is_some_and(|c| c.enabled));
+        #[cfg(mobile)]
+        false
     }
 
     fn approve_hop(&self, req: HopRequest) -> BoxFuture<bool> {

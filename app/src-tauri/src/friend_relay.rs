@@ -4,10 +4,9 @@ use std::net::SocketAddr;
 
 #[cfg(desktop)]
 use p2pcli_core::friend_relay::{FriendRelayConfig, FriendRelayStatus, IssuedTokenRecord};
-use p2pcli_core::friend_relay::token_expires_at;
 use p2pcli_core::host::RelayOfferRequest;
 use p2pcli_core::presence::OfferReply;
-use p2pcli_core::relay::{RelayOfferCard, RelayPoolConfig, canonical_relay_key};
+use p2pcli_core::relay::{RelayOfferCard, RelayPoolConfig, canonical_relay_key, relay_token_expires_at as token_expires_at};
 use p2pcli_core::rendezvous::RdvResponse;
 #[cfg(desktop)]
 use serde::Serialize;

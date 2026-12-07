@@ -240,6 +240,20 @@ impl RelayOfferCard {
     }
 }
 
+/// 读出好友中继口令（`frt1.<内容>.<签名>`）里写的过期时间。不验签名，只用来判断手里的口令还能用多久；
+/// 放在这里而不是 friend_relay，是因为手机配置不编 friend_relay，借用别人中继的一方也要读
+pub fn relay_token_expires_at(token: &str) -> Option<u64> {
+    use base64::Engine as _;
+    #[derive(Deserialize)]
+    struct Claims {
+        exp: u64,
+    }
+    let body = token.trim().strip_prefix("frt1.")?;
+    let payload = body.split('.').next()?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice::<Claims>(&bytes).ok().map(|c| c.exp)
+}
+
 /// 计算 DER 证书的 SHA-256 小写十六进制指纹。
 pub fn cert_sha256_hex(der: &[u8]) -> String {
     hex::encode(Sha256::digest(der))

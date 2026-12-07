@@ -1710,12 +1710,9 @@ impl FriendRelayManager {
     }
 }
 
-/// 读出好友中继口令里写的过期时间（不验签名，只用来判断手里的口令还能用多久）
+/// 读出好友中继口令里写的过期时间（不验签名），见 [`crate::relay::relay_token_expires_at`]
 pub fn token_expires_at(token: &str) -> Option<u64> {
-    let body = token.trim().strip_prefix(TOKEN_PREFIX)?;
-    let payload = body.split('.').next()?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    serde_json::from_slice::<InviteTokenClaims>(&bytes).ok().map(|c| c.exp)
+    crate::relay::relay_token_expires_at(token)
 }
 
 /// 中继地址的主机是不是外面能连的：不是回环、局域网、链路本地、运营商级 NAT 内网
