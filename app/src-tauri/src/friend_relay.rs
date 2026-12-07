@@ -700,6 +700,8 @@ pub(crate) fn spawn_auto_share(app: &AppHandle) {
             let mgr = node.friend_relay().clone();
             let mut mem = a.mem.lock().await;
             if !mgr.is_running() {
+                // 关分享时没来得及收回的（那时这里正忙着），现在补上
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(8), withdraw_lent(&node, &mut mem)).await;
                 if mgr.auto_share() != Default::default() {
                     mgr.set_reach(p2pcli_core::friend_relay::ReachState::Idle);
                     mgr.set_lent(Vec::new());
@@ -915,10 +917,13 @@ async fn withdraw_lent(node: &p2pcli_core::node::Node, mem: &mut AutoShareMem) {
     }
 }
 
-/// 关分享之前：把借出去的都收回（最多等几秒，不耽误关）
+/// 关分享之前：把借出去的都收回（最多等几秒，不耽误关）。后台任务正忙着请好友测、占着记录时不等它，
+/// 它下一轮看到中继停了会自己收回
 #[cfg(desktop)]
 pub(crate) async fn withdraw_before_stop(node: &p2pcli_core::node::Node) {
-    let mut mem = auto_share().mem.lock().await;
+    let Ok(mut mem) = tokio::time::timeout(std::time::Duration::from_secs(3), auto_share().mem.lock()).await else {
+        return;
+    };
     let _ = tokio::time::timeout(std::time::Duration::from_secs(8), withdraw_lent(node, &mut mem)).await;
     *mem = AutoShareMem::default();
 }
