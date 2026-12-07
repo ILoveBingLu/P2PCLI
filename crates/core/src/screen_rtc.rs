@@ -817,6 +817,94 @@ mod tests {
         assert!(back.key);
     }
 
+    /// 随机内容加上防竞争字节（00 00 后面跟 0~3 时插一个 03），像真编码器出的 NAL
+    fn nal(header: &[u8], len: usize) -> Vec<u8> {
+        let mut out = header.to_vec();
+        let mut zeros = 0;
+        while out.len() < len {
+            // 多来点 0，逼出防竞争的情况
+            let b: u8 = if rand::random::<u8>() < 40 { 0 } else { rand::random() };
+            if zeros >= 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        // NAL 不以 0 结尾（真码流最后有 rbsp 停止位）
+        out.push(0x80);
+        out
+    }
+
+    fn frame(nals: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for n in nals {
+            out.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            out.extend_from_slice(n);
+        }
+        out
+    }
+
+    fn has_lan_address() -> bool {
+        let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") else { return false };
+        if s.connect("192.0.2.1:9").is_err() {
+            return false;
+        }
+        s.local_addr().is_ok_and(|a| !a.ip().is_loopback() && !a.ip().is_unspecified())
+    }
+
+    /// 两头真的打通 WebRTC：H.264、H.265 的帧（含要分片的大关键帧、多个 NAL、防竞争字节）一字不差地到，帧号对得上
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frames_arrive_byte_exact_over_webrtc() {
+        if !has_lan_address() {
+            eprintln!("本机没有网卡地址，跳过");
+            return;
+        }
+        let (hs_tx, mut hs_rx) = mpsc::unbounded_channel();
+        let (vs_tx, mut vs_rx) = mpsc::unbounded_channel();
+        let (f_tx, mut f_rx) = mpsc::channel(FRAME_QUEUE);
+        let host = Arc::new(RtcLink::host(hs_tx, 8_000_000).await.unwrap());
+        let viewer = Arc::new(RtcLink::viewer(vs_tx, f_tx).await.unwrap());
+        let (h, v) = (host.clone(), viewer.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(sig) = hs_rx.recv() => v.signal(sig),
+                    Some(sig) = vs_rx.recv() => h.signal(sig),
+                    else => break,
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(host.state.connected() && viewer.state.connected()) {
+            assert!(Instant::now() < deadline, "10 秒内要打通");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut seq = 0u64;
+        for codec in [VideoCodec::H264, VideoCodec::H265] {
+            let (idr, p, sei): (&[u8], &[u8], &[u8]) = match codec {
+                VideoCodec::H264 => (&[0x65], &[0x41], &[0x06]),
+                VideoCodec::H265 => (&[0x26, 0x01], &[0x02, 0x01], &[0x4E, 0x01]),
+            };
+            for i in 0..30 {
+                seq += 1;
+                let key = i % 10 == 0;
+                let data = if key {
+                    frame(&[nal(sei, 40), nal(idr, 300_000)])
+                } else {
+                    frame(&[nal(p, 5_000 + i * 700), nal(p, 900)])
+                };
+                let tag = FrameTag { seq, ts_us: seq * 16_667, key, cfg_gen: 1 };
+                host.send_frame(tag, codec, &data);
+                let got = tokio::time::timeout(Duration::from_secs(5), f_rx.recv()).await.expect("5 秒内要收到").unwrap();
+                assert_eq!(got.tag, tag, "{codec:?} 第 {i} 帧帧号对不上");
+                assert!(got.contiguous);
+                assert_eq!(crate::screen::annexb_to_lengths_any(&got.data), data, "{codec:?} 第 {i} 帧内容不一样");
+            }
+        }
+    }
+
     #[test]
     fn stun_xor_mapped_address() {
         let txid = [7u8; 12];

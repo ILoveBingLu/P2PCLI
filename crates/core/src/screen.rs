@@ -3864,7 +3864,7 @@ impl Merged {
 }
 
 /// Annex B 转成每个 NAL 带 4 字节长度，原样保留所有 NAL（不挑参数集，H.264、H.265 都适用）
-fn annexb_to_lengths_any(data: &[u8]) -> Vec<u8> {
+pub(crate) fn annexb_to_lengths_any(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 16);
     for nal in split_annexb(data) {
         if nal.is_empty() {
