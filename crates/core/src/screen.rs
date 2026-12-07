@@ -2603,7 +2603,9 @@ where
                     let via_rtc = writer_rtc.as_ref().is_some_and(|r| r.state.connected());
                     if via_rtc != last_via_rtc {
                         last_via_rtc = via_rtc;
-                        if !tag.key {
+                        // WebRTC 断了回到 QUIC：路上的帧多半丢了，从关键帧重新开始。
+                        // 刚接通改走 WebRTC 不用：观看方按帧序号合并两条路，真乱了序它自己要关键帧
+                        if !via_rtc && !tag.key {
                             wait_key = true;
                             writer_dropped_flag.store(true, Ordering::Release);
                             continue;
@@ -2759,14 +2761,16 @@ where
             need_key = true;
             inflight.clear();
         }
-        // WebRTC 接通、断开：视频换路，从关键帧重新开始；观看方丢了包要关键帧也在这里接
+        // WebRTC 接通、断开：视频换路。断了回 QUIC 时路上的帧都丢了，清掉在途帧、从关键帧重新开始
         if let Some(link) = &rtc {
             let now_rtc = link.state.connected();
             if now_rtc != rtc_route {
                 rtc_route = now_rtc;
                 info!(webrtc = now_rtc, "远程画面换路：{}", if now_rtc { "视频改走 WebRTC" } else { "视频走 QUIC" });
-                need_key = true;
-                inflight.clear();
+                if !now_rtc {
+                    need_key = true;
+                    inflight.clear();
+                }
             }
             if link.state.take_keyframe_request() {
                 need_key = true;
