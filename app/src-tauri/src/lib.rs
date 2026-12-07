@@ -486,17 +486,18 @@ impl HostDelegate for UiDelegate {
     }
 
     /// 本机壁纸小图：主人没关分享才给；手机、没有桌面的系统读不到就是没有
-    fn wallpaper(&self) -> Option<p2pcli_core::host::WallpaperImage> {
+    fn wallpaper(&self, fresh: bool) -> Option<p2pcli_core::host::WallpaperImage> {
         let state = self.app.try_state::<AppState>()?;
         if state.settings.lock().unwrap().wallpaper_share_off {
             return None;
         }
         #[cfg(desktop)]
         {
-            p2pcli_screen::wallpaper::thumbnail().map(|w| p2pcli_core::host::WallpaperImage { tag: w.tag, jpeg: w.jpeg })
+            p2pcli_screen::wallpaper::thumbnail(fresh).map(|w| p2pcli_core::host::WallpaperImage { tag: w.tag, jpeg: w.jpeg })
         }
         #[cfg(mobile)]
         {
+            let _ = fresh;
             None
         }
     }
@@ -1566,7 +1567,8 @@ fn remove_paired(state: State<'_, AppState>, endpoint_id: String) -> Result<(), 
 /// 马上把连接历史里的设备探一遍
 #[tauri::command]
 fn refresh_devices(state: State<'_, AppState>) {
-    state.node().prober.refresh_now();
+    // 用户手动点的刷新：壁纸也一起重新拿
+    state.node().prober.refresh_with_wallpapers();
 }
 
 #[tauri::command]

@@ -53,7 +53,7 @@ impl HostDelegate for TestDelegate {
         let ok = *self.accept_files.lock().unwrap();
         Box::pin(async move { ok })
     }
-    fn wallpaper(&self) -> Option<p2pcli_core::host::WallpaperImage> {
+    fn wallpaper(&self, _fresh: bool) -> Option<p2pcli_core::host::WallpaperImage> {
         Some(p2pcli_core::host::WallpaperImage { tag: "wall-1".into(), jpeg: TEST_JPEG.to_vec() })
     }
 }
@@ -806,14 +806,14 @@ async fn presence_probe_paired_unpaired_and_old_version() {
     a.expect("ping 应该通");
     b.expect("会话列表应该拿得到");
     // 壁纸：配对过的拿得到；手里那张和对方一样时只回“一样”
-    match presence::ask_wallpaper(&conn, None).await.unwrap() {
+    match presence::ask_wallpaper(&conn, None, false).await.unwrap() {
         presence::WallpaperAnswer::New { tag, jpeg } => {
             assert_eq!(tag, "wall-1");
             assert_eq!(jpeg, TEST_JPEG);
         }
         _ => panic!("配对过的设备应该拿到壁纸"),
     }
-    assert!(matches!(presence::ask_wallpaper(&conn, Some("wall-1".into())).await.unwrap(), presence::WallpaperAnswer::Same));
+    assert!(matches!(presence::ask_wallpaper(&conn, Some("wall-1".into()), true).await.unwrap(), presence::WallpaperAnswer::Same));
     let paired_conn = conn;
 
     // 没配对过的：只回“没配对”，延迟照样有
@@ -821,7 +821,7 @@ async fn presence_probe_paired_unpaired_and_old_version() {
     assert_eq!(presence::ask_sessions(&conn).await.unwrap(), None);
     assert!(p2pcli_core::path::current(&conn).rtt_ms.is_some());
     presence::ping(&conn).await.expect("没配对的也能 ping，只是测延迟");
-    assert!(matches!(presence::ask_wallpaper(&conn, None).await.unwrap(), presence::WallpaperAnswer::None), "没配对的拿不到壁纸");
+    assert!(matches!(presence::ask_wallpaper(&conn, None, false).await.unwrap(), presence::WallpaperAnswer::None), "没配对的拿不到壁纸");
     assert_eq!(delegate.request_count(), requests, "探测不该弹窗");
 
     // 旧版本：只认终端协议，探测要认出是旧版本，不是离线

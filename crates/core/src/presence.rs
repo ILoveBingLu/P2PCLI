@@ -47,7 +47,12 @@ pub enum PresenceReq {
     Ping,
     /// 要对方桌面壁纸的小图（首页卡片用）。have 是手里那张的标记，对方的壁纸没换就只回 WallpaperSame。
     /// 旧版本不认这个请求，直接关掉流，问的一方当作没有
-    Wallpaper { have: Option<String> },
+    Wallpaper {
+        have: Option<String>,
+        /// 用户手动点了刷新：对方别拿留着的截图，重新截（对方限了频率）。旧版本不认这个字段，照旧回
+        #[serde(default)]
+        fresh: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -154,10 +159,10 @@ pub enum WallpaperAnswer {
 }
 
 /// 在探测连接上问一次壁纸；have 是手里那张的标记
-pub async fn ask_wallpaper(conn: &Connection, have: Option<String>) -> Result<WallpaperAnswer> {
+pub async fn ask_wallpaper(conn: &Connection, have: Option<String>, fresh: bool) -> Result<WallpaperAnswer> {
     timeout(REQUEST_TIMEOUT, async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| anyhow!("{e}"))?;
-        write_json(&mut send, &PresenceReq::Wallpaper { have }).await?;
+        write_json(&mut send, &PresenceReq::Wallpaper { have, fresh }).await?;
         let _ = send.finish();
         Ok(match read_json(&mut recv).await {
             Ok(PresenceResp::Wallpaper { tag, jpeg }) => {
@@ -214,6 +219,8 @@ pub struct Prober {
     seen: Mutex<HashMap<String, Seen>>,
     /// 每台设备上次问壁纸的时间
     wallpaper_checked: Mutex<HashMap<EndpointId, std::time::Instant>>,
+    /// 用户手动刷新过、下一轮要请对方重新截壁纸的设备
+    wallpaper_fresh: Mutex<std::collections::HashSet<EndpointId>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// 建的时候所在的 tokio 运行时。界面上点“刷新状态”是同步命令，跑在主线程上，
     /// 那里没有运行时，直接 tokio::spawn 会 panic，Windows 上整个软件闪退
@@ -231,6 +238,7 @@ impl Prober {
             fails: Default::default(),
             seen: Default::default(),
             wallpaper_checked: Default::default(),
+            wallpaper_fresh: Default::default(),
             tasks: Mutex::new(Vec::new()),
             runtime: tokio::runtime::Handle::current(),
         })
@@ -324,6 +332,14 @@ impl Prober {
         }
     }
 
+    /// 用户手动点了刷新：马上探一轮，壁纸也不等 10 分钟，重新问、请对方重新截
+    pub fn refresh_with_wallpapers(self: &Arc<Self>) {
+        let ids: Vec<EndpointId> = self.devices().into_iter().map(|(id, _)| id).collect();
+        self.wallpaper_checked.lock().unwrap().clear();
+        self.wallpaper_fresh.lock().unwrap().extend(ids);
+        self.refresh_now();
+    }
+
     /// 马上探一轮，比如刚连过、刚删过历史；哪个线程调都行
     pub fn refresh_now(self: &Arc<Self>) {
         let this = self.clone();
@@ -415,7 +431,8 @@ impl Prober {
             checked.insert(id, std::time::Instant::now());
         }
         let key = id.to_string();
-        let result = match ask_wallpaper(conn, self.recent.wallpaper_tag(&key)).await {
+        let fresh = self.wallpaper_fresh.lock().unwrap().remove(&id);
+        let result = match ask_wallpaper(conn, self.recent.wallpaper_tag(&key), fresh).await {
             Ok(WallpaperAnswer::New { tag, jpeg }) => self.recent.save_wallpaper(&key, &tag, &jpeg),
             Ok(WallpaperAnswer::Same) => Ok(()),
             Ok(WallpaperAnswer::None) => self.recent.clear_wallpaper(&key),

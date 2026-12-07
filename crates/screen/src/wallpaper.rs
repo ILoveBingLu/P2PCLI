@@ -26,7 +26,12 @@ pub struct WallpaperThumb {
 static CACHE: Mutex<Option<WallpaperThumb>> = Mutex::new(None);
 
 /// 读本机壁纸的小图。会读文件、解码、缩放，别在异步任务里直接调
-pub fn thumbnail() -> Option<WallpaperThumb> {
+/// fresh：对方手动刷新了，Mac 上不用留着的截图、重新截（30 秒内最多截一次）
+pub fn thumbnail(fresh: bool) -> Option<WallpaperThumb> {
+    #[cfg(target_os = "macos")]
+    if let Some(live) = live_snapshot(fresh) {
+        return Some(live);
+    }
     let path = source_path()?;
     #[cfg(target_os = "macos")]
     if protected(&path) {
@@ -97,6 +102,52 @@ fn decode(path: &Path) -> anyhow::Result<image::DynamicImage> {
     let img = if status.success() { image::open(&tmp).map_err(anyhow::Error::from) } else { Err(anyhow::anyhow!("sips 转换失败")) };
     let _ = std::fs::remove_file(&tmp);
     img
+}
+
+/// macOS：直接截一张只有桌面背景的屏幕（排除所有程序的窗口）。视频壁纸、系统的动态壁纸（比如“Macintosh”）
+/// 没有对应的图片文件，问系统壁纸文件只会拿到一张默认的航拍图，和屏幕上的对不上；截下来的才是真的。
+/// 要有录屏权限（开远程控制时给过）；没有就不截，也不弹权限请求，退回读壁纸文件。
+/// 视频壁纸每次截都不一样，截一次留 20 分钟，免得对方每次来问都拿到新的
+#[cfg(target_os = "macos")]
+fn live_snapshot(fresh: bool) -> Option<WallpaperThumb> {
+    use std::time::{Duration, Instant};
+    static SNAP: Mutex<Option<(Instant, WallpaperThumb)>> = Mutex::new(None);
+    const KEEP: Duration = Duration::from_secs(20 * 60);
+    /// 手动刷新最快多久重新截一次：免得有人狂点刷新，这台电脑一直在截屏
+    const FRESH_MIN: Duration = Duration::from_secs(30);
+    if !objc2_core_graphics::CGPreflightScreenCaptureAccess() {
+        return None;
+    }
+    if let Some((at, thumb)) = SNAP.lock().unwrap().as_ref()
+        && at.elapsed() < if fresh { FRESH_MIN } else { KEEP }
+    {
+        return Some(thumb.clone());
+    }
+    let shot = match crate::mac::shot::desktop_background(MAX_WIDTH * 2) {
+        Ok(shot) => shot,
+        Err(e) => {
+            tracing::debug!("截桌面背景失败：{e:#}");
+            return None;
+        }
+    };
+    let img = image::load_from_memory(&shot.png).ok()?.to_rgb8();
+    // 去掉顶上菜单栏那一条（菜单栏的底色还在，上面的图标已经排除了）
+    let top = img.height() * 35 / 1000;
+    let img = image::imageops::crop_imm(&img, 0, top, img.width(), img.height() - top).to_image();
+    // 锁屏、屏幕睡着、截不到时是一片黑：不当真，退回读文件
+    let sum: u64 = img.pixels().step_by(97).map(|p| p.0.iter().map(|&c| c as u64).sum::<u64>()).sum();
+    let count = (img.pixels().len() / 97).max(1) as u64;
+    if sum / count < 12 {
+        return None;
+    }
+    let img = image::DynamicImage::ImageRgb8(img).resize(MAX_WIDTH, MAX_HEIGHT, image::imageops::FilterType::Triangle).to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY).encode_image(&img).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    jpeg.hash(&mut h);
+    let thumb = WallpaperThumb { tag: format!("live-{:016x}", h.finish()), jpeg };
+    *SNAP.lock().unwrap() = Some((Instant::now(), thumb.clone()));
+    Some(thumb)
 }
 
 // ---- 各系统的壁纸在哪 ----
@@ -235,13 +286,27 @@ mod tests {
     #[test]
     #[ignore]
     fn reads_this_machines_wallpaper() {
-        let thumb = thumbnail().expect("读不到本机壁纸");
+        let thumb = thumbnail(false).expect("读不到本机壁纸");
         let out = std::env::temp_dir().join("p2pcli-wallpaper-test.jpg");
         std::fs::write(&out, &thumb.jpeg).unwrap();
         println!("tag={} bytes={} -> {}", thumb.tag, thumb.jpeg.len(), out.display());
         assert!(thumb.jpeg.len() > 1000);
         // 第二次直接用缓存，标记不变
-        assert_eq!(thumbnail().unwrap().tag, thumb.tag);
+        assert_eq!(thumbnail(false).unwrap().tag, thumb.tag);
+    }
+
+    /// 在 Mac 真机上看“只有桌面背景”的截图对不对（要录屏权限）：
+    /// cargo test -p p2pcli-screen desktop_background -- --ignored --nocapture
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn desktop_background_snapshot() {
+        let shot = crate::mac::shot::desktop_background(1280).expect("截不了桌面背景（有录屏权限吗）");
+        let out = std::env::temp_dir().join("p2pcli-desktop-background.png");
+        std::fs::write(&out, &shot.png).unwrap();
+        println!("{}x{} -> {}", shot.width, shot.height, out.display());
+        let live = live_snapshot(true);
+        println!("live_snapshot: {:?}", live.as_ref().map(|t| (&t.tag, t.jpeg.len())));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

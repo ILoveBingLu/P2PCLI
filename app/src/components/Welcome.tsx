@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { ArrowRight, LoaderCircle, Monitor, Radar } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { ArrowRight, LoaderCircle, Monitor, Radar, RefreshCw } from "lucide-react";
 import logo from "@/assets/logo.svg";
 import type { Overview } from "../api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -21,6 +21,7 @@ export function Welcome({
   onScanNearby,
   scanning,
   cards,
+  onRefresh,
 }: {
   ov: Overview | null;
   onSettings: () => void;
@@ -30,7 +31,10 @@ export function Welcome({
   scanning: boolean;
   /** 有设备时首页放设备卡片，「本机信息、开始连接、附近设备」挪到右上角 */
   cards?: ReactNode;
+  /** 首页上的刷新：马上重新探一遍设备，壁纸也重新拿 */
+  onRefresh?: () => void;
 }) {
+  const [refreshing, setRefreshing] = useState(false);
   const actions = (
     <>
       <Button variant="ghost" className="text-muted-foreground" onClick={onLocalDevice}>
@@ -63,7 +67,21 @@ export function Welcome({
       <div className="welcome-scroll">
         <section className="home-devices" aria-labelledby="home-devices-title">
           <header className="home-devices-head">
-            <h2 id="home-devices-title">{t("我的设备")}</h2>
+            <div className="flex items-center gap-1">
+              <h2 id="home-devices-title">{t("我的设备")}</h2>
+              {onRefresh && (
+                <Button variant="ghost" size="icon-sm" className="text-muted-foreground" isDisabled={refreshing}
+                  aria-label={t("刷新状态")} title={t("重新探测这些设备，壁纸也重新获取")}
+                  onPress={() => {
+                    onRefresh();
+                    // 探一轮要几秒，转一会儿让人知道点上了
+                    setRefreshing(true);
+                    window.setTimeout(() => setRefreshing(false), 2500);
+                  }}>
+                  <RefreshCw className={refreshing ? "animate-spin" : undefined} />
+                </Button>
+              )}
+            </div>
             <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div>
           </header>
           {serverAlert}

@@ -248,15 +248,19 @@ fn v0137_web_window_and_wallpaper_wire_compat() {
     for req in [
         PresenceReq::Ping,
         PresenceReq::Sessions,
-        PresenceReq::Wallpaper { have: None },
+        PresenceReq::Wallpaper { have: None, fresh: false },
         PresenceReq::Wallpaper {
             have: Some("tag-v0137".into()),
+            fresh: true,
         },
     ] {
         let val = serde_json::to_value(&req).unwrap();
         let back: PresenceReq = serde_json::from_value(val).unwrap();
         assert_eq!(back, req);
     }
+    // 0.1.37 发的请求没有 fresh 字段：新版本照样认，当作不用重新截
+    let old: PresenceReq = serde_json::from_str(r#"{"t":"wallpaper","have":"tag-v0137"}"#).unwrap();
+    assert_eq!(old, PresenceReq::Wallpaper { have: Some("tag-v0137".into()), fresh: false });
     for resp in [
         PresenceResp::Pong,
         PresenceResp::NotPaired,
@@ -841,7 +845,7 @@ mod host_loopback {
 
         let p_conn = presence::connect(&guest.endpoint, pres_addr).await.unwrap();
         presence::ping(&p_conn).await.unwrap();
-        let wall = presence::ask_wallpaper(&p_conn, None).await.unwrap();
+        let wall = presence::ask_wallpaper(&p_conn, None, true).await.unwrap();
         assert!(matches!(wall, WallpaperAnswer::None));
         presence::ping(&p_conn).await.unwrap();
         assert_eq!(presence::ask_sessions(&p_conn).await.unwrap(), Some(vec![]));

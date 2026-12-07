@@ -1226,6 +1226,7 @@
   "重新打开画面": "Reopen screen",
   "分屏": "Split",
   "分屏标签": "Split pane tabs",
+  "重新探测这些设备，壁纸也重新获取": "Check these devices again and refetch their wallpapers",
   "远程": "Remote",
   "让配对过的设备看到本机壁纸": "Let paired devices see this computer's wallpaper",
   "对方首页的设备卡片上会显示本机桌面壁纸的小图。只给配对过的设备，没配对过的看不到。": "A small copy of this computer's desktop wallpaper shows on the device card on their home page. Only paired devices get it; others can't see it.",

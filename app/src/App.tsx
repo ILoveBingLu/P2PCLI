@@ -1573,6 +1573,7 @@ export default function App() {
                   scanning={scanningNearby}
                   onSettings={() => setShowSettings(true)}
                   onConnect={() => setShowConnect(true)}
+                  onRefresh={() => void api.refreshDevices().catch((e) => toast.error(String(e)))}
                   cards={homeList.length ? (
                     <DeviceCards
                       ov={ov}
