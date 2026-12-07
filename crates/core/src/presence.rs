@@ -156,6 +156,13 @@ pub enum WallpaperAnswer {
     Same,
     /// 对方没有壁纸可给、没跟我配对，或者是不认这个请求的旧版本
     None,
+    /// 回答没读成（连接抖了、读到一半断了、读不懂）：手里的旧图留着，过一阵再问
+    Unknown,
+}
+
+/// 对方把流正常关掉了（读到头了），不是连接出错
+fn stream_finished(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof))
 }
 
 /// 在探测连接上问一次壁纸；have 是手里那张的标记
@@ -174,8 +181,12 @@ pub async fn ask_wallpaper(conn: &Connection, have: Option<String>, fresh: bool)
             }
             Ok(PresenceResp::WallpaperSame) => WallpaperAnswer::Same,
             Ok(_) => WallpaperAnswer::None,
-            // 旧版本读不懂请求，直接把流关了
-            Err(_) => WallpaperAnswer::None,
+            // 旧版本读不懂请求，直接把流好好地关了：一个字都没回
+            Err(e) if stream_finished(&e) => WallpaperAnswer::None,
+            Err(e) => {
+                debug!("壁纸的回答没读成，留着旧图：{e:#}");
+                WallpaperAnswer::Unknown
+            }
         })
     })
     .await
@@ -421,7 +432,8 @@ impl Prober {
         }
     }
 
-    /// 配对过的设备隔一阵问一次壁纸：换了就存下来，没有了就删掉。失败了下一轮再试
+    /// 配对过的设备隔一阵问一次壁纸：换了就存下来，对方说没有了才删掉。
+    /// 连不上、超时的下一轮再试；回答没读成的旧图留着，到点再问
     async fn refresh_wallpaper(&self, id: EndpointId, conn: &Connection) {
         {
             let mut checked = self.wallpaper_checked.lock().unwrap();
@@ -434,7 +446,7 @@ impl Prober {
         let fresh = self.wallpaper_fresh.lock().unwrap().remove(&id);
         let result = match ask_wallpaper(conn, self.recent.wallpaper_tag(&key), fresh).await {
             Ok(WallpaperAnswer::New { tag, jpeg }) => self.recent.save_wallpaper(&key, &tag, &jpeg),
-            Ok(WallpaperAnswer::Same) => Ok(()),
+            Ok(WallpaperAnswer::Same | WallpaperAnswer::Unknown) => Ok(()),
             Ok(WallpaperAnswer::None) => self.recent.clear_wallpaper(&key),
             Err(e) => {
                 debug!(id = %id.fmt_short(), "问壁纸失败：{e:#}");
@@ -530,5 +542,21 @@ impl Prober {
 impl Drop for Prober {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    /// 对方正常关流（旧版本不认请求）算“没有壁纸”；连接断了、被重置算“没读成”，旧图要留着
+    #[test]
+    fn finished_stream_is_told_apart_from_errors() {
+        let eof = anyhow::Error::from(Error::new(ErrorKind::UnexpectedEof, "eof")).context("连接已关闭");
+        assert!(stream_finished(&eof));
+        let reset = anyhow::Error::from(Error::new(ErrorKind::ConnectionReset, "reset")).context("连接已关闭");
+        assert!(!stream_finished(&reset));
+        assert!(!stream_finished(&anyhow!("帧格式不对")));
     }
 }
