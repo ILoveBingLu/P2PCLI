@@ -1,6 +1,8 @@
 //! CGEvent 注入键盘鼠标。要“辅助功能”权限。
 
 use std::collections::HashSet;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -15,6 +17,150 @@ use p2pcli_core::screen_keys::lock_key_toggles;
 /// 双击判定：间隔和距离
 const MULTI_CLICK: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DIST: f64 = 6.0;
+/// 连续滚轮手势空闲超过此时长即补发 Ended + MomentumEnd，让 AppKit 正常回弹并释放起手滚动区锁定
+const SCROLL_IDLE_END: Duration = Duration::from_millis(150);
+/// 指针相对起手位置移开超过此距离（点），视为切换目标区域并先结束旧手势
+const SCROLL_BREAK_DIST: f64 = 8.0;
+/// CoreGraphics CGScrollPhase / CGMomentumScrollPhase 枚举值（CGEventTypes.h）：
+/// CGScrollEventUnit::Pixel 会自动把 IsContinuous 置 1；若不带手势阶段（ScrollPhase = 0），
+/// macOS 26 系统设置等分栏视图会把左侧栏滚动事件顺着响应链串到右侧内容区
+const SCROLL_PHASE_BEGAN: i64 = 1;
+const SCROLL_PHASE_CHANGED: i64 = 2;
+const SCROLL_PHASE_ENDED: i64 = 4;
+const MOMENTUM_PHASE_NONE: i64 = 0;
+const MOMENTUM_PHASE_END: i64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollPoint {
+    x: f64,
+    y: f64,
+}
+
+impl From<CGPoint> for ScrollPoint {
+    fn from(p: CGPoint) -> Self {
+        Self { x: p.x, y: p.y }
+    }
+}
+
+impl From<ScrollPoint> for CGPoint {
+    fn from(p: ScrollPoint) -> Self {
+        CGPoint::new(p.x, p.y)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollStep {
+    Began,
+    Changed { dy: i32, dx: i32 },
+    Ended,
+    MomentumEnd,
+}
+
+/// 跟踪 macOS 连续像素滚轮的手势阶段：起手发 Began(0,0) + Changed(dy,dx)，
+/// 连续滑动发 Changed，停手超时或切换位置/点击/按键时补发 Ended(0,0) + MomentumEnd(0,0)
+#[derive(Debug, Default)]
+struct ScrollTracker {
+    active: Option<(ScrollPoint, Instant)>,
+}
+
+impl ScrollTracker {
+    fn on_wheel(&mut self, at: ScrollPoint, dy: i32, dx: i32, now: Instant) -> Vec<(ScrollPoint, ScrollStep)> {
+        if dy == 0 && dx == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(4);
+        if let Some((prev_at, last_at)) = self.active {
+            let expired = now.saturating_duration_since(last_at) >= SCROLL_IDLE_END;
+            let moved = (at.x - prev_at.x).hypot(at.y - prev_at.y) >= SCROLL_BREAK_DIST;
+            if expired || moved {
+                out.push((prev_at, ScrollStep::Ended));
+                out.push((prev_at, ScrollStep::MomentumEnd));
+                self.active = None;
+            }
+        }
+        if let Some((anchor, last_at)) = &mut self.active {
+            *last_at = now;
+            out.push((*anchor, ScrollStep::Changed { dy, dx }));
+        } else {
+            out.push((at, ScrollStep::Began));
+            out.push((at, ScrollStep::Changed { dy, dx }));
+            self.active = Some((at, now));
+        }
+        out
+    }
+
+    fn on_move(&mut self, at: ScrollPoint) -> Vec<(ScrollPoint, ScrollStep)> {
+        let Some((prev_at, _)) = self.active else {
+            return Vec::new();
+        };
+        if (at.x - prev_at.x).hypot(at.y - prev_at.y) >= SCROLL_BREAK_DIST {
+            self.end()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn end(&mut self) -> Vec<(ScrollPoint, ScrollStep)> {
+        let Some((prev_at, _)) = self.active.take() else {
+            return Vec::new();
+        };
+        vec![(prev_at, ScrollStep::Ended), (prev_at, ScrollStep::MomentumEnd)]
+    }
+
+    fn poll_idle(&mut self, now: Instant) -> (Vec<(ScrollPoint, ScrollStep)>, Option<Duration>) {
+        let Some((_, last_at)) = self.active else {
+            return (Vec::new(), None);
+        };
+        let elapsed = now.saturating_duration_since(last_at);
+        if elapsed >= SCROLL_IDLE_END {
+            (self.end(), None)
+        } else {
+            (Vec::new(), Some(SCROLL_IDLE_END - elapsed))
+        }
+    }
+}
+
+struct ScrollState {
+    tracker: ScrollTracker,
+    closed: bool,
+    worker_started: bool,
+}
+
+struct ScrollShared {
+    state: Mutex<ScrollState>,
+    wake: Condvar,
+}
+
+fn new_event_source() -> Option<CFRetained<CGEventSource>> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+    // 默认注入一个事件后本机的键鼠会被压住 0.25 秒；对面在操作时本机的人也要能动
+    CGEventSource::set_local_events_suppression_interval(source.as_deref(), 0.0);
+    // 打上标记：隐私屏拦本机键鼠时认它放行
+    CGEventSource::set_user_data(source.as_deref(), crate::privacy::INPUT_TAG as i64);
+    source
+}
+
+fn post_scroll_steps(source: Option<&CGEventSource>, flags: CGEventFlags, steps: &[(ScrollPoint, ScrollStep)]) {
+    for &(pt, step) in steps {
+        let (dy, dx, phase, momentum) = match step {
+            ScrollStep::Began => (0, 0, SCROLL_PHASE_BEGAN, MOMENTUM_PHASE_NONE),
+            ScrollStep::Changed { dy, dx } => (dy, dx, SCROLL_PHASE_CHANGED, MOMENTUM_PHASE_NONE),
+            ScrollStep::Ended => (0, 0, SCROLL_PHASE_ENDED, MOMENTUM_PHASE_NONE),
+            ScrollStep::MomentumEnd => (0, 0, 0, MOMENTUM_PHASE_END),
+        };
+        if let Some(ev) = CGEvent::new_scroll_wheel_event2(source, CGScrollEventUnit::Pixel, 2, dy, dx, 0) {
+            CGEvent::set_location(Some(&ev), pt.into());
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::ScrollWheelEventScrollPhase, phase);
+            CGEvent::set_integer_value_field(Some(&ev), CGEventField::ScrollWheelEventMomentumPhase, momentum);
+            let ev_flags = match step {
+                ScrollStep::Ended | ScrollStep::MomentumEnd => CGEventFlags(0),
+                ScrollStep::Began | ScrollStep::Changed { .. } => flags,
+            };
+            CGEvent::set_flags(Some(&ev), ev_flags);
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
+        }
+    }
+}
 
 pub struct Injector {
     source: Option<CFRetained<CGEventSource>>,
@@ -25,6 +171,8 @@ pub struct Injector {
     flags: CGEventFlags,
     last: CGPoint,
     click: Option<(MouseButton, Instant, CGPoint, i64)>,
+    scroll: Arc<ScrollShared>,
+    scroll_worker: Option<JoinHandle<()>>,
 }
 
 unsafe impl Send for Injector {}
@@ -116,12 +264,84 @@ fn extra_flags(vk: u16) -> CGEventFlags {
 
 impl Injector {
     pub fn new() -> Self {
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
-        // 默认注入一个事件后本机的键鼠会被压住 0.25 秒；对面在操作时本机的人也要能动
-        CGEventSource::set_local_events_suppression_interval(source.as_deref(), 0.0);
-        // 打上标记：隐私屏拦本机键鼠时认它放行
-        CGEventSource::set_user_data(source.as_deref(), crate::privacy::INPUT_TAG as i64);
-        Injector { source, keys: HashSet::new(), buttons: [false; 5], flags: CGEventFlags(0), last: CGPoint::new(0.0, 0.0), click: None }
+        let source = new_event_source();
+        let scroll = Arc::new(ScrollShared {
+            state: Mutex::new(ScrollState {
+                tracker: ScrollTracker::default(),
+                closed: false,
+                worker_started: false,
+            }),
+            wake: Condvar::new(),
+        });
+        Injector {
+            source,
+            keys: HashSet::new(),
+            buttons: [false; 5],
+            flags: CGEventFlags(0),
+            last: CGPoint::new(0.0, 0.0),
+            click: None,
+            scroll,
+            scroll_worker: None,
+        }
+    }
+
+    fn ensure_scroll_worker(&mut self, st: &mut ScrollState) {
+        if st.worker_started {
+            return;
+        }
+        st.worker_started = true;
+        let shared = Arc::clone(&self.scroll);
+        if let Ok(handle) = std::thread::Builder::new().name("p2pcli-scroll-end".into()).spawn(move || {
+            let source = new_event_source();
+            let mut st = shared.state.lock().unwrap();
+            loop {
+                if st.closed {
+                    return;
+                }
+                let (steps, wait) = st.tracker.poll_idle(Instant::now());
+                if !steps.is_empty() {
+                    post_scroll_steps(source.as_deref(), CGEventFlags(0), &steps);
+                }
+                st = match wait {
+                    Some(dur) => shared.wake.wait_timeout(st, dur).unwrap().0,
+                    None => shared.wake.wait(st).unwrap(),
+                };
+            }
+        }) {
+            self.scroll_worker = Some(handle);
+        }
+    }
+
+    fn end_scroll(&self) {
+        let mut st = self.scroll.state.lock().unwrap();
+        let steps = st.tracker.end();
+        if !steps.is_empty() {
+            post_scroll_steps(self.source.as_deref(), CGEventFlags(0), &steps);
+        }
+    }
+
+    fn end_scroll_if_moved(&self, at: CGPoint) {
+        let mut st = self.scroll.state.lock().unwrap();
+        let steps = st.tracker.on_move(at.into());
+        if !steps.is_empty() {
+            post_scroll_steps(self.source.as_deref(), CGEventFlags(0), &steps);
+        }
+    }
+
+    fn scroll_at(&mut self, at: CGPoint, dy: f64, dx: f64) {
+        // 浏览器 dy 正数是往下滚，CGEvent 正数是往上
+        let dy_px = (-dy).round() as i32;
+        let dx_px = (-dx).round() as i32;
+        if dy_px == 0 && dx_px == 0 {
+            return;
+        }
+        let shared = Arc::clone(&self.scroll);
+        let mut st = shared.state.lock().unwrap();
+        self.ensure_scroll_worker(&mut st);
+        let steps = st.tracker.on_wheel(at.into(), dy_px, dx_px, Instant::now());
+        post_scroll_steps(self.source.as_deref(), self.flags, &steps);
+        drop(st);
+        shared.wake.notify_one();
     }
 
     fn point(display: &str, x: f64, y: f64) -> Result<CGPoint> {
@@ -209,11 +429,13 @@ impl Injector {
         match *ev {
             InputEvent::Move { x, y } => {
                 let at = Self::point(display, x, y)?;
+                self.end_scroll_if_moved(at);
                 self.last = at;
                 let (kind, button) = self.move_kind();
                 self.mouse(kind, at, button, 0, 0);
             }
             InputEvent::Button { button, down, x, y } => {
+                self.end_scroll();
                 let at = Self::point(display, x, y)?;
                 self.last = at;
                 let clicks = if down {
@@ -240,25 +462,21 @@ impl Injector {
                 if (at.x - self.last.x).abs() >= 1.0 || (at.y - self.last.y).abs() >= 1.0 {
                     self.inject(display, &InputEvent::Move { x, y })?;
                 }
-                // 浏览器 dy 正数是往下滚，CGEvent 正数是往上
-                let ev = CGEvent::new_scroll_wheel_event2(
-                    self.source.as_deref(),
-                    CGScrollEventUnit::Pixel,
-                    2,
-                    (-dy).round() as i32,
-                    (-dx).round() as i32,
-                    0,
-                );
-                self.post(ev);
+                self.scroll_at(at, dy, dx);
             }
             InputEvent::Key { ref code, down } => {
+                self.end_scroll();
                 if let Some(vk) = crate::keymap::mac(code) {
                     self.key(vk, down);
                 }
             }
-            InputEvent::ReleaseAll => self.release_all(),
+            InputEvent::ReleaseAll => {
+                self.end_scroll();
+                self.release_all();
+            }
             InputEvent::Text { ref text } => {
                 // 按着的修饰键会把字变成快捷键：先松开
+                self.end_scroll();
                 self.release_all();
                 self.text(text);
             }
@@ -272,6 +490,7 @@ impl Injector {
                     at.x = at.x.clamp(b.origin.x, b.origin.x + (b.size.width - 1.0).max(0.0));
                     at.y = at.y.clamp(b.origin.y, b.origin.y + (b.size.height - 1.0).max(0.0));
                 }
+                self.end_scroll_if_moved(at);
                 self.last = at;
                 let (kind, button) = self.move_kind();
                 let ev = CGEvent::new_mouse_event(self.source.as_deref(), kind, at, button);
@@ -282,6 +501,7 @@ impl Injector {
                 self.post(ev);
             }
             InputEvent::ButtonHere { button, down } => {
+                self.end_scroll();
                 let at = Self::here();
                 self.last = at;
                 self.buttons[index(button)] = down;
@@ -289,15 +509,8 @@ impl Injector {
                 self.mouse(kind, at, cg, number, 1);
             }
             InputEvent::WheelHere { dx, dy } => {
-                let ev = CGEvent::new_scroll_wheel_event2(
-                    self.source.as_deref(),
-                    CGScrollEventUnit::Pixel,
-                    2,
-                    (-dy).round() as i32,
-                    (-dx).round() as i32,
-                    0,
-                );
-                self.post(ev);
+                let at = Self::here();
+                self.scroll_at(at, dy, dx);
             }
         }
         Ok(())
@@ -377,11 +590,84 @@ impl Injector {
     }
 }
 
+impl Drop for Injector {
+    fn drop(&mut self) {
+        let mut st = self.scroll.state.lock().unwrap();
+        st.closed = true;
+        let steps = st.tracker.end();
+        if !steps.is_empty() {
+            post_scroll_steps(self.source.as_deref(), CGEventFlags(0), &steps);
+        }
+        drop(st);
+        self.scroll.wake.notify_one();
+        if let Some(handle) = self.scroll_worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! relative_move_moves_pointer 会真的挪本机的鼠标、要辅助功能权限，默认不跑：
     //! cargo test -p p2pcli-screen --lib -- --ignored relative_move
     use super::*;
+
+    #[test]
+    fn scroll_tracker_emits_phased_lifecycle_and_isolates_panes() {
+        let mut tr = ScrollTracker::default();
+        let t0 = Instant::now();
+        let left = ScrollPoint { x: 120.0, y: 300.0 };
+        let left_jitter = ScrollPoint { x: 123.0, y: 302.0 };
+        let right = ScrollPoint { x: 420.0, y: 300.0 };
+
+        // 零位移忽略，不误开手势
+        assert!(tr.on_wheel(left, 0, 0, t0).is_empty());
+
+        // 首帧滚轮发出 Began(0,0) + Changed(dy,dx)
+        assert_eq!(
+            tr.on_wheel(left, -30, 0, t0),
+            vec![(left, ScrollStep::Began), (left, ScrollStep::Changed { dy: -30, dx: 0 })]
+        );
+
+        // 手势进行中微小指针抖动（<8px）保持起手锚点，只发 Changed
+        assert_eq!(
+            tr.on_wheel(left_jitter, -20, 2, t0 + Duration::from_millis(16)),
+            vec![(left, ScrollStep::Changed { dy: -20, dx: 2 })]
+        );
+
+        // 指针仍在起手附近移动（<8px）不中断手势
+        assert!(tr.on_move(left_jitter).is_empty());
+
+        // 指针跨栏移到右侧（>=8px）立即在原起手位置补发 Ended + MomentumEnd
+        assert_eq!(
+            tr.on_move(right),
+            vec![(left, ScrollStep::Ended), (left, ScrollStep::MomentumEnd)]
+        );
+
+        // 在右侧开新滚轮：起手绑定在右侧锚点
+        let t1 = t0 + Duration::from_millis(40);
+        assert_eq!(
+            tr.on_wheel(right, -25, 0, t1),
+            vec![(right, ScrollStep::Began), (right, ScrollStep::Changed { dy: -25, dx: 0 })]
+        );
+
+        // 空闲未满 SCROLL_IDLE_END 时返回剩余等待时间，不提前结束
+        let (steps, wait) = tr.poll_idle(t1 + Duration::from_millis(50));
+        assert!(steps.is_empty());
+        assert_eq!(wait, Some(SCROLL_IDLE_END - Duration::from_millis(50)));
+
+        // 空闲超过 SCROLL_IDLE_END 时补发 Ended + MomentumEnd 并回到无手势态
+        let (steps, wait) = tr.poll_idle(t1 + SCROLL_IDLE_END);
+        assert_eq!(steps, vec![(right, ScrollStep::Ended), (right, ScrollStep::MomentumEnd)]);
+        assert_eq!(wait, None);
+
+        // 下一次单格滚轮重新开启完整 Began + Changed，不出现奇偶吞帧
+        let t2 = t1 + SCROLL_IDLE_END + Duration::from_millis(10);
+        assert_eq!(
+            tr.on_wheel(right, 30, 0, t2),
+            vec![(right, ScrollStep::Began), (right, ScrollStep::Changed { dy: 30, dx: 0 })]
+        );
+    }
 
     #[test]
     fn modifier_flags_preserve_device_bits_and_dual_sided_holds() {
