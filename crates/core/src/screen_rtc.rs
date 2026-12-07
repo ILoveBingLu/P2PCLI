@@ -845,6 +845,16 @@ mod tests {
         out
     }
 
+    fn nal_lens(mut d: &[u8]) -> Vec<usize> {
+        let mut out = Vec::new();
+        while d.len() >= 4 {
+            let n = u32::from_be_bytes(d[..4].try_into().unwrap()) as usize;
+            out.push(n);
+            d = &d[(4 + n).min(d.len())..];
+        }
+        out
+    }
+
     fn has_lan_address() -> bool {
         let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") else { return false };
         if s.connect("192.0.2.1:9").is_err() {
@@ -900,7 +910,18 @@ mod tests {
                 let got = tokio::time::timeout(Duration::from_secs(5), f_rx.recv()).await.expect("5 秒内要收到").unwrap();
                 assert_eq!(got.tag, tag, "{codec:?} 第 {i} 帧帧号对不上");
                 assert!(got.contiguous);
-                assert_eq!(crate::screen::annexb_to_lengths_any(&got.data), data, "{codec:?} 第 {i} 帧内容不一样");
+                let back = crate::screen::annexb_to_lengths_any(&got.data);
+                if back != data {
+                    let at = back.iter().zip(&data).position(|(a, b)| a != b);
+                    panic!(
+                        "{codec:?} 第 {i} 帧内容不一样：收到 {} 字节（Annex B {} 字节，开头 {:02x?}），发的 {} 字节，第一个不同在 {at:?}；收到的 NAL 长度 {:?}",
+                        back.len(),
+                        got.data.len(),
+                        &got.data[..got.data.len().min(12)],
+                        data.len(),
+                        nal_lens(&back),
+                    );
+                }
             }
         }
     }
