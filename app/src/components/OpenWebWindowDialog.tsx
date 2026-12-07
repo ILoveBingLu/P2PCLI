@@ -153,7 +153,7 @@ export function OpenWebWindowDialog({ open, onOpenChange, connId, endpointId, de
 
         {unsupportedRemote && (
           <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs" role="alert">
-            {t("对方的 P2PCLI 版本较旧，请更新到包含远程网页窗口的 Canary 版本")}
+            {t("对方的 P2PCLI 版本较旧，不支持远程网页窗口，请更新对方的 P2PCLI")}
           </div>
         )}
 
