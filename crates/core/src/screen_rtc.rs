@@ -290,6 +290,8 @@ struct Driver {
     mid: Option<Mid>,
     pending: Option<SdpPendingOffer>,
     stun: Stun,
+    /// 发包节奏（被连方用；观看方只回少量控制包，不限速）
+    pacer: Pacer,
     /// 观看方：帧队列满了丢过帧，下一帧要标成不连续
     dropped: bool,
     /// 观看方：还没收全的一帧（H.265 一帧可能分几段到）
@@ -328,10 +330,11 @@ impl Driver {
             .set_stats_interval(Some(Duration::from_secs(1)))
             .set_reordering_size_video(MAX_FRAME_PACKETS)
             .set_send_buffer_video(MAX_FRAME_PACKETS);
-        // 被连方开带宽估计：发包按估计的带宽匀着发（关键帧不一下子全砸出去），估计值也给码率控制参考。
-        // `P2PCLI_RTC_BWE=0` 关掉（排查用）：不估带宽、不匀速，包一出来就发
+        // str0m 自带的带宽估计默认不开：实测本机网卡上持续 48 Mbps 时它把发包速度压到 4 Mbps 左右，
+        // 帧在它的队列里越堆越多（延迟到几十秒）。码率由画面那边按帧确认调，发包节奏用下面自己的 [`Pacer`]。
+        // `P2PCLI_RTC_BWE=1` 打开它（试验用）
         if let Role::Host { start_bitrate } = role
-            && !matches!(std::env::var("P2PCLI_RTC_BWE").as_deref(), Ok("0") | Ok("off"))
+            && matches!(std::env::var("P2PCLI_RTC_BWE").as_deref(), Ok("1") | Ok("on"))
         {
             cfg = cfg.enable_bwe(Some(Bitrate::bps(start_bitrate.max(300_000) as u64)));
         }
@@ -359,6 +362,10 @@ impl Driver {
             mid: None,
             pending: None,
             stun: Stun::default(),
+            pacer: Pacer::new(match role {
+                Role::Host { start_bitrate } => pacing_rate(start_bitrate),
+                Role::Viewer => u64::MAX,
+            }),
             dropped: false,
             partial: None,
             last_seq: 0,
@@ -419,8 +426,11 @@ impl Driver {
             if self.check_dead() {
                 break;
             }
+            let pace_at = self.pacer.flush(&self.sockets);
             let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            let pace_wait = pace_at.map(|t| t.saturating_duration_since(Instant::now()));
             tokio::select! {
+                _ = async { tokio::time::sleep(pace_wait.unwrap_or_default()).await }, if pace_wait.is_some() => {}
                 cmd = cmd_rx.recv() => match cmd {
                     Some(cmd) => self.handle_cmd(cmd),
                     None => break,
@@ -475,8 +485,7 @@ impl Driver {
                         debug!(source = %t.source, "WebRTC 要从不认识的本机地址发包，跳过");
                         continue;
                     };
-                    // 发不出去（缓冲满）就算丢包，靠重传补
-                    let _ = self.sockets[i].try_send_to(&t.contents, t.destination);
+                    self.pacer.push(i, t.destination, t.contents.to_vec());
                 }
                 Output::Event(e) => self.handle_event(e),
             }
@@ -626,6 +635,7 @@ impl Driver {
             }
             Cmd::Desired(bps) => {
                 if let Role::Host { .. } = self.role {
+                    self.pacer.rate_bps = pacing_rate(bps);
                     let bps = bps as u64;
                     // 最低不填：画面静止时不要拿填充包去探带宽
                     self.rtc.bwe().set_bitrate(Bitrate::bps(0), Bitrate::bps(bps * 3 / 2));
@@ -680,6 +690,72 @@ impl Driver {
         if let Err(e) = self.rtc.handle_input(input) {
             debug!("WebRTC 处理收到的包出错：{e}");
         }
+    }
+}
+
+// ---------------------------------------------------------------- 发包节奏
+
+/// 匀速发包的速度：目标码率的 2.5 倍，最低 8 Mbps。编码器平均出的就是目标码率，
+/// 按这个速度发不会越积越多，只是把关键帧这种一下子出来的大块摊开几十毫秒，免得把路由器的队列一下子塞满丢包
+fn pacing_rate(bitrate: u32) -> u64 {
+    (bitrate as u64 * 5 / 2).max(8_000_000)
+}
+
+/// 一次最多连着发多少字节（约 16 个包）
+const PACER_BURST: f64 = 20_000.0;
+/// 排队超过这么多字节就丢最早的包（靠重传补，码率控制那边早就看到确认变慢在降码率了）
+const PACER_MAX_QUEUE: usize = 8 << 20;
+
+struct Pacer {
+    rate_bps: u64,
+    tokens: f64,
+    last: Instant,
+    queue: std::collections::VecDeque<(usize, SocketAddr, Vec<u8>)>,
+    queued: usize,
+}
+
+impl Pacer {
+    fn new(rate_bps: u64) -> Self {
+        Pacer { rate_bps, tokens: PACER_BURST, last: Instant::now(), queue: Default::default(), queued: 0 }
+    }
+
+    fn push(&mut self, sock: usize, to: SocketAddr, data: Vec<u8>) {
+        self.queued += data.len();
+        self.queue.push_back((sock, to, data));
+        while self.queued > PACER_MAX_QUEUE {
+            let Some((_, _, d)) = self.queue.pop_front() else { break };
+            self.queued -= d.len();
+        }
+    }
+
+    /// 能发的发掉；还有没发完的，返回什么时候再来
+    fn flush(&mut self, sockets: &[Arc<UdpSocket>]) -> Option<Instant> {
+        let now = Instant::now();
+        if self.rate_bps == u64::MAX {
+            self.tokens = f64::MAX;
+        } else {
+            let add = now.duration_since(self.last).as_secs_f64() * self.rate_bps as f64 / 8.0;
+            self.tokens = (self.tokens + add).min(PACER_BURST);
+        }
+        self.last = now;
+        while let Some((sock, to, data)) = self.queue.front() {
+            if self.tokens <= 0.0 {
+                let need = -self.tokens + 1.0;
+                return Some(now + Duration::from_secs_f64(need * 8.0 / self.rate_bps as f64));
+            }
+            match sockets[*sock].try_send_to(data, *to) {
+                // 系统发送缓冲满了：等一下再发这个包
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(now + Duration::from_millis(1)),
+                // 别的错（对方地址不可达之类）：这个包算丢了
+                _ => {}
+            }
+            let (_, _, data) = self.queue.pop_front().unwrap();
+            self.queued -= data.len();
+            if self.rate_bps != u64::MAX {
+                self.tokens -= data.len() as f64;
+            }
+        }
+        None
     }
 }
 
