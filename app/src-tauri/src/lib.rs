@@ -17,6 +17,7 @@ mod update;
 mod logging;
 mod net_fix;
 mod web_ide;
+mod web_window;
 mod win_service;
 
 use std::collections::{BTreeMap, HashMap};
@@ -3336,6 +3337,9 @@ pub fn run() {
             web_ide::web_ide_set_proxy,
             web_ide::web_ide_stop,
             web_ide::web_ide_open_license,
+            web_window::web_window_status,
+            web_window::web_window_start,
+            web_window::web_window_stop,
             kick,
             remove_trusted,
             forget_recent,

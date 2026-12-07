@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Accordion } from "@heroui/react";
-import { ArrowRightLeft, ArrowUpRight, Cable, ClipboardCopy, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Share2, Square, Star, Trash2 } from "lucide-react";
+import { AppWindow, ArrowRightLeft, ArrowUpRight, Cable, ClipboardCopy, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Share2, Square, Star, Trash2 } from "lucide-react";
 import { api, pathLabel, type Connected, type DeviceStatus, type ForwardView, type NearbyDevice, type Overview, type PathInfo, type ReverseView, type TerminalSession, type TerminalSessionSnapshot } from "../api";
 import { lendProxy } from "../lib/lending";
 import { isMobile } from "@/lib/platform";
@@ -8,6 +8,7 @@ import { HopConnectDialog } from "./HopConnectDialog";
 import { PortForwardsDialog } from "./PortForwards";
 import { OpenInEditorDialog } from "./OpenInEditorDialog";
 import { OpenWebIdeDialog } from "./OpenWebIdeDialog";
+import { OpenWebWindowDialog } from "./OpenWebWindowDialog";
 import { writeClipboardText } from "../lib/clipboard";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -172,11 +173,12 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         } }]
       : [];
   // 借网、端口转发、独立剪贴板同步：要一条连上的连接。没连上就先连，连上以后接着做
-  type DeviceAction = "lend" | "lendRelay" | "ports" | "editor" | "webide" | "clipSync";
+  type DeviceAction = "lend" | "lendRelay" | "ports" | "editor" | "webide" | "webwindow" | "clipSync";
   const pendingAction = useRef<{ endpointId: string; name: string; kind: DeviceAction; at: number } | null>(null);
   const [portsTarget, setPortsTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
   const [editorTarget, setEditorTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
   const [webIdeTarget, setWebIdeTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
+  const [webWindowTarget, setWebWindowTarget] = useState<{ connId: number; endpointId: string; name: string } | null>(null);
   const [hopTarget, setHopTarget] = useState<{ endpointId: string; name: string } | null>(null);
   /** 这台设备已经连上的连接（正在看它的会话页，或者开着的终端标签） */
   const openTarget = (endpointId: string): SessionTarget | undefined =>
@@ -189,6 +191,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
     if (kind === "ports") return setPortsTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     if (kind === "editor") return setEditorTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     if (kind === "webide") return setWebIdeTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
+    if (kind === "webwindow") return setWebWindowTarget({ connId: target.connId, endpointId: target.info.endpoint_id, name });
     if (kind === "clipSync") {
       onToggleClipSync?.(target.info.endpoint_id, target.connId, name);
       return;
@@ -262,6 +265,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         ? [
             { id: "editor", label: t("用本机 VS Code 打开…"), icon: <Code2 className="size-4" />, disabled, onAction: () => act("editor") },
             { id: "webide", label: t("用网页版 VS Code 打开…"), icon: <Globe className="size-4" />, disabled, onAction: () => act("webide") },
+            { id: "webwindow", label: t("打开远程网页窗口…"), icon: <AppWindow className="size-4" />, disabled, onAction: () => act("webwindow") },
           ]
         : []),
     ];
@@ -370,6 +374,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
       {webIdeTarget && (
         <OpenWebIdeDialog open onOpenChange={(next) => !next && setWebIdeTarget(null)}
           connId={webIdeTarget.connId} endpointId={webIdeTarget.endpointId} deviceName={webIdeTarget.name}
+          onStateChanged={onForwardsChanged} />
+      )}
+      {webWindowTarget && (
+        <OpenWebWindowDialog open onOpenChange={(next) => !next && setWebWindowTarget(null)}
+          connId={webWindowTarget.connId} endpointId={webWindowTarget.endpointId} deviceName={webWindowTarget.name}
           onStateChanged={onForwardsChanged} />
       )}
       {hopTarget && (

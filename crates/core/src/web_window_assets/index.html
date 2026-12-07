@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>遠端網頁視窗 · P2PCLI</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app">
+    <canvas id="viewport"></canvas>
+
+    <section id="reader-root" class="reader-root hidden" aria-label="極速對話閱讀模式">
+      <div id="reader-header" class="reader-header">
+        <div class="reader-header-left">
+          <button id="btn-reader-sidebar" class="tb-btn tb-icon hidden" type="button" title="顯示或隱藏歷史對話列表">☰</button>
+          <span id="reader-site-badge" class="reader-badge">✦ Gemini</span>
+          <span id="reader-model-badge" class="reader-model-badge hidden"></span>
+        </div>
+        <div class="reader-header-actions">
+          <button id="btn-reader-copy-md" class="tb-btn" type="button" title="將目前對話匯出複製為 Markdown">📋 複製 MD</button>
+          <button id="btn-reader-sync" class="tb-btn" type="button" title="重新從遠端頁面同步全文">🔄 同步</button>
+          <button id="btn-reader-to-screen" class="tb-btn is-active" type="button" title="切回完整遠端畫面（Ctrl+Shift+F）">🖼️ 切到完整畫面</button>
+        </div>
+      </div>
+
+      <div id="reader-offline-banner" class="reader-offline-banner hidden" role="status">
+        🔄 連線波動自動重連中，已載入的對話內容仍可流暢閱讀與複製…
+      </div>
+
+      <div id="reader-main" class="reader-main">
+        <aside id="reader-sidebar" class="reader-sidebar hidden" aria-label="遠端歷史對話">
+          <div class="reader-sidebar-title">歷史對話（遠端即時同步）</div>
+          <div id="reader-conv-list" class="reader-conv-list"></div>
+        </aside>
+
+        <div id="reader-scroll" class="reader-scroll">
+          <div id="reader-content" class="reader-content">
+            <div class="reader-empty"><p>正在從遠端頁面抽取語義內容…</p></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="reader-dialog-banner" class="reader-dialog-banner hidden" role="alert">
+        <span id="reader-dialog-text">⚠️ 遠端網頁彈出確認視窗，請切換至完整畫面處理</span>
+        <button id="btn-reader-dialog-screen" class="tb-btn is-active" type="button">🖼️ 切到完整畫面處理</button>
+      </div>
+      <div id="reader-attachments" class="reader-attachments hidden" aria-live="polite"></div>
+
+      <footer id="reader-composer" class="reader-composer">
+        <textarea
+          id="reader-input"
+          class="reader-input"
+          rows="1"
+          placeholder="在此輸入或貼上問題（Win 10 原生輸入法 0ms · Enter 送出 · Shift+Enter 換行 · Ctrl+V 貼圖）"
+          aria-label="極速模式輸入框"
+        ></textarea>
+        <button id="reader-stop" class="pop-btn danger hidden" type="button" title="停止遠端 AI 生成">⏹ 停止</button>
+        <button id="reader-send" class="cta-btn primary reader-send-btn" type="button" title="發送至遠端網頁">發送 ↵</button>
+      </footer>
+    </section>
+
+    <textarea
+      id="ime-sink"
+      autocomplete="off"
+      autocorrect="off"
+      autocapitalize="off"
+      spellcheck="false"
+      aria-label="輸入法代理"
+    ></textarea>
+
+    <div id="top-trigger" title="移到頂端顯示工具列（Ctrl+Shift+M 固定）"></div>
+
+    <button id="mode-pill" class="mode-pill hidden" type="button" title="熱切換極速閱讀與完整畫面（Ctrl+Shift+F）">⚡ 切到極速閱讀</button>
+
+    <header id="toolbar" class="toolbar" role="toolbar" aria-label="遠端視窗控制列">
+      <div class="toolbar-left">
+        <span id="status-dot" class="status-dot is-connecting" title="連線狀態"></span>
+        <span class="brand-name">遠端網頁 · P2PCLI</span>
+        <select id="target-select" class="target-select" title="切換遠端瀏覽器分頁" aria-label="切換分頁"></select>
+        <span id="perf-badge" class="perf-badge" title="即時連線延遲與省流狀態（點擊重置統計）">測速中</span>
+      </div>
+
+      <div class="toolbar-actions">
+        <div id="mode-switch" class="tb-seg" role="group" aria-label="檢視模式" title="切換「⚡ 極速閱讀」與「🖼️ 完整畫面」（Ctrl+Shift+F）">
+          <button id="btn-mode-reader" class="tb-seg-btn" type="button" data-mode="reader" aria-pressed="false">⚡ 極速</button>
+          <button id="btn-mode-screen" class="tb-seg-btn" type="button" data-mode="screen" aria-pressed="false">🖼️ 完整</button>
+        </div>
+        <button id="btn-reload" class="tb-btn" type="button" title="重新整理目前頁面">🔄 刷新</button>
+        <button id="btn-open-url" class="tb-btn" type="button" title="打開任意網頁或快速切換 AI 站點（Ctrl+L）">🌐 網頁</button>
+        <button id="btn-new-chat" class="tb-btn" type="button" title="在遠端新開獨立 Gemini 視窗">➕ 新對話</button>
+        <button id="btn-settings" class="tb-btn" type="button" title="畫質、極速模式與互動開關">⚙️ 開關</button>
+        <button id="btn-pin" class="tb-btn tb-icon" type="button" title="常駐頂部工具欄（Ctrl+Shift+M）" aria-pressed="false">📌</button>
+      </div>
+    </header>
+
+    <aside id="url-popover" class="url-popover hidden" role="dialog" aria-label="打開任意網頁">
+      <div class="pop-header">
+        <span>打開任意網頁</span>
+        <button id="btn-close-url" class="pop-close" type="button" aria-label="關閉">✕</button>
+      </div>
+      <form id="url-form" class="url-form">
+        <input id="url-input" class="url-input" type="text" placeholder="輸入網址，如 chatgpt.com / claude.ai / grok.com" autocomplete="off" spellcheck="false">
+        <button id="btn-url-go" class="pop-btn primary" type="submit">前往</button>
+        <button id="btn-url-new" class="pop-btn" type="button" title="在遠端新開獨立視窗（Ctrl/Shift+Enter）">新開視窗</button>
+      </form>
+      <div class="url-quick-row">
+        <span class="setting-desc">快捷站點</span>
+        <label class="url-newtab-opt"><input id="chk-url-newtab" type="checkbox" checked> 快捷站點開新視窗</label>
+      </div>
+      <div class="url-chips">
+        <button type="button" class="url-chip" data-url="https://gemini.google.com/app">✦ Gemini</button>
+        <button type="button" class="url-chip" data-url="https://chatgpt.com">ChatGPT</button>
+        <button type="button" class="url-chip" data-url="https://claude.ai">Claude</button>
+        <button type="button" class="url-chip" data-url="https://grok.com">Grok</button>
+      </div>
+    </aside>
+
+    <aside id="settings-popover" class="settings-popover hidden" role="dialog" aria-label="視窗與串流開關">
+      <div class="pop-header">
+        <span>串流與極速模式開關</span>
+        <button id="btn-close-settings" class="pop-close" type="button" aria-label="關閉">✕</button>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">畫質模式</span>
+        <div class="seg" role="group" aria-label="畫質模式">
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="turbo">極速</button>
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="eco">省流</button>
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="balanced">流暢</button>
+          <button type="button" class="seg-btn" data-pref="qualityPreset" data-val="lossless">無損</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">解析度</span>
+        <div class="seg" role="group" aria-label="解析度">
+          <button type="button" class="seg-btn" data-pref="hidpi" data-val="false">標準 1×</button>
+          <button type="button" class="seg-btn" data-pref="hidpi" data-val="true">HiDPI 超清</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">視窗適配</span>
+        <div class="seg" role="group" aria-label="視窗適配">
+          <button type="button" class="seg-btn" data-pref="resizeMode" data-val="emulate">自適應重排</button>
+          <button type="button" class="seg-btn" data-pref="resizeMode" data-val="window">原生視窗</button>
+        </div>
+      </div>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">AI 對話頁預設開啟極速模式</div>
+          <div class="setting-desc">開啟 Gemini/ChatGPT/Claude/Grok 自動進 0ms 閱讀</div>
+        </div>
+        <input id="chk-auto-reader" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">靜止自動補清晰 WebP</div>
+          <div class="setting-desc">完整畫面滾停 260ms 後補一幀銳利 WebP</div>
+        </div>
+        <input id="chk-still-crisp" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">弱網滑鼠節流</div>
+          <div class="setting-desc">未按鍵移動滑鼠時不傳 hover 封包</div>
+        </div>
+        <input id="chk-weak-throttle" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">本地滾輪預滾動＋回滾快取</div>
+          <div class="setting-desc">滾動即刻先平移預覽並快取已看畫面</div>
+        </div>
+        <input id="chk-optimistic-scroll" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">防遮擋自動補幀</div>
+          <div class="setting-desc">遠端視窗被蓋住停幀時自動補畫面</div>
+        </div>
+        <input id="chk-anti-occlusion" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">剪貼簿自動同步</div>
+          <div class="setting-desc">點網頁「複製」或 Ctrl+C 自動帶回本機</div>
+        </div>
+        <input id="chk-auto-clipboard" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">常駐頂部工具欄</div>
+          <div class="setting-desc">關閉時僅滑鼠移到頂端才滑出</div>
+        </div>
+        <input id="chk-pin-toolbar" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">只顯示 Gemini 分頁</div>
+          <div class="setting-desc">隱藏遠端瀏覽器上的其他網頁分頁</div>
+        </div>
+        <input id="chk-gemini-only" type="checkbox">
+      </label>
+
+      <div class="pop-footer">
+        <button id="btn-pop-cdp" class="pop-btn primary" type="button">⚡ 喚起 / 重連 CDP</button>
+        <button id="btn-pop-wake" class="pop-btn" type="button">🪟 喚醒遠端視窗</button>
+        <button id="btn-pop-close-tab" class="pop-btn danger" type="button">✕ 關閉目前分頁</button>
+      </div>
+      <div class="pop-tip">提示：<code>Ctrl+Shift+F</code> 切換極速/完整畫面 · <code>Ctrl+L</code> 開網頁 · <code>Ctrl+Shift+M</code> 頂欄</div>
+    </aside>
+
+    <section id="overlay" class="overlay hidden" aria-live="polite">
+      <div class="overlay-card">
+        <div class="overlay-badge">
+          <img src="/favicon.svg" alt="" width="28" height="28">
+          <span>P2PCLI 遠端網頁視窗</span>
+        </div>
+        <h1 id="overlay-title">正在連線至遠端瀏覽器…</h1>
+        <p id="overlay-desc">請稍候，正在檢查遠端瀏覽器 CDP 連線狀態。</p>
+        <div id="overlay-actions" class="overlay-actions">
+          <button id="btn-wake-cdp" class="cta-btn primary" type="button">⚡ 一鍵喚起遠端 CDP 連線</button>
+          <button id="btn-retry" class="cta-btn" type="button">🔄 重新連線</button>
+        </div>
+        <details class="overlay-help">
+          <summary>遠端瀏覽器 CDP 連線說明</summary>
+          <ol>
+            <li>P2PCLI 會自動探測遠端本機的 <code>cdp-share (9333)</code> 或瀏覽器遠端偵錯 <code>9222</code>。</li>
+            <li>若遠端裝有 <code>cdp-relay</code>，可點擊上方按鈕喚起並於遠端 Chrome 點一次 <strong>允許 / Allow</strong>。</li>
+            <li>若於一般電腦使用 Chrome/Edge，請確認啟動參數含 <code>--remote-debugging-port=9222</code>（或已開啟 <code>chrome://inspect/#remote-debugging</code>）。</li>
+          </ol>
+        </details>
+      </div>
+    </section>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

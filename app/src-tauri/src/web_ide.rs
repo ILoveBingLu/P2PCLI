@@ -231,7 +231,7 @@ mod desktop_impl {
         clean_registry_exe_path(&raw)
     }
 
-    fn detect_app_window_browser() -> Option<(String, PathBuf)> {
+    pub(crate) fn detect_app_window_browser() -> Option<(String, PathBuf)> {
         #[cfg(target_os = "macos")]
         {
             for (path, label) in [
@@ -694,6 +694,9 @@ mod desktop_impl {
         }
     }
 }
+
+#[cfg(desktop)]
+pub(crate) use desktop_impl::detect_app_window_browser;
 
 #[cfg(desktop)]
 #[tauri::command]
