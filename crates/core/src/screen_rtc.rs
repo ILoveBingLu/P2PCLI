@@ -61,6 +61,9 @@ pub enum RtcSignal {
     Offer { sdp: String },
     Answer { sdp: String },
     Candidate { candidate: String },
+    /// 观看方握手完成、能解密了：被连方收到这个才开始往 WebRTC 上发帧。
+    /// 不等的话被连方先握完手就发，观看方还没拿到密钥，开头几帧白白丢掉
+    Ready,
 }
 
 /// 一帧的身份：跟着 RTP 头扩展走（每个包都带）
@@ -294,6 +297,8 @@ struct Driver {
     /// 观看方：上一段的完整帧号，用来补全头扩展里的低 32 位
     last_seq: u64,
     ever_connected: bool,
+    /// 被连方：观看方说过准备好了（[`RtcSignal::Ready`]）
+    remote_ready: bool,
     /// 上一帧的 RTP 时间：每帧必须不一样，不然收的那头会把两帧拼成一帧
     last_rtp: u64,
     started: Instant,
@@ -358,6 +363,7 @@ impl Driver {
             partial: None,
             last_seq: 0,
             ever_connected: false,
+            remote_ready: false,
             last_rtp: 0,
             started: now,
             disconnected_at: None,
@@ -480,10 +486,15 @@ impl Driver {
     fn handle_event(&mut self, e: Event) {
         match e {
             Event::Connected => {
-                info!("WebRTC 接通了，画面改走 WebRTC");
                 self.ever_connected = true;
                 self.disconnected_at = None;
-                self.state.connected.store(true, Ordering::Release);
+                match self.role {
+                    Role::Viewer => {
+                        let _ = self.sig_out.send(RtcSignal::Ready);
+                        self.state.connected.store(true, Ordering::Release);
+                    }
+                    Role::Host { .. } => self.mark_usable(),
+                }
             }
             Event::IceConnectionStateChange(s) => {
                 debug!(?s, "WebRTC 连接状态");
@@ -494,7 +505,9 @@ impl Driver {
                         }
                         self.disconnected_at.get_or_insert_with(Instant::now);
                     }
-                    IceConnectionState::Connected | IceConnectionState::Completed if self.ever_connected => {
+                    IceConnectionState::Connected | IceConnectionState::Completed
+                        if self.ever_connected && (matches!(self.role, Role::Viewer) || self.remote_ready) =>
+                    {
                         self.disconnected_at = None;
                         if !self.state.connected.swap(true, Ordering::AcqRel) {
                             info!("WebRTC 恢复，画面改回 WebRTC");
@@ -524,6 +537,13 @@ impl Driver {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 被连方：自己握完手、观看方也说准备好了，才算能用
+    fn mark_usable(&mut self) {
+        if self.ever_connected && self.remote_ready && !self.state.connected.swap(true, Ordering::AcqRel) {
+            info!("WebRTC 接通了，画面改走 WebRTC");
         }
     }
 
@@ -630,6 +650,10 @@ impl Driver {
                 Ok(c) => self.rtc.add_remote_candidate(c),
                 Err(e) => debug!("对方的候选解析不了：{e}"),
             },
+            RtcSignal::Ready => {
+                self.remote_ready = true;
+                self.mark_usable();
+            }
         }
         Ok(())
     }

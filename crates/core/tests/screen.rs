@@ -666,8 +666,14 @@ async fn video_switches_to_webrtc() {
         }
         assert!(got_key, "{what}以后要收到关键帧");
     }
+    // 观看方关掉：被连方很快收尾（WebRTC 那头不能拖着画面会话不退）
     input.close().await;
     drop(output);
+    let closed_at = tokio::time::Instant::now();
+    while !n.host.host.screen_viewers().is_empty() {
+        assert!(closed_at.elapsed() < Duration::from_secs(1), "观看方走了 1 秒，被连方的画面会话还没结束");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     n.shutdown().await;
 }
 

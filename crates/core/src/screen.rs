@@ -2642,17 +2642,20 @@ where
         }
         let _ = send.shutdown().await;
     });
-    // WebRTC 信令（answer、候选）借这条流发给观看方
-    if rtc.is_some() {
+    // WebRTC 信令（answer、候选）借这条流发给观看方。
+    // 这个任务拿着发送口，WebRTC 又拿着它的信令口：结束时要先把它停掉，不然互相拖着谁都不退
+    let rtc_sig_task = if rtc.is_some() {
         let out_tx = out_tx.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             while let Some(sig) = rtc_sig_rx.recv().await {
                 if out_tx.send(Out::Raw(wire_buf(&Wire::Rtc { sig }))).await.is_err() {
                     break;
                 }
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
     // 指针：单独一个线程每 16 毫秒读一次（macOS 读指针样子要碰 AppKit，可能会阻塞一下），有变化才报
     let (cursor_tx, mut cursor_rx) = mpsc::channel::<CursorInfo>(4);
     if separate_cursor {
@@ -3546,6 +3549,10 @@ where
     }
     drop(running);
     drop(host_mic);
+    if let Some(t) = rtc_sig_task {
+        t.abort();
+    }
+    drop(rtc);
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     reader.abort();
