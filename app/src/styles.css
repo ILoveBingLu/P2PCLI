@@ -1300,6 +1300,78 @@ body.tab-dragging * {
 .terminal-home-panel {
   background: var(--background);
 }
+/* ---- 分屏：每一块上面一排小标签，块之间一条能拖的分隔线 ---- */
+.pane-tabbar {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 6px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 2px 0 transparent;
+}
+/* 正在操作的那一块：标签栏顶上一道强调色 */
+.pane-tabbar.is-focused {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.pane-tablist {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  align-items: flex-end;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.pane-tablist .terminal-tab {
+  height: 30px;
+  cursor: default;
+}
+.terminal-panes-tab {
+  gap: 6px;
+  padding-right: 12px;
+  font-size: 13px;
+}
+.pane-divider {
+  position: absolute;
+  z-index: 6;
+  touch-action: none;
+}
+.pane-divider[data-dir="row"] {
+  width: 7px;
+  margin-left: -3px;
+  cursor: col-resize;
+}
+.pane-divider[data-dir="col"] {
+  height: 7px;
+  margin-top: -3px;
+  cursor: row-resize;
+}
+.pane-divider::after {
+  content: "";
+  position: absolute;
+  background: var(--border);
+  transition: background 120ms ease;
+}
+.pane-divider[data-dir="row"]::after { left: 3px; top: 0; bottom: 0; width: 1px; }
+.pane-divider[data-dir="col"]::after { top: 3px; left: 0; right: 0; height: 1px; }
+.pane-divider:hover::after { background: var(--accent); }
+body.pane-resizing-x, body.pane-resizing-x * { cursor: col-resize !important; user-select: none !important; }
+body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; user-select: none !important; }
+/* 拖标签时，放下去会占的那一块 */
+.pane-drop-hint {
+  position: absolute;
+  z-index: 8;
+  border: 2px solid color-mix(in oklab, var(--accent) 70%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--accent) 16%, transparent);
+  pointer-events: none;
+  transition: left 90ms ease, top 90ms ease, width 90ms ease, height 90ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pane-drop-hint { transition: none; }
+}
 .agent-launcher {
   position: absolute;
   z-index: 2;
