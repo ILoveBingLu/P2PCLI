@@ -1126,6 +1126,9 @@ mod tests {
     /// 持续大码率（60 帧、每帧约 100 KB，约 48 Mbps）：本机网卡上收得过来，延迟不越积越大。
     /// 一种是起步就按大码率估（清晰档），一种是从小码率起步、中途要大码率（均衡档往上爬）
     #[tokio::test(flavor = "multi_thread")]
+    // 调试版的纯 Rust 加解密太慢，48 Mbps 收发不过来；只在 release 下跑：
+    // cargo test --release -p p2pcli-core --lib sustained_high_bitrate
+    #[cfg_attr(debug_assertions, ignore = "压力测试要用 --release 跑")]
     async fn sustained_high_bitrate_keeps_up() {
         if !has_lan_address() {
             eprintln!("本机没有网卡地址，跳过");
