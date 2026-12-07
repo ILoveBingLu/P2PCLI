@@ -1927,6 +1927,10 @@ function ScreenSessionPane({
         return;
       }
     }
+    if (down && e.button === 2) {
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
+    }
     if (!controlRef.current) return;
     if (lockedRef.current) {
       const button = MOUSE_BUTTON_MAP[e.button];
@@ -3146,6 +3150,8 @@ function ScreenSessionPane({
       )}
       <div ref={stageRef} className="screen-stage"
         onPointerDown={(e) => { if (e.target === stageRef.current) focusRemoteInput(); }}
+        onMouseDown={(e) => { if (e.button === 2) { e.preventDefault(); window.getSelection()?.removeAllRanges(); } }}
+        onContextMenu={(e) => { e.preventDefault(); window.getSelection()?.removeAllRanges(); }}
         onTouchStart={onStageTouchStart}
         onTouchMove={onStageTouchMove}
         onTouchEnd={onStageTouchEnd}>
@@ -3181,11 +3187,12 @@ function ScreenSessionPane({
           style={pip && pipViewOnly ? { ...canvasStyle, cursor: "default" } : canvasStyle}
           data-control={live && control && canControl && !(pip && pipViewOnly) ? "" : undefined}
           onPointerMove={onPointerMove}
+          onMouseDown={(e) => { if (e.button === 2) { e.preventDefault(); window.getSelection()?.removeAllRanges(); } }}
           onPointerDown={(e) => onPointerButton(e, true)}
           onPointerUp={(e) => onPointerButton(e, false)}
           onDoubleClick={() => { if (pip && pipViewOnly) onExitPip(); }}
           onPointerLeave={() => { insideRef.current = false; edgeCursorRef.current = null; applyCursor(); }}
-          onContextMenu={(e) => e.preventDefault()} />
+          onContextMenu={(e) => { e.preventDefault(); window.getSelection()?.removeAllRanges(); }} />
         {live && (!(control && canControl) || locked) && look && remoteCursor?.visible && frameSize.width > 0 && (() => {
           const pt = remoteToStage(remoteCursor.x, remoteCursor.y, contentRect);
           return <img className="screen-remote-cursor" src={look.url} alt="" width={look.width} height={look.height} style={{ left: pt.left - look.hotX, top: pt.top - look.hotY }} />;
