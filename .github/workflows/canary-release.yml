@@ -1,6 +1,8 @@
 # Canary 预览版发布（双线自动更新通道，独立并存 App：P2PCLI Canary）：
 # - 手动触发（workflow_dispatch）：可选快速双端（Mac Apple 芯片 + Windows x64）或全桌面 7 平台（不含无应用内更新的手机端），
-#   创建不可变历史 Pre-release（canary-v<base>-canary.<run_number>）并刷新固定滚动 Pre-release（canary）上的 latest.json。
+#   创建不可变历史 Pre-release（canary-v<base>-canary.<run_number>.<publisher>）并刷新固定滚动 Pre-release（canary）上的 latest.json。
+# - 支持可选 publisher 输入（留空自动取当前 GitHub 用户名并清洗为小写字母/数字），并在发布清单与 Release 说明中记录源分支与包含提交作者。
+# - publish 阶段启用 concurrency 串行锁与 SemVer 防降级保护：旧分支或低版本号构建仅保留历史 Pre-release，不会把滚动 canary 通道回退到更低版本。
 # - 推送 canary-ci/** 分支：只跑全桌面 7 平台 dry-run（校验编译与更新清单生成，不创建 GitHub Release）。
 # - 严格标记 --prerelease --latest=false，绝不覆盖正式版 /releases/latest/download/latest.json。
 name: Canary 预览版发布
@@ -16,6 +18,11 @@ on:
         options:
           - fast
           - desktop
+      publisher:
+        description: 可选发版人名称（仅英文/数字，留空自动取当前 GitHub 用户名并写入版本号）
+        type: string
+        required: false
+        default: ""
       notes:
         description: 可选更新说明（留空自动整理相对 main 的变更摘要）
         type: string
@@ -45,48 +52,121 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
+      publisher: ${{ steps.meta.outputs.publisher }}
+      actor: ${{ steps.meta.outputs.actor }}
+      ref_name: ${{ steps.meta.outputs.ref_name }}
       profile: ${{ steps.meta.outputs.profile }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       - id: meta
         shell: bash
+        env:
+          INPUT_PUBLISHER: ${{ inputs.publisher }}
+          INPUT_MATRIX: ${{ inputs.matrix }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          ACTOR_LOGIN: ${{ github.actor }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          base=$(node -p "require('./app/src-tauri/tauri.conf.json').version.split('-')[0]")
-          version="${base}-canary.${GITHUB_RUN_NUMBER}"
-          tag="canary-v${version}"
-          short_sha="${GITHUB_SHA::8}"
-          if [ "${{ github.event_name }}" = "push" ]; then
-            profile="desktop"
-            dry_run="true"
-          else
-            profile="${{ inputs.matrix }}"
-            dry_run="${{ inputs.dry_run }}"
-          fi
-          if [ "$profile" = "fast" ]; then
-            matrix='[
-              {"name":"Mac（Apple 芯片）","os":"macos-latest","target":"aarch64-apple-darwin","bundles":"app,dmg","arch":"aarch64"},
-              {"name":"Windows（x64）","os":"windows-latest","target":"x86_64-pc-windows-msvc","bundles":"nsis","arch":"x64"}
-            ]'
-          else
-            matrix='[
-              {"name":"Mac（Apple 芯片）","os":"macos-latest","target":"aarch64-apple-darwin","bundles":"app,dmg","arch":"aarch64"},
-              {"name":"Mac（Intel）","os":"macos-latest","target":"x86_64-apple-darwin","bundles":"app,dmg","arch":"x64"},
-              {"name":"Windows（x64）","os":"windows-latest","target":"x86_64-pc-windows-msvc","bundles":"nsis","arch":"x64"},
-              {"name":"Windows（ARM64）","os":"windows-latest","target":"aarch64-pc-windows-msvc","bundles":"nsis","arch":"arm64"},
-              {"name":"Windows（32 位）","os":"windows-latest","target":"i686-pc-windows-msvc","bundles":"nsis","arch":"x86"},
-              {"name":"Linux（x64）","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","bundles":"appimage,deb,rpm","arch":"x64"},
-              {"name":"Linux（ARM64）","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","bundles":"appimage,deb,rpm","arch":"arm64"}
-            ]'
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
-          echo "profile=$profile" >> "$GITHUB_OUTPUT"
-          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
-          echo "matrix=$(echo "$matrix" | tr -d '\n' | tr -s ' ')" >> "$GITHUB_OUTPUT"
+          git fetch --no-tags --depth=1 origin main || true
+          node --input-type=module - <<'EOF'
+          import { execSync } from "node:child_process";
+          import { appendFileSync, readFileSync } from "node:fs";
+          import { buildCanaryVersion, compareSemver, sanitizeCanaryPublisher } from "./scripts/app-release.mjs";
+
+          const conf = JSON.parse(readFileSync("./app/src-tauri/tauri.conf.json", "utf8"));
+          const base = String(conf.version).split("-")[0];
+
+          const actor = (process.env.ACTOR_LOGIN || "").trim() || "unknown";
+          const rawPub = (process.env.INPUT_PUBLISHER || "").trim();
+          let publisher = "";
+          if (rawPub) {
+            publisher = sanitizeCanaryPublisher(rawPub);
+            if (!publisher) {
+              console.warn("::warning::publisher 输入不含可用英文/数字字符，已回退使用 GitHub 用户名");
+              publisher = sanitizeCanaryPublisher(actor);
+            }
+          } else {
+            publisher = sanitizeCanaryPublisher(actor);
+          }
+
+          const version = buildCanaryVersion(base, process.env.GITHUB_RUN_NUMBER, publisher);
+          const tag = `canary-v${version}`;
+          const shortSha = (process.env.GITHUB_SHA || "").slice(0, 8);
+          const refName = (process.env.REF_NAME || "").replace(/[\r\n]+/g, " ").trim();
+
+          const isPush = process.env.EVENT_NAME === "push";
+          const profile = isPush ? "desktop" : (process.env.INPUT_MATRIX || "fast");
+          const dryRun = isPush ? "true" : (process.env.INPUT_DRY_RUN === "true" ? "true" : "false");
+
+          try {
+            const mainConfRaw = execSync("git show origin/main:app/src-tauri/tauri.conf.json", {
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "ignore"],
+            });
+            const mainBase = String(JSON.parse(mainConfRaw).version).split("-")[0];
+            if (compareSemver(base, mainBase) < 0) {
+              console.warn(
+                `::warning::当前分支 tauri.conf.json 基础版本号 (${base}) 低于 origin/main (${mainBase})，请先合并 origin/main；如线上已有更高版本的 Canary，发布阶段将自动跳过更新滚动通道防止降级。`,
+              );
+            }
+          } catch {
+            // origin/main 不可用时不阻断 dry-run 或独立分支校验
+          }
+
+          const matrix = profile === "fast"
+            ? [
+                { name: "Mac（Apple 芯片）", os: "macos-latest", target: "aarch64-apple-darwin", bundles: "app,dmg", arch: "aarch64" },
+                { name: "Windows（x64）", os: "windows-latest", target: "x86_64-pc-windows-msvc", bundles: "nsis", arch: "x64" },
+              ]
+            : [
+                { name: "Mac（Apple 芯片）", os: "macos-latest", target: "aarch64-apple-darwin", bundles: "app,dmg", arch: "aarch64" },
+                { name: "Mac（Intel）", os: "macos-latest", target: "x86_64-apple-darwin", bundles: "app,dmg", arch: "x64" },
+                { name: "Windows（x64）", os: "windows-latest", target: "x86_64-pc-windows-msvc", bundles: "nsis", arch: "x64" },
+                { name: "Windows（ARM64）", os: "windows-latest", target: "aarch64-pc-windows-msvc", bundles: "nsis", arch: "arm64" },
+                { name: "Windows（32 位）", os: "windows-latest", target: "i686-pc-windows-msvc", bundles: "nsis", arch: "x86" },
+                { name: "Linux（x64）", os: "ubuntu-22.04", target: "x86_64-unknown-linux-gnu", bundles: "appimage,deb,rpm", arch: "x64" },
+                { name: "Linux（ARM64）", os: "ubuntu-22.04-arm", target: "aarch64-unknown-linux-gnu", bundles: "appimage,deb,rpm", arch: "arm64" },
+              ];
+
+          const outputs = [
+            `version=${version}`,
+            `tag=${tag}`,
+            `short_sha=${shortSha}`,
+            `publisher=${publisher}`,
+            `actor=${actor}`,
+            `ref_name=${refName}`,
+            `profile=${profile}`,
+            `dry_run=${dryRun}`,
+            `matrix=${JSON.stringify(matrix)}`,
+          ].join("\n") + "\n";
+          appendFileSync(process.env.GITHUB_OUTPUT, outputs, "utf8");
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            const summary = [
+              "### Canary 构建解析结果",
+              "",
+              "| 项目 | 值 |",
+              "| --- | --- |",
+              `| 版本号 | \`${version}\` |`,
+              `| Release Tag | \`${tag}\` |`,
+              `| 发版人 | \`@${actor}\`${publisher ? `（版本标识 \`${publisher}\`）` : ""} |`,
+              `| 源分支 | \`${refName || "HEAD"}\` |`,
+              `| 提交 SHA | \`${shortSha}\` |`,
+              `| 构建矩阵 | \`${profile}\`（${matrix.length} 平台） |`,
+              `| 仅试编 (dry_run) | \`${dryRun}\` |`,
+              "",
+            ].join("\n");
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary, "utf8");
+          }
+          EOF
 
   build:
     name: Canary · ${{ matrix.name }}
@@ -114,6 +194,9 @@ jobs:
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     needs: [prepare, build]
     runs-on: ubuntu-latest
+    concurrency:
+      group: canary-publish-rolling
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -134,34 +217,77 @@ jobs:
           RELEASE_TARGETS: ${{ needs.prepare.outputs.profile }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          ACTOR_LOGIN: ${{ needs.prepare.outputs.actor }}
+          REF_NAME: ${{ needs.prepare.outputs.ref_name }}
           INPUT_NOTES: ${{ inputs.notes }}
         run: |
-          ver="${{ needs.prepare.outputs.version }}"
-          sha="${{ needs.prepare.outputs.short_sha }}"
-          notes="$INPUT_NOTES"
-          if [ -z "$notes" ]; then
-            git fetch --depth=50 origin main || true
-            diff_log=""
-            if git rev-parse --verify origin/main >/dev/null 2>&1; then
-              diff_log="$(git log --oneline -n 20 origin/main..HEAD || true)"
-            fi
-            if [ -n "$diff_log" ]; then
-              notes="P2PCLI Canary ${ver} (${sha})
+          git fetch --no-tags --depth=50 origin main || true
+          git fetch --tags --depth=50 origin || true
 
-          相对 main 的测试提交：
-          ${diff_log}"
-            else
-              notes="P2PCLI Canary ${ver} (${sha})"
+          range_label=""
+          diff_range=""
+          if git rev-parse --verify origin/main >/dev/null 2>&1 && [ -n "$(git log -n 1 origin/main..HEAD 2>/dev/null || true)" ]; then
+            range_label="相对 main 的测试提交"
+            diff_range="origin/main..HEAD"
+          else
+            last_stable="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+            if [ -n "$last_stable" ] && [ -n "$(git log -n 1 "${last_stable}..HEAD" 2>/dev/null || true)" ]; then
+              range_label="相对正式版 ${last_stable} 的提交"
+              diff_range="${last_stable}..HEAD"
             fi
           fi
-          RELEASE_NOTES="$notes" node scripts/app-release.mjs
+
+          diff_log=""
+          commit_authors=""
+          if [ -n "$diff_range" ]; then
+            diff_log="$(git log --format='%h (%an) %s' -n 20 "$diff_range" || true)"
+            commit_authors="$(git log --format='%an' "$diff_range" | awk '!seen[$0]++' | paste -sd ', ' - || true)"
+          fi
+
+          export RANGE_LABEL="$range_label"
+          export DIFF_LOG="$diff_log"
+          export COMMIT_AUTHORS="$commit_authors"
+
+          node --input-type=module - <<'EOF'
+          import { randomUUID } from "node:crypto";
+          import { appendFileSync, writeFileSync } from "node:fs";
+          import path from "node:path";
+
+          const ver = process.env.RELEASE_VERSION;
+          const sha = process.env.SHORT_SHA;
+          const actor = (process.env.ACTOR_LOGIN || "").trim() || "unknown";
+          const refName = (process.env.REF_NAME || "").trim() || "HEAD";
+          const customNotes = (process.env.INPUT_NOTES || "").trim();
+          const rangeLabel = (process.env.RANGE_LABEL || "").trim();
+          const diffLog = (process.env.DIFF_LOG || "").trim();
+          const authors = (process.env.COMMIT_AUTHORS || "").trim();
+
+          const header = `P2PCLI Canary ${ver} (${sha}) · 发版人：@${actor} · 分支：${refName}`;
+          const sections = [header];
+          if (customNotes) sections.push(customNotes);
+          if (authors) sections.push(`包含提交作者：${authors}`);
+          if (diffLog) sections.push(`${rangeLabel || "变更提交"}：\n${diffLog}`);
+          const finalNotes = sections.join("\n\n");
+
+          const notesPath = path.join(process.env.RUNNER_TEMP || "/tmp", "canary-notes.txt");
+          writeFileSync(notesPath, finalNotes, "utf8");
+
+          const delim = `__P2PCLI_${randomUUID().replace(/-/g, "")}__`;
+          const envDump = [
+            `RELEASE_NOTES<<${delim}`,
+            finalNotes,
+            delim,
+            `COMMIT_AUTHORS<<${delim}`,
+            authors,
+            delim,
+          ].join("\n") + "\n";
+          appendFileSync(process.env.GITHUB_ENV, envDump, "utf8");
+          EOF
+
+          RELEASE_NOTES="$(cat "$RUNNER_TEMP/canary-notes.txt")" node scripts/app-release.mjs
           cat dist/latest.json
           cat dist/SHA256SUMS
-          {
-            echo "RELEASE_NOTES<<__P2PCLI_CANARY_NOTES__"
-            printf '%s\n' "$notes"
-            echo "__P2PCLI_CANARY_NOTES__"
-          } >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -174,19 +300,71 @@ jobs:
         if: ${{ needs.prepare.outputs.dry_run != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          PROFILE: ${{ needs.prepare.outputs.profile }}
+          PUBLISHER_SLUG: ${{ needs.prepare.outputs.publisher }}
+          ACTOR_LOGIN: ${{ needs.prepare.outputs.actor }}
+          REF_NAME: ${{ needs.prepare.outputs.ref_name }}
+          KEEP_RELEASES: ${{ inputs.keep_releases || '5' }}
+          REPO_NAME: ${{ github.repository }}
         run: |
-          ver="${{ needs.prepare.outputs.version }}"
-          tag="${{ needs.prepare.outputs.tag }}"
-          profile="${{ needs.prepare.outputs.profile }}"
-          keep="${{ inputs.keep_releases || '5' }}"
+          ver="$RELEASE_VERSION"
+          tag="$RELEASE_TAG"
+          keep="$KEEP_RELEASES"
+          release_body="$RUNNER_TEMP/release-body.md"
+          rolling_body="$RUNNER_TEMP/rolling-body.md"
 
-          cat <<EOF > release-body.md
-          ${RELEASE_NOTES}
+          RELEASE_BODY_PATH="$release_body" ROLLING_BODY_PATH="$rolling_body" node --input-type=module - <<'EOF'
+          import { writeFileSync } from "node:fs";
 
-          > 开发者预览版（\`P2PCLI Canary\`），与正式版 \`P2PCLI\` 独立安装、独立数据目录、互不覆写，仅追踪 \`canary\` 更新通道。
-          > 构建矩阵：\`${profile}\` · 提交：\`${GITHUB_SHA}\`
+          const ver = process.env.RELEASE_VERSION;
+          const tag = process.env.RELEASE_TAG;
+          const sha = process.env.GITHUB_SHA;
+          const shortSha = process.env.SHORT_SHA;
+          const profile = process.env.PROFILE;
+          const pubSlug = (process.env.PUBLISHER_SLUG || "").trim();
+          const actor = (process.env.ACTOR_LOGIN || "").trim() || "unknown";
+          const refName = (process.env.REF_NAME || "").trim() || "HEAD";
+          const authors = (process.env.COMMIT_AUTHORS || "").trim();
+          const releaseNotes = (process.env.RELEASE_NOTES || "").trim();
+          const repo = process.env.REPO_NAME;
 
-          SHA256SUMS 可核对下载完整性。便携版需保持同目录内 \`portable\` 文件完整。
+          const metaLines = [
+            `- 发版人：\`@${actor}\`${pubSlug ? `（版本号标识：\`${pubSlug}\`）` : ""}`,
+            `- 源分支：\`${refName}\` · 构建矩阵：\`${profile}\` · 提交：\`${sha}\``,
+          ];
+          if (authors) metaLines.push(`- 包含提交作者：${authors}`);
+
+          const releaseBody = [
+            releaseNotes,
+            "",
+            ...metaLines,
+            "",
+            "> 开发者预览版（`P2PCLI Canary`），与正式版 `P2PCLI` 独立安装、独立数据目录、互不覆写，仅追踪 `canary` 更新通道。",
+            "",
+            "SHA256SUMS 可核对下载完整性。便携版需保持同目录内 `portable` 文件完整。",
+            "",
+          ].join("\n");
+          writeFileSync(process.env.RELEASE_BODY_PATH, releaseBody, "utf8");
+
+          const rollingMeta = [
+            `- 发版人：\`@${actor}\`${pubSlug ? `（版本号标识：\`${pubSlug}\`）` : ""}`,
+            `- 源分支：\`${refName}\` · 提交：\`${shortSha}\` · 构建矩阵：\`${profile}\``,
+          ];
+          if (authors) rollingMeta.push(`- 包含提交作者：${authors}`);
+
+          const rollingBody = [
+            "本 Pre-release 为 `P2PCLI Canary` 在线更新固定通道指针（`latest.json`）。",
+            `当前最新版本：**[${ver}](https://github.com/${repo}/releases/tag/${tag})**`,
+            "",
+            ...rollingMeta,
+            "",
+            "普通用户请下载主页标记 **Latest** 的正式稳定版；开发测试用请安装 `P2PCLI Canary`，软件会自动从本通道检查并安装后续 Canary 更新。",
+            "",
+          ].join("\n");
+          writeFileSync(process.env.ROLLING_BODY_PATH, rollingBody, "utf8");
           EOF
 
           # 1. 创建不可变历史 Pre-release（承载实体安装包与 .sig）
@@ -194,30 +372,58 @@ jobs:
             dist/* \
             --target "$GITHUB_SHA" \
             --title "P2PCLI Canary ${ver}" \
-            --notes-file release-body.md \
+            --notes-file "$release_body" \
             --prerelease \
             --latest=false
 
-          # 2. 更新固定滚动 Pre-release 标签 canary（仅承载 latest.json，绝不标记为 Latest）
-          cat <<EOF > rolling-body.md
-          本 Pre-release 为 \`P2PCLI Canary\` 在线更新固定通道指针（\`latest.json\`）。
-          当前最新版本：**[${ver}](https://github.com/${{ github.repository }}/releases/tag/${tag})**
-
-          普通用户请下载主页标记 **Latest** 的正式稳定版；开发测试用请安装 \`P2PCLI Canary\`，软件会自动从本通道检查并安装后续 Canary 更新。
-          EOF
-
+          # 2. 更新固定滚动 Pre-release 标签 canary（仅承载 latest.json，绝不标记为 Latest，且禁止降级覆盖）
           if gh release view canary >/dev/null 2>&1; then
-            gh release upload canary dist/latest.json --clobber
-            gh release edit canary \
-              --title "P2PCLI Canary (在线更新通道)" \
-              --notes-file rolling-body.md \
-              --prerelease
+            current_manifest="$RUNNER_TEMP/current-canary-latest.json"
+            rm -f "$current_manifest"
+            gh release download canary -p latest.json -O "$current_manifest" --clobber || true
+            should_update_rolling="$(CURRENT_MANIFEST="$current_manifest" node --input-type=module - <<'EOF'
+          import { existsSync, readFileSync } from "node:fs";
+          import { compareSemver } from "./scripts/app-release.mjs";
+
+          const p = process.env.CURRENT_MANIFEST;
+          const nextVer = process.env.RELEASE_VERSION;
+          if (!p || !existsSync(p)) {
+            process.stdout.write("yes");
+            process.exit(0);
+          }
+          try {
+            const cur = JSON.parse(readFileSync(p, "utf8"));
+            const curVer = String(cur?.version || "").trim();
+            if (!curVer) {
+              process.stdout.write("yes");
+              process.exit(0);
+            }
+            if (compareSemver(nextVer, curVer) < 0) {
+              console.error(
+                `::warning::跳过更新滚动 canary 通道指针：当前线上 Canary 版本 (${curVer}) 高于本次构建 (${nextVer})。已保留历史 Pre-release ${process.env.RELEASE_TAG} 供手动下载，未回退在线更新通道。`,
+              );
+              process.stdout.write("no");
+            } else {
+              process.stdout.write("yes");
+            }
+          } catch {
+            process.stdout.write("yes");
+          }
+          EOF
+          )"
+            if [ "$should_update_rolling" = "yes" ]; then
+              gh release upload canary dist/latest.json --clobber
+              gh release edit canary \
+                --title "P2PCLI Canary (在线更新通道)" \
+                --notes-file "$rolling_body" \
+                --prerelease
+            fi
           else
             gh release create canary \
               dist/latest.json \
               --target "$GITHUB_SHA" \
               --title "P2PCLI Canary (在线更新通道)" \
-              --notes-file rolling-body.md \
+              --notes-file "$rolling_body" \
               --prerelease \
               --latest=false
           fi

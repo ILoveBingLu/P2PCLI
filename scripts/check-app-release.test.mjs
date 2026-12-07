@@ -5,11 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildCanaryVersion,
+  compareSemver,
   desktopTargets,
   dmgArtifacts,
   mobileArtifacts,
   portableArtifacts,
   prepareRelease,
+  sanitizeCanaryPublisher,
   updateArtifacts,
 } from "./app-release.mjs";
 
@@ -168,4 +171,92 @@ test("canary desktop profile covers all 7 desktop platforms without mobile packa
     }),
     /canary-v/,
   );
+});
+
+test("sanitizeCanaryPublisher normalizes GitHub logins and guards numeric-only or non-ASCII inputs", () => {
+  assert.equal(sanitizeCanaryPublisher("ILoveBingLu"), "ilovebinglu");
+  assert.equal(sanitizeCanaryPublisher("hanshou101"), "hanshou101");
+  assert.equal(sanitizeCanaryPublisher("Sam-Lin_01"), "samlin01");
+  assert.equal(sanitizeCanaryPublisher("007"), "u007");
+  assert.equal(sanitizeCanaryPublisher("0xDev"), "0xdev");
+  assert.equal(sanitizeCanaryPublisher("dependabot[bot]"), "dependabotbot");
+  assert.equal(sanitizeCanaryPublisher("森佬"), "");
+  assert.equal(sanitizeCanaryPublisher(""), "");
+  assert.equal(sanitizeCanaryPublisher("abcdefghijklmnopqrstuvwxyz1234"), "abcdefghijklmnopqrst");
+  assert.equal(sanitizeCanaryPublisher("012345678901234567890"), "u0123456789012345678");
+});
+
+test("buildCanaryVersion constructs monotonic publisher-attributed SemVer strings", () => {
+  assert.equal(buildCanaryVersion("0.1.37", 12, "ILoveBingLu"), "0.1.37-canary.12.ilovebinglu");
+  assert.equal(buildCanaryVersion("0.1.37", "13", "hanshou101"), "0.1.37-canary.13.hanshou101");
+  assert.equal(buildCanaryVersion("0.1.37", 14, ""), "0.1.37-canary.14");
+  assert.equal(buildCanaryVersion("0.1.37", 15, "森佬"), "0.1.37-canary.15");
+  assert.throws(() => buildCanaryVersion("0.1.37-canary.1", 12, "sam"), /Invalid base SemVer version/);
+  assert.throws(() => buildCanaryVersion("0.1.37", "01", "sam"), /Invalid Canary run number/);
+});
+
+test("compareSemver keeps Canary run order strictly monotonic regardless of publisher name", () => {
+  assert.equal(compareSemver("0.1.37-canary.11", "0.1.37-canary.12.ilovebinglu"), -1);
+  // Publisher alphabetical order must never reverse newer run_number updates.
+  assert.equal(compareSemver("0.1.37-canary.12.ilovebinglu", "0.1.37-canary.13.hanshou101"), -1);
+  assert.equal(compareSemver("0.1.37-canary.99.zzz", "0.1.37-canary.100.aaa"), -1);
+  assert.equal(compareSemver("0.1.36-canary.999.sam", "0.1.37-canary.11"), -1);
+  assert.equal(compareSemver("0.1.37-canary.12.ilovebinglu", "0.1.37"), -1);
+  assert.equal(compareSemver("0.1.37", "0.1.38-canary.1.a"), -1);
+  assert.equal(compareSemver("0.1.38-canary.1.a", "0.1.38"), -1);
+  assert.equal(compareSemver("0.1.37-canary.12.ilovebinglu+build9", "0.1.37-canary.12.ilovebinglu"), 0);
+});
+
+test("prepareRelease accepts publisher-attributed Canary versions and keeps website filename compatibility", async (t) => {
+  const websiteNameRe = /^P2PCLI(?:-Canary)?_[^_]+_(.+)$/;
+  for (const profile of ["fast", "desktop"]) {
+    const canaryVersion = buildCanaryVersion("0.1.37", profile === "fast" ? 12 : 13, "ILoveBingLu");
+    const canaryTag = `canary-v${canaryVersion}`;
+    const targets = desktopTargets(profile);
+    const dir = await mkdtemp(path.join(os.tmpdir(), `p2pcli-canary-pub-${profile}-`));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    const dmg = dmgArtifacts(canaryVersion, { prefix: "P2PCLI-Canary", targets });
+    const upd = Object.values(updateArtifacts(canaryVersion, { prefix: "P2PCLI-Canary", targets }));
+    const portable = portableArtifacts(canaryVersion, { prefix: "P2PCLI-Canary", targets });
+    const files = [...dmg, ...upd.flatMap((f) => [f, `${f}.sig`]), ...portable];
+    for (const file of files) await writeFile(path.join(dir, file), `canary:${file}`);
+
+    const result = await prepareRelease({
+      dir,
+      version: canaryVersion,
+      tag: canaryTag,
+      repository: "ILoveBingLu/P2PCLI",
+      notes: "Publisher Canary build",
+      date: "2026-12-07T10:00:00Z",
+      channel: "canary",
+      targets: profile,
+    });
+    assert.equal(result.version, "0.1.37-canary.12.ilovebinglu".replace("12", profile === "fast" ? "12" : "13"));
+    assert.ok(result.version.includes("-canary"));
+    for (const file of [...dmg, ...upd, ...portable]) {
+      assert.match(file, websiteNameRe);
+    }
+  }
+
+  const badDir = await mkdtemp(path.join(os.tmpdir(), "p2pcli-canary-bad-"));
+  t.after(() => rm(badDir, { recursive: true, force: true }));
+  for (const badVersion of [
+    "0.1.37-canary.12.007",
+    "0.1.37-canary.12.Bad_Name",
+    "0.1.37-canary.01.sam",
+    "0.1.37-canary.12.foo-bar",
+  ]) {
+    await assert.rejects(
+      prepareRelease({
+        dir: badDir,
+        version: badVersion,
+        tag: `canary-v${badVersion}`,
+        repository: "ILoveBingLu/P2PCLI",
+        channel: "canary",
+        targets: "fast",
+      }),
+      /canary-v/,
+    );
+  }
 });

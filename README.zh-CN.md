@@ -48,6 +48,7 @@
 - [命令行工具 p2pcli](docs/cli.md)：传文件、在对方电脑上跑命令、直接读改对方的文件
 - [自建牵线服务器和中继](docs/self-hosting.md)：默认服务器装好就能用，想用自己的看这里
 - [开发](docs/development.md)：原理、编译、发布、环境变量
+- [Canary 预览版发版与多人协作指南](docs/canary-release.md)：双线更新原理、发版人版本号规范、GitHub/Agent 操作步骤与多人防冲突策略
 - [兼容性、跨版本与分支合并测试最佳实践](docs/testing-best-practices.md)：协议前后兼容、跨版本互通与升级测试、多分支合并与发版前综合审计
 
 ## 许可证
