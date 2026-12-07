@@ -205,6 +205,20 @@ pub trait HostDelegate: Send + Sync + 'static {
     fn approve_hop(&self, _req: HopRequest) -> BoxFuture<bool> {
         Box::pin(async { false })
     }
+    /// 加密跳板不用问就放行：主人开着“让好友借用我的网络”、两边又都是信任设备时（Host 会核对两边都受信）
+    fn auto_allow_hop(&self) -> bool {
+        false
+    }
+    /// 受信任的设备自动借出了一张中继名片：按主人的设置直接采用，不弹窗
+    fn auto_adopt_relay_offer(&self, _req: RelayOfferRequest) -> BoxFuture<crate::presence::OfferReply> {
+        Box::pin(async {
+            crate::presence::OfferReply { accepted: false, message: Some("这台设备不能自动采用中继".into()), expires_at: None }
+        })
+    }
+    /// 借给本机中继的设备说不再借了：把从它那借来的这个中继拿掉
+    fn withdraw_relay(&self, _remote: String, _url: String) -> BoxFuture<()> {
+        Box::pin(async {})
+    }
     /// 隐私屏盖上时本机屏幕上显示什么（主人在设置里选的）。viewer 是在看的那台设备的名字
     fn privacy_style(&self, viewer: &str) -> crate::screen::PrivacyStyle {
         crate::screen::PrivacyStyle::new(viewer)
@@ -628,9 +642,33 @@ impl Host {
     }
 
     /// 弹窗问主人是否同意做一次 Peer-Assisted 加密跳板
+    /// 从本机这边连一次名片里的中继（含口令验证），回给请求测试的那台设备
+    async fn check_relay_offer(&self, offer: crate::relay::RelayOfferCard) -> PresenceResp {
+        let fail = |error: String| PresenceResp::RelayCheck { ok: false, rtt_ms: None, error: Some(error) };
+        let entry = match offer.to_entry() {
+            Ok(entry) => entry,
+            Err(e) => return fail(format!("{e:#}")),
+        };
+        let Some(node) = self.node.read().unwrap().upgrade() else {
+            return fail("这边的网络还没准备好".into());
+        };
+        let pool = crate::relay::RelayPoolConfig { include_official: false, entries: vec![entry], ..Default::default() };
+        match node.probe_relays(Some(&pool)).await.into_iter().next() {
+            Some(r) if r.online && r.auth_ok != Some(false) => PresenceResp::RelayCheck { ok: true, rtt_ms: r.rtt_ms, error: None },
+            Some(r) => fail(r.error.unwrap_or_else(|| "连不上".into())),
+            None => fail("没测成".into()),
+        }
+    }
+
     pub async fn ask_hop(&self, mut req: HopRequest, conn: &Connection) -> bool {
         req.id = self.next();
         let id = req.id;
+        let both_trusted = req.requester.parse::<EndpointId>().is_ok_and(|a| self.trust.contains(&a))
+            && req.target.parse::<EndpointId>().is_ok_and(|b| self.trust.contains(&b));
+        if both_trusted && self.delegate.auto_allow_hop() {
+            info!(requester = %req.requester_name, target = %req.target_name, "两边都是受信任的设备、开着借用网络：跳板直接放行");
+            return true;
+        }
         tokio::select! {
             ok = self.delegate.approve_hop(req) => ok,
             _ = tokio::time::sleep(APPROVE_TIMEOUT) => {
@@ -721,6 +759,33 @@ impl Host {
                         }
                     }
                     PresenceReq::Wallpaper { .. } => PresenceResp::NotPaired,
+                    // 帮配对过的设备从这边测它的中继：只连名片里的地址，连多少次由它那边控制（隔一阵才测一轮）
+                    PresenceReq::RelayCheck { offer } if host.trust.contains(&remote) || host.paired.contains(&remote) => {
+                        host.check_relay_offer(offer).await
+                    }
+                    PresenceReq::RelayCheck { .. } => PresenceResp::NotPaired,
+                    // 自动借出的中继只收受信任设备的：配对过但没受信的，回一句不收，主人想要可以让对方手动借
+                    PresenceReq::RelayOffer { offer } if host.trust.contains(&remote) => {
+                        let (name, platform) = host
+                            .trust
+                            .get(&owner)
+                            .map(|d| (d.name, d.platform))
+                            .unwrap_or_default();
+                        let req = RelayOfferRequest { id: host.next(), remote: owner.clone(), name, platform, offer };
+                        let reply = host.delegate.auto_adopt_relay_offer(req).await;
+                        PresenceResp::RelayOfferResult { accepted: reply.accepted, message: reply.message, expires_at: reply.expires_at }
+                    }
+                    PresenceReq::RelayOffer { .. } if host.paired.contains(&remote) => PresenceResp::RelayOfferResult {
+                        accepted: false,
+                        message: Some("对方没把你设成受信任的设备，不会自动采用".into()),
+                        expires_at: None,
+                    },
+                    PresenceReq::RelayOffer { .. } => PresenceResp::NotPaired,
+                    PresenceReq::RelayWithdraw { url } if host.trust.contains(&remote) || host.paired.contains(&remote) => {
+                        host.delegate.withdraw_relay(owner.clone(), url).await;
+                        PresenceResp::Done
+                    }
+                    PresenceReq::RelayWithdraw { .. } => PresenceResp::NotPaired,
                 };
                 if write_json(&mut send, &resp).await.is_ok() {
                     let _ = send.finish();

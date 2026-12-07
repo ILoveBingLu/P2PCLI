@@ -847,6 +847,21 @@ mod host_loopback {
         presence::ping(&p_conn).await.unwrap();
         let wall = presence::ask_wallpaper(&p_conn, None, true).await.unwrap();
         assert!(matches!(wall, WallpaperAnswer::None));
+        // 一键借出的几个新请求，旧版本同样直接关流：当成“对方版本旧”，不是出错
+        let card = p2pcli_core::relay::RelayOfferCard {
+            url: "https://203.0.113.7:18443".into(),
+            name: "好友中继".into(),
+            token: "frt1.x.y".into(),
+            tls_fingerprint: None,
+            allow_screen: true,
+            max_screen_mbps: None,
+            quic_port: None,
+            expires_at_unix: None,
+            lender_name: None,
+        };
+        assert_eq!(presence::ask_relay_check(&p_conn, card.clone()).await.unwrap(), None);
+        assert_eq!(presence::push_relay_offer(&p_conn, card).await.unwrap(), None);
+        presence::withdraw_relay(&p_conn, "https://203.0.113.7:18443").await.unwrap();
         presence::ping(&p_conn).await.unwrap();
         assert_eq!(presence::ask_sessions(&p_conn).await.unwrap(), Some(vec![]));
         drop(p_conn);

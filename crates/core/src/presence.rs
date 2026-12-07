@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 use tracing::debug;
 
+use crate::relay::RelayOfferCard;
+
 use crate::ALPN_PRESENCE;
 use crate::path::{self, PathInfo};
 use crate::proto::{TerminalSession, read_json, write_json};
@@ -53,6 +55,13 @@ pub enum PresenceReq {
         #[serde(default)]
         fresh: bool,
     },
+    /// 共享中继的主人请你从你这边连一次它的中继（名片里的口令是专门发给你的），看外面连不连得进去。
+    /// 只给配对过、受信任的设备测。旧版本不认，直接关流
+    RelayCheck { offer: RelayOfferCard },
+    /// 自动借出中继：把名片推给互相信任的设备，对方按自己的设置自动采用
+    RelayOffer { offer: RelayOfferCard },
+    /// 不再借出这个中继了（关了分享、换了地址）：对方把从本机借来的这个中继拿掉
+    RelayWithdraw { url: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -69,6 +78,25 @@ pub enum PresenceResp {
     WallpaperSame,
     /// 没有壁纸可给（纯色背景、读不到，或者主人关掉了分享）
     NoWallpaper,
+    /// 从这边连对方中继的结果
+    RelayCheck {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// 收没收下推来的中继名片；没收下时 message 说为什么。expires_at 是对方手里那张口令的过期时间
+    /// （手里已有同一个中继、口令还早着过期时，对方留着旧的不换，免得重建网络）
+    RelayOfferResult {
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
+    },
+    /// 照办了（拿掉借来的中继之类不用回内容的请求）
+    Done,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,6 +219,94 @@ pub async fn ask_wallpaper(conn: &Connection, have: Option<String>, fresh: bool)
     })
     .await
     .map_err(|_| anyhow!("读取壁纸超时"))?
+}
+
+/// 连对方中继要建 TCP、TLS 握手、再验口令，比普通探测慢
+const RELAY_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// 在探测连接上问一句；对方是不认这个请求的旧版本（一个字没回就关了流）时是 None
+async fn ask_presence(conn: &Connection, req: &PresenceReq, limit: Duration) -> Result<Option<PresenceResp>> {
+    timeout(limit, async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| anyhow!("{e}"))?;
+        write_json(&mut send, req).await?;
+        let _ = send.finish();
+        match read_json(&mut recv).await {
+            Ok(resp) => Ok(Some(resp)),
+            Err(e) if stream_finished(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("等对方回答超时"))?
+}
+
+/// 请对方从它那边连一次本机的中继
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayCheckAnswer {
+    Reached { rtt_ms: Option<u64> },
+    Failed { error: String },
+    /// 对方没跟本机配对，不帮忙测
+    NotPaired,
+}
+
+/// 请对方从它那边连一次本机的中继；None 是对方版本太旧，不会测
+pub async fn ask_relay_check(conn: &Connection, offer: RelayOfferCard) -> Result<Option<RelayCheckAnswer>> {
+    Ok(match ask_presence(conn, &PresenceReq::RelayCheck { offer }, RELAY_CHECK_TIMEOUT).await? {
+        None => None,
+        Some(PresenceResp::RelayCheck { ok: true, rtt_ms, .. }) => Some(RelayCheckAnswer::Reached { rtt_ms }),
+        Some(PresenceResp::RelayCheck { ok: false, error, .. }) => {
+            Some(RelayCheckAnswer::Failed { error: error.unwrap_or_else(|| "连不上".into()) })
+        }
+        Some(PresenceResp::NotPaired) => Some(RelayCheckAnswer::NotPaired),
+        Some(other) => return Err(anyhow!("对方回了意外的消息：{other:?}")),
+    })
+}
+
+/// 对方对推过去的中继名片的回答
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferReply {
+    pub accepted: bool,
+    pub message: Option<String>,
+    /// 对方手里那张口令什么时候过期（对方留着旧口令时和推过去的不一样）
+    pub expires_at: Option<u64>,
+}
+
+/// 把中继名片推给对方；None 是对方版本太旧，不认自动借出
+pub async fn push_relay_offer(conn: &Connection, offer: RelayOfferCard) -> Result<Option<OfferReply>> {
+    Ok(match ask_presence(conn, &PresenceReq::RelayOffer { offer }, RELAY_CHECK_TIMEOUT).await? {
+        None => None,
+        Some(PresenceResp::RelayOfferResult { accepted, message, expires_at }) => Some(OfferReply { accepted, message, expires_at }),
+        Some(PresenceResp::NotPaired) => {
+            Some(OfferReply { accepted: false, message: Some("对方没跟本机配对".into()), expires_at: None })
+        }
+        Some(other) => return Err(anyhow!("对方回了意外的消息：{other:?}")),
+    })
+}
+
+/// 告诉对方这个中继不再借出；对方是旧版本时什么也不做
+pub async fn withdraw_relay(conn: &Connection, url: &str) -> Result<()> {
+    ask_presence(conn, &PresenceReq::RelayWithdraw { url: url.to_string() }, REQUEST_TIMEOUT).await?;
+    Ok(())
+}
+
+/// 线路上对方的地址是不是局域网地址（私有 IPv4、链路本地、IPv6 唯一本地）：同一局域网里测本机的外网地址不算数，
+/// 路由器可能直接绕回来放行，外面的人照样进不来
+fn remote_is_local(remote: &str) -> bool {
+    let ip = remote
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.ip())
+        .or_else(|_| remote.parse::<std::net::IpAddr>());
+    match ip {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_private() || v4.is_link_local() || v4.is_loopback();
+            }
+            let seg = v6.segments()[0];
+            v6.is_loopback() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
 }
 
 /// 在探测连接上 ping 一次；整个来回都算在超时里，网断了写也可能卡住
@@ -344,6 +460,20 @@ impl Prober {
     }
 
     /// 用户手动点了刷新：马上探一轮，壁纸也不等 10 分钟，重新问、请对方重新截
+    /// 在线、探测连接还开着的设备：(公钥, 连接, 是不是和本机在同一个局域网)。
+    /// 自动借出中继时用：请不在同一局域网的设备从外面测一次，再把名片推给信任的设备
+    pub fn live_connections(&self) -> Vec<(EndpointId, Connection, bool)> {
+        let conns = self.conns.lock().unwrap().clone();
+        conns
+            .into_iter()
+            .filter(|(_, conn)| conn.close_reason().is_none())
+            .map(|(id, conn)| {
+                let lan = path::current(&conn).remote.as_deref().is_some_and(remote_is_local);
+                (id, conn, lan)
+            })
+            .collect()
+    }
+
     pub fn refresh_with_wallpapers(self: &Arc<Self>) {
         let ids: Vec<EndpointId> = self.devices().into_iter().map(|(id, _)| id).collect();
         self.wallpaper_checked.lock().unwrap().clear();
@@ -551,6 +681,17 @@ mod tests {
     use std::io::{Error, ErrorKind};
 
     /// 对方正常关流（旧版本不认请求）算“没有壁纸”；连接断了、被重置算“没读成”，旧图要留着
+    #[test]
+    fn lan_addresses_are_recognized() {
+        assert!(remote_is_local("192.168.1.5:7000"));
+        assert!(remote_is_local("10.0.0.2:1"));
+        assert!(remote_is_local("[fe80::1]:1"));
+        assert!(remote_is_local("[fd12::1]:1"));
+        assert!(!remote_is_local("183.192.37.139:6884"));
+        assert!(!remote_is_local("[2409:8a1e::1]:1"));
+        assert!(!remote_is_local("中继"));
+    }
+
     #[test]
     fn finished_stream_is_told_apart_from_errors() {
         let eof = anyhow::Error::from(Error::new(ErrorKind::UnexpectedEof, "eof")).context("连接已关闭");

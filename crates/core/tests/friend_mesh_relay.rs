@@ -72,6 +72,9 @@ struct TestDelegate {
     hop_requests: Mutex<Vec<HopRequest>>,
     hop_approve_calls: AtomicUsize,
     events: Mutex<Vec<HostEvent>>,
+    /// 自动借出：收到的名片、收回的地址
+    auto_offers: Mutex<Vec<RelayOfferRequest>>,
+    withdrawn: Mutex<Vec<(String, String)>>,
 }
 
 impl TestDelegate {
@@ -107,6 +110,17 @@ impl HostDelegate for TestDelegate {
         self.relay_offers.lock().unwrap().push(req);
         let ok = self.allow_relay_offer.load(Ordering::Relaxed);
         Box::pin(async move { ok })
+    }
+
+    fn auto_adopt_relay_offer(&self, req: RelayOfferRequest) -> BoxFuture<p2pcli_core::presence::OfferReply> {
+        let exp = req.offer.expires_at_unix;
+        self.auto_offers.lock().unwrap().push(req);
+        Box::pin(async move { p2pcli_core::presence::OfferReply { accepted: true, message: None, expires_at: exp } })
+    }
+
+    fn withdraw_relay(&self, remote: String, url: String) -> BoxFuture<()> {
+        self.withdrawn.lock().unwrap().push((remote, url));
+        Box::pin(async {})
     }
 
     fn approve_hop(&self, req: HopRequest) -> BoxFuture<bool> {
@@ -798,6 +812,92 @@ async fn friend_relay_quota_circuit_breaker_trips_and_drops_sessions() {
 
     client.shutdown().await;
     owner2.shutdown().await;
+}
+
+/// 一键借出：分享的一方经在线探测连接请好友从它那边连一次中继（真连、验口令），再把名片推过去、收回。
+/// 受信任的设备才自动采用；配对过的能帮忙测、但不自动采用；陌生设备什么都不做
+#[tokio::test(flavor = "multi_thread")]
+async fn presence_relay_check_auto_lend_and_withdraw() {
+    use p2pcli_core::presence::{self, RelayCheckAnswer};
+    let dir_owner = TempDirGuard::new("auto-owner");
+    let dir_friend = TempDirGuard::new("auto-friend");
+    let dir_paired = TempDirGuard::new("auto-paired");
+    let dir_stranger = TempDirGuard::new("auto-stranger");
+    let friend_delegate = TestDelegate::permissive();
+    let paired_delegate = TestDelegate::permissive();
+    let owner = Node::start(base_offline_cfg(&dir_owner.0), TestDelegate::permissive()).await.unwrap();
+    let friend = Node::start(base_offline_cfg(&dir_friend.0), friend_delegate.clone()).await.unwrap();
+    let paired = Node::start(base_offline_cfg(&dir_paired.0), paired_delegate.clone()).await.unwrap();
+    let stranger = Node::start(base_offline_cfg(&dir_stranger.0), TestDelegate::permissive()).await.unwrap();
+
+    // 好友信任分享的一方；另一台只是配对过
+    friend.host.trust.add(&owner.id(), "分享的一方", "macos").unwrap();
+    paired.host.paired.add(&owner.id(), "分享的一方", "macos").unwrap();
+
+    let status = owner
+        .friend_relay()
+        .start(FriendRelayConfig {
+            enabled: true,
+            https_port: 0,
+            quic_port: None,
+            loopback_only: true,
+            auto_portmap: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let url = status.primary_url.clone().unwrap();
+    let mgr = owner.friend_relay();
+
+    // 1. 好友从它那边真连一次：口令是只给它签的，连得通
+    let conn = presence::connect(&owner.endpoint, direct_local_addr(&friend)).await.unwrap();
+    let card = mgr.auto_card(&friend.id().to_string(), "连通测试", &url, 600, None).unwrap();
+    let answer = presence::ask_relay_check(&conn, card).await.unwrap();
+    assert!(matches!(answer, Some(RelayCheckAnswer::Reached { .. })), "好友应该连得通：{answer:?}");
+    // 口令签给别人的：好友连上去会被拒
+    let card = mgr.auto_card(&stranger.id().to_string(), "连通测试", &url, 600, None).unwrap();
+    let answer = presence::ask_relay_check(&conn, card).await.unwrap();
+    assert!(matches!(answer, Some(RelayCheckAnswer::Failed { .. })), "别人的口令不该通：{answer:?}");
+    // 地址连不上：测不通
+    let card = mgr.auto_card(&friend.id().to_string(), "连通测试", "https://127.0.0.1:1", 600, None).unwrap();
+    let answer = presence::ask_relay_check(&conn, card).await.unwrap();
+    assert!(matches!(answer, Some(RelayCheckAnswer::Failed { .. })), "连不上的地址应该测不通：{answer:?}");
+
+    // 2. 推名片：受信任的好友自动采用，带回口令过期时间
+    let card = mgr.auto_card(&friend.id().to_string(), "借给 好友", &url, 7 * 86_400, Some("分享的一方".into())).unwrap();
+    let exp = card.expires_at_unix;
+    let reply = presence::push_relay_offer(&conn, card).await.unwrap().expect("新版本应该认");
+    assert!(reply.accepted, "受信任的设备应该自动采用：{reply:?}");
+    assert_eq!(reply.expires_at, exp);
+    let got = friend_delegate.auto_offers.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].remote, owner.id().to_string());
+    assert_eq!(got[0].offer.url, url);
+    assert!(friend_delegate.relay_offers.lock().unwrap().is_empty(), "自动借出不该弹窗");
+
+    // 3. 收回
+    presence::withdraw_relay(&conn, &url).await.unwrap();
+    assert_eq!(friend_delegate.withdrawn.lock().unwrap().clone(), vec![(owner.id().to_string(), url.clone())]);
+
+    // 4. 只配对过的：能帮忙测，但不自动采用
+    let conn = presence::connect(&owner.endpoint, direct_local_addr(&paired)).await.unwrap();
+    let card = mgr.auto_card(&paired.id().to_string(), "连通测试", &url, 600, None).unwrap();
+    assert!(matches!(presence::ask_relay_check(&conn, card).await.unwrap(), Some(RelayCheckAnswer::Reached { .. })));
+    let card = mgr.auto_card(&paired.id().to_string(), "借给", &url, 600, None).unwrap();
+    let reply = presence::push_relay_offer(&conn, card).await.unwrap().unwrap();
+    assert!(!reply.accepted, "只配对过的不该自动采用");
+    assert!(paired_delegate.auto_offers.lock().unwrap().is_empty());
+
+    // 5. 陌生设备：不帮测，不收名片
+    let conn = presence::connect(&owner.endpoint, direct_local_addr(&stranger)).await.unwrap();
+    let card = mgr.auto_card(&stranger.id().to_string(), "连通测试", &url, 600, None).unwrap();
+    assert_eq!(presence::ask_relay_check(&conn, card.clone()).await.unwrap(), Some(RelayCheckAnswer::NotPaired));
+    let reply = presence::push_relay_offer(&conn, card).await.unwrap().unwrap();
+    assert!(!reply.accepted);
+
+    // 自动签的口令不列在手动签发的口令里
+    assert!(mgr.status(Some(&owner)).tokens.is_empty());
+    let _ = (dir_owner, dir_friend, dir_paired, dir_stranger);
 }
 
 #[tokio::test(flavor = "multi_thread")]

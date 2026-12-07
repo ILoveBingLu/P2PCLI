@@ -124,6 +124,9 @@ pub(crate) struct Settings {
     /// 不让配对过的设备在首页卡片上看到本机壁纸；默认给看
     #[serde(default)]
     pub(crate) wallpaper_share_off: bool,
+    /// 不自动采用受信任设备借出的中继（改成什么也不做，想要可以让对方手动借）；默认自动采用
+    #[serde(default)]
+    pub(crate) relay_auto_adopt_off: bool,
     #[serde(default)]
     server: Option<String>,
     #[serde(default)]
@@ -199,6 +202,7 @@ impl Default for Settings {
             autostart_show_window: false,
             screen_single_window_off: false,
             wallpaper_share_off: false,
+            relay_auto_adopt_off: false,
             server: None,
             device_name: None,
             relay: None,
@@ -531,6 +535,21 @@ impl HostDelegate for UiDelegate {
             .show();
         let _ = self.app.emit("relay-offer-request", &payload);
         Box::pin(async move { rx.await.unwrap_or(false) })
+    }
+
+    fn auto_adopt_relay_offer(&self, req: RelayOfferRequest) -> BoxFuture<p2pcli_core::presence::OfferReply> {
+        Box::pin(friend_relay::auto_adopt(self.app.clone(), req))
+    }
+
+    fn withdraw_relay(&self, remote: String, url: String) -> BoxFuture<()> {
+        Box::pin(friend_relay::withdraw(self.app.clone(), remote, url))
+    }
+
+    /// 开着“让好友借用我的网络”时，两边都是受信任设备的加密跳板直接放行
+    fn auto_allow_hop(&self) -> bool {
+        self.app
+            .try_state::<AppState>()
+            .is_some_and(|state| state.settings.lock().unwrap().friend_relay.as_ref().is_some_and(|c| c.enabled))
     }
 
     fn approve_hop(&self, req: HopRequest) -> BoxFuture<bool> {
@@ -2729,6 +2748,7 @@ async fn save_settings(
         autostart_show_window: cur.autostart_show_window,
         screen_single_window_off: cur.screen_single_window_off,
         wallpaper_share_off: cur.wallpaper_share_off,
+        relay_auto_adopt_off: cur.relay_auto_adopt_off,
         server: clean(server),
         device_name: clean(device_name),
         relay: next_relay,
@@ -2999,7 +3019,10 @@ pub fn run() {
             });
 
             #[cfg(desktop)]
-            friend_relay::auto_start(app.handle());
+            {
+                friend_relay::auto_start(app.handle());
+                friend_relay::spawn_auto_share(app.handle());
+            }
 
             // 本机自己也是一台能开终端的设备：建一条常驻连接，不走网络。手机上没有本机终端，local_conn 留 0
             #[cfg(desktop)]
@@ -3413,6 +3436,9 @@ pub fn run() {
             friend_relay::friend_relay_reset_quota,
             friend_relay::friend_relay_lend_to_peer,
             friend_relay::respond_relay_offer,
+            friend_relay::relay_auto_adopt,
+            friend_relay::set_relay_auto_adopt,
+            friend_relay::friend_relay_recheck,
             friend_relay::respond_hop_request,
             friend_relay::friend_hop_stop_session,
             friend_relay::friend_hop_register_standby,

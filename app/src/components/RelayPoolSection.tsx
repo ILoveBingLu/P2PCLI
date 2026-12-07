@@ -102,6 +102,21 @@ export function RelayPoolSection({
 }) {
   const [probes, setProbes] = useState<RelayProbeResult[]>([]);
   const [probing, setProbing] = useState(false);
+  // 受信任的设备借出的中继自动采用（桌面版，默认开）
+  const [autoAdopt, setAutoAdopt] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (isMobile) return;
+    api.relayAutoAdopt().then(setAutoAdopt).catch(() => setAutoAdopt(null));
+  }, []);
+  const toggleAutoAdopt = async (enabled: boolean) => {
+    setAutoAdopt(enabled);
+    try {
+      setAutoAdopt(await api.setRelayAutoAdopt(enabled));
+    } catch (e) {
+      setAutoAdopt(!enabled);
+      toast.error(String(e));
+    }
+  };
   const [officialOpen, setOfficialOpen] = useState(false);
 
   // 导入弹窗
@@ -481,6 +496,27 @@ export function RelayPoolSection({
       <FieldDescription>
         {t("直连失败时按“设备指定 → 自建/分享节点 → 官方保底”顺序自动选路。自建或授权中继自动解封远程画面。")}
       </FieldDescription>
+
+      {autoAdopt !== null && (
+        <div className="mt-2 flex items-start gap-3 rounded-lg border border-border bg-muted/20 px-3 py-2">
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-medium">{t("自动采用受信任的电脑借出的中继")}</div>
+            <div className="mt-0.5 text-xs text-muted-foreground">
+              {t("好友打开“让好友借用我的网络”后，它的中继会自动加进来，连不上直连时先走它。只收你设为受信任的电脑借出的。")}
+            </div>
+          </div>
+          <Switch
+            aria-label={t("自动采用受信任的电脑借出的中继")}
+            isSelected={autoAdopt}
+            isDisabled={disabled}
+            onChange={(val) => void toggleAutoAdopt(val)}
+          >
+            <Switch.Content>
+              <Switch.Control><Switch.Thumb /></Switch.Control>
+            </Switch.Content>
+          </Switch>
+        </div>
+      )}
 
       {/* 工具栏 */}
       <div className="mt-2 flex flex-wrap gap-2">
