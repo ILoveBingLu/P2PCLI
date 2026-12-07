@@ -322,6 +322,7 @@ impl ClipSync {
             rt: self.rt.clone(),
             list: Mutex::new(None),
             staged: Mutex::new(None),
+            format_cache: Mutex::new(VecDeque::new()),
         });
         self.platform.write(source)?;
         // 自己放进去的这一下不算本机复制
@@ -665,12 +666,17 @@ impl Read for ChunkReader {
 
 // ---------------------------------------------------------------- 对方的内容
 
+/// 单份远端剪贴板清单的内存格式缓存上限：避免同一张截图被多个本地程序重复跨国拉取，同时防止超大专有格式常驻内存
+const FORMAT_CACHE_MAX_ENTRIES: usize = 4;
+const FORMAT_CACHE_MAX_BYTES: usize = 16 << 20;
+
 struct RemoteSource {
     offer: ClipOffer,
     fetch: Arc<dyn ClipFetch>,
     rt: Handle,
     list: Mutex<Option<Arc<Vec<ClipEntry>>>>,
     staged: Mutex<Option<Vec<PathBuf>>>,
+    format_cache: Mutex<VecDeque<(String, Vec<u8>)>>,
 }
 
 impl RemoteSource {
@@ -693,9 +699,29 @@ impl ClipSource for RemoteSource {
         if let Some(data) = self.offer.format(key).and_then(|f| f.data.clone()) {
             return Ok(data);
         }
+        if let Some(cached) = self
+            .format_cache
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, d)| d.clone())
+        {
+            return Ok(cached);
+        }
         let mut r = self.get(ClipWhat::Format { key: key.into() })?;
         let data = self.rt.block_on(read_all(&mut r))?;
         info!(key, bytes = data.len(), "粘贴对方剪贴板里的内容");
+        if data.len() <= FORMAT_CACHE_MAX_BYTES {
+            let mut cache = self.format_cache.lock().unwrap();
+            cache.retain(|(k, _)| k != key);
+            let mut total: usize = cache.iter().map(|(_, d)| d.len()).sum();
+            while cache.len() >= FORMAT_CACHE_MAX_ENTRIES || total.saturating_add(data.len()) > FORMAT_CACHE_MAX_BYTES {
+                let Some((_, old)) = cache.pop_front() else { break };
+                total = total.saturating_sub(old.len());
+            }
+            cache.push_back((key.to_string(), data.clone()));
+        }
         Ok(data)
     }
 
@@ -1334,5 +1360,59 @@ mod tests {
         assert_eq!(sanitize_windows_component("a:b?.txt").unwrap(), "a_b_.txt");
         assert_eq!(sanitize_windows_component("CON.txt").unwrap(), "_CON.txt");
         assert!(sanitize_windows_component("..").is_err());
+    }
+
+    #[test]
+    fn remote_source_caches_fetched_formats_with_entry_and_byte_bounds() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingFetch {
+            calls: AtomicUsize,
+            payload: Vec<u8>,
+        }
+        impl ClipFetch for CountingFetch {
+            fn fetch(&self, _offer: u64, _what: ClipWhat) -> BoxFuture<Result<Box<dyn AsyncRead + Send + Unpin>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let data = self.payload.clone();
+                Box::pin(async move {
+                    let mut wire = Vec::with_capacity(1 + 4 + data.len() + 4);
+                    wire.push(0u8); // status ok
+                    wire.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                    wire.extend_from_slice(&data);
+                    wire.extend_from_slice(&0u32.to_be_bytes()); // eof chunk
+                    Ok(Box::new(std::io::Cursor::new(wire)) as Box<dyn AsyncRead + Send + Unpin>)
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let fetcher = Arc::new(CountingFetch { calls: AtomicUsize::new(0), payload: vec![0x55u8; 4096] });
+        let src = RemoteSource {
+            offer: ClipOffer {
+                id: 7,
+                formats: vec![ClipFormat { key: "png".into(), size: 4096, data: None }],
+                files: vec![],
+                files_total_bytes: None,
+                files_count: None,
+            },
+            fetch: fetcher.clone(),
+            rt: rt.handle().clone(),
+            list: Mutex::new(None),
+            staged: Mutex::new(None),
+            format_cache: Mutex::new(VecDeque::new()),
+        };
+
+        // 同一张图被多次读取时命中缓存，只跨网拉取 1 次
+        assert_eq!(src.format("png").unwrap().len(), 4096);
+        assert_eq!(src.format("png").unwrap().len(), 4096);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+
+        // 超过 FORMAT_CACHE_MAX_ENTRIES (4) 后 FIFO 淘汰最早项
+        for i in 0..FORMAT_CACHE_MAX_ENTRIES {
+            assert_eq!(src.format(&format!("k{i}")).unwrap().len(), 4096);
+        }
+        assert_eq!(src.format_cache.lock().unwrap().len(), FORMAT_CACHE_MAX_ENTRIES);
+        assert_eq!(src.format("png").unwrap().len(), 4096);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), FORMAT_CACHE_MAX_ENTRIES + 2);
     }
 }

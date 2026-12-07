@@ -18,6 +18,14 @@ const MIN_SAMPLE: u64 = 20;
 const MAX_LOSS: f64 = 0.8;
 /// 当前路的分数比最佳路高出这么多才换，免得来回跳；中继换直连不受这个限制
 const SWITCH_MIN: Duration = Duration::from_millis(10);
+/// 同级切路后的冷却时间：阻止多出口跨境直连在 60 秒重打洞时来回乒乓
+const SAME_TIER_COOLDOWN: Duration = Duration::from_secs(30);
+/// 路径丢包样本的有效期：超过此时间未再采样视为未验证，防止数小时前的零丢包旧样本劫持高峰期活跃路径
+const SAMPLE_EXPIRE: Duration = Duration::from_secs(60);
+/// 未验证直连挑战路径（发包不足 20）继承活跃直连丢包率时的封顶值：防无效乒乓，同时在原路严重丢包（>=60%）时仍可逃生
+const UNPROVEN_LOSS_INHERIT_CAP: f64 = 0.40;
+/// 当前路径丢包达到此阈值时视为严重劣化，豁免同级冷却立即逃生
+const SEVERE_LOSS_BYPASS: f64 = 0.60;
 /// 最多记这么多条路的计数，超了丢最久没见的
 const MAX_TRACKED: usize = 256;
 /// 覆盖组网/TUN 隧道直连（如 WireGuard、Tailscale）的轻度分数惩罚：
@@ -177,12 +185,18 @@ pub const Ipv6First: Ipv6First = Ipv6First {
     overlay_cache: Mutex::new(None),
 };
 
-/// 一条路上次选路时的累计计数
+/// 一条路上次选路时的累计计数与采样/选中状态
 #[derive(Debug)]
 struct Seen {
     path: FourTuple,
     counts: Counts,
     at: Instant,
+    /// 最近一次满 20 包样本算出的丢包率（短间隔多次 PathEvent 未满 20 包时沿用，避免洗白真实丢包）
+    last_loss: f64,
+    /// 最近一次采到有效丢包样本的时刻
+    sample_at: Option<Instant>,
+    /// 最近一次因同级切路选中该路径的时刻（按 FourTuple 隔离，跨 peer 互不干扰）
+    selected_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -191,11 +205,18 @@ struct Counts {
     lost: u64,
 }
 
-/// 参与比较的一条路（tier: 0 直连，1 设备指定优先中继，2 自建/分享中继，3 官方公共中继）
+/// 参与比较的一条路（tier: 0 直连，1 设备指定优先中继/Hop，2 自建/分享中继，3 官方公共中继）
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     tier: u8,
+    rtt: Duration,
+    loss: f64,
+    penalty: Duration,
     score: Duration,
+    /// 该路径近期是否有满 20 包的有效丢包样本
+    proven: bool,
+    /// 是否落在 VPN / TUN 覆盖组网上
+    overlay: bool,
 }
 
 /// 最近丢包率：这一小段丢掉的包 / 这一小段发出的包，最高按 0.8。
@@ -216,23 +237,82 @@ fn score(rtt: Duration, loss: f64) -> Duration {
 }
 
 /// 挑要换去的路，返回下标；`None` 表示保持现状。`current` 是当前路在 `cands` 里的位置。
+#[cfg(test)]
 fn choose(cands: &[Candidate], current: Option<usize>) -> Option<usize> {
+    choose_with_cooldown(cands, current, false)
+}
+
+fn choose_with_cooldown(cands: &[Candidate], current: Option<usize>, cooldown_active: bool) -> Option<usize> {
     let best_tier = cands.iter().map(|c| c.tier).min()?;
-    let (best, best_cand) = cands
+    let cur_direct_loss = current.and_then(|i| {
+        let c = cands[i];
+        (c.tier == 0).then_some(c.loss)
+    });
+    // 活跃直连存在时，刚打开的未验证直连候选（发包 < 20）不享受 0% 丢包特权：
+    // 继承当前路丢包率（封顶 40%），避免 60 秒重打洞用零样本新路踢掉稳定直连，同时不挡真低延迟路径与严重劣化逃生
+    let eff_score = |idx: usize, c: &Candidate| -> Duration {
+        if let Some(cur_loss) = cur_direct_loss
+            && current != Some(idx)
+            && c.tier == 0
+            && !c.proven
+        {
+            score(c.rtt, cur_loss.min(UNPROVEN_LOSS_INHERIT_CAP)) + c.penalty
+        } else {
+            c.score
+        }
+    };
+    let (best, best_cand, best_score) = cands
         .iter()
         .enumerate()
         .filter(|(_, c)| c.tier == best_tier)
-        .min_by_key(|(_, c)| c.score)?;
+        .map(|(i, c)| (i, *c, eff_score(i, c)))
+        .min_by_key(|(_, _, s)| *s)?;
     let Some(cur) = current else { return Some(best) };
     if cur == best {
         return None;
     }
     let cur_cand = cands[cur];
-    // 升级到更高优先级层级（如官服中继→自建中继，或中继→直连）：立刻切
+    // 升级到更高优先级层级（如官服中继→自建中继，或中继→直连）：零冷却零滞回立刻切
     if best_cand.tier < cur_cand.tier {
         return Some(best);
     }
-    (cur_cand.score >= best_cand.score + SWITCH_MIN).then_some(best)
+    // 从 VPN/TUN 隧道直连逃逸到物理公网直连：豁免 30 秒冷却与相对滞回，防止 190ms 高丢包下被困死在隧道里
+    let escape_overlay = cur_cand.overlay && !best_cand.overlay;
+    let severe_degraded = cur_cand.loss >= SEVERE_LOSS_BYPASS || cur_cand.rtt >= best_cand.rtt.saturating_mul(2);
+    if cooldown_active && !escape_overlay && !severe_degraded {
+        return None;
+    }
+    let switch_gap = if escape_overlay {
+        SWITCH_MIN
+    } else {
+        SWITCH_MIN.max(cur_cand.score / 10)
+    };
+    (cur_cand.score >= best_score + switch_gap).then_some(best)
+}
+
+/// 刷新单条路径的增量丢包记录：未满 20 包时不覆写基线并沿用近期丢包率，超过 60 秒过期
+fn update_seen_loss(seen: &mut Seen, counts: Counts, now: Instant) -> (f64, bool) {
+    seen.at = now;
+    if counts.sent < seen.counts.sent || counts.lost < seen.counts.lost {
+        seen.counts = counts;
+        seen.last_loss = 0.0;
+        seen.sample_at = None;
+        seen.selected_at = None;
+        return (0.0, false);
+    }
+    if counts.sent - seen.counts.sent >= MIN_SAMPLE {
+        let loss = loss_rate(Some(seen.counts), counts);
+        seen.counts = counts;
+        seen.last_loss = loss;
+        seen.sample_at = Some(now);
+        return (loss, true);
+    }
+    let fresh = seen.sample_at.is_some_and(|t| now.saturating_duration_since(t) <= SAMPLE_EXPIRE);
+    if fresh {
+        (seen.last_loss, true)
+    } else {
+        (0.0, false)
+    }
 }
 
 impl PathSelector for Ipv6First {
@@ -261,51 +341,72 @@ impl PathSelector for Ipv6First {
             .unwrap_or_default();
         let now = Instant::now();
         let overlay = self.overlay_snapshot(now);
-        let cands: Vec<Candidate> = {
+        let current = ctx.current().and_then(|c| paths.iter().position(|(p, ..)| p.network_path() == c));
+        let mut selection = PathSelection::none();
+        {
             let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-            let cands = paths
+            let cands: Vec<Candidate> = paths
                 .iter()
                 .map(|(p, rtt, counts)| {
                     let path = p.network_path();
-                    let prev = match last.iter_mut().find(|s| &s.path == path) {
-                        Some(seen) => {
-                            let prev = seen.counts;
-                            seen.counts = *counts;
-                            seen.at = now;
-                            Some(prev)
-                        }
+                    let (loss, proven) = match last.iter_mut().find(|s| &s.path == path) {
+                        Some(seen) => update_seen_loss(seen, *counts, now),
                         None => {
-                            last.push(Seen { path: path.clone(), counts: *counts, at: now });
-                            None
+                            last.push(Seen {
+                                path: path.clone(),
+                                counts: *counts,
+                                at: now,
+                                last_loss: 0.0,
+                                sample_at: None,
+                                selected_at: None,
+                            });
+                            (0.0, false)
                         }
                     };
-                    let (tier, penalty) = match path {
+                    let (tier, penalty, is_overlay) = match path {
                         FourTuple::Ip { local, remote } => {
-                            let p = if overlay.matches_ip(*local, remote.ip()) { OVERLAY_PENALTY } else { Duration::ZERO };
-                            (0, p)
+                            let ov = overlay.matches_ip(*local, remote.ip());
+                            (0, if ov { OVERLAY_PENALTY } else { Duration::ZERO }, ov)
                         }
-                        FourTuple::Custom { remote, .. } if remote.id() == crate::hop::HOP_TRANSPORT_ID => (1, Duration::ZERO),
-                        FourTuple::Relay { url, endpoint_id } => (prefs.relay_tier(url.as_str(), endpoint_id).saturating_add(1), Duration::ZERO),
-                        _ => (5, Duration::ZERO),
+                        FourTuple::Custom { remote, .. } if remote.id() == crate::hop::HOP_TRANSPORT_ID => (1, Duration::ZERO, false),
+                        FourTuple::Relay { url, endpoint_id } => (prefs.relay_tier(url.as_str(), endpoint_id).saturating_add(1), Duration::ZERO, false),
+                        _ => (5, Duration::ZERO, false),
                     };
                     Candidate {
                         tier,
-                        score: score(*rtt, loss_rate(prev, *counts)) + penalty,
+                        rtt: *rtt,
+                        loss,
+                        penalty,
+                        score: score(*rtt, loss) + penalty,
+                        proven,
+                        overlay: is_overlay,
                     }
                 })
                 .collect();
+
+            let cooldown_active = current.is_some_and(|cur_idx| {
+                let cur_path = paths[cur_idx].0.network_path();
+                last.iter()
+                    .find(|s| &s.path == cur_path)
+                    .and_then(|s| s.selected_at)
+                    .is_some_and(|t| now.saturating_duration_since(t) < SAME_TIER_COOLDOWN)
+            });
+
+            if let Some(best_idx) = choose_with_cooldown(&cands, current, cooldown_active) {
+                let same_tier_switch = current.is_some_and(|cur_idx| cands[best_idx].tier == cands[cur_idx].tier);
+                let best_path = paths[best_idx].0.network_path();
+                if let Some(seen) = last.iter_mut().find(|s| &s.path == best_path) {
+                    // 仅同级切路记录冷却起点；层级升级（如中继→直连）清除旧冷却，确保后续可立刻从 VPN 切物理直连
+                    seen.selected_at = if same_tier_switch { Some(now) } else { None };
+                }
+                selection.set(&paths[best_idx].0);
+            }
+
             while last.len() > MAX_TRACKED {
                 let oldest = last.iter().enumerate().min_by_key(|(_, s)| s.at).map(|(i, _)| i);
                 let Some(i) = oldest else { break };
                 last.swap_remove(i);
             }
-            cands
-        };
-
-        let current = ctx.current().and_then(|c| paths.iter().position(|(p, ..)| p.network_path() == c));
-        let mut selection = PathSelection::none();
-        if let Some(i) = choose(&cands, current) {
-            selection.set(&paths[i].0);
         }
         selection
     }
@@ -540,20 +641,32 @@ mod tests {
         (score(ms(rtt), loss).as_secs_f64() * 1000.0).round() as u64
     }
 
+    fn cand(tier: u8, rtt: u64, loss: f64, penalty: Duration, proven: bool, overlay: bool) -> Candidate {
+        Candidate {
+            tier,
+            rtt: ms(rtt),
+            loss,
+            penalty,
+            score: score(ms(rtt), loss) + penalty,
+            proven,
+            overlay,
+        }
+    }
+
     fn direct(rtt: u64, loss: f64) -> Candidate {
-        Candidate { tier: 0, score: score(ms(rtt), loss) }
+        cand(0, rtt, loss, Duration::ZERO, true, false)
     }
 
     fn preferred_relay(rtt: u64, loss: f64) -> Candidate {
-        Candidate { tier: 1, score: score(ms(rtt), loss) }
+        cand(1, rtt, loss, Duration::ZERO, true, false)
     }
 
     fn custom_relay(rtt: u64, loss: f64) -> Candidate {
-        Candidate { tier: 2, score: score(ms(rtt), loss) }
+        cand(2, rtt, loss, Duration::ZERO, true, false)
     }
 
     fn relay(rtt: u64, loss: f64) -> Candidate {
-        Candidate { tier: 3, score: score(ms(rtt), loss) }
+        cand(3, rtt, loss, Duration::ZERO, true, false)
     }
 
     fn counts(sent: u64, lost: u64) -> Counts {
@@ -637,8 +750,8 @@ mod tests {
         assert_eq!(prefs.relay_tier("https://aps1-1.relay.n0.iroh.link.", &other), 3);
 
         // Hop（tier 1）击败所有中继（tier 2..4），但一旦直连（tier 0）打通仍立刻让路
-        let hop = Candidate { tier: 1, score: score(ms(25), 0.0) };
-        let pref_relay = Candidate { tier: 2, score: score(ms(10), 0.0) };
+        let hop = cand(1, 25, 0.0, Duration::ZERO, true, false);
+        let pref_relay = cand(2, 10, 0.0, Duration::ZERO, true, false);
         assert_eq!(choose(&[pref_relay, hop], Some(0)), Some(1));
         assert_eq!(choose(&[hop, direct(40, 0.0)], Some(0)), Some(1));
     }
@@ -659,12 +772,68 @@ mod tests {
         assert!(!snap.matches_ip(None, "192.168.1.10".parse().unwrap()));
 
         // 同为 185 ms 延迟时，加 30 ms 惩罚后优先选物理公网直连；但 VPN 仍属于 tier 0，压过所有中继
-        let vpn = Candidate { tier: 0, score: score(ms(185), 0.0) + OVERLAY_PENALTY };
-        let wan = Candidate { tier: 0, score: score(ms(190), 0.0) };
+        let vpn = cand(0, 185, 0.0, OVERLAY_PENALTY, true, true);
+        let wan = direct(190, 0.0);
         assert_eq!(choose(&[vpn, wan], Some(0)), Some(1));
         assert_eq!(choose(&[relay(30, 0.0), vpn], Some(0)), Some(1));
-        // 若 VPN 实际路线快超过 30 ms + 10 ms（如 140 ms vs 190 ms），依然允许选 VPN
-        let fast_vpn = Candidate { tier: 0, score: score(ms(140), 0.0) + OVERLAY_PENALTY };
+        // 若 VPN 实际路线快超过 30 ms + 滞回（如 140 ms vs 190 ms），依然允许选 VPN
+        let fast_vpn = cand(0, 140, 0.0, OVERLAY_PENALTY, true, true);
         assert_eq!(choose(&[wan, fast_vpn], Some(0)), Some(1));
+    }
+
+    #[test]
+    fn unproven_challenger_cannot_hijack_active_lossy_direct_and_cooldown_stops_ping_pong() {
+        // 180ms / 22% 丢包的活跃直连，遇到 60 秒重打洞产生的同延迟未验证新路（<20 包，loss=0）：绝不踢掉活跃路
+        let active = direct(180, 0.22);
+        let unproven_same = cand(0, 180, 0.0, Duration::ZERO, false, false);
+        assert_eq!(choose(&[active, unproven_same], Some(0)), None);
+
+        // 但如果新出现一条真局域网 2ms 未验证直连，即使继承 22% 丢包也远胜 180ms，立刻切过去
+        let unproven_lan = cand(0, 2, 0.0, Duration::ZERO, false, false);
+        assert_eq!(choose(&[active, unproven_lan], Some(0)), Some(1));
+
+        // 原路严重恶化到 70% 丢包时，未验证新路按 40% 上限继承仍能果断接管逃生
+        let dying = direct(180, 0.70);
+        assert_eq!(choose_with_cooldown(&[dying, unproven_same], Some(0), true), Some(1));
+
+        // 30 秒冷却期内阻止同级小幅波动乒乓（190ms vs 160ms），冷却结束后允许切
+        let cur = direct(190, 0.0);
+        let slightly_better = direct(160, 0.0);
+        assert_eq!(choose_with_cooldown(&[cur, slightly_better], Some(0), true), None);
+        assert_eq!(choose_with_cooldown(&[cur, slightly_better], Some(0), false), Some(1));
+
+        // 190ms / 34% 丢包下从 WireGuard TUN 逃逸到物理公网直连：即使处于冷却期且 cur.score/10 (31.8ms) > OVERLAY_PENALTY (30ms)，仍立即切到物理公网
+        let wg_lossy = cand(0, 190, 0.34, OVERLAY_PENALTY, true, true);
+        let wan_unproven = cand(0, 190, 0.0, Duration::ZERO, false, false);
+        assert_eq!(choose_with_cooldown(&[wg_lossy, wan_unproven], Some(0), true), Some(1));
+    }
+
+    #[test]
+    fn seen_preserves_baseline_and_last_loss_across_rapid_events_until_expiry() {
+        let t0 = Instant::now();
+        let addr: std::net::SocketAddr = "198.51.100.1:4000".parse().unwrap();
+        let mut seen = Seen {
+            path: FourTuple::Ip { local: None, remote: addr },
+            counts: counts(0, 0),
+            at: t0,
+            last_loss: 0.0,
+            sample_at: None,
+            selected_at: None,
+        };
+        // 连续两次各发 10 包：累计满 20 包时正确算出 25% 丢包（不因第一次 10 包把基线洗掉）
+        assert_eq!(update_seen_loss(&mut seen, counts(10, 2), t0 + Duration::from_millis(50)), (0.0, false));
+        let (loss, proven) = update_seen_loss(&mut seen, counts(20, 5), t0 + Duration::from_millis(100));
+        assert!(proven);
+        assert!((loss - 0.25).abs() < 1e-6);
+
+        // 50ms 后再次触发 PathEvent 且只多了 3 包：保留上一次 25% 真实丢包率，不洗白成 0%
+        let (loss2, proven2) = update_seen_loss(&mut seen, counts(23, 6), t0 + Duration::from_millis(150));
+        assert!(proven2);
+        assert!((loss2 - 0.25).abs() < 1e-6);
+
+        // 超过 60 秒无新满样本：旧样本过期，回到未验证状态
+        let (loss3, proven3) = update_seen_loss(&mut seen, counts(25, 6), t0 + Duration::from_secs(65));
+        assert!(!proven3);
+        assert_eq!(loss3, 0.0);
     }
 }
