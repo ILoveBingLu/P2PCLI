@@ -26,13 +26,51 @@ fn fit(w: u32, h: u32, max_width: u32) -> (u32, u32) {
 pub(crate) fn capture(display: &str, max_width: u32) -> Result<Screenshot> {
     let id: CGDirectDisplayID = display.parse().map_err(|_| anyhow!("屏幕编号不对"))?;
     let filter = super::capture::content_filter(id)?;
+    shoot(&filter, id, max_width, true)
+}
+
+/// 主屏幕上只有桌面背景的样子：排除掉所有程序的窗口（包括访达的桌面图标、程序坞、菜单栏上的图标、通知），
+/// 剩下的就是此刻屏幕上的壁纸。视频壁纸、系统的动态壁纸没有对应的图片文件，只能这样拿到真实的样子
+pub(crate) fn desktop_background(max_width: u32) -> Result<Screenshot> {
+    let id = objc2_core_graphics::CGMainDisplayID();
+    let content = super::capture::shareable_content()?;
+    let display = super::capture::find_in(&content, id)?;
+    let apps = unsafe { content.applications() };
+    // 壁纸本身也是某个程序画的窗口：macOS 14 起是“墙纸”进程，以前是程序坞。只把这两个程序在最底下桌面层的窗口留下，
+    // 访达的桌面图标、桌面小组件都在桌面层上面，照样排除
+    let desktop_level = objc2_core_graphics::CGWindowLevelForKey(objc2_core_graphics::CGWindowLevelKey::DesktopWindowLevelKey) as isize;
+    let keep: Vec<_> = unsafe { content.windows() }
+        .iter()
+        .filter(|w| {
+            let layer = unsafe { w.windowLayer() };
+            let owner = unsafe { w.owningApplication() }.map(|a| unsafe { a.bundleIdentifier() }.to_string()).unwrap_or_default();
+            let wallpaper_owner = owner == "com.apple.dock" || owner.to_ascii_lowercase().contains("wallpaper");
+            if wallpaper_owner || layer <= desktop_level {
+                tracing::debug!(layer, owner = %owner, keep = wallpaper_owner && layer <= desktop_level, "桌面层的窗口");
+            }
+            wallpaper_owner && layer <= desktop_level
+        })
+        .collect();
+    let keep = objc2_foundation::NSArray::from_retained_slice(&keep);
+    let filter = unsafe {
+        objc2_screen_capture_kit::SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            objc2_screen_capture_kit::SCContentFilter::alloc(),
+            &display,
+            &apps,
+            &keep,
+        )
+    };
+    shoot(&filter, id, max_width, false)
+}
+
+fn shoot(filter: &objc2_screen_capture_kit::SCContentFilter, id: CGDirectDisplayID, max_width: u32, cursor: bool) -> Result<Screenshot> {
     let (pw, ph) = pixel_size(id);
     let (w, h) = fit(pw, ph, max_width);
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
         config.setWidth(w as usize);
         config.setHeight(h as usize);
-        config.setShowsCursor(true);
+        config.setShowsCursor(cursor);
         config.setScalesToFit(true);
         config.setColorSpaceName(kCGColorSpaceSRGB);
     }
@@ -44,7 +82,7 @@ pub(crate) fn capture(display: &str, max_width: u32) -> Result<Screenshot> {
             };
             let _ = tx.send(result);
         });
-        unsafe { SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &config, Some(&block)) };
+        unsafe { SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(filter, &config, Some(&block)) };
     })?
     .map_err(|e| anyhow!("截屏失败：{e}"))?
     .0;
