@@ -223,15 +223,27 @@ impl RtcLink {
         Self::start(Role::Viewer, sig_out, Some(frames)).await
     }
 
+    /// 绑口、列网卡要一会儿（mac 上列网卡上百毫秒），放到后台做，不耽误开画面；
+    /// 这期间来的信令排着队，准备好了再处理。开不起来就标成用不了，视频照走 QUIC
     async fn start(role: Role, sig_out: mpsc::UnboundedSender<RtcSignal>, frames: Option<mpsc::Sender<RtcFrame>>) -> Result<Self> {
-        let sockets = bind_sockets().await;
-        if sockets.is_empty() {
-            return Err(anyhow!("没有可用的网卡地址"));
-        }
         let state = Arc::new(RtcState::default());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let driver = Driver::new(role, sockets, sig_out, frames, state.clone())?;
-        let task = tokio::spawn(driver.run(cmd_rx));
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            let sockets = bind_sockets().await;
+            if sockets.is_empty() {
+                info!("没有可用的网卡地址，画面不走 WebRTC");
+                task_state.kill();
+                return;
+            }
+            match Driver::new(role, sockets, sig_out, frames, task_state.clone()) {
+                Ok(driver) => driver.run(cmd_rx).await,
+                Err(e) => {
+                    warn!("开不了 WebRTC，画面只走 QUIC：{e:#}");
+                    task_state.kill();
+                }
+            }
+        });
         Ok(RtcLink { cmd: cmd_tx, state, task })
     }
 
