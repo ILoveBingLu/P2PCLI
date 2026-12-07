@@ -2391,5 +2391,21 @@
   "显示鼠标按键": "Show mouse buttons",
   "切换应用": "Switch apps",
   "锁屏": "Lock screen",
-  "强制退出": "Force Quit"
+  "强制退出": "Force Quit",
+  "打开远程网页窗口…": "Open remote web window...",
+  "自定义 CDP 端口必须是 1 到 65535 之间的整数": "Custom CDP port must be an integer between 1 and 65535",
+  "已打开 {{name}} 的远程网页窗口（localhost:{{port}}）": "Opened remote web window on {{name}} (localhost:{{port}})",
+  "已停止受控机上的远程网页窗口服务": "Stopped remote web window service",
+  "打开 {{name}} 的远程网页窗口": "Open remote web window on {{name}}",
+  "通过 P2PCLI 内置加密转发与 CDP 单标签页串流，在本机以独立应用窗口操作对方电脑已登录的 Gemini、ChatGPT、Claude、Grok 或任意网页（无需额外脚本或手动配端口）。": "Use P2PCLI's built-in encrypted port forwarding and CDP single-tab streaming to interact with signed-in Gemini, ChatGPT, Claude, Grok, or any webpage on the other computer in a standalone app window (no extra scripts or manual forwarding needed).",
+  "对方的 P2PCLI 版本较旧，不支持远程网页窗口，请更新对方的 P2PCLI": "The other computer's P2PCLI is older and does not support remote web windows. Please update P2PCLI on the other computer.",
+  "远端 CDP 已就绪（{{backend}}）": "Remote CDP ready ({{backend}})",
+  "远端 CDP 待连接或待授权": "Remote CDP waiting for connection or approval",
+  "正在检查远端浏览器 CDP 状态…": "Checking remote browser CDP status...",
+  "快捷站点预设": "Quick-launch presets",
+  "复用当前标签页": "Reuse current tab",
+  "任意网页地址（留空则复用远端当前标签页）": "Any web URL (leave empty to reuse active remote tab)",
+  "CDP 端口": "CDP port",
+  "留空自动探测（优先 cdp-share 9333，其次浏览器 9222）": "Auto-detect when blank (cdp-share 9333 first, then browser 9222)",
+  "立即打开远程网页窗口": "Open Remote Web Window"
 }

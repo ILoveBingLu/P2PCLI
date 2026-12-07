@@ -133,6 +133,8 @@ impl SessionManager {
         cmd.args(["-L", &self.namespace]).args(args).kill_on_drop(true);
         cmd.env_remove("TMUX").env_remove("PSMUX").env_remove("PSMUX_SESSION_NAME");
         cmd.env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("TERM_PROGRAM", "P2PCLI");
+        #[cfg(not(windows))]
+        cmd.env("CLAUDE_CODE_TMUX_TRUECOLOR", "1");
         if let Some(home) = std::env::home_dir() { cmd.current_dir(home); }
         if std::env::var_os("LANG").is_none() { cmd.env("LANG", "en_US.UTF-8"); }
         #[cfg(windows)]
@@ -159,6 +161,30 @@ impl SessionManager {
         self.checked(&["set-option", "-t", name, "mouse", "on"]).await?;
         for args in WHEEL_BINDINGS {
             self.checked(args).await?;
+        }
+        Ok(())
+    }
+
+    /// 开启 P2PCLI 私有 tmux 服务（-L）的 24 位真彩支持，不碰用户别的 tmux：
+    /// 1) 写入全局环境 `CLAUDE_CODE_TMUX_TRUECOLOR=1`，避免 Claude Code 见到 `TMUX` 就强制降回 256 色
+    ///    （例如把橙色图标 rgb(215,119,87) 压成 ANSI 256 的 174 粉色）；
+    /// 2) 幂等补上 `terminal-features ,xterm*:RGB`（老 tmux 退回 `terminal-overrides ,xterm*:Tc`），
+    ///    兼容不会从 `COLORTERM=truecolor` 自动启用 RGB 的系统老版本 tmux。
+    #[cfg(feature = "host")]
+    async fn enable_truecolor(&self) -> Result<()> {
+        self.checked(&["set-environment", "-g", "CLAUDE_CODE_TMUX_TRUECOLOR", "1"]).await?;
+        let existing = self.command(&["show-options", "-s", "terminal-features"]).await;
+        let already_rgb = existing
+            .as_ref()
+            .is_ok_and(|out| out.status.success() && has_xterm_feature(&String::from_utf8_lossy(&out.stdout), "RGB"));
+        if !already_rgb && self.checked(&["set-option", "-s", "-a", "terminal-features", ",xterm*:RGB"]).await.is_err() {
+            let overrides = self.command(&["show-options", "-s", "terminal-overrides"]).await;
+            let already_tc = overrides
+                .as_ref()
+                .is_ok_and(|out| out.status.success() && has_xterm_feature(&String::from_utf8_lossy(&out.stdout), "Tc"));
+            if !already_tc {
+                self.checked(&["set-option", "-s", "-a", "terminal-overrides", ",xterm*:Tc"]).await?;
+            }
         }
         Ok(())
     }
@@ -471,10 +497,14 @@ impl SessionManager {
             let cols = cols.max(2).to_string();
             let rows = rows.max(2).to_string();
             let base = ["new-session", "-d", "-s", &name, "-x", &cols, "-y", &rows];
-            let with_env: Vec<String> = env.iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]).collect();
+            let mut session_env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            if !cfg!(windows) && !session_env.iter().any(|(k, _)| *k == "CLAUDE_CODE_TMUX_TRUECOLOR") {
+                session_env.push(("CLAUDE_CODE_TMUX_TRUECOLOR", "1"));
+            }
+            let with_env: Vec<String> = session_env.iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]).collect();
             let mut args: Vec<&str> = base.to_vec();
             args.extend(with_env.iter().map(String::as_str));
-            if env.is_empty() || self.checked(&args).await.is_err() {
+            if session_env.is_empty() || self.checked(&args).await.is_err() {
                 // 老 tmux（3.2 以前）、psmux 不认 -e：不带环境变量照样建
                 if !env.is_empty() {
                     tracing::warn!(namespace = %self.namespace, terminal = %name, "会话管理器不支持 -e，这个会话不走借来的代理");
@@ -493,6 +523,12 @@ impl SessionManager {
             && let Err(error) = self.enable_wheel(&name).await
         {
             tracing::warn!(namespace = %self.namespace, terminal = %name, %error, "滚轮翻历史没开成");
+        }
+        // 24 位真彩（只改 P2PCLI 自己的 -L tmux 服务）；开不了也不影响用终端
+        if !cfg!(windows)
+            && let Err(error) = self.enable_truecolor().await
+        {
+            tracing::warn!(namespace = %self.namespace, terminal = %name, %error, "终端真彩配置没开成");
         }
         let mut cmd = CommandBuilder::new(executable(self.program.as_deref())?);
         cmd.args(["-L", &self.namespace, "attach-session", "-t", &name]);
@@ -672,6 +708,17 @@ fn server_absent(error: &str) -> bool {
 
 fn status_hidden(value: &str) -> bool {
     matches!(value, "off" | "0")
+}
+
+#[cfg_attr(not(feature = "host"), allow(dead_code))]
+fn has_xterm_feature(output: &str, feature: &str) -> bool {
+    output.lines().any(|line| {
+        let Some((_, value)) = line.split_once(char::is_whitespace) else { return false };
+        let value = value.trim().trim_matches('"');
+        let mut parts = value.split(':');
+        let Some(term) = parts.next() else { return false };
+        matches!(term, "xterm*" | "xterm-256color" | "*") && parts.any(|p| p == feature)
+    })
 }
 
 fn status_text(value: Option<&str>) -> Option<String> {
@@ -970,5 +1017,85 @@ mod tests {
         for bad in ["", "-a", "work:0", "../session", "x;kill-server"] {
             assert!(SessionManager::name(&a, bad).is_err());
         }
+    }
+
+    #[test]
+    fn detects_xterm_truecolor_feature_entries() {
+        let default = "\
+terminal-features[0] xterm*:clipboard:ccolour:cstyle:focus:title
+terminal-features[1] screen*:title
+terminal-features[2] rxvt*:ignorefkeys
+";
+        assert!(!has_xterm_feature(default, "RGB"));
+        assert!(!has_xterm_feature("terminal-features[0] screen*:RGB\n", "RGB"));
+        assert!(has_xterm_feature(&format!("{default}terminal-features[3] xterm*:RGB\n"), "RGB"));
+        assert!(has_xterm_feature("terminal-features[0] \"xterm-256color:RGB\"\n", "RGB"));
+        assert!(has_xterm_feature("terminal-features[0] *:RGB\n", "RGB"));
+        assert!(has_xterm_feature("terminal-overrides[0] linux*:AX@\nterminal-overrides[1] xterm*:Tc\n", "Tc"));
+        assert!(!has_xterm_feature("terminal-overrides[0] linux*:AX@\n", "Tc"));
+    }
+
+    #[cfg(all(feature = "host", not(windows)))]
+    #[tokio::test]
+    async fn attach_enables_truecolor_idempotently_including_preexisting_server() {
+        let sidecar = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some("tmux-aarch64-apple-darwin")
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            Some("tmux-x86_64-apple-darwin")
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some("p2pcli-tmux-x86_64-unknown-linux-gnu")
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            Some("p2pcli-tmux-aarch64-unknown-linux-gnu")
+        } else {
+            None
+        };
+        let program = sidecar
+            .map(|name| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/binaries").join(name))
+            .filter(|p| p.is_file());
+        if executable(program.as_deref()).is_err() {
+            return;
+        }
+        let key = format!("{:064x}", rand::random::<u128>());
+        let owner = "a".repeat(64);
+        let mgr = SessionManager::new(&key, program.clone());
+
+        // 模拟老版本 P2PCLI 已经拉起、且没有 CLAUDE_CODE_TMUX_TRUECOLOR 的 tmux 服务
+        let pre_out = Command::new(executable(program.as_deref()).unwrap())
+            .args(["-L", &mgr.namespace, "new-session", "-d", "-s", "preexisting", "sleep", "30"])
+            .env_remove("TMUX")
+            .env_remove("CLAUDE_CODE_TMUX_TRUECOLOR")
+            .output()
+            .await
+            .unwrap();
+        assert!(pre_out.status.success(), "preexisting tmux failed: {}", String::from_utf8_lossy(&pre_out.stderr));
+
+        let result = async {
+            let (_, id) = mgr.attach(&owner, None, 100, 30, &[]).await?;
+            let name = SessionManager::name(&owner, &id)?;
+
+            // 新会话所在环境与服务全局环境都应具备 CLAUDE_CODE_TMUX_TRUECOLOR=1
+            let sess_env = mgr.command(&["show-environment", "-t", &name, "CLAUDE_CODE_TMUX_TRUECOLOR"]).await?;
+            assert!(sess_env.status.success());
+            assert_eq!(String::from_utf8_lossy(&sess_env.stdout).trim(), "CLAUDE_CODE_TMUX_TRUECOLOR=1");
+
+            let global_env = mgr.command(&["show-environment", "-g", "CLAUDE_CODE_TMUX_TRUECOLOR"]).await?;
+            assert!(global_env.status.success());
+            assert_eq!(String::from_utf8_lossy(&global_env.stdout).trim(), "CLAUDE_CODE_TMUX_TRUECOLOR=1");
+
+            let tf1 = mgr.command(&["show-options", "-s", "terminal-features"]).await?;
+            assert!(tf1.status.success());
+            let tf1_text = String::from_utf8_lossy(&tf1.stdout).into_owned();
+            assert!(has_xterm_feature(&tf1_text, "RGB"), "missing RGB in terminal-features:\n{tf1_text}");
+
+            // 重复附着（恢复会话）不得重复追加 terminal-features
+            let _ = mgr.attach(&owner, Some(&id), 100, 30, &[]).await?;
+            let tf2 = mgr.command(&["show-options", "-s", "terminal-features"]).await?;
+            let tf2_text = String::from_utf8_lossy(&tf2.stdout).into_owned();
+            assert_eq!(tf1_text, tf2_text, "terminal-features grew on repeated attach");
+            Ok::<(), anyhow::Error>(())
+        }.await;
+
+        let _ = mgr.command(&["kill-server"]).await;
+        result.unwrap();
     }
 }

@@ -18,8 +18,9 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, HOST_CAPABILITIES, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, WEB_WINDOW_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
 use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
+use crate::web_window::{WebWindowReadyInfo, WebWindowStartRequest, WebWindowStatus};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::{ALPN_TERM, PROTO_VERSION};
@@ -102,6 +103,17 @@ pub async fn dial(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Connection>
         .map_err(|e| anyhow!("连不上对方：{e}"))
 }
 
+/// 组装连接方在 `Msg::Hello` 握手时宣告的能力清单，保证与 `HOST_CAPABILITIES` 同步
+fn client_hello_capabilities() -> Vec<String> {
+    let mut capabilities: Vec<String> = HOST_CAPABILITIES.iter().map(|c| (*c).to_string()).collect();
+    capabilities.extend([
+        CLIPBOARD_SYNC_V1.into(),
+        crate::screen::SCREEN_V1.into(),
+        crate::screen::SCREENSHOT_V1.into(),
+    ]);
+    capabilities
+}
+
 /// 在建好的连接上报身份、带密码，等对方点同意
 pub async fn handshake(
     conn: Connection,
@@ -119,7 +131,7 @@ pub async fn handshake(
             password,
             version: me.version.clone(),
             os: me.os.clone(),
-            capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into(), COLLAB_BRIDGE_V1.into(), DIR_PICKER_V1.into(), REMOTE_EDIT_V1.into(), REMOTE_EDIT_V2.into(), REMOTE_LSP_V1.into(), PORT_FORWARD_V1.into(), GIT_V1.into(), REVERSE_FORWARD_V1.into(), RELAY_OFFER_V1.into(), SMART_DROP_V1.into(), SSH_V1.into(), WEB_IDE_V1.into(), CLIPBOARD_SYNC_V1.into(), crate::screen::SCREEN_V1.into(), crate::screen::SCREENSHOT_V1.into()],
+            capabilities: client_hello_capabilities(),
         },
     )
     .await?;
@@ -797,6 +809,69 @@ impl RemoteHost {
         }
     }
 
+    /// 对方支不支持远程网页窗口（内置 CDP 单标签页串流）
+    pub fn supports_web_window(&self) -> bool {
+        match &self.link {
+            Link::Local { .. } => cfg!(feature = "host"),
+            Link::Net { capabilities, .. } => capabilities.iter().any(|c| c == WEB_WINDOW_V1),
+        }
+    }
+
+    fn require_web_window(&self) -> Result<()> {
+        if !self.supports_web_window() {
+            bail!("对方的 P2PCLI 版本较旧，不支持远程网页窗口，请更新对方的 P2PCLI");
+        }
+        Ok(())
+    }
+
+    pub async fn web_window_status(&self) -> Result<WebWindowStatus> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => Ok(host.web_window.status().await),
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_window()?;
+                match self.session_request(Msg::WebWindowStatus).await? {
+                    Msg::WebWindowStatusReply { status } => Ok(status),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn web_window_start(&self, request: WebWindowStartRequest) -> Result<WebWindowReadyInfo> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => host.web_window.start(request).await,
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_window()?;
+                match self.session_request(Msg::WebWindowStart { request }).await? {
+                    Msg::WebWindowReady { info } => Ok(info),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn web_window_stop(&self) -> Result<()> {
+        match &self.link {
+            #[cfg(feature = "host")]
+            Link::Local { host, .. } => host.web_window.stop().await,
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => unreachable!("手机端建不出本机连接"),
+            Link::Net { .. } => {
+                self.require_web_window()?;
+                match self.session_request(Msg::WebWindowStop).await? {
+                    Msg::WebWindowStopped => Ok(()),
+                    other => bail!("意外的回复：{other:?}"),
+                }
+            }
+        }
+    }
+
     /// 推送好友中继名片给对方，等待对方确认采纳（受控端需桌面版且支持 `relay_offer_v1`）
     pub async fn offer_relay(&self, offer: crate::relay::RelayOfferCard) -> Result<(bool, Option<String>)> {
         if self.is_local() {
@@ -1373,7 +1448,7 @@ mod collaboration_tests {
     use crate::host::{BoxFuture, Decision, HostDelegate, HostEvent, IncomingRequest};
     use crate::node::{Node, NodeConfig};
 
-    struct Allow;
+    pub(super) struct Allow;
 
     impl HostDelegate for Allow {
         fn approve(&self, _: IncomingRequest) -> BoxFuture<Decision> {
@@ -1382,7 +1457,7 @@ mod collaboration_tests {
         fn event(&self, _: HostEvent) {}
     }
 
-    fn config() -> NodeConfig {
+    pub(super) fn config() -> NodeConfig {
         NodeConfig {
             data_dir: std::env::temp_dir().join(format!("p2pcli-collab-net-{:032x}", rand::random::<u128>())),
             offline: true,
@@ -1391,7 +1466,7 @@ mod collaboration_tests {
         }
     }
 
-    fn address(endpoint: &Endpoint) -> EndpointAddr {
+    pub(super) fn address(endpoint: &Endpoint) -> EndpointAddr {
         EndpointAddr::from_parts(
             endpoint.id(),
             endpoint.bound_sockets().into_iter().map(iroh::TransportAddr::Ip),
@@ -1590,5 +1665,77 @@ mod collaboration_tests {
         };
         assert!(format!("{error:#}").contains("打开协作存储失败"));
         let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn hello_advertises_all_host_capabilities() {
+        let caps = client_hello_capabilities();
+        let unique: HashSet<&str> = caps.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), caps.len(), "Hello 能力清单不能有重复项: {caps:?}");
+        for &cap in HOST_CAPABILITIES {
+            assert!(unique.contains(cap), "Hello 遗漏桌面能力 {cap}");
+        }
+        for cap in [
+            WEB_WINDOW_V1,
+            WEB_IDE_V1,
+            CLIPBOARD_SYNC_V1,
+            crate::screen::SCREEN_V1,
+            crate::screen::SCREENSHOT_V1,
+        ] {
+            assert!(unique.contains(cap), "Hello 遗漏必需能力 {cap}");
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[tokio::test]
+    async fn web_window_negotiates_and_round_trips_over_network() {
+        use super::collaboration_tests::{Allow, address, config};
+        use crate::node::Node;
+
+        let host_config = config();
+        let guest_config = config();
+        let host = Node::start(host_config.clone(), Arc::new(Allow)).await.unwrap();
+        let guest = Node::start(guest_config.clone(), Arc::new(Allow)).await.unwrap();
+
+        let remote = guest
+            .connect_addr(address(&host.endpoint), Some(host.host.password()))
+            .await
+            .unwrap();
+        assert!(remote.supports_web_window(), "握手后应支持 web_window_v1");
+        assert!(remote.supports_web_ide(), "握手后应支持 web_ide_v1");
+
+        let st_before = remote.web_window_status().await.unwrap();
+        assert!(!st_before.server_running);
+
+        let ready = remote
+            .web_window_start(WebWindowStartRequest {
+                initial_url: Some("chatgpt.com".into()),
+                cdp_port: Some(65499),
+            })
+            .await
+            .unwrap();
+        assert!(ready.port > 0);
+
+        let st_running = remote.web_window_status().await.unwrap();
+        assert!(st_running.server_running);
+        assert_eq!(st_running.server_port, Some(ready.port));
+
+        remote.web_window_stop().await.unwrap();
+
+        let st_after = remote.web_window_status().await.unwrap();
+        assert!(!st_after.server_running);
+        assert!(st_after.server_port.is_none());
+
+        guest.shutdown().await;
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(guest_config.data_dir);
+        let _ = std::fs::remove_dir_all(host_config.data_dir);
     }
 }

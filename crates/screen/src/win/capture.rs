@@ -101,6 +101,8 @@ pub(super) struct Shared {
     pub bitrate: AtomicU32,
     /// 0 表示沿用 CaptureOptions::max_long_edge；非 0 时为弱网动态长边上限
     pub max_long_edge: AtomicU32,
+    /// 0 表示沿用 CaptureOptions::fps；非 0 时为动态期望帧率（供 MFT CBR 计算单帧时长）
+    pub expected_fps: AtomicU32,
     /// 最近交出去的那帧是不是 4:4:4。编码器建的时候才定下来，开不起来就是 4:2:0；
     /// 按交出去的帧记，不按正在编的记：被连方收到关键帧时读的颜色格式一定和这帧对得上
     pub chroma444: AtomicBool,
@@ -202,6 +204,10 @@ impl ScreenCapture for WinCapture {
 
     fn set_bitrate(&self, bps: u32) {
         self.shared.bitrate.store(bps, Ordering::Relaxed);
+    }
+
+    fn set_expected_fps(&self, fps: u32) {
+        self.shared.expected_fps.store(fps.max(1), Ordering::Relaxed);
     }
 
     fn color(&self) -> ColorFormat {
@@ -780,8 +786,10 @@ impl State {
         }
         let boost = if key { self.shared.crisp_bitrate.swap(0, Ordering::Relaxed) } else { 0 };
         let target_bps = self.shared.bitrate.load(Ordering::Relaxed).max(boost);
+        let efps = self.shared.expected_fps.load(Ordering::Relaxed);
         let enc = self.encoder.as_mut().unwrap();
         enc.set_crisp(boost > 0);
+        enc.set_expected_fps(if efps > 0 { efps } else { opts.fps });
         enc.set_bitrate(target_bps);
         if let Err(e) = enc.submit(&self.ctx, &picture, staged.ts, key) {
             enc.set_crisp(false);

@@ -61,6 +61,7 @@ pub struct Encoder {
     ctx: *mut Context,
     width: usize,
     height: usize,
+    expected_fps: u32,
     bitrate: u32,
     crisp: bool,
     /// 实际用的格式（要 H.265 开不了时是 H.264）
@@ -191,10 +192,11 @@ impl Encoder {
             }
             used
         };
-        let mut enc = Encoder { session, ctx, width, height, bitrate: 0, crisp: false, codec, hardware };
+        let initial_fps = fps.max(1);
+        let mut enc = Encoder { session, ctx, width, height, expected_fps: initial_fps, bitrate: 0, crisp: false, codec, hardware };
         enc.set_bitrate(bitrate);
         unsafe { enc.session.prepare_to_encode_frames() };
-        info!(width, height, fps, bitrate, low_latency, codec = ?codec, "硬件编码器已就绪");
+        info!(width, height, fps = initial_fps, bitrate, low_latency, codec = ?codec, "硬件编码器已就绪");
         Ok(enc)
     }
 
@@ -205,8 +207,35 @@ impl Encoder {
         self.crisp = on;
         unsafe {
             set(&self.session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, CFBoolean::new(!on));
-            let quality = CFNumber::new_f64(if on { 0.95 } else { 0.70 });
+            let quality = CFNumber::new_f64(if on { 0.95 } else { 0.82 });
             set(&self.session, kVTCompressionPropertyKey_Quality, &quality);
+        }
+    }
+
+    fn apply_bitrate(&self, bitrate: u32) {
+        unsafe {
+            set(&self.session, kVTCompressionPropertyKey_AverageBitRate, &num(bitrate as i32));
+            // 2 秒窗口内允许 2.0 倍突发，避免一帧大关键帧把紧随其后的 P 帧码率桶彻底饿死
+            let limit_bytes = ((bitrate as f64) * 2.0 * 2.0 / 8.0).clamp(1.0, i32::MAX as f64) as i32;
+            let bytes = num(limit_bytes);
+            let secs = num(2);
+            let limits = CFArray::from_objects(&[&*bytes, &*secs]);
+            set(&self.session, kVTCompressionPropertyKey_DataRateLimits, limits.as_ref());
+        }
+    }
+
+    fn set_expected_fps(&mut self, fps: u32) {
+        let fps = fps.max(1);
+        if fps == self.expected_fps {
+            return;
+        }
+        self.expected_fps = fps;
+        unsafe {
+            set(&self.session, kVTCompressionPropertyKey_ExpectedFrameRate, &num(fps as i32));
+        }
+        // 更新期望帧率后主动重设码率，促使 VideoToolbox 低延迟码控按新帧率重算每帧预算
+        if self.bitrate > 0 {
+            self.apply_bitrate(self.bitrate);
         }
     }
 
@@ -215,14 +244,7 @@ impl Encoder {
             return;
         }
         self.bitrate = bitrate;
-        unsafe {
-            set(&self.session, kVTCompressionPropertyKey_AverageBitRate, &num(bitrate as i32));
-            // 1 秒内最多 1.5 倍平均码率，免得关键帧一下把链路塞满
-            let bytes = num((bitrate as f64 * 1.5 / 8.0) as i32);
-            let secs = num(1);
-            let limits = CFArray::from_objects(&[&*bytes, &*secs]);
-            set(&self.session, kVTCompressionPropertyKey_DataRateLimits, limits.as_ref());
-        }
+        self.apply_bitrate(bitrate);
     }
 
     /// 把一帧送进编码器（尺寸变了就重建），返回等结果的接收端。只在一个线程上调
@@ -253,7 +275,9 @@ impl Encoder {
             key = true;
         }
         let enc = slot.as_mut().unwrap();
+        let effective_fps = fps.max(1);
         enc.set_crisp(crisp);
+        enc.set_expected_fps(effective_fps);
         enc.set_bitrate(bitrate);
         let ctx = unsafe { &*enc.ctx };
         let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
@@ -261,9 +285,10 @@ impl Encoder {
         let props = key.then(|| unsafe {
             CFDictionary::<CFString, CFBoolean>::from_slices(&[kVTEncodeFrameOptionKey_ForceKeyFrame], &[CFBoolean::new(true)])
         });
+        let duration = unsafe { CMTime::new(1, effective_fps as i32) };
         let mut flags = VTEncodeInfoFlags(0);
         let status = unsafe {
-            enc.session.encode_frame(image, pts, kCMTimeInvalid, props.as_deref().map(|d| d.as_opaque()), id as *mut c_void, &mut flags)
+            enc.session.encode_frame(image, pts, duration, props.as_deref().map(|d| d.as_opaque()), id as *mut c_void, &mut flags)
         };
         if status != 0 {
             // 回调可能已经带着错误来过了；没来过就在这里回
@@ -410,5 +435,56 @@ mod tests {
             assert_eq!((c.width, c.height), (w as u32, h as u32));
             assert!(!c.chroma444, "Mac 只有 4:2:0");
         }
+    }
+
+    /// 验证动态更新 ExpectedFrameRate 后，20 fps 低码率下 VideoToolbox 能用足单帧预算（不再按 60 fps 饿死）
+    /// cargo test -p p2pcli-screen --lib -- --ignored nv12_encode_dynamic_expected_fps --nocapture
+    #[test]
+    #[ignore = "要 GPU 和硬件编码器"]
+    fn nv12_encode_dynamic_expected_fps() {
+        let mut scene = Scene::new();
+        let (w, h) = (1920, 1080);
+        let bitrate = 1_500_000u32;
+
+        // 对照 A：仍按 60 fps 报 ExpectedFrameRate 但实际只按 20 fps 送帧（旧行为）
+        let mut slot_fixed = Some(Encoder::new(w, h, 60, bitrate, VideoCodec::H265, false, false).unwrap());
+        let mut bytes_fixed = 0usize;
+        for i in 0..30 {
+            let image = scene.render_nv12(w, h);
+            let rx = Encoder::encode(&mut slot_fixed, &image, unsafe { CMTime::new(i * 50_000, 1_000_000) }, 60, bitrate, i == 0, VideoCodec::H265, false).unwrap();
+            if let Some(f) = rx.blocking_recv().unwrap().unwrap() && i >= 10 {
+                bytes_fixed += f.data.len();
+            }
+        }
+
+        // 对照 B：从 60 fps 起步，第 10 帧动态切到 expected_fps = 20
+        let mut slot_dyn = Some(Encoder::new(w, h, 60, bitrate, VideoCodec::H265, false, false).unwrap());
+        let mut bytes_dyn = 0usize;
+        let mut spent_dyn = Duration::ZERO;
+        let mut pts_us = 0i64;
+        for i in 0..40 {
+            let image = scene.render_nv12(w, h);
+            let efps = if i < 10 { 60 } else { 20 };
+            pts_us += 1_000_000 / efps as i64;
+            let t = Instant::now();
+            let rx = Encoder::encode(&mut slot_dyn, &image, unsafe { CMTime::new(pts_us, 1_000_000) }, efps, bitrate, i == 0, VideoCodec::H265, false).unwrap();
+            if let Some(f) = rx.blocking_recv().unwrap().unwrap() && i >= 20 {
+                bytes_dyn += f.data.len();
+                spent_dyn += t.elapsed();
+            }
+        }
+
+        let fixed_kbps = bytes_fixed as f64 * 8.0 / 1000.0; // 20 帧 @ 20fps = 1 秒
+        let dyn_kbps = bytes_dyn as f64 * 8.0 / 1000.0;
+        let avg_ms = spent_dyn.as_secs_f64() * 1000.0 / 20.0;
+        // 核验动态更新 ExpectedFrameRate 与 AverageBitRate 在低延迟硬件编码器上返回 OSStatus = 0
+        let enc_ref = slot_dyn.as_ref().unwrap();
+        let st_fps = set(&enc_ref.session, unsafe { kVTCompressionPropertyKey_ExpectedFrameRate }, &num(20));
+        let st_br = set(&enc_ref.session, unsafe { kVTCompressionPropertyKey_AverageBitRate }, &num(bitrate as i32));
+        println!("H265 1080p @1.5Mbps 实送20fps：固定60fps预期={fixed_kbps:.0} kbps，动态20fps预期={dyn_kbps:.0} kbps，平均编码={avg_ms:.2} ms/帧（OSStatus fps={st_fps}, br={st_br}）");
+        assert_eq!(st_fps, 0, "ExpectedFrameRate 应支持热更新");
+        assert_eq!(st_br, 0, "AverageBitRate 应支持热更新");
+        assert!(dyn_kbps > fixed_kbps * 1.15 || dyn_kbps >= 1100.0, "动态 20fps 未提升有效码率利用率：fixed={fixed_kbps:.0}, dyn={dyn_kbps:.0}");
+        assert!(avg_ms < 12.0, "编码耗时过高：{avg_ms:.2} ms/帧");
     }
 }

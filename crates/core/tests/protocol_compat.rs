@@ -4,6 +4,7 @@
 //! 3. 驗證 `HostMsg::PrivilegeBlocked`、`RelayPoolConfig.device_preferred`、`Msg::PutFiles.overwrite` 等跨語言/跨版本契約；
 //! 4. （`host` feature）透過本機回環連線與 `tokio::io::duplex` 端到端實測舊版 v0.1.29 觀看端、未知 ViewerMsg 與未知控制幀。
 
+use p2pcli_core::presence::{PresenceReq, PresenceResp};
 use p2pcli_core::proto::{KIND_MSG, Msg};
 use p2pcli_core::relay::RelayPoolConfig;
 use p2pcli_core::screen::{
@@ -12,6 +13,7 @@ use p2pcli_core::screen::{
 };
 use p2pcli_core::screen_clip::{ClipSyncMsg, ClipWhat, read_clip_sync_msg};
 use p2pcli_core::vdd::HostPrivilegeStatus;
+use p2pcli_core::web_window::{WebWindowReadyInfo, WebWindowStartRequest, WebWindowStatus};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 
@@ -190,6 +192,85 @@ async fn standalone_clip_sync_skips_unknown_frame_kinds_and_variants() {
     ));
     assert!(read_clip_sync_msg(&mut rx).await.unwrap().is_none());
     writer.await.unwrap();
+}
+
+#[test]
+fn v0137_web_window_and_wallpaper_wire_compat() {
+    assert_eq!(p2pcli_core::PROTO_VERSION, 2);
+
+    // 1. WebWindowStartRequest 缺失欄位安全反序列化
+    let legacy_req: WebWindowStartRequest = serde_json::from_str("{}").unwrap();
+    assert!(legacy_req.initial_url.is_none());
+    assert!(legacy_req.cdp_port.is_none());
+
+    // 2. WebWindowStatus 含或不含 server_port 雙向序列化一致
+    for server_port in [None, Some(49123)] {
+        let status = WebWindowStatus {
+            cdp_backend: "cdp-share".into(),
+            cdp_port: Some(9333),
+            cdp_running: true,
+            cdp_connected: true,
+            can_trigger_cdp_relay: true,
+            server_running: server_port.is_some(),
+            server_port,
+            detail: "ok".into(),
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        let back: WebWindowStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, status);
+    }
+
+    // 3. WebWindow 控制訊息雙向 JSON 契約
+    for msg in [
+        Msg::WebWindowStatus,
+        Msg::WebWindowStart {
+            request: WebWindowStartRequest {
+                initial_url: Some("https://gemini.google.com/app".into()),
+                cdp_port: Some(9333),
+            },
+        },
+        Msg::WebWindowReady {
+            info: WebWindowReadyInfo {
+                port: 49200,
+                cdp_backend: "cdp-share".into(),
+                cdp_connected: true,
+            },
+        },
+        Msg::WebWindowStop,
+        Msg::WebWindowStopped,
+    ] {
+        let val = serde_json::to_value(&msg).unwrap();
+        let back: Msg = serde_json::from_value(val).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    // 4. 在線探測 Wallpaper 請求／回應雙向 JSON 契約（不破壞舊版 Ping / Sessions）
+    for req in [
+        PresenceReq::Ping,
+        PresenceReq::Sessions,
+        PresenceReq::Wallpaper { have: None },
+        PresenceReq::Wallpaper {
+            have: Some("tag-v0137".into()),
+        },
+    ] {
+        let val = serde_json::to_value(&req).unwrap();
+        let back: PresenceReq = serde_json::from_value(val).unwrap();
+        assert_eq!(back, req);
+    }
+    for resp in [
+        PresenceResp::Pong,
+        PresenceResp::NotPaired,
+        PresenceResp::NoWallpaper,
+        PresenceResp::WallpaperSame,
+        PresenceResp::Wallpaper {
+            tag: "tag-v0137".into(),
+            jpeg: "AQID".into(),
+        },
+    ] {
+        let val = serde_json::to_value(&resp).unwrap();
+        let back: PresenceResp = serde_json::from_value(val).unwrap();
+        assert_eq!(back, resp);
+    }
 }
 
 #[cfg(feature = "host")]
@@ -500,5 +581,340 @@ mod host_loopback {
         drop(client_conn);
         ep2.close().await;
         ep1_close.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cross_version_web_window_capability_negotiation_and_legacy_gating() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use p2pcli_core::ALPN_TERM;
+        use p2pcli_core::proto::{DIR_PICKER_V1, WEB_IDE_V1, WEB_WINDOW_V1, read_msg, write_msg};
+
+        // 1. 舊客戶端（v0.1.36，未帶 web_window_v1）連接新版 Host（v0.1.37）
+        let h_dir = std::env::temp_dir().join(format!("p2pcli-compat-ww-h-{:x}", rand::random::<u64>()));
+        let host = Node::start(
+            NodeConfig {
+                data_dir: h_dir.clone(),
+                offline: true,
+                ..Default::default()
+            },
+            Arc::new(AcceptAllDelegate),
+        )
+        .await
+        .unwrap();
+        host.host.set_password("compat123");
+
+        let old_client_ep = Endpoint::builder(presets::N0)
+            .clear_address_lookup()
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let conn = old_client_ep
+            .connect(local_addr(&host), ALPN_TERM)
+            .await
+            .unwrap();
+        let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.unwrap();
+        write_msg(
+            &mut ctrl_send,
+            &Msg::Hello {
+                v: p2pcli_core::PROTO_VERSION,
+                name: "legacy-v0136-client".into(),
+                platform: "windows".into(),
+                password: Some("compat123".into()),
+                version: Some("0.1.36".into()),
+                os: Some("windows".into()),
+                capabilities: vec![DIR_PICKER_V1.into(), WEB_IDE_V1.into()],
+            },
+        )
+        .await
+        .unwrap();
+        let welcome = timeout(Duration::from_secs(5), read_msg(&mut ctrl_recv))
+            .await
+            .unwrap()
+            .unwrap();
+        match welcome {
+            Msg::Welcome { capabilities, .. } => {
+                assert!(capabilities.iter().any(|c| c == WEB_IDE_V1));
+                assert!(
+                    !capabilities.iter().any(|c| c == WEB_WINDOW_V1),
+                    "舊端未宣告 web_window_v1 時，Welcome 不得下發該能力：{capabilities:?}"
+                );
+            }
+            other => panic!("預期 Welcome，實際收到：{other:?}"),
+        }
+        // 後續既有能力控制請求仍正常工作（純 Rust 端點，不依賴本機 tmux）
+        let (mut req_send, mut req_recv) = conn.open_bi().await.unwrap();
+        write_msg(
+            &mut req_send,
+            &Msg::WebIdeStatus {
+                backend: Default::default(),
+                data_mode: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let reply = timeout(Duration::from_secs(5), read_msg(&mut req_recv))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply, Msg::WebIdeStatusReply { .. }),
+            "預期 WebIdeStatusReply，實際收到：{reply:?}"
+        );
+        drop(ctrl_send);
+        drop(conn);
+        old_client_ep.close().await;
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h_dir);
+
+        // 2. 新客戶端（v0.1.37）連接模擬舊版 Host（v0.1.36，無 web_window_v1 且不處理 WebWindow*）
+        let sim_old_host = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN_TERM.to_vec()])
+            .clear_address_lookup()
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let sim_addrs: Vec<_> = sim_old_host
+            .bound_sockets()
+            .into_iter()
+            .filter(|s| s.is_ipv4())
+            .map(|s| TransportAddr::Ip(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), s.port())))
+            .collect();
+        let sim_addr = EndpointAddr::from_parts(sim_old_host.id(), sim_addrs);
+
+        let saw_web_window_msg = Arc::new(AtomicBool::new(false));
+        let saw_flag = saw_web_window_msg.clone();
+        let accept_ep = sim_old_host.clone();
+        let accept_handle = tokio::spawn(async move {
+            if let Some(incoming) = accept_ep.accept().await
+                && let Ok(accepting) = incoming.accept()
+                && let Ok(conn) = accepting.await
+                && let Ok((mut send, mut recv)) = conn.accept_bi().await
+            {
+                let hello = read_msg(&mut recv).await.unwrap();
+                if let Msg::Hello { capabilities, .. } = hello {
+                    assert!(capabilities.iter().any(|c| c == WEB_WINDOW_V1));
+                }
+                write_msg(
+                    &mut send,
+                    &Msg::Welcome {
+                        name: "legacy-v0136-host".into(),
+                        platform: "macos".into(),
+                        user: "alice".into(),
+                        version: Some("0.1.36".into()),
+                        os: None,
+                        multiplexer: Some("tmux 3.7c".into()),
+                        capabilities: vec![WEB_IDE_V1.into()],
+                    },
+                )
+                .await
+                .unwrap();
+                let _keep_control = (send, recv);
+
+                while let Ok((mut s_send, mut s_recv)) = conn.accept_bi().await {
+                    match read_msg(&mut s_recv).await {
+                        Ok(Msg::WebWindowStatus)
+                        | Ok(Msg::WebWindowStart { .. })
+                        | Ok(Msg::WebWindowStop) => {
+                            saw_flag.store(true, Ordering::SeqCst);
+                        }
+                        Ok(Msg::ListTerminals) => {
+                            let _ = write_msg(&mut s_send, &Msg::Terminals { sessions: vec![] }).await;
+                            let _ = s_send.finish();
+                        }
+                        Ok(_) | Err(_) => break,
+                    }
+                }
+            }
+        });
+
+        let g_dir = std::env::temp_dir().join(format!("p2pcli-compat-ww-g-{:x}", rand::random::<u64>()));
+        let guest = Node::start(
+            NodeConfig {
+                data_dir: g_dir.clone(),
+                offline: true,
+                ..Default::default()
+            },
+            Arc::new(AcceptAllDelegate),
+        )
+        .await
+        .unwrap();
+        let remote = guest
+            .connect_addr(sim_addr, Some("compat123".into()))
+            .await
+            .unwrap();
+        assert!(!remote.supports_web_window());
+
+        for err in [
+            remote.web_window_status().await.unwrap_err(),
+            remote
+                .web_window_start(WebWindowStartRequest::default())
+                .await
+                .unwrap_err(),
+            remote.web_window_stop().await.unwrap_err(),
+        ] {
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("对方的 P2PCLI 版本较旧"),
+                "期望客戶端門控提示舊版本，實際：{msg}"
+            );
+        }
+        assert!(
+            !saw_web_window_msg.load(Ordering::SeqCst),
+            "對不支援 web_window_v1 的舊版 Host 絕不可發送 WebWindow* 報文"
+        );
+        // 連線依然保持健康，常規終端列表查詢照常通過
+        let sessions = remote.list_terminals().await.unwrap();
+        assert!(sessions.is_empty());
+
+        remote.close();
+        let _ = timeout(Duration::from_secs(3), accept_handle).await;
+        sim_old_host.close().await;
+        guest.shutdown().await;
+        let _ = std::fs::remove_dir_all(&g_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cross_version_presence_wallpaper_fallback_and_data_dir_upgrade() {
+        use p2pcli_core::ALPN_PRESENCE;
+        use p2pcli_core::presence::{self, WallpaperAnswer};
+        use p2pcli_core::store::{RecentDevice, RecentStore};
+
+        // 1. 新客戶端（v0.1.37）向模擬舊版（無 Wallpaper 變體）發送 PresenceReq::Wallpaper 應優雅退回 None 且不影響同連線 Ping / Sessions
+        let g_dir = std::env::temp_dir().join(format!("p2pcli-compat-pres-g-{:x}", rand::random::<u64>()));
+        let guest = Node::start(
+            NodeConfig {
+                data_dir: g_dir.clone(),
+                offline: true,
+                ..Default::default()
+            },
+            Arc::new(AcceptAllDelegate),
+        )
+        .await
+        .unwrap();
+
+        let sim_old_presence = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN_PRESENCE.to_vec()])
+            .clear_address_lookup()
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let pres_addrs: Vec<_> = sim_old_presence
+            .bound_sockets()
+            .into_iter()
+            .filter(|s| s.is_ipv4())
+            .map(|s| TransportAddr::Ip(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), s.port())))
+            .collect();
+        let pres_addr = EndpointAddr::from_parts(sim_old_presence.id(), pres_addrs);
+        let pres_ep = sim_old_presence.clone();
+        let pres_accept = tokio::spawn(async move {
+            if let Some(incoming) = pres_ep.accept().await
+                && let Ok(accepting) = incoming.accept()
+                && let Ok(conn) = accepting.await
+            {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let Ok(val) = p2pcli_core::proto::read_json::<_, serde_json::Value>(&mut recv).await else {
+                        continue;
+                    };
+                    match val.get("t").and_then(|v| v.as_str()) {
+                        Some("ping") => {
+                            let _ = p2pcli_core::proto::write_json(&mut send, &PresenceResp::Pong).await;
+                            let _ = send.finish();
+                        }
+                        Some("sessions") => {
+                            let _ = p2pcli_core::proto::write_json(
+                                &mut send,
+                                &PresenceResp::Sessions { sessions: vec![] },
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                        // 模擬舊版 v0.1.36 不認得 wallpaper 請求時直接結束流
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let p_conn = presence::connect(&guest.endpoint, pres_addr).await.unwrap();
+        presence::ping(&p_conn).await.unwrap();
+        let wall = presence::ask_wallpaper(&p_conn, None).await.unwrap();
+        assert!(matches!(wall, WallpaperAnswer::None));
+        presence::ping(&p_conn).await.unwrap();
+        assert_eq!(presence::ask_sessions(&p_conn).await.unwrap(), Some(vec![]));
+        drop(p_conn);
+        guest.shutdown().await;
+        let _ = timeout(Duration::from_secs(3), pres_accept).await;
+        sim_old_presence.close().await;
+        let _ = std::fs::remove_dir_all(&g_dir);
+
+        // 2. v0.1.36 P2PCLI_DATA_DIR 原位升級至 v0.1.37：保留金鑰身份、遷移舊 recent.json 且壁紙快取潔淨相容
+        let upg_dir = std::env::temp_dir().join(format!("p2pcli-compat-upg-{:x}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&upg_dir);
+        let node_v1 = Node::start(
+            NodeConfig {
+                data_dir: upg_dir.clone(),
+                offline: true,
+                ..Default::default()
+            },
+            Arc::new(AcceptAllDelegate),
+        )
+        .await
+        .unwrap();
+        let old_id = node_v1.id();
+        node_v1.shutdown().await;
+
+        let peer_id = iroh::SecretKey::generate().public().to_string();
+        let legacy_recent = serde_json::json!({
+            "123456789": {
+                "code": "123456789",
+                "endpoint_id": peer_id,
+                "name": "legacy-peer",
+                "platform": "windows",
+                "last_used": 1700000000u64
+            }
+        });
+        std::fs::write(
+            upg_dir.join("recent.json"),
+            serde_json::to_vec_pretty(&legacy_recent).unwrap(),
+        )
+        .unwrap();
+        assert!(!upg_dir.join("wallpapers").exists());
+
+        let node_v2 = Node::start(
+            NodeConfig {
+                data_dir: upg_dir.clone(),
+                offline: true,
+                ..Default::default()
+            },
+            Arc::new(AcceptAllDelegate),
+        )
+        .await
+        .unwrap();
+        assert_eq!(node_v2.id(), old_id, "原位升級後裝置公鑰身份必須不變");
+        let list = node_v2.recent.list();
+        assert_eq!(list.len(), 1);
+        let migrated: &RecentDevice = &list[0];
+        assert_eq!(migrated.endpoint_id, peer_id);
+        assert_eq!(migrated.sort_at, 1700000000u64);
+        assert_eq!(node_v2.recent.wallpaper_tag(&peer_id), None);
+        assert_eq!(node_v2.recent.wallpaper(&peer_id), None);
+
+        let recent_store = RecentStore::open(&upg_dir);
+        recent_store
+            .save_wallpaper(&peer_id, "wall-upg", &[0xFF, 0xD8, 0xFF, 0xE0])
+            .unwrap();
+        assert_eq!(
+            recent_store.wallpaper_tag(&peer_id).as_deref(),
+            Some("wall-upg")
+        );
+        recent_store.clear_wallpaper(&peer_id).unwrap();
+        assert_eq!(recent_store.wallpaper_tag(&peer_id), None);
+
+        node_v2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&upg_dir);
     }
 }

@@ -21,7 +21,7 @@ use crate::files::Files;
 use crate::identity::DeviceInfo;
 use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
-use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, DIR_PICKER_V1, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, Frame, write_data};
+use crate::proto::{CLIPBOARD_SYNC_V1, Frame, HOST_CAPABILITIES, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
 use crate::sessions::SessionManager;
@@ -32,7 +32,7 @@ use crate::store::{TrustStore, write_private};
 /// 本机能回应对面的哪些能力。手机端（关掉 host）不开终端、不让对面碰本机的文件和程序，只剩 AI 协作消息
 fn serves(capability: &str) -> bool {
     #[cfg(feature = "host")]
-    return matches!(capability, COLLABORATION_V1 | AGENT_MESSAGE_V1 | COLLAB_BRIDGE_V1 | DIR_PICKER_V1 | REMOTE_EDIT_V1 | REMOTE_EDIT_V2 | REMOTE_LSP_V1 | PORT_FORWARD_V1 | GIT_V1 | REVERSE_FORWARD_V1 | RELAY_OFFER_V1 | SMART_DROP_V1 | SSH_V1 | WEB_IDE_V1);
+    return HOST_CAPABILITIES.contains(&capability);
     #[cfg(not(feature = "host"))]
     return capability == COLLABORATION_V1;
 }
@@ -341,6 +341,9 @@ pub struct Host {
     /// 受控端网页版 IDE 托管（code serve-web 与热切换代理垫片）
     #[cfg(feature = "host")]
     pub web_ide: crate::web_ide::WebIdeManager,
+    /// 受控端远程网页窗口托管（CDP 单标签页串流）
+    #[cfg(feature = "host")]
+    pub web_window: crate::web_window::WebWindowManager,
     /// 好友本机共享中继引擎（严格白名单 + 防 PCDN 限速与配额熔断）
     #[cfg(feature = "host")]
     pub friend_relay: Arc<crate::friend_relay::FriendRelayManager>,
@@ -401,6 +404,8 @@ impl Host {
             sshd: crate::ssh_host::UserSshd::new(data_dir),
             #[cfg(feature = "host")]
             web_ide: crate::web_ide::WebIdeManager::new(data_dir),
+            #[cfg(feature = "host")]
+            web_window: crate::web_window::WebWindowManager::new(data_dir),
             #[cfg(feature = "host")]
             friend_relay,
         }
@@ -1120,6 +1125,23 @@ impl Host {
                     info!(session, "对面停止了本机的网页版 VS Code");
                     self.web_ide.stop().await?;
                     write_msg(&mut send, &Msg::WebIdeStopped).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::WebWindowStatus => {
+                    let status = self.web_window.status().await;
+                    write_msg(&mut send, &Msg::WebWindowStatusReply { status }).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::WebWindowStart { request } => {
+                    info!(session, "对面请求开启本机的远程网页窗口");
+                    let info = self.web_window.start(request).await?;
+                    write_msg(&mut send, &Msg::WebWindowReady { info }).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::WebWindowStop => {
+                    info!(session, "对面停止了本机的远程网页窗口");
+                    self.web_window.stop().await?;
+                    write_msg(&mut send, &Msg::WebWindowStopped).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::OfferRelay { offer } => {

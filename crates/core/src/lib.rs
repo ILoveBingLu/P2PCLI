@@ -64,6 +64,7 @@ pub mod ticket;
 pub mod v6;
 pub mod vdd;
 pub mod web_ide;
+pub mod web_window;
 
 /// 终端连接用的协议号
 pub const ALPN_TERM: &[u8] = b"p2pcli/term/1";

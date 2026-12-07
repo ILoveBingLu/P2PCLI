@@ -144,6 +144,15 @@
    - **Android 覆盖升级**：正式发版包必须使用同一个 Release Keystore 签名覆盖安装成功（注意：`ci/**` 分支构建的 APK 使用调试密钥签名，仅可用于卸载重装试玩，不可直接覆盖正式版）。
    - **发布清单与产物校验**：跑通 `node --test scripts/check-app-release.test.mjs`，核对 `latest.json`（涵盖 11 个桌面更新条目、Linux 按 AppImage/DEB/RPM 隔离、Windows 便携版不进入自动更新清单）与 `SHA256SUMS`（含手机安装包在内的 30 个文件哈希完整无空文件）。
 
+#### 3.2.1 Canary 转正式版（`canary-*` → `main` / `vX.Y.Z`）强制跨版本兼容性矩阵门禁
+
+凡将 Canary 预览分支或 `canary-v*` 标签合并进 `main` 并准备发布正式版前，**必须将跨版本兼容性矩阵测试作为硬性前置门禁**（不可跳过，未跑通不得打正式版 `vX.Y.Z` 标签）：
+
+1. **L1 静态契约与正式版文案核查**：跑通 `pnpm run check`、`pnpm run check:i18n`（含词法零重复键）、`scripts/check-compat-contracts.test.mjs` 与 `scripts/check-app-release.test.mjs`，并核对所有新增界面/提示文案已移除残留的 `"Canary"` / `"测试版"` 字样。
+2. **L2 双配置 `protocol_compat`**：在默认 `host` 与 `--no-default-features` 双配置下跑通 `crates/core/tests/protocol_compat.rs`（含本轮 Canary 新增能力字段、`HOST_CAPABILITIES` 门控、旧版 `Hello`/`Welcome` 降级提示、在线探测新请求跳过与 `P2PCLI_DATA_DIR` 原位升级用例）。
+3. **L4 真实历史多版本进程 2×2 互通与原位升级矩阵**：至少覆盖上一正式版（`vN-1`）及关键协议里程碑版本（如 `v0.1.31`、`v0.1.29`）与待发布正式版（`vNext`）的双向真进程互通（命令执行 + 合成远程画面 + 能力门控）及 `vN-1 → vNext` `P2PCLI_DATA_DIR` 原位升级无损验证（设备公钥、受信名单与历史记录不丢失），并附上结构化实测矩阵表。
+4. **实机与跨端未测边界诚实披露**：受限于当前无头开发机未能实测的项目（如 Windows 系统服务 / VDD / NSIS 覆盖安装、Android / iOS 实机同签名覆盖升级），必须在交付结论中单独列明待验边界，严禁与本机自动化矩阵混为一谈。
+
 ### 3.3 同机双版本隔离实操模板
 
 在本机同时启动“旧版已编译程序”与“新版待测程序”时，务必使用 `P2PCLI_DATA_DIR` 彻底隔离配置与日志，避免互相覆盖设备密钥或端口/管道状态：
@@ -235,6 +244,7 @@ pnpm run build:rescue
 | --- | --- | --- |
 | **纯文档 PR**（仅改 `docs/*.md`、`README*.md`） | 本地 Markdown 相对链接校验、引用源码路径/符号存在性检查、`git diff --check`、相关契约测试抽检 | **禁止**为了纯文档改动推 `ci/*` 触发 9 平台打包，避免浪费 GitHub Actions 额度 |
 | **常规代码 PR**（合入 `dev/<track>`） | 本地 L1–L2 全过 + PR 上 `check.yml` 全绿（含 Android ARM64 `-D warnings`） | 若改动跨平台原生 API、Windows 服务/VDD/NSIS、macOS/Linux 打包脚本，必须额外推 `ci/<slug>` 跑通 9 平台 `app-release.yml` |
+| **Canary 转正式版晋级节点（`canary-*` → `main` / `vX.Y.Z`）** | **第 3.2.1 节强制跨版本兼容性矩阵门禁**（L1 静态契约＋正式版文案清理 + L2 双配置 `protocol_compat` + L4 `vN-1` / 关键历史版本 2×2 实进程互通与原位数据目录升级矩阵）+ 双配置 `-D warnings` 编译 + 发版标签触发 `app-release.yml` 9 平台发布 | 凡从 Canary 合并进 `main` 发正式版前必须先跑完跨版本矩阵并输出实测结果，确认无兼容性回归后才可升版打 `vX.Y.Z` 标签发布 |
 | **多波合入后准备合入 `main` 的 RC 节点** | **发版前跨波次综合审计（参考 PR `#29`）** + 9 平台 `app-release.yml` 全绿 + L4 实机/跨版本矩阵 | 拉出 `git diff origin/main...origin/dev/<track>` 横切全盘审查，聚焦 5 个维度：① 跨版本前后向兼容；② 权限/IPC/网络输入安全；③ 并发与资源生命周期；④ 安装/卸载/自启/多平台 ABI；⑤ 补齐 `protocol_compat.rs` 与 `check-compat-contracts.test.mjs` 回归护栏，以及拆分待排实机清单 |
 
 ### 4.5 合并后收尾纪律
@@ -258,8 +268,9 @@ pnpm run build:rescue
 - [ ] 是否已在 `crates/core/tests/protocol_compat.rs` 补充旧 JSON 样本与未来未知帧跳过测试（默认与 `--no-default-features` 双跑）？
 - [ ] 是否已在 `scripts/check-compat-contracts.test.mjs` 加固跨文件静态契约或 i18n 校验？
 
-### Checklist B：发版前跨版本互通与升级必查 8 项
-- [ ] 已从 Releases 拉取基线版本（`vN-1` 及关键里程碑版）并核对 `SHA256SUMS`？
+### Checklist B：发版前跨版本互通与升级必查 9 项
+- [ ] **若为 Canary 转正式版发布**：已按第 3.2.1 节强制跨版本矩阵门禁跑完 L1/L2/L4 矩阵，且正式版 UI/i18n 文案已清除残留的 `"Canary"` 提示字样？
+- [ ] 已从 Releases 或对应版本提交准备基线版本（`vN-1` 及关键里程碑版 `v0.1.31` / `v0.1.29`）？
 - [ ] 已测 `Old Viewer ↔ New Host`（画面/终端/剪贴板/旧版默认覆盖传文件/不推未协商消息）？
 - [ ] 已测 `New Viewer ↔ Old Host`（画面不秒断/旧配置设置页不黑屏/不支持新特性给出可行动升级提示）？
 - [ ] 已用独立 `P2PCLI_DATA_DIR` 验证旧版真实数据目录原位升级到新版后身份、受信设备与设置无损？
@@ -274,6 +285,6 @@ pnpm run build:rescue
 - [ ] `git diff --check` 无冲突标记，`Cargo.lock` 无镜像源残留？
 - [ ] 本地运行 L1/L2 与双配置 `cargo check --locked -D warnings` 全部通过（特殊环境跳过项已如实标明）？
 - [ ] 代码/打包改动已通过 `check.yml`（含 Android ARM64）与按需的 9 平台 `ci/*` 试打包（纯文档 PR 未滥用 `ci/*`）？
-- [ ] 若准备合入 `main`，是否已基于 `origin/main...origin/dev/<track>` 完成一轮跨版本/安全/并发/安装器综合审计？
+- [ ] 若准备合入 `main` 或将 Canary 晋级正式版，是否已基于 `origin/main...HEAD` 完成跨版本兼容性矩阵（L1/L2/L4 实进程 2×2＋原位升级）及跨版本/安全/并发/安装器审计？
 - [ ] 合并后已清理远端临时 `ci/*` 分支并确认 `origin/main` SHA 未被意外变更？
 - [ ] 本地大体积 `target` / 构建临时产物已清理，项目文档与索引单已同步更新？

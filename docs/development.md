@@ -193,3 +193,4 @@ node --test scripts/check-session-tools.test.mjs
 - **不覆写正式版全局入口**：Canary 默认关闭开机自启与启动时自动覆盖全局 `p2pcli` CLI、`~/.ssh/p2pcli_hosts` 与 AI `SKILL.md`（需要时可在设置页手动触发）。
 - **零分支污染与双线发布**：日常开发分支（如 `dev/p2pcli-polish`）保持正式版配置，仅在 CI 打包阶段由 `.github/workflows/canary-release.yml`（`workflow_dispatch`，可选 `fast` 双平台或 `desktop` 桌面 7 平台；推送 `canary-ci/**` 触发全桌面 7 平台 dry-run）动态叠加版本号 `<主次修订>-canary.<run_number>`。若 `main` 先发布了新正式版，只需将 `origin/main` 合并进开发分支，Canary 版号即自动跟随递增。
 - **Pre-release 双层托管**：每次发布创建不可变版本化 Pre-release `canary-v<version>`（承载安装包与 `.sig`，自动保留最近 5 版）并更新固定 Pre-release 标签 `canary` 上的 `latest.json`（均严格使用 `--prerelease --latest=false`，不污染正式版 `/releases/latest`）。
+- **Canary 转正式版强制兼容门禁**：每次将 Canary 合并至 `main` 发布正式版前，必须先清理正式版文案中残留的 `"Canary"` 提示，并跑通跨版本兼容性矩阵（L1 静态契约与 i18n、L2 双配置 `protocol_compat`、L4 与上一正式版及关键历史里程碑版的 2×2 实进程互通与 `P2PCLI_DATA_DIR` 原位升级验证），确认无问题后方可打 `vX.Y.Z` 标签发版；细则见 [兼容性与分支合并测试最佳实践](testing-best-practices.md)。

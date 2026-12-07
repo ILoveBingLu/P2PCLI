@@ -364,6 +364,10 @@ impl ScreenCapture for MacCapture {
         self.frames.set_bitrate(bps);
     }
 
+    fn set_expected_fps(&self, fps: u32) {
+        self.frames.set_expected_fps(fps);
+    }
+
     fn color(&self) -> ColorFormat {
         self.frames.color()
     }

@@ -189,3 +189,29 @@ test("Canary channel isolation, updater config, and prerelease workflow contract
   assert.match(workflow, /--latest=false/);
   assert.doesNotMatch(workflow, /--latest\b(?!\s*=false)/);
 });
+
+test("v0.1.37 web-window & wallpaper cross-version contracts and stable wording", () => {
+  const openWebWin = read("app/src/components/OpenWebWindowDialog.tsx");
+  assert.doesNotMatch(openWebWin, /canary/i);
+  assert.match(openWebWin, /对方的 P2PCLI 版本较旧，不支持远程网页窗口，请更新对方的 P2PCLI/);
+
+  const protoRs = read("crates/core/src/proto.rs");
+  const capsBlock = protoRs.match(/pub const HOST_CAPABILITIES:[^;]+;/);
+  assert.ok(capsBlock, "HOST_CAPABILITIES not found");
+  assert.match(capsBlock[0], /WEB_WINDOW_V1/);
+
+  const hostRs = read("crates/core/src/host.rs");
+  assert.match(hostRs, /HOST_CAPABILITIES\.contains\(&capability\)/);
+
+  const apiTs = read("app/src/api.ts");
+  assert.match(apiTs, /function normalizeScreenSettingsView[\s\S]*?wallpaper_share:\s*s\.wallpaper_share \?\? true/);
+
+  const libRs = read("app/src-tauri/src/lib.rs");
+  assert.match(libRs, /#\[serde\(default\)\]\s*pub\(crate\)\s+wallpaper_share_off:\s*bool/);
+
+  const webWinRs = read("app/src-tauri/src/web_window.rs");
+  assert.match(webWinRs, /#\[cfg\(desktop\)\]/);
+  assert.match(webWinRs, /#\[cfg\(mobile\)\][\s\S]*?web_window_status/);
+  assert.match(webWinRs, /#\[cfg\(mobile\)\][\s\S]*?web_window_start/);
+  assert.match(webWinRs, /#\[cfg\(mobile\)\][\s\S]*?web_window_stop/);
+});
