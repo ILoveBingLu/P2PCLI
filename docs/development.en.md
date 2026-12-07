@@ -185,3 +185,7 @@ node --test scripts/check-session-tools.test.mjs
 The default target is Tauri's `TAURI_ENV_TARGET_TRIPLE`, so `pnpm run build --target ...` adapts by itself. A manual check can pass `--target`. Otherwise the Rust host target is used. The old command `pnpm run prepare:session-tools` remains as a local check entry point. Download and source-build steps were removed. The historical `.cache/session-tools` cache is unused and is not packaged.
 
 When maintainers upgrade a component, they should take the release files from the official project listed in the manifest, check the release archive hash, update the binary, the license, and the manifest together, and run the check for every platform. Do not add download or compile logic to the development startup script.
+
+## Canary preview & stable promotion gate
+
+`P2PCLI Canary` runs side-by-side with stable `P2PCLI` using a separate app identifier, data directory, and `canary` Pre-release update feed so developer builds never interfere with stable `main` releases. Whenever promoting a Canary build into `main` for a stable `vX.Y.Z` release, maintainers must first clean up any leftover Canary-only UI wording and pass the mandatory cross-version compatibility matrix gate (L1 static/i18n contract checks, L2 dual-feature `protocol_compat` tests, and L4 real-process 2×2 interop + in-place `P2PCLI_DATA_DIR` upgrade against prior stable releases) documented in [docs/testing-best-practices.md](testing-best-practices.md) before tagging `vX.Y.Z`.
