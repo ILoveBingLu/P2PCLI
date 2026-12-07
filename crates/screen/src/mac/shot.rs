@@ -36,7 +36,8 @@ pub(crate) fn desktop_background(max_width: u32) -> Result<Screenshot> {
     let content = super::capture::shareable_content()?;
     let display = super::capture::find_in(&content, id)?;
     let apps = unsafe { content.applications() };
-    // 壁纸本身也是某个程序画的窗口：macOS 14 起是“墙纸”进程，以前是程序坞。只把这两个程序在最底下桌面层的窗口留下，
+    // 壁纸本身也是某个程序画的窗口：以前是程序坞，后来是“墙纸”进程，macOS 27 上是 WindowManager（窗口标题 Wallpaper）。
+    // 只把系统程序（和名字带 wallpaper 的壁纸软件）在最底下桌面层的窗口留下，
     // 访达的桌面图标、桌面小组件都在桌面层上面，照样排除
     let desktop_level = objc2_core_graphics::CGWindowLevelForKey(objc2_core_graphics::CGWindowLevelKey::DesktopWindowLevelKey) as isize;
     let keep: Vec<_> = unsafe { content.windows() }
@@ -44,8 +45,8 @@ pub(crate) fn desktop_background(max_width: u32) -> Result<Screenshot> {
         .filter(|w| {
             let layer = unsafe { w.windowLayer() };
             let owner = unsafe { w.owningApplication() }.map(|a| unsafe { a.bundleIdentifier() }.to_string()).unwrap_or_default();
-            let wallpaper_owner = owner == "com.apple.dock" || owner.to_ascii_lowercase().contains("wallpaper");
-            if wallpaper_owner || layer <= desktop_level {
+            let wallpaper_owner = owner.starts_with("com.apple.") || owner.to_ascii_lowercase().contains("wallpaper");
+            if layer <= desktop_level {
                 tracing::debug!(layer, owner = %owner, keep = wallpaper_owner && layer <= desktop_level, "桌面层的窗口");
             }
             wallpaper_owner && layer <= desktop_level

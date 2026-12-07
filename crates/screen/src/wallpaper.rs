@@ -13,8 +13,12 @@ use std::time::UNIX_EPOCH;
 const MAX_WIDTH: u32 = 640;
 const MAX_HEIGHT: u32 = 400;
 const JPEG_QUALITY: u8 = 72;
-/// 壁纸原图太大的不读（防止误读到别的大文件）
-const MAX_SOURCE: u64 = 64 * 1024 * 1024;
+/// 壁纸原图太大的不读（防止误读到别的大文件）。Mac 系统自带的动态壁纸是一个 HEIC 里装几十张图，
+/// 像 Catalina.heic 有 120 多 MB，交给系统的 sips 只取一张缩小，不在进程里解，所以放宽
+const MAX_SOURCE: u64 = if cfg!(target_os = "macos") { 512 * 1024 * 1024 } else { 64 * 1024 * 1024 };
+/// 在进程里直接解的图最大多少，再大的 Mac 上交给 sips
+#[cfg(target_os = "macos")]
+const MAX_DECODE: u64 = 64 * 1024 * 1024;
 
 /// 一张缩好的壁纸：标记（壁纸换了才变）和 JPEG
 #[derive(Clone, Debug)]
@@ -84,7 +88,9 @@ fn decode(path: &Path) -> anyhow::Result<image::DynamicImage> {
 /// macOS 的壁纸常是 HEIC，image 解不了：交给系统自带的 sips 先转成 JPEG 小图再读
 #[cfg(target_os = "macos")]
 fn decode(path: &Path) -> anyhow::Result<image::DynamicImage> {
-    if let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format())
+    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_DECODE);
+    if small
+        && let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format())
         && reader.format().is_some()
         && let Ok(img) = reader.decode()
     {
@@ -138,6 +144,7 @@ fn live_snapshot(fresh: bool) -> Option<WallpaperThumb> {
     let sum: u64 = img.pixels().step_by(97).map(|p| p.0.iter().map(|&c| c as u64).sum::<u64>()).sum();
     let count = (img.pixels().len() / 97).max(1) as u64;
     if sum / count < 12 {
+        tracing::debug!("截到的桌面背景是黑的，不用");
         return None;
     }
     let img = image::DynamicImage::ImageRgb8(img).resize(MAX_WIDTH, MAX_HEIGHT, image::imageops::FilterType::Triangle).to_rgb8();
@@ -283,6 +290,8 @@ mod tests {
     use super::*;
 
     /// 在真机上看本机壁纸读不读得到：cargo test -p p2pcli-screen wallpaper -- --ignored --nocapture
+    /// Mac 上读壁纸路径要在主线程上，测试线程等不到主线程会卡住，改用 cargo run -p p2pcli-screen --example wallpaper
+    #[cfg(not(target_os = "macos"))]
     #[test]
     #[ignore]
     fn reads_this_machines_wallpaper() {
