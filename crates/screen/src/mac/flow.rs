@@ -78,6 +78,7 @@ pub(super) struct Frames {
     want_key: AtomicBool,
     crisp_bitrate: AtomicU32,
     bitrate: AtomicU32,
+    expected_fps: AtomicU32,
     color: ColorFormat,
     limits: Limits,
     /// 时间戳从这里算
@@ -107,6 +108,7 @@ impl Frames {
             want_key: AtomicBool::new(true),
             crisp_bitrate: AtomicU32::new(0),
             bitrate: AtomicU32::new(bitrate),
+            expected_fps: AtomicU32::new(pipe.fps.max(1)),
             color,
             limits,
             started: Instant::now(),
@@ -193,6 +195,10 @@ impl Frames {
         self.bitrate.store(bps, Ordering::Relaxed);
     }
 
+    pub(super) fn set_expected_fps(&self, fps: u32) {
+        self.expected_fps.store(fps.max(1), Ordering::Relaxed);
+    }
+
     pub(super) fn color(&self) -> ColorFormat {
         self.color
     }
@@ -261,9 +267,10 @@ impl Frames {
         let boost = if key { self.crisp_bitrate.swap(0, Ordering::Relaxed) } else { 0 };
         let crisp = boost > 0;
         let bitrate = self.bitrate.load(Ordering::Relaxed).max(boost);
+        let expected_fps = self.expected_fps.load(Ordering::Relaxed).max(1);
         let pts = unsafe { CMTime::new(self.started.elapsed().as_micros() as i64, 1_000_000) };
         let reply = self.reply(key, sample.at, taken);
-        if let Err(e) = Encoder::submit_crisp(&mut pipe.encoder, &sample.image, pts, pipe.fps, bitrate, key, crisp, pipe.codec, pipe.p3, reply) {
+        if let Err(e) = Encoder::submit_crisp(&mut pipe.encoder, &sample.image, pts, expected_fps, bitrate, key, crisp, pipe.codec, pipe.p3, reply) {
             // 编码器开不起来：reply 没被调，位置在这里还
             self.failed(e);
         }
