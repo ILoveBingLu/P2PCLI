@@ -32,6 +32,20 @@ pub fn normalize_commands(commands: BTreeMap<String, String>) -> Result<BTreeMap
     Ok(clean)
 }
 
+/// 检测到的 AI 的默认启动命令。Claude Code 默认不用全屏界面：远程用时全屏界面里每滚一下都要发到这台电脑、
+/// 等 Claude Code 重画整屏再传回去，隔着网络一格一顿；普通显示方式的对话直接进终端历史，连接方在本机滚，跟手。
+/// 环境变量的写法跟着这台电脑的 shell 走（Windows 的会话是 PowerShell）。想要全屏界面的，在设置里改启动命令就行
+pub fn default_command(kind: &str, command: &str) -> String {
+    if kind != "claude" {
+        return command.to_string();
+    }
+    if cfg!(windows) {
+        format!("$env:CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1; {command}")
+    } else {
+        format!("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 {command}")
+    }
+}
+
 /// 本机自定义命令优先；空着用自动检测到的命令。Claude 已经写了权限参数时不重复追加。
 pub fn launch_command(agent: &InstalledAgent, commands: &BTreeMap<String, String>, allow_bypass: bool) -> Result<String> {
     if allow_bypass && agent.kind != "claude" { bail!("该启动选项仅适用于 Claude Code"); }
@@ -64,7 +78,7 @@ pub fn merge_configured_agents(
             out.push(InstalledAgent {
                 kind: kind.into(),
                 name: name.into(),
-                command: default_cmds.first().copied().unwrap_or(kind).into(),
+                command: default_command(kind, default_cmds.first().copied().unwrap_or(kind)),
             });
         }
     }
@@ -256,7 +270,7 @@ pub async fn scan() -> Result<Vec<InstalledAgent>> {
         .filter_map(|line| line.trim().strip_prefix("__P2PCLI_AI__").map(str::to_string)).collect();
     Ok(candidates.into_iter().filter_map(|(kind, name, commands)| {
         let command = commands.iter().find(|command| found.contains(**command))?;
-        Some(InstalledAgent { kind: kind.into(), name: name.into(), command: (*command).into() })
+        Some(InstalledAgent { kind: kind.into(), name: name.into(), command: default_command(kind, command) })
     }).collect())
 }
 
@@ -280,6 +294,23 @@ mod tests {
         assert_eq!(launch_command(&agent(), &full, true).unwrap(), "claude --dangerously-skip-permissions");
         let codex = InstalledAgent { kind: "codex".into(), name: "Codex".into(), command: "codex".into() };
         assert!(launch_command(&codex, &defaults, true).is_err());
+    }
+
+    #[test]
+    fn claude_defaults_to_the_classic_renderer() {
+        let cmd = default_command("claude", "claude");
+        if cfg!(windows) {
+            assert_eq!(cmd, "$env:CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1; claude");
+        } else {
+            assert_eq!(cmd, "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude");
+        }
+        assert_eq!(default_command("codex", "codex"), "codex");
+        // 跳过权限确认的参数照样加在最后
+        let agent = InstalledAgent { kind: "claude".into(), name: "Claude Code".into(), command: cmd.clone() };
+        assert_eq!(launch_command(&agent, &BTreeMap::new(), true).unwrap(), format!("{cmd} --allow-dangerously-skip-permissions"));
+        // 自己在设置里填了命令的，照自己填的，不加环境变量
+        let custom = BTreeMap::from([("claude".into(), "claude --model opus".into())]);
+        assert_eq!(launch_command(&agent, &custom, false).unwrap(), "claude --model opus");
     }
 
     #[test]
@@ -361,7 +392,7 @@ mod tests {
         let kinds: Vec<&str> = merged.iter().map(|a| a.kind.as_str()).collect();
         assert_eq!(kinds, vec!["claude", "codex"]);
         let claude = merged.iter().find(|a| a.kind == "claude").unwrap();
-        assert_eq!(claude.command, "claude");
+        assert_eq!(claude.command, default_command("claude", "claude"));
         assert!(!claude.command.contains("secret-flag"));
     }
 }
