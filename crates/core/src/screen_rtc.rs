@@ -1018,6 +1018,76 @@ mod tests {
         }
     }
 
+    /// 搭一对接通的 WebRTC（信令在进程里转）
+    async fn connected_pair(start_bitrate: u32) -> (Arc<RtcLink>, Arc<RtcLink>, mpsc::Receiver<RtcFrame>) {
+        let (hs_tx, mut hs_rx) = mpsc::unbounded_channel();
+        let (vs_tx, mut vs_rx) = mpsc::unbounded_channel();
+        let (f_tx, f_rx) = mpsc::channel(FRAME_QUEUE);
+        let host = Arc::new(RtcLink::host(hs_tx, start_bitrate).await.unwrap());
+        let viewer = Arc::new(RtcLink::viewer(vs_tx, f_tx).await.unwrap());
+        let (h, v) = (host.clone(), viewer.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(sig) = hs_rx.recv() => v.signal(sig),
+                    Some(sig) = vs_rx.recv() => h.signal(sig),
+                    else => break,
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(host.state.connected() && viewer.state.connected()) {
+            assert!(Instant::now() < deadline, "10 秒内要打通");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (host, viewer, f_rx)
+    }
+
+    /// 持续大码率（60 帧、每帧约 100 KB，约 48 Mbps）：本机网卡上收得过来，延迟不越积越大。
+    /// 一种是起步就按大码率估（清晰档），一种是从小码率起步、中途要大码率（均衡档往上爬）
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sustained_high_bitrate_keeps_up() {
+        if !has_lan_address() {
+            eprintln!("本机没有网卡地址，跳过");
+            return;
+        }
+        for start in [60_000_000u32, 5_000_000] {
+            let (host, _viewer, mut f_rx) = connected_pair(start).await;
+            host.set_desired_bitrate(60_000_000);
+            let sent_at = Arc::new(std::sync::Mutex::new(HashMap::<u64, Instant>::new()));
+            let (h, sent) = (host.clone(), sent_at.clone());
+            let sender = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_micros(16_667));
+                for seq in 1..=300u64 {
+                    tick.tick().await;
+                    let key = seq % 120 == 1;
+                    let data = frame(&[nal(if key { &[0x65] } else { &[0x41] }, if key { 400_000 } else { 100_000 })]);
+                    sent.lock().unwrap().insert(seq, Instant::now());
+                    h.send_frame(FrameTag { seq, ts_us: seq, key, cfg_gen: 1, len: 0 }, VideoCodec::H264, &data);
+                }
+            });
+            let mut delays = Vec::new();
+            let mut got = 0;
+            while let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(3), f_rx.recv()).await {
+                got += 1;
+                let at = sent_at.lock().unwrap()[&f.tag.seq];
+                delays.push((f.tag.seq, at.elapsed()));
+                if f.tag.seq == 300 {
+                    break;
+                }
+            }
+            sender.await.unwrap();
+            // 第 2 秒以后的延迟（起步那一秒带宽估计还在往上探）
+            let mut late: Vec<Duration> = delays.iter().filter(|(s, _)| *s > 60).map(|(_, d)| *d).collect();
+            late.sort();
+            let p95 = late.get(late.len() * 95 / 100).copied().unwrap_or_default();
+            let max = late.last().copied().unwrap_or_default();
+            eprintln!("起步 {} Mbps：收到 {got}/300 帧，第 2 秒起延迟 95% {p95:?}、最长 {max:?}", start / 1_000_000);
+            assert!(got >= 290, "起步 {start}：300 帧只收到 {got}");
+            assert!(p95 < Duration::from_millis(150), "起步 {start}：延迟太大 {p95:?}");
+        }
+    }
+
     #[test]
     fn stun_xor_mapped_address() {
         let txid = [7u8; 12];
