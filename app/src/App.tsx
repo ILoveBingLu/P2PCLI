@@ -4,6 +4,8 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -14,6 +16,7 @@ import {
   History,
   House,
   KeyRound,
+  LayoutGrid,
   LoaderCircle,
   Monitor,
   Network,
@@ -83,6 +86,14 @@ import { ScreenPermissionGuide } from "./components/ScreenPermissions";
 import { SettingsPage } from "./components/SettingsPage";
 import { Welcome } from "./components/Welcome";
 import { DeviceCards, homeDevices } from "./components/DeviceCards";
+import { beginTabDrag } from "./lib/tabDrag";
+import {
+  MAX_GROUPS, activate, dividers, groupOf, groups, moveTo, normalize, rects, setRatio, singleGroup, splitWith, zoneAt, zoneRect,
+  type Divider, type PaneNode, type PaneZone, type Rect,
+} from "./lib/paneLayout";
+
+/** 分屏时每一块上面那排标签的高度 */
+const PANE_BAR = 34;
 import { Titlebar } from "./components/Titlebar";
 import { SplashScreen } from "./components/SplashScreen";
 import { AppBackdrop } from "./components/AppBackdrop";
@@ -162,6 +173,23 @@ export default function App() {
   const [ov, setOv] = useState<Overview | null>(null);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeKey, setActiveKey] = useState<number | null>(null);
+  /** 正在拖的标签，和插入位置竖线的横坐标 */
+  const [draggingTab, setDraggingTab] = useState<number | null>(null);
+  const [tabDropX, setTabDropX] = useState<number | null>(null);
+  const tabListRef = useRef<HTMLDivElement>(null);
+  /** 插入位置竖线在哪排标签上：0 是顶上那排，别的是分屏那一块的编号 */
+  const [tabDropGroup, setTabDropGroup] = useState<number | null>(null);
+  /** 分屏布局（见 lib/paneLayout）：只记标签编号，终端都在同一个容器里，按布局摆位置，挪来挪去不会重新连接 */
+  const [paneLayout, setPaneLayout] = useState<PaneNode>(() => singleGroup());
+  const paneSeq = useRef(2);
+  /** 新开的标签放进哪一块：最近操作的那一块 */
+  const focusGroup = useRef<number | null>(null);
+  /** 从首页回到分屏时显示哪个标签 */
+  const lastActive = useRef<number | null>(null);
+  /** 拖标签时的落点提示：拖到哪一块的哪一边 */
+  const [paneDrop, setPaneDrop] = useState<{ group: number; zone: PaneZone } | null>(null);
+  const terminalsRef = useRef<HTMLDivElement>(null);
+  const paneBars = useRef(new Map<number, HTMLDivElement>());
   const [paths, setPaths] = useState<Record<number, PathInfo>>({});
   const [requests, setRequests] = useState<IncomingRequest[]>([]);
   const [fileRequests, setFileRequests] = useState<FileRequest[]>([]);
@@ -790,8 +818,14 @@ export default function App() {
     if (tab && !rest.some((other) => other.connId === tab.connId) && sessionTarget?.connId !== tab.connId)
       api.disconnect(tab.connId).catch((e) => toast.error(String(e)));
     setTabs(rest);
-    if (activeKey === key)
-      setActiveKey(rest.length ? rest[rest.length - 1].key : null);
+    if (activeKey === key) {
+      // 先换到同一块里旁边的标签；这一块没别的了，换到别的块正在显示的那个
+      const group = groupOf(paneView, key);
+      const siblings = group?.tabs.filter((k) => k !== key) ?? [];
+      const at = group ? group.tabs.indexOf(key) : -1;
+      const other = groups(paneView).find((g) => g.id !== group?.id && g.active !== null)?.active ?? null;
+      setActiveKey(siblings.length ? siblings[Math.max(0, at - 1)] : other ?? (rest.length ? rest[rest.length - 1].key : null));
+    }
   };
 
   const setTabState = (key: number, status: TermStatus) => {
@@ -1195,6 +1229,112 @@ export default function App() {
     setSessionTarget(target);
     setShowSettings(false);
   };
+  // ---- 分屏 ----
+  const paneBase = normalize(paneLayout, tabs.map((tab) => tab.key), focusGroup.current);
+  const paneView = activeKey !== null && tabs.some((tab) => tab.key === activeKey) ? activate(paneBase, activeKey) : paneBase;
+  const paneList = groups(paneView);
+  const split = paneList.length > 1;
+  const focusedGroup = activeKey !== null ? groupOf(paneView, activeKey) : null;
+  if (focusedGroup) focusGroup.current = focusedGroup.id;
+  if (activeKey !== null) lastActive.current = activeKey;
+  const paneRects = rects(paneView);
+  const tabByKey = new Map(tabs.map((tab) => [tab.key, tab]));
+  const groupTabs = (ids: number[]) => ids.map((k) => tabByKey.get(k)).filter((tab): tab is Tab => !!tab);
+  // 没分屏时顶上那排就是唯一一块的标签，顺序跟着拖动走
+  const topTabs = split ? [] : groupTabs(paneList[0]?.tabs ?? []);
+  // 开、关标签以后布局跟着对一遍，存回去
+  useEffect(() => {
+    if (JSON.stringify(paneView) !== JSON.stringify(paneLayout)) setPaneLayout(paneView);
+  });
+  /** 终端在分屏里的位置：比例换成百分比，分屏时空出上面那排标签 */
+  const paneStyle = (r: Rect): CSSProperties => ({
+    left: `${r.x * 100}%`,
+    top: `calc(${r.y * 100}% + ${PANE_BAR}px)`,
+    width: `${r.w * 100}%`,
+    height: `calc(${r.h * 100}% - ${PANE_BAR}px)`,
+    right: "auto",
+    bottom: "auto",
+  });
+  /** 指针在终端区的哪一块、哪一边；拖到自己这块的中间（等于没动）是 null */
+  const paneDropAt = (x: number, y: number, key: number): { group: number; zone: PaneZone } | null => {
+    const box = terminalsRef.current?.getBoundingClientRect();
+    if (!box) return null;
+    const bar = split ? PANE_BAR : 0;
+    for (const g of paneList) {
+      const r = paneRects.get(g.id);
+      if (!r) continue;
+      const left = box.left + r.x * box.width;
+      const top = box.top + r.y * box.height;
+      const width = r.w * box.width;
+      const height = r.h * box.height;
+      if (x < left || x > left + width || y < top || y > top + height) continue;
+      // 拖到别的块的标签栏上：挪进那一块
+      if (y < top + bar) return g.tabs.includes(key) ? null : { group: g.id, zone: "center" };
+      const only = g.tabs.length === 1 && g.tabs[0] === key;
+      const zone = zoneAt({ left, top: top + bar, width, height: height - bar }, x, y, paneList.length < MAX_GROUPS && !only);
+      if (zone === "center" && g.tabs.includes(key)) return null;
+      return { group: g.id, zone };
+    }
+    return null;
+  };
+  const dropTab = (key: number, p: { x: number; y: number }) => {
+    const d = paneDropAt(p.x, p.y, key);
+    if (!d) return;
+    setPaneLayout(d.zone === "center" ? moveTo(paneView, key, d.group) : splitWith(paneView, d.group, d.zone, key, paneSeq.current++));
+    setActiveKey(key);
+  };
+  /** 按住标签拖：在这排标签里换位置，拖出去分屏或挪到别的块。group 是这排标签属于哪一块，顶上那排是 0 */
+  const dragTab = (e: ReactPointerEvent, tab: Tab, group: number, list: HTMLElement | null | undefined) => {
+    if (!list) return;
+    beginTabDrag(e, {
+      key: tab.key,
+      list,
+      onStart: () => setDraggingTab(tab.key),
+      onIndicator: (x) => {
+        setTabDropX(x);
+        setTabDropGroup(x === null ? null : group);
+      },
+      onOutside: (p) => setPaneDrop(p ? paneDropAt(p.x, p.y, tab.key) : null),
+      onReorder: (index) => {
+        const target = group === 0 ? paneList[0]?.id : group;
+        if (target !== undefined) setPaneLayout(moveTo(paneView, tab.key, target, index));
+        setActiveKey(tab.key);
+      },
+      onDropOutside: (p) => dropTab(tab.key, p),
+      onEnd: () => {
+        setDraggingTab(null);
+        setPaneDrop(null);
+      },
+    });
+  };
+  /** 拖分隔线改两边的大小 */
+  const dragDivider = (e: ReactPointerEvent, d: Divider) => {
+    const box = terminalsRef.current?.getBoundingClientRect();
+    if (!box || e.button !== 0) return;
+    e.preventDefault();
+    const cls = d.dir === "row" ? "pane-resizing-x" : "pane-resizing-y";
+    document.body.classList.add(cls);
+    const move = (ev: PointerEvent) => {
+      const ratio = d.dir === "row"
+        ? (ev.clientX - box.left - d.area.x * box.width) / (d.area.w * box.width)
+        : (ev.clientY - box.top - d.area.y * box.height) / (d.area.h * box.height);
+      setPaneLayout((l) => setRatio(l, d.path, ratio));
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", up, true);
+      document.body.classList.remove(cls);
+    };
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", up, true);
+  };
+  const tabDot = (tab: Tab) => (
+    <span
+      className="status-dot"
+      data-kind={tab.state === "open" || tab.state === "opening" ? (paths[tab.connId]?.kind ?? "unknown") : "off"}
+    />
+  );
+
   // 标签的名字（读屏用；看得见的标题由 TabTitle 读实时的备注）：和侧边栏一样，会话备注 > 设备备注 > 设备名
   const tabLabel = (tab: { info: RemoteInfo; sessionId?: string }) => {
     const r = ov?.remarks[tab.info.endpoint_id];
@@ -1338,20 +1478,36 @@ export default function App() {
         )}
         <div className="workspace-content" hidden={showSettings || !!sessionTarget}>
           <Tabs
-            selectedKey={activeKey === null ? "home" : String(activeKey)}
-            onSelectionChange={(key) => setActiveKey(key === "home" ? null : Number(key))}
+            selectedKey={activeKey === null ? "home" : split ? "panes" : String(activeKey)}
+            onSelectionChange={(key) => {
+              if (key === "home") setActiveKey(null);
+              else if (key === "panes") {
+                // 从首页回到分屏：显示上次看的那个
+                if (activeKey === null) setActiveKey(lastActive.current !== null && tabByKey.has(lastActive.current) ? lastActive.current : (tabs[0]?.key ?? null));
+              } else setActiveKey(Number(key));
+            }}
             className="terminal-workspace"
           >
             <div className="terminal-toolbar">
               <Tabs.ListContainer className="terminal-list-container">
+                {tabDropX !== null && tabDropGroup === 0 && <span className="tab-drop-indicator" style={{ left: tabDropX }} aria-hidden="true" />}
                 <Tabs.List
+                  ref={tabListRef}
                   aria-label={t("工作区标签")}
                   className="terminal-tab-list"
                 >
                   <Tabs.Tab id="home" aria-label={t("首页")} className="terminal-home-tab">
                     <House aria-hidden="true" />
                   </Tabs.Tab>
-                  {tabs.map((tab) => (
+                  {split && (
+                    // 分屏时每一块有自己的标签，顶上只留一个回到分屏的入口
+                    <Tabs.Tab id="panes" className={cn("terminal-tab terminal-panes-tab", activeKey !== null && "is-active dark terminal-scope")}>
+                      <LayoutGrid aria-hidden="true" className="size-3.5" />
+                      {t("分屏")}
+                      <span className="text-muted-foreground">{paneList.length}</span>
+                    </Tabs.Tab>
+                  )}
+                  {topTabs.map((tab) => (
                     <Tabs.Tab
                       id={String(tab.key)}
                       aria-label={tabLabel(tab)}
@@ -1359,11 +1515,15 @@ export default function App() {
                       key={tab.key}
                       render={(domProps) => (
                         <div
+                          data-tab-key={tab.key}
                           className={cn(
                             "terminal-tab",
                             // 选中的标签和下面的终端连成一体，浅色外观下也是深色
                             tab.key === activeKey && "is-active dark terminal-scope",
+                            tab.key === draggingTab && "is-dragging",
                           )}
+                          // 按住左右拖换位置。里面的标签（react-aria）按下时会拦住事件不往外冒，所以在捕获阶段接
+                          onPointerDownCapture={(e) => dragTab(e, tab, 0, tabListRef.current)}
                         >
                           <div {...(domProps as ComponentProps<"div">)} />
                           <Button
@@ -1379,14 +1539,7 @@ export default function App() {
                       )}
                     >
                       <span className="terminal-tab-label">
-                        <span
-                          className="status-dot"
-                          data-kind={
-                            tab.state === "open" || tab.state === "opening"
-                              ? (paths[tab.connId]?.kind ?? "unknown")
-                              : "off"
-                          }
-                        />
+                        {tabDot(tab)}
                         <TabTitle tab={tab} agent={tabAgent(tab)} />
                       </span>
                     </Tabs.Tab>
@@ -1411,7 +1564,7 @@ export default function App() {
                 </Button>
               )}
             </div>
-            <div className="terminals">
+            <div className="terminals" ref={terminalsRef}>
               <Tabs.Panel id="home" className="terminal-panel terminal-home-panel">
                 <Welcome
                   ov={ov}
@@ -1436,19 +1589,79 @@ export default function App() {
                   ) : undefined}
                 />
               </Tabs.Panel>
-              {tabs.map((tab) => (
-                <Tabs.Panel
-                  shouldForceMount
+              {split && activeKey !== null && paneList.map((g) => {
+                const r = paneRects.get(g.id)!;
+                return (
+                  <div key={`bar-${g.id}`} className={cn("pane-tabbar", focusedGroup?.id === g.id && "is-focused")}
+                    style={{ left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: PANE_BAR }}>
+                    {tabDropX !== null && tabDropGroup === g.id && <span className="tab-drop-indicator" style={{ left: tabDropX }} aria-hidden="true" />}
+                    <div className="pane-tablist" role="tablist" aria-label={t("分屏标签")}
+                      ref={(el) => { if (el) paneBars.current.set(g.id, el); else paneBars.current.delete(g.id); }}>
+                      {groupTabs(g.tabs).map((tab) => (
+                        <div key={tab.key} data-tab-key={tab.key} role="tab" aria-selected={g.active === tab.key}
+                          aria-label={tabLabel(tab)} tabIndex={g.active === tab.key ? 0 : -1}
+                          className={cn("terminal-tab", g.active === tab.key && "is-active dark terminal-scope", tab.key === draggingTab && "is-dragging")}
+                          onPointerDownCapture={(e) => dragTab(e, tab, g.id, paneBars.current.get(g.id))}
+                          onClick={(e) => { if (!(e.target as HTMLElement).closest("button")) setActiveKey(tab.key); }}
+                          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setActiveKey(tab.key); } }}>
+                          <span className="terminal-tab-label">
+                            {tabDot(tab)}
+                            <TabTitle tab={tab} agent={tabAgent(tab)} />
+                          </span>
+                          <Button variant="ghost" size="icon-sm"
+                            aria-label={t("关闭终端 {{name}} #{{key}}", { name: tabLabel(tab), key: tab.key })}
+                            title={t("关闭标签，保留后台会话")} onPress={() => closeTab(tab.key)}>
+                            <X />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+              {split && activeKey !== null && dividers(paneView).map((d) => (
+                <div key={`divider-${d.path}`} className="pane-divider" data-dir={d.dir} role="separator"
+                  aria-orientation={d.dir === "row" ? "vertical" : "horizontal"}
+                  style={d.dir === "row"
+                    ? { left: `${(d.area.x + d.area.w * d.ratio) * 100}%`, top: `${d.area.y * 100}%`, height: `${d.area.h * 100}%` }
+                    : { top: `${(d.area.y + d.area.h * d.ratio) * 100}%`, left: `${d.area.x * 100}%`, width: `${d.area.w * 100}%` }}
+                  onPointerDown={(e) => dragDivider(e, d)} />
+              ))}
+              {paneDrop && (() => {
+                // 拖标签时的落点提示：放下去这一块会变成什么样
+                const r = paneRects.get(paneDrop.group);
+                if (!r) return null;
+                const z = zoneRect(paneDrop.zone);
+                const bar = split ? PANE_BAR : 0;
+                return (
+                  <div className="pane-drop-hint" aria-hidden="true" style={{
+                    left: `${(r.x + r.w * z.x) * 100}%`,
+                    width: `${r.w * z.w * 100}%`,
+                    top: `calc(${r.y * 100}% + ${bar}px + (${r.h * 100}% - ${bar}px) * ${z.y})`,
+                    height: `calc((${r.h * 100}% - ${bar}px) * ${z.h})`,
+                  }} />
+                );
+              })()}
+              {tabs.map((tab) => {
+                const group = groupOf(paneView, tab.key);
+                const shown = activeKey !== null && !!group && group.active === tab.key;
+                return (
+                <div
+                  role="tabpanel"
                   key={tab.key}
-                  id={String(tab.key)}
+                  aria-label={tabLabel(tab)}
                   className="terminal-panel dark terminal-scope"
-                  hidden={tab.key !== activeKey}
+                  hidden={!shown}
+                  style={split && group ? paneStyle(paneRects.get(group.id)!) : undefined}
+                  // 分屏时点哪一块，键盘就给哪一块
+                  onPointerDownCapture={() => { if (tab.key !== activeKey) setActiveKey(tab.key); }}
                 >
                   <TerminalView
                     connId={tab.connId}
                     sessionId={tab.sessionId}
                     tmuxWheel={tab.info.platform !== "windows"}
                     active={!showSettings && !sessionTarget && tab.key === activeKey}
+                    visible={!showSettings && !sessionTarget && shown}
                     onReady={(termId, sessionId) => {
                       const waiting = pendingTabReady.current.get(tab.key);
                       if (waiting) {
@@ -1531,8 +1744,9 @@ export default function App() {
                       </Card>
                     </div>
                   )}
-                </Tabs.Panel>
-              ))}
+                </div>
+                );
+              })}
               {/* 右侧悬浮：代码编辑器（单独的窗口）、端口转发。不占标签栏，也不挡终端的字 */}
               {activeTab && activeTab.state === "open" && !showSettings && !sessionTarget && (
                 <div className="terminal-dock dark terminal-scope" role="toolbar" aria-label={t("设备工具")}>

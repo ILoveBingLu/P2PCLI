@@ -80,7 +80,10 @@ export interface TerminalHandle {
 interface Props {
   connId: number;
   sessionId?: string;
+  /** 键盘在这个终端上（当前标签） */
   active: boolean;
+  /** 显示出来；分屏时别的块里的终端也显示，只是键盘不在它上面。不给就跟着 active */
+  visible?: boolean;
   onStatus: (s: TermStatus) => void;
   onReady: (termId: number, sessionId: string) => void;
   onHandle?: (handle: TerminalHandle | null) => void;
@@ -105,7 +108,7 @@ const WHEEL_LINES = 3;
 /** 中键按下再松开：对面在复制模式就退出，不在就什么都不做 */
 const LEAVE_COPY_MODE = "\x1b[<1;1;1M\x1b[<1;1;1m";
 
-export function TerminalView({ connId, sessionId, active, onStatus, onReady, onHandle, onPromptReady, onOpenPath, onOpenUrl, tmuxWheel = false }: Props) {
+export function TerminalView({ connId, sessionId, active, visible = active, onStatus, onReady, onHandle, onPromptReady, onOpenPath, onOpenUrl, tmuxWheel = false }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const resizeFrameRef = useRef<ReturnType<typeof terminalResizeFrame> | null>(null);
@@ -228,6 +231,13 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
     let termId: number | null = null;
     let disposed = false;
     let resizeTimer: number | undefined;
+    let remoteResizeTimer: number | undefined;
+    let lastFit = 0;
+    // 改大小时只有全屏程序（vim、全屏界面的 AI 这类）先盖一张旧画面等对面重画；
+    // 普通命令行本机按新宽度重新折行就是对的，不用盖，直接显示
+    const beforeFit = () => {
+      if (term.buffer.active.type === "alternate") resizeFrame.begin();
+    };
     const guard = promptGuard();
     const prompt = () => {
       const buffer = term.buffer.active;
@@ -395,18 +405,27 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
         send(d);
       }),
       term.onBinary((d) => send(d, true)),
-      term.onResize(({ cols, rows }) => {
-        // 本地已等布局稳定才调整行列，立即同步远端，避免延迟后再重画一轮。
-        if (termId != null) invoke("term_resize", { termId, cols, rows });
+      term.onResize(() => {
+        // 拖窗口、拖分屏分隔线时本机每一下都跟着排版，对面只在停手后收一次最终大小，免得一路重画好几轮
+        window.clearTimeout(remoteResizeTimer);
+        remoteResizeTimer = window.setTimeout(() => {
+          if (termId != null && !disposed) invoke("term_resize", { termId, cols: term.cols, rows: term.rows });
+        }, 150);
       }),
     ];
     const ro = new ResizeObserver(() => {
-      // 输入框动画会逐帧改变容器高度。合并本地 fit，而不只是合并远端通知，
-      // 否则 xterm 会在动画期间多次清画布、重排行，然后再收到远端重绘。
+      // 拖动中本机最多每 50 毫秒排一次版，跟着手走；停下后再补一次最终大小。
+      // 输入框动画这种逐帧变高度的也就排几次，对面只收最后一次
       window.clearTimeout(resizeTimer);
+      const now = performance.now();
+      if (now - lastFit >= 50) {
+        lastFit = now;
+        fitTerminal(term, el, beforeFit);
+      }
       resizeTimer = window.setTimeout(() => {
-        if (!disposed) fitTerminal(term, el, resizeFrame.begin);
-      }, 120);
+        lastFit = performance.now();
+        if (!disposed) fitTerminal(term, el, beforeFit);
+      }, 80);
     });
     ro.observe(el);
 
@@ -418,6 +437,7 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
       if (termRef.current === term) termRef.current = null;
       window.clearTimeout(openTimer);
       window.clearTimeout(resizeTimer);
+      window.clearTimeout(remoteResizeTimer);
       ro.disconnect();
       resizeFrame.dispose();
       if (resizeFrameRef.current === resizeFrame) resizeFrameRef.current = null;
@@ -433,14 +453,17 @@ export function TerminalView({ connId, sessionId, active, onStatus, onReady, onH
   useEffect(() => {
     if (!active) return;
     const id = requestAnimationFrame(() => {
-      if (box.current && termRef.current) fitTerminal(termRef.current, box.current, resizeFrameRef.current?.begin);
+      const term = termRef.current;
+      if (box.current && term) fitTerminal(term, box.current, () => {
+        if (term.buffer.active.type === "alternate") resizeFrameRef.current?.begin();
+      });
       termRef.current?.focus();
     });
     return () => cancelAnimationFrame(id);
   }, [active]);
 
   return <>
-    <div className="term" ref={box} style={{ display: active ? "block" : "none" }}
+    <div className="term" ref={box} style={{ display: visible ? "block" : "none" }}
       onContextMenuCapture={openContextMenu} />
     {active && menu.element}
   </>;
