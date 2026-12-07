@@ -2831,7 +2831,7 @@ fn lock_portable(dir: &Path) -> bool {
 fn init_logging(dir: &Path) {
     let file = logging::LogWriter::open(dir).ok();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "p2pcli_core=info,p2pcli_app_lib=info".into());
+        .unwrap_or_else(|_| "p2pcli_core=info,p2pcli_app_lib=info,p2pcli_screen=info".into());
     let builder = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false);
     match file {
         Some(f) => {

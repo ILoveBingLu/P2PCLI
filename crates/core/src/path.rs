@@ -26,6 +26,16 @@ const SAMPLE_EXPIRE: Duration = Duration::from_secs(60);
 const UNPROVEN_LOSS_INHERIT_CAP: f64 = 0.40;
 /// 当前路径丢包达到此阈值时视为严重劣化，豁免同级冷却立即逃生
 const SEVERE_LOSS_BYPASS: f64 = 0.60;
+/// 仅凭延迟翻倍触发严重劣化逃生时的绝对下限：
+/// 避免局域网 Wi-Fi 在 8 ms ↔ 20 ms 之间正常抖动时误触发“延迟翻倍”并绕过冷却
+const SEVERE_RTT_FLOOR: Duration = Duration::from_millis(60);
+/// 延迟翻倍逃生所需的最小绝对差值
+const SEVERE_RTT_DELTA: Duration = Duration::from_millis(30);
+/// 活跃直连健康（丢包 < 5%）时，同级未验证新路径（发包 < 20）要抢占所需的最小分差，
+/// 防止局域网 60 秒重打洞产生的 NAT 回环探测凭瞬时低 RTT 踢掉稳定直连并重置 QUIC 拥塞窗口
+const UNPROVEN_SWITCH_MIN: Duration = Duration::from_millis(35);
+/// 同网段已有物理局域网私网直连时，对公网 NAT 回环候选施加轻度惩罚，优先走局域网直连
+const WAN_HAIRPIN_PENALTY: Duration = Duration::from_millis(15);
 /// 最多记这么多条路的计数，超了丢最久没见的
 const MAX_TRACKED: usize = 256;
 /// 覆盖组网/TUN 隧道直连（如 WireGuard、Tailscale）的轻度分数惩罚：
@@ -217,6 +227,15 @@ struct Candidate {
     proven: bool,
     /// 是否落在 VPN / TUN 覆盖组网上
     overlay: bool,
+    /// 是否是非隧道的局域网私网 / 链路本地直连
+    lan: bool,
+}
+
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
 }
 
 /// 最近丢包率：这一小段丢掉的包 / 这一小段发出的包，最高按 0.8。
@@ -276,14 +295,29 @@ fn choose_with_cooldown(cands: &[Candidate], current: Option<usize>, cooldown_ac
     if best_cand.tier < cur_cand.tier {
         return Some(best);
     }
-    // 从 VPN/TUN 隧道直连逃逸到物理公网直连：豁免 30 秒冷却与相对滞回，防止 190ms 高丢包下被困死在隧道里
+    // 从 VPN/TUN 隧道直连逃逸到物理公网直连，或从公网/隧道直连升级到物理局域网直连：豁免冷却与高门槛
     let escape_overlay = cur_cand.overlay && !best_cand.overlay;
-    let severe_degraded = cur_cand.loss >= SEVERE_LOSS_BYPASS || cur_cand.rtt >= best_cand.rtt.saturating_mul(2);
-    if cooldown_active && !escape_overlay && !severe_degraded {
+    let upgrade_to_lan = cur_cand.tier == 0 && !cur_cand.lan && best_cand.lan;
+    // 当前走的是健康的局域网私网直连时，不允许因为 Wi-Fi 瞬时抖动退化到公网 NAT 回环或 VPN 隧道
+    if cur_cand.tier == 0
+        && cur_cand.lan
+        && !best_cand.lan
+        && cur_cand.rtt < SEVERE_RTT_FLOOR
+        && cur_cand.loss < 0.05
+    {
         return None;
     }
-    let switch_gap = if escape_overlay {
+    let severe_degraded = cur_cand.loss >= SEVERE_LOSS_BYPASS
+        || (cur_cand.rtt >= SEVERE_RTT_FLOOR
+            && cur_cand.rtt.saturating_sub(best_cand.rtt) >= SEVERE_RTT_DELTA
+            && cur_cand.rtt >= best_cand.rtt.saturating_mul(2));
+    if cooldown_active && !escape_overlay && !upgrade_to_lan && !severe_degraded {
+        return None;
+    }
+    let switch_gap = if escape_overlay || upgrade_to_lan {
         SWITCH_MIN
+    } else if cur_cand.tier == 0 && cur_cand.proven && !best_cand.proven && cur_cand.loss < 0.05 {
+        UNPROVEN_SWITCH_MIN.max(cur_cand.score / 10)
     } else {
         SWITCH_MIN.max(cur_cand.score / 10)
     };
@@ -345,7 +379,7 @@ impl PathSelector for Ipv6First {
         let mut selection = PathSelection::none();
         {
             let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-            let cands: Vec<Candidate> = paths
+            let mut cands: Vec<Candidate> = paths
                 .iter()
                 .map(|(p, rtt, counts)| {
                     let path = p.network_path();
@@ -363,14 +397,15 @@ impl PathSelector for Ipv6First {
                             (0.0, false)
                         }
                     };
-                    let (tier, penalty, is_overlay) = match path {
+                    let (tier, penalty, is_overlay, is_lan) = match path {
                         FourTuple::Ip { local, remote } => {
                             let ov = overlay.matches_ip(*local, remote.ip());
-                            (0, if ov { OVERLAY_PENALTY } else { Duration::ZERO }, ov)
+                            let lan = !ov && is_lan_ip(remote.ip());
+                            (0, if ov { OVERLAY_PENALTY } else { Duration::ZERO }, ov, lan)
                         }
-                        FourTuple::Custom { remote, .. } if remote.id() == crate::hop::HOP_TRANSPORT_ID => (1, Duration::ZERO, false),
-                        FourTuple::Relay { url, endpoint_id } => (prefs.relay_tier(url.as_str(), endpoint_id).saturating_add(1), Duration::ZERO, false),
-                        _ => (5, Duration::ZERO, false),
+                        FourTuple::Custom { remote, .. } if remote.id() == crate::hop::HOP_TRANSPORT_ID => (1, Duration::ZERO, false, false),
+                        FourTuple::Relay { url, endpoint_id } => (prefs.relay_tier(url.as_str(), endpoint_id).saturating_add(1), Duration::ZERO, false, false),
+                        _ => (5, Duration::ZERO, false, false),
                     };
                     Candidate {
                         tier,
@@ -380,9 +415,20 @@ impl PathSelector for Ipv6First {
                         score: score(*rtt, loss) + penalty,
                         proven,
                         overlay: is_overlay,
+                        lan: is_lan,
                     }
                 })
                 .collect();
+
+            // 同局域网已探测到私网直连时，给公网 NAT 回环候选加轻度惩罚，优先收敛到局域网直连
+            if cands.iter().any(|c| c.tier == 0 && c.lan) {
+                for c in &mut cands {
+                    if c.tier == 0 && !c.lan && !c.overlay {
+                        c.penalty += WAN_HAIRPIN_PENALTY;
+                        c.score += WAN_HAIRPIN_PENALTY;
+                    }
+                }
+            }
 
             let cooldown_active = current.is_some_and(|cur_idx| {
                 let cur_path = paths[cur_idx].0.network_path();
@@ -642,6 +688,10 @@ mod tests {
     }
 
     fn cand(tier: u8, rtt: u64, loss: f64, penalty: Duration, proven: bool, overlay: bool) -> Candidate {
+        cand_full(tier, rtt, loss, penalty, proven, overlay, false)
+    }
+
+    fn cand_full(tier: u8, rtt: u64, loss: f64, penalty: Duration, proven: bool, overlay: bool, lan: bool) -> Candidate {
         Candidate {
             tier,
             rtt: ms(rtt),
@@ -650,7 +700,12 @@ mod tests {
             score: score(ms(rtt), loss) + penalty,
             proven,
             overlay,
+            lan,
         }
+    }
+
+    fn lan_direct(rtt: u64, loss: f64, proven: bool) -> Candidate {
+        cand_full(0, rtt, loss, Duration::ZERO, proven, false, true)
     }
 
     fn direct(rtt: u64, loss: f64) -> Candidate {
@@ -835,5 +890,41 @@ mod tests {
         let (loss3, proven3) = update_seen_loss(&mut seen, counts(25, 6), t0 + Duration::from_secs(65));
         assert!(!proven3);
         assert_eq!(loss3, 0.0);
+    }
+
+    #[test]
+    fn lan_wifi_jitter_and_hairpin_probes_do_not_cause_ping_pong() {
+        assert!(is_lan_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_lan_ip("::1".parse().unwrap()));
+        assert!(is_lan_ip("10.1.1.50".parse().unwrap()));
+        assert!(is_lan_ip("192.168.1.20".parse().unwrap()));
+        assert!(is_lan_ip("172.16.0.5".parse().unwrap()));
+        assert!(is_lan_ip("169.254.1.2".parse().unwrap()));
+        assert!(is_lan_ip("fd00::1".parse().unwrap()));
+        assert!(is_lan_ip("fe80::1".parse().unwrap()));
+        assert!(!is_lan_ip("198.51.100.42".parse().unwrap()));
+        assert!(!is_lan_ip("100.64.0.12".parse().unwrap()));
+
+        // 场景 1：局域网 Wi-Fi 活跃路径 RTT 抖到 24 ms，路由器 NAT 回环未验证探测为 7 ms：
+        // 即使 24 >= 7*2，由于未达到 60 ms 绝对劣化下限且分差 < 35 ms，冷却内外都不应乒乓切路
+        let lan_active = lan_direct(24, 0.0, true);
+        let router_hairpin_unproven = lan_direct(7, 0.0, false);
+        assert_eq!(choose_with_cooldown(&[lan_active, router_hairpin_unproven], Some(0), true), None);
+        assert_eq!(choose_with_cooldown(&[lan_active, router_hairpin_unproven], Some(0), false), None);
+
+        // 场景 2：局域网活跃路径瞬时抖到 45 ms（仍健康 <60ms、无丢包），公网 NAT 回环（加 15ms 惩罚后 22ms）也不得降级切去公网
+        let lan_spike = lan_direct(45, 0.0, true);
+        let wan_hairpin = cand(0, 7, 0.0, WAN_HAIRPIN_PENALTY, true, false);
+        assert_eq!(choose_with_cooldown(&[lan_spike, wan_hairpin], Some(0), false), None);
+
+        // 场景 3：初始落在公网 NAT 回环上，局域网私网直连一打通（即便未验证、冷却中、延迟相近）立刻升级切回局域网
+        let wan_cur = cand(0, 10, 0.0, WAN_HAIRPIN_PENALTY, true, false);
+        let lan_new = lan_direct(10, 0.0, false);
+        assert_eq!(choose_with_cooldown(&[wan_cur, lan_new], Some(0), true), Some(1));
+
+        // 场景 4：真正发生劣化（例如 180 ms 跨网直连或 70% 丢包）时，依然豁免冷却立刻逃生
+        let slow_wan = direct(180, 0.0);
+        let fast_direct = cand(0, 20, 0.0, Duration::ZERO, false, false);
+        assert_eq!(choose_with_cooldown(&[slow_wan, fast_direct], Some(0), true), Some(1));
     }
 }
