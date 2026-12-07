@@ -811,22 +811,39 @@ fn zcode_catalog(config: &serde_json::Value) -> ZcodeCatalog {
 const ANTIGRAVITY_MODES: &[&str] = &["accept-edits", "auto", "plan"];
 const ANTIGRAVITY_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Antigravity 最底下一行右边是“模式 · 模型 · 思考强度”，比如“auto · Gemini 4 Neon · xhigh”；
-/// 默认模式时没有模式那一段，只有“Gemini 4 Neon · xhigh”
+/// Antigravity 最底下一行：左边是“? for shortcuts”“esc to cancel”这些提示，右边隔着一大段空格是“模式 · 模型 · 思考强度”，
+/// 比如“auto · Gemini 4 Neon · xhigh”；默认模式时没有模式那一段，只有“Gemini 4 Neon · xhigh”。
+/// 1.5.20 起还没选上模型时右边只剩模式（“accept-edits”“plan”），默认模式时右边干脆是空的
 fn antigravity_footer(screen: &str) -> AgentSettings {
     for line in screen.lines().rev().map(str::trim_end).filter(|l| !l.trim().is_empty()).take(3) {
-        // 左边是“? for shortcuts”“esc to cancel”这些提示，和右边隔着一大段空格
-        let Some(right) = line.rsplit("   ").map(str::trim).find(|p| !p.is_empty()) else { continue };
+        let hint = |l: &str| ["? for shortcuts", "esc to cancel"].iter().any(|h| l.trim_start().starts_with(h));
+        let mut pieces = line.split("   ").map(str::trim).filter(|p| !p.is_empty());
+        let left = pieces.next().unwrap_or_default();
+        let right = pieces.last();
+        let Some(right) = right else {
+            // 右边空着：默认模式、还没选模型
+            if hint(line) {
+                return AgentSettings { mode: Some("default".into()), ..Default::default() };
+            }
+            continue;
+        };
         let parts: Vec<&str> = right.split(" · ").map(str::trim).collect();
-        if parts.len() < 2 || parts.iter().any(|p| p.is_empty() || p.chars().count() > 60) {
+        if parts.iter().any(|p| p.is_empty() || p.chars().count() > 60) {
             continue;
         }
+        // 模式只会在最前面；只有一段时必须是模式，而且左边得是那些提示，免得把对话里的字当成状态栏
         let (mode, rest) = match ANTIGRAVITY_MODES.contains(&parts[0]) {
             true => (parts[0], &parts[1..]),
             false => ("default", &parts[..]),
         };
+        if rest.is_empty() {
+            if mode != "default" && hint(left) {
+                return AgentSettings { mode: Some(mode.to_string()), ..Default::default() };
+            }
+            continue;
+        }
         let effort = rest.get(1).filter(|e| ANTIGRAVITY_EFFORTS.contains(&e.to_lowercase().as_str()));
-        if rest.len() > 2 || (rest.len() == 2 && effort.is_none()) {
+        if rest.len() > 2 || (rest.len() == 2 && effort.is_none()) || (rest.len() == 1 && !hint(left)) {
             continue;
         }
         return AgentSettings {
@@ -914,6 +931,25 @@ mod tests {
         let asking = "Requesting permission for:\n   echo hi\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with 'echo'\n  3. Yes, and always allow for commands that start with 'echo' (Persist to settings.json)\n  4. No, cancel\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel                                                  Gemini 4 Neon · xhigh\n";
         assert_eq!(state("", asking), AgentState::Waiting);
         assert_eq!(antigravity_footer(asking).mode.as_deref(), Some("default"));
+    }
+
+    /// 照 Antigravity CLI 1.5.20 真实的屏幕：还没选上模型时，右边只有模式；默认模式时右边是空的。
+    /// 按 Shift+Tab 依次是 默认 → accept-edits → plan → 默认（这个账号没有 auto）
+    #[test]
+    fn antigravity_footer_without_model() {
+        let bar = "─".repeat(60);
+        let screen = |right: &str| format!("{bar}\n>\n{bar}\n? for shortcuts{}{right}\n", " ".repeat(if right.is_empty() { 0 } else { 140 }));
+        let s = antigravity_footer(&screen(""));
+        assert_eq!((s.mode.as_deref(), s.model.as_deref()), (Some("default"), None));
+        for m in ["accept-edits", "plan", "auto"] {
+            let s = antigravity_footer(&screen(m));
+            assert_eq!((s.mode.as_deref(), s.model.as_deref(), s.effort.as_deref()), (Some(m), None, None), "{m}");
+        }
+        // 只有一段、又不是模式：不认（可能是对话里的字）
+        assert_eq!(antigravity_footer(&screen("Gemini 4 Neon")).model.as_deref(), Some("Gemini 4 Neon"));
+        assert_eq!(antigravity_footer("some text                                    plan"), AgentSettings::default());
+        // 对话里一行字不能当成默认模式
+        assert_eq!(antigravity_footer("我们先做个计划\n"), AgentSettings::default());
     }
 
     fn cmd(args: &[&str]) -> Vec<String> {
