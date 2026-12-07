@@ -50,12 +50,12 @@ export function AgentStateLabel({ agent, className }: { agent: AgentInfo; classN
 }
 
 /** 终端标签上的设备名：前面是会话里 AI 的图标，AI 在干活或等你时名字后面带个小点 */
-export function AgentTabTitle({ name, agent }: { name: string; agent: AgentInfo | null }) {
+export function AgentTabTitle({ name, agent, tip }: { name: string; agent: AgentInfo | null; tip?: string }) {
   const state = agent && agentStalled(agent) ? "stalled" : agent?.state;
   return (
     <>
       {agent && <AgentIcon kind={agent.kind} className="size-3.5 shrink-0" />}
-      <span className="truncate" title={agent ? agentStateTip(agent) : undefined}>{name}</span>
+      <span className="truncate" title={agent ? agentStateTip(agent) : tip}>{name}</span>
       {agent && agent.state !== "idle" && (
         <span className="agent-tab-state" data-state={state} aria-label={agentStateText(agent)} />
       )}
