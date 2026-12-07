@@ -72,6 +72,77 @@ export function mobileArtifacts(version) {
   return [`P2PCLI_${version}_android-arm64.apk`, `P2PCLI_${version}_ios-unsigned.ipa`];
 }
 
+const CANARY_VERSION_RE = /^\d+\.\d+\.\d+-canary\.(?:0|[1-9]\d*)(?:\.(?!\d+$)[a-z0-9]{1,20})?$/;
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+/** 清洗 Canary 发版人标识：仅保留小写英文与数字（上限 20 字符），纯数字前缀 u 以符合 SemVer 预发布段规范 */
+export function sanitizeCanaryPublisher(raw) {
+  const cleaned = String(raw ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "")
+    .slice(0, 20);
+  if (!cleaned) return "";
+  return /^\d+$/.test(cleaned) ? `u${cleaned}`.slice(0, 20) : cleaned;
+}
+
+/** 构造 Canary 版本号：<base>-canary.<run_number>[.<publisher>] */
+export function buildCanaryVersion(baseVersion, runNumber, publisher = "") {
+  const base = String(baseVersion ?? "").trim();
+  if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(base)) {
+    throw new Error(`Invalid base SemVer version: ${baseVersion}`);
+  }
+  const run = String(runNumber ?? "").trim();
+  if (!/^(?:0|[1-9]\d*)$/.test(run)) {
+    throw new Error(`Invalid Canary run number: ${runNumber}`);
+  }
+  const slug = sanitizeCanaryPublisher(publisher);
+  return slug ? `${base}-canary.${run}.${slug}` : `${base}-canary.${run}`;
+}
+
+function parseSemver(raw) {
+  const text = String(raw ?? "").trim();
+  const match = SEMVER_RE.exec(text);
+  if (!match) throw new Error(`Invalid SemVer version: ${raw}`);
+  const pre = match[4] ? match[4].split(".") : [];
+  for (const id of pre) {
+    if (/^\d+$/.test(id) && id.length > 1 && id.startsWith("0")) {
+      throw new Error(`Invalid SemVer numeric prerelease identifier with leading zero: ${raw}`);
+    }
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    pre,
+  };
+}
+
+/** 按 SemVer 2.0.0 优先级比较两个版本（返回 -1 / 0 / 1） */
+export function compareSemver(a, b) {
+  const va = parseSemver(a);
+  const vb = parseSemver(b);
+  for (const field of ["major", "minor", "patch"]) {
+    if (va[field] !== vb[field]) return va[field] < vb[field] ? -1 : 1;
+  }
+  if (va.pre.length === 0 && vb.pre.length === 0) return 0;
+  if (va.pre.length === 0) return 1;
+  if (vb.pre.length === 0) return -1;
+  const len = Math.min(va.pre.length, vb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ia = va.pre[i];
+    const ib = vb.pre[i];
+    if (ia === ib) continue;
+    const na = /^\d+$/.test(ia);
+    const nb = /^\d+$/.test(ib);
+    if (na && nb) return BigInt(ia) < BigInt(ib) ? -1 : 1;
+    if (na !== nb) return na ? -1 : 1;
+    return ia < ib ? -1 : 1;
+  }
+  if (va.pre.length === vb.pre.length) return 0;
+  return va.pre.length < vb.pre.length ? -1 : 1;
+}
+
 export async function prepareRelease({
   dir,
   version,
@@ -89,8 +160,8 @@ export async function prepareRelease({
 
   const isCanary = channel === "canary";
   if (isCanary) {
-    if (!/^\d+\.\d+\.\d+-canary\.\d+$/.test(version) || tag !== `canary-v${version}`) {
-      throw new Error("Canary release tag must match canary-v<major>.<minor>.<patch>-canary.<n>");
+    if (!CANARY_VERSION_RE.test(version) || tag !== `canary-v${version}`) {
+      throw new Error("Canary release tag must match canary-v<major>.<minor>.<patch>-canary.<n>[.<publisher>]");
     }
   } else if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version) || tag !== `v${version}`) {
     throw new Error("Release tag must match the configured version");
