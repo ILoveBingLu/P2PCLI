@@ -392,7 +392,7 @@ mod tests {
         let kinds: Vec<&str> = merged.iter().map(|a| a.kind.as_str()).collect();
         assert_eq!(kinds, vec!["claude", "codex"]);
         let claude = merged.iter().find(|a| a.kind == "claude").unwrap();
-        assert_eq!(claude.command, "claude");
+        assert_eq!(claude.command, default_command("claude", "claude"));
         assert!(!claude.command.contains("secret-flag"));
     }
 }
