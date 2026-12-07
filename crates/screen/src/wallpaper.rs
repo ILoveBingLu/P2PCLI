@@ -2,7 +2,8 @@
 //!
 //! 三个系统各自找到壁纸文件，缩成最宽 640 像素的 JPEG。按文件的路径、大小、修改时间算一个标记，
 //! 壁纸没换就直接用上次缩好的，对方带着同一个标记来问时不用再传一遍。
-//! 找不到（纯色背景、动态壁纸、没有桌面的系统）就是没有，对方显示按系统区分的渐变。
+//! 只读系统记的壁纸文件，不截屏。找不到（纯色背景、没有图片的动态壁纸、没有桌面的系统）就是没有，
+//! 对方显示按系统区分的渐变。
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -13,8 +14,12 @@ use std::time::UNIX_EPOCH;
 const MAX_WIDTH: u32 = 640;
 const MAX_HEIGHT: u32 = 400;
 const JPEG_QUALITY: u8 = 72;
-/// 壁纸原图太大的不读（防止误读到别的大文件）
-const MAX_SOURCE: u64 = 64 * 1024 * 1024;
+/// 壁纸原图太大的不读（防止误读到别的大文件）。Mac 系统自带的动态壁纸是一个 HEIC 里装几十张图，
+/// 像 Catalina.heic 有 120 多 MB，交给系统的 sips 只取一张缩小，不在进程里解，所以放宽
+const MAX_SOURCE: u64 = if cfg!(target_os = "macos") { 512 * 1024 * 1024 } else { 64 * 1024 * 1024 };
+/// 在进程里直接解的图最大多少，再大的 Mac 上交给 sips
+#[cfg(target_os = "macos")]
+const MAX_DECODE: u64 = 64 * 1024 * 1024;
 
 /// 一张缩好的壁纸：标记（壁纸换了才变）和 JPEG
 #[derive(Clone, Debug)]
@@ -26,12 +31,8 @@ pub struct WallpaperThumb {
 static CACHE: Mutex<Option<WallpaperThumb>> = Mutex::new(None);
 
 /// 读本机壁纸的小图。会读文件、解码、缩放，别在异步任务里直接调
-/// fresh：对方手动刷新了，Mac 上不用留着的截图、重新截（30 秒内最多截一次）
+/// fresh：对方手动刷新了，不用上次缩好的，重新读一遍
 pub fn thumbnail(fresh: bool) -> Option<WallpaperThumb> {
-    #[cfg(target_os = "macos")]
-    if let Some(live) = live_snapshot(fresh) {
-        return Some(live);
-    }
     let path = source_path()?;
     #[cfg(target_os = "macos")]
     if protected(&path) {
@@ -43,7 +44,7 @@ pub fn thumbnail(fresh: bool) -> Option<WallpaperThumb> {
         return None;
     }
     let tag = stamp(&path, &meta);
-    if let Some(hit) = CACHE.lock().unwrap().as_ref().filter(|c| c.tag == tag) {
+    if let Some(hit) = CACHE.lock().unwrap().as_ref().filter(|c| !fresh && c.tag == tag) {
         return Some(hit.clone());
     }
     let jpeg = match encode(&path) {
@@ -84,7 +85,9 @@ fn decode(path: &Path) -> anyhow::Result<image::DynamicImage> {
 /// macOS 的壁纸常是 HEIC，image 解不了：交给系统自带的 sips 先转成 JPEG 小图再读
 #[cfg(target_os = "macos")]
 fn decode(path: &Path) -> anyhow::Result<image::DynamicImage> {
-    if let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format())
+    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_DECODE);
+    if small
+        && let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format())
         && reader.format().is_some()
         && let Ok(img) = reader.decode()
     {
@@ -104,57 +107,100 @@ fn decode(path: &Path) -> anyhow::Result<image::DynamicImage> {
     img
 }
 
-/// macOS：直接截一张只有桌面背景的屏幕（排除所有程序的窗口）。视频壁纸、系统的动态壁纸（比如“Macintosh”）
-/// 没有对应的图片文件，问系统壁纸文件只会拿到一张默认的航拍图，和屏幕上的对不上；截下来的才是真的。
-/// 要有录屏权限（开远程控制时给过）；没有就不截，也不弹权限请求，退回读壁纸文件。
-/// 视频壁纸每次截都不一样，截一次留 20 分钟，免得对方每次来问都拿到新的
+// ---- 各系统的壁纸在哪 ----
+
+/// macOS：先看系统设置里记的是哪种壁纸（macOS 14 起记在 com.apple.wallpaper 的 Index.plist 里）。
+/// 图片壁纸用它记的文件；航拍视频壁纸用系统给这段视频存的缩略图；Sequoia 这类自带缩略图的系统壁纸用扩展里的缩略图；
+/// 别的（“Macintosh”、纯色之类）没有对应的图片，算没有——这时问 NSWorkspace 只会拿到一张默认航拍图，和屏幕上的对不上。
+/// 读不到这份记录（老系统）时问 NSWorkspace
 #[cfg(target_os = "macos")]
-fn live_snapshot(fresh: bool) -> Option<WallpaperThumb> {
-    use std::time::{Duration, Instant};
-    static SNAP: Mutex<Option<(Instant, WallpaperThumb)>> = Mutex::new(None);
-    const KEEP: Duration = Duration::from_secs(20 * 60);
-    /// 手动刷新最快多久重新截一次：免得有人狂点刷新，这台电脑一直在截屏
-    const FRESH_MIN: Duration = Duration::from_secs(30);
-    if !objc2_core_graphics::CGPreflightScreenCaptureAccess() {
-        return None;
+fn source_path() -> Option<PathBuf> {
+    match mac_store::current() {
+        Some(mac_store::Choice::Image(path)) => Some(path),
+        Some(mac_store::Choice::Nothing) => None,
+        Some(mac_store::Choice::AskWorkspace) | None => workspace_path(),
     }
-    if let Some((at, thumb)) = SNAP.lock().unwrap().as_ref()
-        && at.elapsed() < if fresh { FRESH_MIN } else { KEEP }
-    {
-        return Some(thumb.clone());
-    }
-    let shot = match crate::mac::shot::desktop_background(MAX_WIDTH * 2) {
-        Ok(shot) => shot,
-        Err(e) => {
-            tracing::debug!("截桌面背景失败：{e:#}");
-            return None;
-        }
-    };
-    let img = image::load_from_memory(&shot.png).ok()?.to_rgb8();
-    // 去掉顶上菜单栏那一条（菜单栏的底色还在，上面的图标已经排除了）
-    let top = img.height() * 35 / 1000;
-    let img = image::imageops::crop_imm(&img, 0, top, img.width(), img.height() - top).to_image();
-    // 锁屏、屏幕睡着、截不到时是一片黑：不当真，退回读文件
-    let sum: u64 = img.pixels().step_by(97).map(|p| p.0.iter().map(|&c| c as u64).sum::<u64>()).sum();
-    let count = (img.pixels().len() / 97).max(1) as u64;
-    if sum / count < 12 {
-        return None;
-    }
-    let img = image::DynamicImage::ImageRgb8(img).resize(MAX_WIDTH, MAX_HEIGHT, image::imageops::FilterType::Triangle).to_rgb8();
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY).encode_image(&img).ok()?;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    jpeg.hash(&mut h);
-    let thumb = WallpaperThumb { tag: format!("live-{:016x}", h.finish()), jpeg };
-    *SNAP.lock().unwrap() = Some((Instant::now(), thumb.clone()));
-    Some(thumb)
 }
 
-// ---- 各系统的壁纸在哪 ----
+#[cfg(target_os = "macos")]
+mod mac_store {
+    use std::path::{Path, PathBuf};
+
+    pub enum Choice {
+        /// 系统记的壁纸对应的图片
+        Image(PathBuf),
+        /// 图片壁纸，但记录里没找到文件：问 NSWorkspace
+        AskWorkspace,
+        /// 这种壁纸没有图片可用
+        Nothing,
+    }
+
+    pub fn current() -> Option<Choice> {
+        let base = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/com.apple.wallpaper");
+        let index = plist::Value::from_file(base.join("Store/Index.plist")).ok()?;
+        let all = index.as_dictionary()?.get("AllSpacesAndDisplays")?.as_dictionary()?;
+        // 桌面和屏幕保护程序用同一个时记在 Linked 下，分开设时桌面的在 Desktop 下
+        let entry = all.get("Desktop").or_else(|| all.get("Linked"))?.as_dictionary()?;
+        let choice = entry.get("Content")?.as_dictionary()?.get("Choices")?.as_array()?.first()?.as_dictionary()?;
+        let provider = choice.get("Provider")?.as_string()?;
+        let config = choice
+            .get("Configuration")
+            .and_then(|v| v.as_data())
+            .and_then(|d| plist::Value::from_reader(std::io::Cursor::new(d)).ok());
+        let mut texts = Vec::new();
+        if let Some(c) = &config {
+            strings(c, &mut texts);
+        }
+        let kind = provider.rsplit('.').next().unwrap_or_default();
+        Some(match kind {
+            "image" | "dynamic" => texts
+                .iter()
+                .filter(|t| t.starts_with("file://"))
+                .filter_map(|t| super::uri_to_path(t))
+                .find(|p| p.is_file())
+                .map_or(Choice::AskWorkspace, Choice::Image),
+            "aerials" => aerial_thumbnail(&base, &texts).map_or(Choice::Nothing, Choice::Image),
+            _ => extension_thumbnail(kind).map_or(Choice::Nothing, Choice::Image),
+        })
+    }
+
+    /// 配置里所有的字符串（文件地址、航拍视频的编号都在里面，层级各版本不一样，不按位置找）
+    fn strings(v: &plist::Value, out: &mut Vec<String>) {
+        match v {
+            plist::Value::String(s) => out.push(s.clone()),
+            plist::Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+            plist::Value::Dictionary(d) => d.values().for_each(|v| strings(v, out)),
+            _ => {}
+        }
+    }
+
+    /// 航拍视频壁纸：系统给每段视频存了一张缩略图，文件名就是视频的编号
+    fn aerial_thumbnail(base: &Path, texts: &[String]) -> Option<PathBuf> {
+        let dir = base.join("aerials/thumbnails");
+        texts
+            .iter()
+            .filter(|t| t.len() == 36 && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+            .map(|id| dir.join(format!("{id}.png")))
+            .find(|p| p.is_file())
+    }
+
+    /// 系统自带的动态壁纸（比如 Sequoia）由各自的扩展画，有的扩展里带一张缩略图
+    pub(super) fn extension_thumbnail(kind: &str) -> Option<PathBuf> {
+        let mut name = kind.to_string();
+        if let Some(first) = name.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let path = PathBuf::from(format!("/System/Library/ExtensionKit/Extensions/Wallpaper{name}Extension.appex/Contents/Resources/thumbnail.heic"));
+        path.is_file().then_some(path)
+    }
+}
 
 /// macOS：NSWorkspace 给出主屏幕的壁纸文件。NSScreen 只能在主线程上碰
 #[cfg(target_os = "macos")]
-fn source_path() -> Option<PathBuf> {
+fn workspace_path() -> Option<PathBuf> {
     use objc2::MainThreadMarker;
     fn read(mtm: MainThreadMarker) -> Option<PathBuf> {
         use objc2_app_kit::{NSScreen, NSWorkspace};
@@ -222,7 +268,7 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 /// file:// 地址或者普通路径，转成路径
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 fn uri_to_path(raw: &str) -> Option<PathBuf> {
     let raw = raw.trim().trim_matches('\'').trim_matches('"');
     if raw.is_empty() {
@@ -283,6 +329,8 @@ mod tests {
     use super::*;
 
     /// 在真机上看本机壁纸读不读得到：cargo test -p p2pcli-screen wallpaper -- --ignored --nocapture
+    /// Mac 上读壁纸路径要在主线程上，测试线程等不到主线程会卡住，改用 cargo run -p p2pcli-screen --example wallpaper
+    #[cfg(not(target_os = "macos"))]
     #[test]
     #[ignore]
     fn reads_this_machines_wallpaper() {
@@ -295,18 +343,13 @@ mod tests {
         assert_eq!(thumbnail(false).unwrap().tag, thumb.tag);
     }
 
-    /// 在 Mac 真机上看“只有桌面背景”的截图对不对（要录屏权限）：
-    /// cargo test -p p2pcli-screen desktop_background -- --ignored --nocapture
+    /// 壁纸记录里的种类名拼成扩展的路径前，奇怪的名字不拼
     #[cfg(target_os = "macos")]
     #[test]
-    #[ignore]
-    fn desktop_background_snapshot() {
-        let shot = crate::mac::shot::desktop_background(1280).expect("截不了桌面背景（有录屏权限吗）");
-        let out = std::env::temp_dir().join("p2pcli-desktop-background.png");
-        std::fs::write(&out, &shot.png).unwrap();
-        println!("{}x{} -> {}", shot.width, shot.height, out.display());
-        let live = live_snapshot(true);
-        println!("live_snapshot: {:?}", live.as_ref().map(|t| (&t.tag, t.jpeg.len())));
+    fn extension_names_are_checked() {
+        assert!(mac_store::extension_thumbnail("../../tmp").is_none());
+        assert!(mac_store::extension_thumbnail("").is_none());
+        assert_eq!(uri_to_path("file:///Users/a/Library/Application%20Support/x.heic"), Some(PathBuf::from("/Users/a/Library/Application Support/x.heic")));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

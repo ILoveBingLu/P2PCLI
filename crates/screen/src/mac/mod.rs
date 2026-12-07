@@ -14,7 +14,7 @@ pub(crate) mod capture;
 mod modes;
 pub(crate) mod clip;
 mod privacy;
-pub(crate) mod shot;
+mod shot;
 mod virtual_display;
 mod cursor;
 pub mod encode;

@@ -21,6 +21,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # macOS：ScreenCaptureKit 抓屏（画面留在 GPU 的 IOSurface 里）→ VideoToolbox 硬件 H.264 编码；CGEvent 注入键鼠
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+# 读系统记的当前壁纸（com.apple.wallpaper 的 Index.plist）
+plist = "1"
 objc2-foundation = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
