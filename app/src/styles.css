@@ -1209,10 +1209,31 @@ html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
   gap: 0;
 }
 .terminal-list-container {
+  position: relative;
   flex: 0 1 auto;
   min-width: 0;
   border-radius: 0;
   background: transparent;
+}
+/* 拖标签换位置：插入位置的竖线，拖着的那个变淡 */
+.tab-drop-indicator {
+  position: absolute;
+  top: 6px;
+  height: 28px;
+  z-index: 5;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.terminal-tab.is-dragging {
+  opacity: 0.5;
+}
+body.tab-dragging,
+body.tab-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
 }
 .terminal-tab-label {
   display: flex;

@@ -83,6 +83,7 @@ import { ScreenPermissionGuide } from "./components/ScreenPermissions";
 import { SettingsPage } from "./components/SettingsPage";
 import { Welcome } from "./components/Welcome";
 import { DeviceCards, homeDevices } from "./components/DeviceCards";
+import { beginTabDrag, moveTab } from "./lib/tabDrag";
 import { Titlebar } from "./components/Titlebar";
 import { SplashScreen } from "./components/SplashScreen";
 import { AppBackdrop } from "./components/AppBackdrop";
@@ -162,6 +163,10 @@ export default function App() {
   const [ov, setOv] = useState<Overview | null>(null);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeKey, setActiveKey] = useState<number | null>(null);
+  /** 正在拖的标签，和插入位置竖线的横坐标 */
+  const [draggingTab, setDraggingTab] = useState<number | null>(null);
+  const [tabDropX, setTabDropX] = useState<number | null>(null);
+  const tabListRef = useRef<HTMLDivElement>(null);
   const [paths, setPaths] = useState<Record<number, PathInfo>>({});
   const [requests, setRequests] = useState<IncomingRequest[]>([]);
   const [fileRequests, setFileRequests] = useState<FileRequest[]>([]);
@@ -1344,7 +1349,9 @@ export default function App() {
           >
             <div className="terminal-toolbar">
               <Tabs.ListContainer className="terminal-list-container">
+                {tabDropX !== null && <span className="tab-drop-indicator" style={{ left: tabDropX }} aria-hidden="true" />}
                 <Tabs.List
+                  ref={tabListRef}
                   aria-label={t("工作区标签")}
                   className="terminal-tab-list"
                 >
@@ -1359,11 +1366,26 @@ export default function App() {
                       key={tab.key}
                       render={(domProps) => (
                         <div
+                          data-tab-key={tab.key}
                           className={cn(
                             "terminal-tab",
                             // 选中的标签和下面的终端连成一体，浅色外观下也是深色
                             tab.key === activeKey && "is-active dark terminal-scope",
+                            tab.key === draggingTab && "is-dragging",
                           )}
+                          // 按住左右拖换位置。里面的标签（react-aria）按下时会拦住事件不往外冒，所以在捕获阶段接
+                          onPointerDownCapture={(e) => {
+                            const list = tabListRef.current;
+                            if (!list) return;
+                            beginTabDrag(e, {
+                              key: tab.key,
+                              list,
+                              onStart: () => setDraggingTab(tab.key),
+                              onIndicator: setTabDropX,
+                              onReorder: (index) => setTabs((ts) => moveTab(ts, tab.key, index)),
+                              onEnd: () => setDraggingTab(null),
+                            });
+                          }}
                         >
                           <div {...(domProps as ComponentProps<"div">)} />
                           <Button
