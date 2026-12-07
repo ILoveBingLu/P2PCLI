@@ -139,7 +139,7 @@ pub(crate) fn wait<T: Send + 'static>(timeout: Duration, start: impl FnOnce(std:
 pub(crate) struct SendRetained<T>(pub(crate) T);
 unsafe impl<T> Send for SendRetained<T> {}
 
-pub(crate) fn shareable_content() -> Result<Retained<SCShareableContent>> {
+fn shareable_content() -> Result<Retained<SCShareableContent>> {
     Ok(wait(Duration::from_secs(5), |tx| {
         let block = block2::RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
             let result = if content.is_null() {
@@ -161,7 +161,7 @@ pub(crate) fn find_display(id: CGDirectDisplayID) -> Result<Retained<SCDisplay>>
     find_in(&content, id)
 }
 
-pub(crate) fn find_in(content: &SCShareableContent, id: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
+fn find_in(content: &SCShareableContent, id: CGDirectDisplayID) -> Result<Retained<SCDisplay>> {
     let displays = unsafe { content.displays() };
     displays
         .iter()

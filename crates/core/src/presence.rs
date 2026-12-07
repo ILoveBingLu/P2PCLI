@@ -49,7 +49,7 @@ pub enum PresenceReq {
     /// 旧版本不认这个请求，直接关掉流，问的一方当作没有
     Wallpaper {
         have: Option<String>,
-        /// 用户手动点了刷新：对方别拿留着的截图，重新截（对方限了频率）。旧版本不认这个字段，照旧回
+        /// 用户手动点了刷新：对方别用上次缩好的，重新读一遍壁纸。旧版本不认这个字段，照旧回
         #[serde(default)]
         fresh: bool,
     },

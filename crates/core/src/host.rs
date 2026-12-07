@@ -189,7 +189,7 @@ pub trait HostDelegate: Send + Sync + 'static {
         Box::pin(async { false })
     }
     /// 本机壁纸的小图，配对过的设备在首页卡片上显示。会读文件、缩图，在阻塞线程上调。
-    /// fresh：对方手动刷新了，别用留着的截图（实现里要限频率）。没有界面的、主人关掉了分享的，就是没有
+    /// fresh：对方手动刷新了，别用上次缩好的，重新读一遍。没有界面的、主人关掉了分享的，就是没有
     fn wallpaper(&self, _fresh: bool) -> Option<WallpaperImage> {
         None
     }
