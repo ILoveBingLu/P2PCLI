@@ -50,7 +50,29 @@ export function ScreenSettings() {
     }
   };
 
+  const saveWallpaperShare = async (on: boolean) => {
+    setBusy(true);
+    try {
+      setS(await api.screenSetWallpaperShare(on));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (!s) return <div className="loading-state" role="status"><LoaderCircle className="animate-spin" /></div>;
+  const wallpaperControl = !isMobile && (
+    <Checkbox isSelected={s.wallpaper_share ?? true} onChange={(on) => void saveWallpaperShare(on)} isDisabled={busy}>
+      <Checkbox.Content className="gap-3 text-sm">
+        <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+        {t("让配对过的设备看到本机壁纸")}
+      </Checkbox.Content>
+      <Description className="pl-7 text-xs text-muted-foreground">
+        {t("对方首页的设备卡片上会显示本机桌面壁纸的小图。只给配对过的设备，没配对过的看不到。")}
+      </Description>
+    </Checkbox>
+  );
   const tabbedModeControl = !isMobile && (
     <Checkbox isSelected={s.single_window_tabs ?? true} onChange={(on) => void saveTabbedMode(on)} isDisabled={busy}>
       <Checkbox.Content className="gap-3 text-sm">
@@ -66,6 +88,7 @@ export function ScreenSettings() {
     return (
       <div className="flex flex-col gap-5">
         {tabbedModeControl}
+        {wallpaperControl}
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon"><Monitor /></EmptyMedia>
@@ -118,6 +141,8 @@ export function ScreenSettings() {
         <DisconnectLockSection s={s} onChange={setS} />
 
         {s.privacy_supported && <PrivacySection s={s} onChange={setS} />}
+
+        {wallpaperControl}
       </SettingsGroup>
 
       <SettingsGroup title={t("查看别的设备")}>

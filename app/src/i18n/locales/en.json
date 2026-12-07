@@ -1225,6 +1225,8 @@
   "退出全屏": "Exit full screen",
   "重新打开画面": "Reopen screen",
   "远程": "Remote",
+  "让配对过的设备看到本机壁纸": "Let paired devices see this computer's wallpaper",
+  "对方首页的设备卡片上会显示本机桌面壁纸的小图。只给配对过的设备，没配对过的看不到。": "A small copy of this computer's desktop wallpaper shows on the device card on their home page. Only paired devices get it; others can't see it.",
   "远程控制": "Remote control",
   "对方的 P2PCLI 版本较旧，要更新后才能远程控制": "The other device's P2PCLI is outdated. Update it to use remote control.",
   "点左侧的设备，在右边设备页点“远程控制”（或者在设备上右键选“远程控制”），就能在单独的窗口里查看和操作对方的屏幕。抓屏、编码、解码都用两边电脑的显卡，几乎不占 CPU。画面只走直连（IPv6、IPv4 打洞、局域网），连接落到中继上时画面暂停，终端照常能用。": "Click a device on the left and choose Remote control on its device page (or right-click the device and choose Remote control) to view and control its screen in a separate window. Capture, encoding and decoding all run on the GPUs of both computers and barely use the CPU. The screen only travels over direct connections (IPv6, IPv4 hole punching, LAN). When the connection falls back to a relay the screen pauses, and the terminal keeps working.",

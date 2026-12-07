@@ -1071,6 +1071,11 @@ html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
 .device-card-cover[data-platform="ios"] { background: radial-gradient(110% 90% at 85% 110%, #f9a8d4 0%, transparent 55%), linear-gradient(135deg, #6d1d4f, #c0287a 60%, #f472b6); }
 .device-card-cover[data-platform="android"] { background: radial-gradient(110% 90% at 85% 110%, #bef264 0%, transparent 55%), linear-gradient(135deg, #064e3b, #059669 60%, #34d399); }
 .device-card-cover[data-platform="harmonyos"] { background: radial-gradient(110% 90% at 85% 110%, #fda4af 0%, transparent 55%), linear-gradient(135deg, #6b1020, #d0263a 60%, #fb7185); }
+/* 有对方的壁纸就铺满，盖过按系统给的渐变 */
+.device-card-cover[data-wallpaper] {
+  background-size: cover;
+  background-position: center;
+}
 .device-card-cover-icon .platform-icon {
   width: 46px;
   height: 46px;

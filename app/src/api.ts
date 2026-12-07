@@ -463,6 +463,8 @@ export interface ScreenSettings {
   disconnect_lock_delay_secs?: number;
   /** 多台设备远控画面合并到单窗口分页 */
   single_window_tabs?: boolean;
+  /** 配对过的设备能在首页卡片上看到本机壁纸 */
+  wallpaper_share?: boolean;
 }
 
 export type DropTargetSource = "explorer" | "desktop" | "inbox";
@@ -752,6 +754,8 @@ export interface DeviceStatus {
   sessions: TerminalSession[];
   sessions_live: boolean;
   sessions_at: number | null;
+  /** 本机记住的对方壁纸的标记：变了就重新读小图；没有就显示按系统区分的渐变 */
+  wallpaper?: string | null;
 }
 
 export interface NearbyDevice {
@@ -1158,6 +1162,7 @@ function normalizeScreenSettingsView(s: ScreenSettings): ScreenSettings {
     disconnect_lock_enabled: s.disconnect_lock_enabled ?? false,
     disconnect_lock_delay_secs: s.disconnect_lock_delay_secs ?? 30,
     single_window_tabs: s.single_window_tabs ?? true,
+    wallpaper_share: s.wallpaper_share ?? true,
   };
 }
 
@@ -1654,6 +1659,10 @@ export const api = {
     normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_clip_settings", { enabled, maxMb })),
   setScreenDisconnectLock: async (enabled: boolean, delaySecs: number) =>
     normalizeScreenSettingsView(await invoke<ScreenSettings>("set_screen_disconnect_lock", { enabled, delaySecs })),
+  screenSetWallpaperShare: async (enabled: boolean) =>
+    normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_set_wallpaper_share", { enabled })),
+  /** 记住的某台设备的壁纸小图（JPEG）；没有就是空的 */
+  deviceWallpaper: (endpointId: string) => invoke<ArrayBuffer>("device_wallpaper", { endpointId }),
   screenSetTabbedMode: async (enabled: boolean) =>
     normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_set_tabbed_mode", { enabled })),
   setScreenPrivacy: async (privacy: PrivacySettings) =>

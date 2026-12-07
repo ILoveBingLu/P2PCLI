@@ -120,6 +120,9 @@ pub(crate) struct Settings {
     /// 多台远控关闭单窗分页整合、每次均新开独立窗口；默认 false（开启分页整合）
     #[serde(default)]
     pub(crate) screen_single_window_off: bool,
+    /// 不让配对过的设备在首页卡片上看到本机壁纸；默认给看
+    #[serde(default)]
+    pub(crate) wallpaper_share_off: bool,
     #[serde(default)]
     server: Option<String>,
     #[serde(default)]
@@ -194,6 +197,7 @@ impl Default for Settings {
             autostart_off: default_autostart_off(),
             autostart_show_window: false,
             screen_single_window_off: false,
+            wallpaper_share_off: false,
             server: None,
             device_name: None,
             relay: None,
@@ -478,6 +482,22 @@ impl HostDelegate for UiDelegate {
 
     fn approve_screen(&self, req: p2pcli_core::host::ScreenRequest) -> BoxFuture<p2pcli_core::host::ScreenDecision> {
         self.approve_screen_request(req)
+    }
+
+    /// 本机壁纸小图：主人没关分享才给；手机、没有桌面的系统读不到就是没有
+    fn wallpaper(&self) -> Option<p2pcli_core::host::WallpaperImage> {
+        let state = self.app.try_state::<AppState>()?;
+        if state.settings.lock().unwrap().wallpaper_share_off {
+            return None;
+        }
+        #[cfg(desktop)]
+        {
+            p2pcli_screen::wallpaper::thumbnail().map(|w| p2pcli_core::host::WallpaperImage { tag: w.tag, jpeg: w.jpeg })
+        }
+        #[cfg(mobile)]
+        {
+            None
+        }
     }
 
     fn privacy_style(&self, viewer: &str) -> p2pcli_core::screen::PrivacyStyle {
@@ -839,6 +859,12 @@ fn open_system_settings(permission: String) -> Result<(), String> {
     }
     #[allow(unreachable_code)]
     Err("当前系统没有可打开的系统权限设置".into())
+}
+
+/// 记住的某台设备的壁纸小图（JPEG 原始字节），首页卡片用；没有就是空的
+#[tauri::command]
+fn device_wallpaper(state: State<'_, AppState>, endpoint_id: String) -> tauri::ipc::Response {
+    tauri::ipc::Response::new(state.node().recent.wallpaper(&endpoint_id).unwrap_or_default())
 }
 
 #[tauri::command]
@@ -2699,6 +2725,7 @@ async fn save_settings(
         autostart_off: cur.autostart_off,
         autostart_show_window: cur.autostart_show_window,
         screen_single_window_off: cur.screen_single_window_off,
+        wallpaper_share_off: cur.wallpaper_share_off,
         server: clean(server),
         device_name: clean(device_name),
         relay: next_relay,
@@ -3239,6 +3266,8 @@ pub fn run() {
             screen::screen_detach_tab,
             screen::screen_merge_to_hub,
             screen::screen_set_tabbed_mode,
+            screen::screen_set_wallpaper_share,
+            device_wallpaper,
             screen::screen_set_pip,
             screen::screen_set_pip_opacity,
             screen::screen_open,

@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::proto::TerminalSession;
 
 /// 写只有本人能读的文件（私钥、受信名单）
+/// 设备公钥只能是十六进制，拿来拼文件名不会跑出目录
+fn valid_key(endpoint_id: &str) -> bool {
+    !endpoint_id.is_empty() && endpoint_id.len() <= 128 && endpoint_id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -145,6 +150,9 @@ pub struct RecentStore {
     remarks: Mutex<BTreeMap<String, Remarks>>,
     /// 会话列表上次写盘的时间：没变化时最多 5 分钟写一次，只为让“上次看到”的时间别太旧
     sessions_written: Mutex<u64>,
+    /// 设备壁纸小图：wallpapers/<公钥>.jpg，标记记在 wallpapers/index.json
+    wallpapers_dir: PathBuf,
+    wallpapers: Mutex<BTreeMap<String, String>>,
 }
 
 impl RecentStore {
@@ -165,6 +173,8 @@ impl RecentStore {
         let sessions = load_json(&sessions_path);
         let remarks_path = data_dir.join("remarks.json");
         let remarks = load_json(&remarks_path);
+        let wallpapers_dir = data_dir.join("wallpapers");
+        let wallpapers = load_json(&wallpapers_dir.join("index.json"));
         Self {
             path,
             map: Mutex::new(map),
@@ -175,6 +185,8 @@ impl RecentStore {
             remarks_path,
             remarks: Mutex::new(remarks),
             sessions_written: Mutex::new(0),
+            wallpapers_dir,
+            wallpapers: Mutex::new(wallpapers),
         }
     }
 
@@ -201,6 +213,7 @@ impl RecentStore {
             drop(map);
             self.forget_password(&dev.endpoint_id)?;
             self.forget_sessions(&dev.endpoint_id)?;
+            self.clear_wallpaper(&dev.endpoint_id)?;
             let mut remarks = self.remarks.lock().unwrap();
             if remarks.remove(&dev.endpoint_id).is_some() {
                 write_private(&self.remarks_path, &serde_json::to_vec_pretty(&*remarks)?)?;
@@ -229,6 +242,39 @@ impl RecentStore {
 
     pub fn sessions(&self, endpoint_id: &str) -> Option<CachedSessions> {
         self.sessions.lock().unwrap().get(endpoint_id).cloned()
+    }
+
+    /// 记住的这台设备壁纸的标记；没有就是 None
+    pub fn wallpaper_tag(&self, endpoint_id: &str) -> Option<String> {
+        self.wallpapers.lock().unwrap().get(endpoint_id).cloned()
+    }
+
+    /// 记住的这台设备壁纸小图（JPEG）
+    pub fn wallpaper(&self, endpoint_id: &str) -> Option<Vec<u8>> {
+        if !self.wallpapers.lock().unwrap().contains_key(endpoint_id) || !valid_key(endpoint_id) {
+            return None;
+        }
+        std::fs::read(self.wallpapers_dir.join(format!("{endpoint_id}.jpg"))).ok()
+    }
+
+    pub fn save_wallpaper(&self, endpoint_id: &str, tag: &str, jpeg: &[u8]) -> Result<()> {
+        anyhow::ensure!(valid_key(endpoint_id), "设备公钥不对");
+        write_private(&self.wallpapers_dir.join(format!("{endpoint_id}.jpg")), jpeg)?;
+        let mut map = self.wallpapers.lock().unwrap();
+        map.insert(endpoint_id.to_string(), tag.to_string());
+        write_private(&self.wallpapers_dir.join("index.json"), &serde_json::to_vec_pretty(&*map)?)
+    }
+
+    /// 对方不再给壁纸（关了分享、换成纯色），或者从历史里删了：本机的也删掉
+    pub fn clear_wallpaper(&self, endpoint_id: &str) -> Result<()> {
+        let mut map = self.wallpapers.lock().unwrap();
+        if map.remove(endpoint_id).is_none() {
+            return Ok(());
+        }
+        if valid_key(endpoint_id) {
+            let _ = std::fs::remove_file(self.wallpapers_dir.join(format!("{endpoint_id}.jpg")));
+        }
+        write_private(&self.wallpapers_dir.join("index.json"), &serde_json::to_vec_pretty(&*map)?)
     }
 
     fn forget_sessions(&self, endpoint_id: &str) -> Result<()> {
@@ -335,6 +381,32 @@ fn clean_remark(value: &str) -> String {
 mod tests {
     use super::*;
     use iroh::SecretKey;
+
+    #[test]
+    fn wallpaper_cache_roundtrip_and_forget() {
+        let dir = std::env::temp_dir().join(format!("p2pcli-wallpaper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = SecretKey::generate().public().to_string();
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        {
+            let s = RecentStore::open(&dir);
+            assert_eq!(s.wallpaper_tag(&id), None);
+            s.save_wallpaper(&id, "tag1", &jpeg).unwrap();
+            // 公钥不是十六进制的不往磁盘上写，免得拼出 ../ 之类的路径
+            assert!(s.save_wallpaper("../evil", "t", &jpeg).is_err());
+        }
+        // 重开还在
+        let s = RecentStore::open(&dir);
+        assert_eq!(s.wallpaper_tag(&id).as_deref(), Some("tag1"));
+        assert_eq!(s.wallpaper(&id).as_deref(), Some(&jpeg[..]));
+        // 从历史里删掉这台设备，壁纸跟着删
+        s.upsert(RecentDevice { code: "123456789".into(), endpoint_id: id.clone(), name: "a".into(), platform: "macos".into(), last_used: 1, sort_at: 1 }).unwrap();
+        s.remove("123456789").unwrap();
+        assert_eq!(s.wallpaper_tag(&id), None);
+        assert_eq!(s.wallpaper(&id), None);
+        assert!(!dir.join("wallpapers").join(format!("{id}.jpg")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn trust_roundtrip() {
