@@ -30,10 +30,11 @@ jobs:
       matrix:
         include:
           - { name: Mac（Apple 芯片）, os: macos-latest, target: aarch64-apple-darwin, bundles: "app,dmg", arch: aarch64 }
-          # Intel 版在 Intel 的 Mac 机器上原生编：和 Apple 芯片版放在同一种机器上时，两个任务抢同一批机器，
-          # 机器紧张时 Intel 那个常常排不上（“not acquired by Runner”），整个发布就卡住。
-          # GitHub 说 macos-15-intel 用到 2027 年 8 月，之后改回在 macos-latest 上交叉编
-          - { name: Mac（Intel）, os: macos-15-intel, target: x86_64-apple-darwin, bundles: "app,dmg", arch: x64 }
+          # Intel 版在 Apple 芯片的机器上交叉编。GitHub 的 Intel Mac 机器（macos-15-intel）慢得多（0.1.37 编了 40 多分钟，
+          # Apple 芯片版 22 分钟），2027 年 8 月也要停了。
+          # 2026-11 曾经改到 Intel 机器上：当时和 Apple 芯片版抢同一批机器，Intel 那个常排不上（“not acquired by Runner”），
+          # 整个发布卡住。现在同时跑的 Mac 任务只有这个、Apple 芯片版和 iOS。再遇到排不上，把 os 改回 macos-15-intel
+          - { name: Mac（Intel）, os: macos-latest, target: x86_64-apple-darwin, bundles: "app,dmg", arch: x64 }
           - { name: Windows（x64）, os: windows-latest, target: x86_64-pc-windows-msvc, bundles: nsis, arch: x64 }
           - { name: Windows（ARM64）, os: windows-latest, target: aarch64-pc-windows-msvc, bundles: nsis, arch: arm64 }
           - { name: Windows（32 位）, os: windows-latest, target: i686-pc-windows-msvc, bundles: nsis, arch: x86 }
@@ -65,6 +66,8 @@ jobs:
         run: rustup target add aarch64-linux-android
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref_type != 'tag' }}
 
       - name: 取出签名密钥
         env:
@@ -137,6 +140,8 @@ jobs:
           xcodebuild -downloadComponent MetalToolchain
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref_type != 'tag' }}
 
       - name: 打包
         run: sh mobile/ios/build-ipa.sh

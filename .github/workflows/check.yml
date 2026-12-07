@@ -27,7 +27,10 @@ jobs:
           echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
 
+      # 只在 main 上存：分支上存的别的分支读不到，只会挤占缓存额度
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: core 桌面配置
         run: cargo check --locked -p p2pcli-core --all-targets
