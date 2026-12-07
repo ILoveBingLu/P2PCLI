@@ -94,6 +94,7 @@ struct HomeScreen: View {
         .heroToolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { core.openScan() } label: { lucideLabel(t("扫码连接"), "scan-line") }
+                    .accessibilityIdentifier("open-scan")
                 Button { core.openSettings() } label: { lucideLabel(t("设置"), "settings") }
                     .accessibilityIdentifier("open-settings")
             }

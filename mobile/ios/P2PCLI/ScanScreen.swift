@@ -63,6 +63,7 @@ struct ScanScreen: View {
                                 .padding(.horizontal, 16).padding(.vertical, 12)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("scan-to-manual")
                         .heroCapsuleGlass(interactive: true)
                     }
                 }

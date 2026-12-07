@@ -73,6 +73,23 @@ final class P2PCLIUITests: XCTestCase {
         sleep(1)
     }
 
+    /// 扫码从底部弹出（顶到状态栏下面，不是全屏）；点“输入设备码”换成连接面板，关掉后再从连接面板点回扫码
+    func testScanSheet() throws {
+        app.launch()
+        let scan = app.buttons["open-scan"].firstMatch
+        XCTAssertTrue(scan.waitForExistence(timeout: 30))
+        scan.tap()
+        // 模拟器没有相机：面板里是“不能用相机扫码”和两个按钮
+        let manual = app.buttons["scan-to-manual"].firstMatch
+        XCTAssertTrue(manual.waitForExistence(timeout: 5))
+        sleep(1)
+        shot("03-scan-sheet")
+        manual.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["code-field"].firstMatch.waitForExistence(timeout: 5), "扫码面板收起来以后应该弹出连接面板")
+        sleep(1)
+        shot("03b-scan-to-manual")
+    }
+
     /// 假装半折立着（启动参数 -P2PCLIFakeFold，只在调试版有效）：看下半屏的键盘模式和 AI 面板。
     /// 要测试主机上装了 Codex：在终端里启动它，截 AI 面板，再退出
     func testFoldDeck() throws {
