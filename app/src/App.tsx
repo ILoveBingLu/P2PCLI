@@ -42,6 +42,7 @@ import {
   type Overview,
   type PathInfo,
   type RemoteInfo,
+  type AgentInfo,
   type AgentSettings,
   type TerminalSession,
   type TerminalSessionSnapshot,
@@ -118,7 +119,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { RemarksProvider } from "./components/Remarks";
+import { RemarksProvider, useRemarks } from "./components/Remarks";
 import { t, tr } from "@/i18n";
 
 interface Tab {
@@ -1194,6 +1195,11 @@ export default function App() {
     setSessionTarget(target);
     setShowSettings(false);
   };
+  // 标签的名字（读屏用；看得见的标题由 TabTitle 读实时的备注）：和侧边栏一样，会话备注 > 设备备注 > 设备名
+  const tabLabel = (tab: { info: RemoteInfo; sessionId?: string }) => {
+    const r = ov?.remarks[tab.info.endpoint_id];
+    return (tab.sessionId && r?.sessions[tab.sessionId]?.trim()) || r?.device?.trim() || tab.info.name;
+  };
   const homeList = homeDevices(ov);
   // 每台设备正连着的连接：正在看它的会话页优先，其次开着的终端标签
   const homeTargets = new Map<string, SessionTarget>();
@@ -1348,7 +1354,7 @@ export default function App() {
                   {tabs.map((tab) => (
                     <Tabs.Tab
                       id={String(tab.key)}
-                      aria-label={tab.info.name}
+                      aria-label={tabLabel(tab)}
                       className="terminal-tab-trigger"
                       key={tab.key}
                       render={(domProps) => (
@@ -1363,7 +1369,7 @@ export default function App() {
                           <Button
                             variant="ghost"
                             size="icon-sm"
-                            aria-label={t("关闭终端 {{name}} #{{key}}", { name: tab.info.name, key: tab.key })}
+                            aria-label={t("关闭终端 {{name}} #{{key}}", { name: tabLabel(tab), key: tab.key })}
                             title={t("关闭标签，保留后台会话")}
                             onPress={() => closeTab(tab.key)}
                           >
@@ -1381,7 +1387,7 @@ export default function App() {
                               : "off"
                           }
                         />
-                        <AgentTabTitle name={tab.info.name} agent={tabAgent(tab)} />
+                        <TabTitle tab={tab} agent={tabAgent(tab)} />
                       </span>
                     </Tabs.Tab>
                   ))}
@@ -1829,4 +1835,15 @@ function CollaborationTitlebarButton({ active, onPress }: { active: boolean; onP
       {count > 0 && <span className="collab-titlebar-badge" aria-hidden="true">{count > 9 ? "9+" : count}</span>}
     </Button>
   );
+}
+
+/**
+ * 终端标签上的名字，和侧边栏一样取：会话有备注就用会话备注，否则用设备备注，都没有才用设备名。
+ * 在备注的 Provider 里面读，侧边栏里刚改的备注这里马上跟着变；用了会话备注时，鼠标停上去看得到是哪台设备
+ */
+function TabTitle({ tab, agent }: { tab: { info: RemoteInfo; sessionId?: string }; agent: AgentInfo | null }) {
+  const remarks = useRemarks();
+  const device = remarks.device(tab.info.endpoint_id).trim() || tab.info.name;
+  const session = tab.sessionId ? remarks.session(tab.info.endpoint_id, tab.sessionId).trim() : "";
+  return <AgentTabTitle name={session || device} agent={agent} tip={session ? `${device} · ${session}` : undefined} />;
 }
