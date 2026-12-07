@@ -70,9 +70,12 @@ runs:
       shell: bash
       run: rustup target add ${{ inputs.target }}
 
+    # 版本标签上存的缓存只有同一个标签读得到，下次发版用不上，还占着仓库 10 GB 的缓存额度把 main 的挤掉。
+    # 所以打标签发版时只读不存，读的是 main 上（Canary 预览版）存的
     - uses: Swatinem/rust-cache@v2
       with:
         key: ${{ inputs.target }}
+        save-if: ${{ github.ref_type != 'tag' }}
 
     - name: 装前端依赖
       shell: bash
