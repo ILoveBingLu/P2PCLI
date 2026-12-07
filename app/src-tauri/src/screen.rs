@@ -1069,7 +1069,7 @@ async fn open_screen_window_internal(
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(14.0, 30.0));
+        .traffic_light_position(tauri::LogicalPosition::new(crate::TRAFFIC_LIGHTS.0, crate::TRAFFIC_LIGHTS.1));
     #[cfg(target_os = "windows")]
     let builder = {
         use tauri_plugin_window_controls::WindowControlsBuilderExt;

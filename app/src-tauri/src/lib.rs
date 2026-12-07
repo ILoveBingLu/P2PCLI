@@ -757,6 +757,65 @@ pub(crate) fn apply_macos_controls_visible(ns_win_ptr: usize, visible: bool) {
             btn.setHidden(!visible);
         }
     }
+    if visible {
+        apply_macos_traffic_lights(ns_win_ptr);
+    }
+}
+
+/// macOS 红绿灯的位置（逻辑像素）：x 是左边距；y 让按钮的中心对上 44 像素高标题栏的中线
+/// （实测 y=30 时中心在 28，低了 6 像素）。tauri.macos.conf.json 里主窗口的 trafficLightPosition 要和这里一样
+#[cfg(target_os = "macos")]
+pub(crate) const TRAFFIC_LIGHTS: (f64, f64) = (14.0, 24.0);
+
+/// 把红绿灯摆回设好的位置。tao 只在建窗口、改标题、退出全屏时摆；别的时候（比如换屏幕、换分辨率）系统会把它们
+/// 挪回默认位置，看着比标题栏里的内容高一截。启动屏结束、窗口获得焦点、改大小、换缩放比例时再摆一次。
+/// 算法和 tao 的 inset_traffic_lights 一样：按钮所在的那层高度设成“按钮高 + y”，按钮横着按 x 排开
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_macos_traffic_lights(ns_win_ptr: usize) {
+    use objc2_app_kit::{NSWindow, NSWindowButton};
+    if ns_win_ptr == 0 {
+        return;
+    }
+    // SAFETY: 同上，指针来自 Tauri 的 ns_window()，在主线程上调
+    let ns_win = unsafe { &*(ns_win_ptr as *const NSWindow) };
+    let (x, y) = TRAFFIC_LIGHTS;
+    let (Some(close), Some(mini), Some(zoom)) = (
+        ns_win.standardWindowButton(NSWindowButton::CloseButton),
+        ns_win.standardWindowButton(NSWindowButton::MiniaturizeButton),
+        ns_win.standardWindowButton(NSWindowButton::ZoomButton),
+    ) else {
+        return;
+    };
+    // SAFETY: 只在主线程上读视图层级，按钮由窗口持有
+    let Some(container) = (unsafe { close.superview() }).and_then(|v| unsafe { v.superview() }) else {
+        return;
+    };
+    let close_rect = close.frame();
+    let height = close_rect.size.height + y;
+    let mut rect = container.frame();
+    rect.size.height = height;
+    rect.origin.y = ns_win.frame().size.height - height;
+    container.setFrame(rect);
+    let space = mini.frame().origin.x - close_rect.origin.x;
+    for (i, button) in [close, mini, zoom].iter().enumerate() {
+        let mut r = button.frame();
+        r.origin.x = x + i as f64 * space;
+        button.setFrameOrigin(r.origin);
+    }
+}
+
+/// 窗口事件里用：全屏时红绿灯归系统管，不动
+#[cfg(target_os = "macos")]
+fn reapply_traffic_lights<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    if window.is_fullscreen().unwrap_or(false) {
+        return;
+    }
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        if let Ok(ptr) = win.ns_window() {
+            apply_macos_traffic_lights(ptr as usize);
+        }
+    });
 }
 
 /// 启动屏期间隐藏/恢复主窗口的原生窗口控件（macOS 红绿灯）。
@@ -1958,7 +2017,7 @@ async fn open_editor_window(app: AppHandle, state: State<'_, AppState>, endpoint
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(14.0, 30.0));
+        .traffic_light_position(tauri::LogicalPosition::new(TRAFFIC_LIGHTS.0, TRAFFIC_LIGHTS.1));
     #[cfg(target_os = "windows")]
     let builder = {
         use tauri_plugin_window_controls::WindowControlsBuilderExt;
@@ -3106,6 +3165,16 @@ pub fn run() {
                 && let Some(win) = app.get_webview_window("main")
             {
                 let _ = win.set_title(p2pcli_core::channel::APP_NAME);
+                // 改标题会让系统把红绿灯挪回默认位置，排在改标题后面摆回来
+                #[cfg(target_os = "macos")]
+                {
+                    let w = win.clone();
+                    let _ = win.run_on_main_thread(move || {
+                        if let Ok(ptr) = w.ns_window() {
+                            apply_macos_traffic_lights(ptr as usize);
+                        }
+                    });
+                }
             }
 
             // macOS 主窗口一创建先隐藏红绿灯，等前端启动屏淡出后再恢复显示
@@ -3205,6 +3274,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // 所有窗口（主窗口、远程画面、编辑器）都是自己画标题栏、留着系统红绿灯的：被系统挪回默认位置时摆回来
+            #[cfg(target_os = "macos")]
+            if matches!(event, WindowEvent::Focused(true) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                reapply_traffic_lights(window);
+            }
             // 编辑器窗口照常关；关掉以后它排队的请求也不要了
             if window.label() != "main" {
                 match event {
