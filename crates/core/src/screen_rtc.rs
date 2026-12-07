@@ -63,7 +63,7 @@ pub enum RtcSignal {
     Candidate { candidate: String },
 }
 
-/// 一帧的身份：跟着 RTP 头扩展走
+/// 一帧的身份：跟着 RTP 头扩展走（每个包都带）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameTag {
     pub seq: u64,
@@ -71,27 +71,43 @@ pub(crate) struct FrameTag {
     pub key: bool,
     /// 解码配置代号：被连方每发一次解码配置加一，观看方等配置到了再交出这帧
     pub cfg_gen: u16,
+    /// 整帧（Annex B）多少字节：发的时候填。str0m 收 H.265 时会把一帧在分片 NAL 的结尾处切成几段，
+    /// 收的那头按帧号把几段拼起来，凑满这么多字节才算收全
+    pub len: u32,
 }
 
-const SEQ_BITS: u32 = 47;
-const SEQ_MASK: u64 = (1 << SEQ_BITS) - 1;
-
+/// 头扩展 16 字节：帧号低 32 位、整帧字节数、时间戳低 48 位、解码配置代号（15 位）+ 关键帧标记
 impl FrameTag {
     fn encode(&self) -> [u8; 16] {
-        let head = (self.seq & SEQ_MASK) | ((self.cfg_gen as u64 & 0x7FFF) << SEQ_BITS) | (u64::from(self.key) << 63);
         let mut out = [0u8; 16];
-        out[..8].copy_from_slice(&head.to_be_bytes());
-        out[8..].copy_from_slice(&self.ts_us.to_be_bytes());
+        out[..4].copy_from_slice(&(self.seq as u32).to_be_bytes());
+        out[4..8].copy_from_slice(&self.len.to_be_bytes());
+        out[8..14].copy_from_slice(&self.ts_us.to_be_bytes()[2..]);
+        out[14..].copy_from_slice(&(((self.cfg_gen & 0x7FFF) << 1) | u16::from(self.key)).to_be_bytes());
         out
     }
+    /// 帧号只带了低 32 位，高位由收的那头按上一帧补（[`extend_seq`]）
     fn decode(buf: &[u8]) -> Option<Self> {
         if buf.len() != 16 {
             return None;
         }
-        let head = u64::from_be_bytes(buf[..8].try_into().ok()?);
-        let ts_us = u64::from_be_bytes(buf[8..].try_into().ok()?);
-        Some(FrameTag { seq: head & SEQ_MASK, cfg_gen: ((head >> SEQ_BITS) & 0x7FFF) as u16, key: head >> 63 == 1, ts_us })
+        let seq = u32::from_be_bytes(buf[..4].try_into().ok()?) as u64;
+        let len = u32::from_be_bytes(buf[4..8].try_into().ok()?);
+        let mut ts = [0u8; 8];
+        ts[2..].copy_from_slice(&buf[8..14]);
+        let last = u16::from_be_bytes(buf[14..16].try_into().ok()?);
+        Some(FrameTag { seq, ts_us: u64::from_be_bytes(ts), key: last & 1 == 1, cfg_gen: last >> 1, len })
     }
+}
+
+/// 低 32 位的帧号补成完整的：取离上一帧最近的那个
+fn extend_seq(low: u64, last: u64) -> u64 {
+    let base = last & !0xFFFF_FFFF;
+    [base.wrapping_sub(1 << 32), base, base + (1 << 32)]
+        .into_iter()
+        .map(|b| b | low)
+        .min_by_key(|c| c.abs_diff(last))
+        .unwrap()
 }
 
 #[derive(Debug)]
@@ -224,8 +240,10 @@ impl RtcLink {
     }
 
     /// 发一帧（带 4 字节长度前缀的 NAL 格式，和走 QUIC 时一样）
-    pub fn send_frame(&self, tag: FrameTag, codec: VideoCodec, data: &[u8]) {
-        let _ = self.cmd.send(Cmd::Frame { tag, codec, data: lengths_to_annexb(data) });
+    pub fn send_frame(&self, mut tag: FrameTag, codec: VideoCodec, data: &[u8]) {
+        let data = lengths_to_annexb(data);
+        tag.len = data.len() as u32;
+        let _ = self.cmd.send(Cmd::Frame { tag, codec, data });
     }
 
     /// 被连方现在的目标码率：带宽估计按它去探
@@ -259,6 +277,10 @@ struct Driver {
     stun: Stun,
     /// 观看方：帧队列满了丢过帧，下一帧要标成不连续
     dropped: bool,
+    /// 观看方：还没收全的一帧（H.265 一帧可能分几段到）
+    partial: Option<RtcFrame>,
+    /// 观看方：上一段的完整帧号，用来补全头扩展里的低 32 位
+    last_seq: u64,
     ever_connected: bool,
     /// 上一帧的 RTP 时间：每帧必须不一样，不然收的那头会把两帧拼成一帧
     last_rtp: u64,
@@ -321,6 +343,8 @@ impl Driver {
             pending: None,
             stun: Stun::default(),
             dropped: false,
+            partial: None,
+            last_seq: 0,
             ever_connected: false,
             last_rtp: 0,
             started: now,
@@ -492,13 +516,41 @@ impl Driver {
     }
 
     fn on_media(&mut self, d: str0m::media::MediaData) {
-        let Some(frames) = &self.frames else { return };
-        let Some(tag) = d.ext_vals.user_values.get::<FrameTag>().copied() else {
-            // 第一个包丢了、帧头扩展没收到：这帧对不上号，当丢了
+        if self.frames.is_none() {
+            return;
+        }
+        let Some(mut tag) = d.ext_vals.user_values.get::<FrameTag>().copied() else {
+            // 帧头扩展没收到：这段对不上号，当丢了
+            self.partial = None;
             self.dropped = true;
             return;
         };
-        let frame = RtcFrame { tag, contiguous: d.contiguous && !self.dropped, data: d.data.to_vec() };
+        tag.seq = extend_seq(tag.seq, self.last_seq);
+        self.last_seq = tag.seq;
+        let mut frame = match self.partial.take() {
+            // 同一帧的后一段：接上
+            Some(mut f) if f.tag.seq == tag.seq => {
+                f.contiguous &= d.contiguous;
+                f.data.extend_from_slice(&d.data);
+                f
+            }
+            prev => {
+                if prev.is_some() {
+                    // 上一帧没收全就来了新帧：上一帧丢了
+                    self.dropped = true;
+                }
+                RtcFrame { tag, contiguous: d.contiguous && !self.dropped, data: d.data.to_vec() }
+            }
+        };
+        if frame.data.len() < tag.len as usize {
+            self.partial = Some(frame);
+            return;
+        }
+        if frame.data.len() > tag.len as usize {
+            debug!(got = frame.data.len(), want = tag.len, "WebRTC 收到的帧比说好的长");
+            frame.contiguous = false;
+        }
+        let Some(frames) = &self.frames else { return };
         match frames.try_send(frame) {
             Ok(()) => self.dropped = false,
             Err(mpsc::error::TrySendError::Full(_)) => self.dropped = true,
@@ -794,10 +846,14 @@ mod tests {
 
     #[test]
     fn frame_tag_round_trip() {
-        let tag = FrameTag { seq: 123_456_789, ts_us: 9_876_543_210, key: true, cfg_gen: 77 };
+        let tag = FrameTag { seq: 123_456_789, ts_us: 9_876_543_210, key: true, cfg_gen: 77, len: 300_000 };
         assert_eq!(FrameTag::decode(&tag.encode()), Some(tag));
-        let tag = FrameTag { seq: SEQ_MASK, ts_us: u64::MAX, key: false, cfg_gen: 0x7FFF };
+        let tag = FrameTag { seq: u32::MAX as u64, ts_us: (1 << 48) - 1, key: false, cfg_gen: 0x7FFF, len: u32::MAX };
         assert_eq!(FrameTag::decode(&tag.encode()), Some(tag));
+        // 帧号补高位：跨过 32 位边界前后都对
+        assert_eq!(extend_seq(5, 0), 5);
+        assert_eq!(extend_seq(2, (1 << 32) - 3), (1 << 32) + 2);
+        assert_eq!(extend_seq(0xFFFF_FFFE, (1 << 32) + 1), 0xFFFF_FFFE);
     }
 
     #[test]
@@ -905,10 +961,10 @@ mod tests {
                 } else {
                     frame(&[nal(p, 5_000 + i * 700), nal(p, 900)])
                 };
-                let tag = FrameTag { seq, ts_us: seq * 16_667, key, cfg_gen: 1 };
+                let tag = FrameTag { seq, ts_us: seq * 16_667, key, cfg_gen: 1, len: 0 };
                 host.send_frame(tag, codec, &data);
                 let got = tokio::time::timeout(Duration::from_secs(5), f_rx.recv()).await.expect("5 秒内要收到").unwrap();
-                assert_eq!(got.tag, tag, "{codec:?} 第 {i} 帧帧号对不上");
+                assert_eq!(got.tag, FrameTag { len: data.len() as u32, ..tag }, "{codec:?} 第 {i} 帧帧号对不上");
                 assert!(got.contiguous);
                 let back = crate::screen::annexb_to_lengths_any(&got.data);
                 if back != data {

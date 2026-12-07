@@ -2894,7 +2894,7 @@ where
                 let flags = [u8::from(frame.key)];
                 let buf = encode(KIND_VIDEO, &[&head_seq, &ts, &flags, &frame.data]);
                 let bytes = buf.len();
-                let tag = crate::screen_rtc::FrameTag { seq, ts_us: frame.ts_us, key: frame.key, cfg_gen };
+                let tag = crate::screen_rtc::FrameTag { seq, ts_us: frame.ts_us, key: frame.key, cfg_gen, len: 0 };
                 let codec = last_config.as_ref().map_or(format.codec, |c| {
                     if c.codec.starts_with("hvc1") || c.codec.starts_with("hev1") { VideoCodec::H265 } else { VideoCodec::H264 }
                 });
