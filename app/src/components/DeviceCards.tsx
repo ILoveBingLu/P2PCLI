@@ -1,6 +1,6 @@
-import type { MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Monitor, SquareTerminal } from "lucide-react";
-import { pathLabel, type DeviceStatus, type NearbyDevice, type Overview, type PathInfo } from "../api";
+import { api, pathLabel, type DeviceStatus, type NearbyDevice, type Overview, type PathInfo } from "../api";
 import { Button } from "@/components/ui/button";
 import { PlatformIcon } from "./PlatformIcon";
 import { useRemarks } from "./Remarks";
@@ -40,7 +40,55 @@ export function homeDevices(ov: Overview | null): HomeDevice[] {
 }
 
 /**
- * 首页的设备卡片：上面是对方设备的样子（先用按系统区分的渐变，以后换成对方的壁纸），
+ * 各台设备记住的壁纸小图：标记变了才重新读，读成 blob 地址给卡片当背景；换掉、删掉时释放旧的
+ */
+function useWallpapers(statuses: DeviceStatus[]): Map<string, string> {
+  const [urls, setUrls] = useState<Map<string, { tag: string; url: string }>>(new Map());
+  const loading = useRef(new Map<string, string>());
+  const tags = statuses.map((s) => `${s.endpoint_id}:${s.wallpaper ?? ""}`).join("|");
+  useEffect(() => {
+    const want = new Map(statuses.filter((s) => s.wallpaper).map((s) => [s.endpoint_id, s.wallpaper!]));
+    // 对方不给了、从历史里删了：丢掉
+    setUrls((cur) => {
+      const gone = [...cur].filter(([id, w]) => want.get(id) !== w.tag);
+      if (!gone.length) return cur;
+      const next = new Map(cur);
+      for (const [id, w] of gone) {
+        if (!want.has(id)) {
+          URL.revokeObjectURL(w.url);
+          next.delete(id);
+        }
+      }
+      return next;
+    });
+    for (const [id, tag] of want) {
+      if (loading.current.get(id) === tag) continue;
+      loading.current.set(id, tag);
+      api.deviceWallpaper(id).then((buf) => {
+        if (loading.current.get(id) !== tag) return;
+        setUrls((cur) => {
+          const next = new Map(cur);
+          const old = next.get(id);
+          if (old) URL.revokeObjectURL(old.url);
+          if (buf.byteLength) next.set(id, { tag, url: URL.createObjectURL(new Blob([buf], { type: "image/jpeg" })) });
+          else next.delete(id);
+          return next;
+        });
+      }, () => loading.current.delete(id));
+    }
+    for (const id of [...loading.current.keys()]) if (!want.has(id)) loading.current.delete(id);
+  }, [tags]);
+  // 首页卸掉时释放还在用的
+  const latest = useRef(urls);
+  latest.current = urls;
+  useEffect(() => () => {
+    for (const w of latest.current.values()) URL.revokeObjectURL(w.url);
+  }, []);
+  return new Map([...urls].map(([id, w]) => [id, w.url]));
+}
+
+/**
+ * 首页的设备卡片：上面是对方设备的样子（对方的壁纸；没有就按系统给一个渐变），
  * 下面是名字和「终端」「远程」两个按钮。点卡片本身和点侧边栏里的设备一样：连上了看会话，没连上就去连。
  * 右键弹出和侧边栏一样的菜单
  */
@@ -60,6 +108,7 @@ export function DeviceCards({ ov, devices, targets, paths, busy, onConnect, onCo
 }) {
   const remarks = useRemarks();
   const statuses = new Map((ov?.devices ?? []).map((d) => [d.endpoint_id, d]));
+  const wallpapers = useWallpapers(ov?.devices ?? []);
   const lanOnline = new Set((ov?.nearby ?? []).filter((d) => d.online).map((d) => d.endpoint_id));
 
   return (
@@ -94,8 +143,12 @@ export function DeviceCards({ ov, devices, targets, paths, busy, onConnect, onCo
             <button type="button" className="device-card-main" disabled={!target && busy}
               aria-label={`${target ? t("查看会话") : t("连接")} ${label}`}
               onClick={() => target ? onShowSessions(target) : connect()}>
-              <span className="device-card-cover" data-platform={device.platform}>
-                <span className="device-card-cover-icon"><PlatformIcon platform={device.platform} decorative /></span>
+              <span className="device-card-cover" data-platform={device.platform}
+                data-wallpaper={wallpapers.has(device.endpoint_id) ? "" : undefined}
+                style={wallpapers.has(device.endpoint_id) ? { backgroundImage: `url("${wallpapers.get(device.endpoint_id)}")` } : undefined}>
+                {!wallpapers.has(device.endpoint_id) && (
+                  <span className="device-card-cover-icon"><PlatformIcon platform={device.platform} decorative /></span>
+                )}
                 <CardStatus status={status} connected={!!target} path={target ? paths[target.connId] : undefined} lan={lanOnline.has(device.endpoint_id)} />
               </span>
               <span className="device-card-info">

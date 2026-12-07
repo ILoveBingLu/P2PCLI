@@ -23,6 +23,8 @@ pub use clip_policy::{
 pub mod key_grab;
 pub mod keymap;
 pub mod mic_policy;
+/// 本机桌面壁纸的小图，给配对过的设备在首页卡片上显示
+pub mod wallpaper;
 pub use mic_policy::{MicDeviceCandidate, MicEndpointView, VirtualMicDriverKind};
 #[cfg(target_os = "macos")]
 mod mac;

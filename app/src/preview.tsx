@@ -46,6 +46,8 @@ const ov: Overview = {
       probing: false,
       path: { kind: "ipv6", rtt_ms: 12, remote: "[240e::1]:7788" },
       sessions: [], sessions_live: true, sessions_at: Math.floor(Date.now() / 1000),
+      // 首页卡片上显示对方的壁纸（假的，画出来的）
+      wallpaper: "preview",
     },
     {
       endpoint_id: "y", state: "offline", paired: null, path: null,
@@ -1340,6 +1342,20 @@ mockIPC(
           source: args.mode === "focus" ? "desktop" : null,
           clipboard_will_set: args.mode === "focus",
         };
+      // 首页设备卡片的壁纸小图：画一张假的
+      case "device_wallpaper": {
+        if (args.endpointId !== "x") return new ArrayBuffer(0);
+        const c = document.createElement("canvas");
+        c.width = 640; c.height = 400;
+        const g = c.getContext("2d")!;
+        const bg = g.createLinearGradient(0, 0, 640, 400);
+        bg.addColorStop(0, "#1e1b4b"); bg.addColorStop(0.55, "#9333ea"); bg.addColorStop(1, "#f97316");
+        g.fillStyle = bg; g.fillRect(0, 0, 640, 400);
+        g.fillStyle = "rgba(15, 23, 42, 0.55)";
+        g.beginPath(); g.moveTo(0, 400); g.lineTo(0, 280); g.lineTo(140, 200); g.lineTo(260, 270); g.lineTo(380, 170); g.lineTo(520, 260); g.lineTo(640, 210); g.lineTo(640, 400); g.fill();
+        g.fillStyle = "rgba(255, 237, 213, 0.9)"; g.beginPath(); g.arc(470, 120, 38, 0, Math.PI * 2); g.fill();
+        return new Promise<ArrayBuffer>((resolve) => c.toBlob((b) => void b!.arrayBuffer().then(resolve), "image/jpeg", 0.85));
+      }
       case "remote_supports_screen":
         return true;
       // 画面窗口（preview.html?window=screen）：只看工具栏和全屏的样子，不真的出画面

@@ -36,6 +36,8 @@ const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const PING_FAILS_OFFLINE: u32 = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// 配对过的在线设备多久问一次壁纸换没换（没换只回一句“一样”，几乎不占流量）
+const WALLPAPER_EVERY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -43,6 +45,9 @@ pub enum PresenceReq {
     Sessions,
     /// 只为让 QUIC 测一次往返时间，对方回 Pong
     Ping,
+    /// 要对方桌面壁纸的小图（首页卡片用）。have 是手里那张的标记，对方的壁纸没换就只回 WallpaperSame。
+    /// 旧版本不认这个请求，直接关掉流，问的一方当作没有
+    Wallpaper { have: Option<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -53,6 +58,12 @@ pub enum PresenceResp {
     /// 没配对过：只能看到在线和延迟，不给会话列表
     NotPaired,
     Pong,
+    /// 壁纸小图：标记和 base64 的 JPEG
+    Wallpaper { tag: String, jpeg: String },
+    /// 壁纸和你手里那张一样
+    WallpaperSame,
+    /// 没有壁纸可给（纯色背景、读不到，或者主人关掉了分享）
+    NoWallpaper,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,6 +89,8 @@ pub struct DeviceStatus {
     pub paired: Option<bool>,
     /// 会话列表：刚从对方拿到的，或者上次记住的
     pub sessions: Vec<TerminalSession>,
+    /// 本机记住的对方壁纸的标记：变了界面就重新读一遍小图；没有就显示按系统区分的渐变
+    pub wallpaper: Option<String>,
     /// true 表示刚从对方拿到；false 表示是记住的旧列表
     pub sessions_live: bool,
     /// 这份会话列表是什么时候拿到的
@@ -125,11 +138,43 @@ pub async fn ask_sessions(conn: &Connection) -> Result<Option<Vec<TerminalSessio
         Ok(match resp {
             PresenceResp::Sessions { sessions } => Some(sessions),
             PresenceResp::NotPaired => None,
-            PresenceResp::Pong => return Err(anyhow!("对方回了意外的消息")),
+            _ => return Err(anyhow!("对方回了意外的消息")),
         })
     })
     .await
     .map_err(|_| anyhow!("读取会话列表超时"))?
+}
+
+/// 问对方的壁纸
+pub enum WallpaperAnswer {
+    New { tag: String, jpeg: Vec<u8> },
+    Same,
+    /// 对方没有壁纸可给、没跟我配对，或者是不认这个请求的旧版本
+    None,
+}
+
+/// 在探测连接上问一次壁纸；have 是手里那张的标记
+pub async fn ask_wallpaper(conn: &Connection, have: Option<String>) -> Result<WallpaperAnswer> {
+    timeout(REQUEST_TIMEOUT, async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| anyhow!("{e}"))?;
+        write_json(&mut send, &PresenceReq::Wallpaper { have }).await?;
+        let _ = send.finish();
+        Ok(match read_json(&mut recv).await {
+            Ok(PresenceResp::Wallpaper { tag, jpeg }) => {
+                use base64::Engine as _;
+                let jpeg = base64::engine::general_purpose::STANDARD.decode(jpeg)?;
+                // 只收 JPEG，别的东西不往磁盘上写
+                anyhow::ensure!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]), "壁纸不是 JPEG");
+                WallpaperAnswer::New { tag, jpeg }
+            }
+            Ok(PresenceResp::WallpaperSame) => WallpaperAnswer::Same,
+            Ok(_) => WallpaperAnswer::None,
+            // 旧版本读不懂请求，直接把流关了
+            Err(_) => WallpaperAnswer::None,
+        })
+    })
+    .await
+    .map_err(|_| anyhow!("读取壁纸超时"))?
 }
 
 /// 在探测连接上 ping 一次；整个来回都算在超时里，网断了写也可能卡住
@@ -167,6 +212,8 @@ pub struct Prober {
     /// 每台设备 ping 连续失败了几次
     fails: Mutex<HashMap<EndpointId, u32>>,
     seen: Mutex<HashMap<String, Seen>>,
+    /// 每台设备上次问壁纸的时间
+    wallpaper_checked: Mutex<HashMap<EndpointId, std::time::Instant>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// 建的时候所在的 tokio 运行时。界面上点“刷新状态”是同步命令，跑在主线程上，
     /// 那里没有运行时，直接 tokio::spawn 会 panic，Windows 上整个软件闪退
@@ -183,6 +230,7 @@ impl Prober {
             probing: Default::default(),
             fails: Default::default(),
             seen: Default::default(),
+            wallpaper_checked: Default::default(),
             tasks: Mutex::new(Vec::new()),
             runtime: tokio::runtime::Handle::current(),
         })
@@ -313,6 +361,7 @@ impl Prober {
             *probing.entry(id).or_default() += 1;
         }
 
+        let mut wallpaper_conn = None;
         let seen = match self.connection(id, &code).await {
             Ok(conn) => match ask_sessions(&conn).await {
                 Ok(sessions) => {
@@ -320,6 +369,9 @@ impl Prober {
                         && let Err(e) = self.recent.save_sessions(&id.to_string(), list)
                     {
                         debug!("记会话列表失败：{e:#}");
+                    }
+                    if sessions.is_some() {
+                        wallpaper_conn = Some(conn.clone());
                     }
                     Seen {
                         state: PresenceState::Online,
@@ -338,15 +390,44 @@ impl Prober {
             Err(state) => Seen { state, path: None, paired: None, sessions: None },
         };
 
-        let mut probing = self.probing.lock().unwrap();
-        if let Some(count) = probing.get_mut(&id) {
-            *count -= 1;
-            if *count == 0 {
-                probing.remove(&id);
+        {
+            let mut probing = self.probing.lock().unwrap();
+            if let Some(count) = probing.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    probing.remove(&id);
+                }
             }
         }
-        drop(probing);
         self.record(id, seen);
+        if let Some(conn) = wallpaper_conn {
+            self.refresh_wallpaper(id, &conn).await;
+        }
+    }
+
+    /// 配对过的设备隔一阵问一次壁纸：换了就存下来，没有了就删掉。失败了下一轮再试
+    async fn refresh_wallpaper(&self, id: EndpointId, conn: &Connection) {
+        {
+            let mut checked = self.wallpaper_checked.lock().unwrap();
+            if checked.get(&id).is_some_and(|at| at.elapsed() < WALLPAPER_EVERY) {
+                return;
+            }
+            checked.insert(id, std::time::Instant::now());
+        }
+        let key = id.to_string();
+        let result = match ask_wallpaper(conn, self.recent.wallpaper_tag(&key)).await {
+            Ok(WallpaperAnswer::New { tag, jpeg }) => self.recent.save_wallpaper(&key, &tag, &jpeg),
+            Ok(WallpaperAnswer::Same) => Ok(()),
+            Ok(WallpaperAnswer::None) => self.recent.clear_wallpaper(&key),
+            Err(e) => {
+                debug!(id = %id.fmt_short(), "问壁纸失败：{e:#}");
+                self.wallpaper_checked.lock().unwrap().remove(&id);
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            debug!("记壁纸失败：{e:#}");
+        }
     }
 
     /// 复用还活着的探测连接；没有就先问牵线服务器在不在线、拿地址，再连
@@ -412,6 +493,7 @@ impl Prober {
                 let live_path = (state == PresenceState::Online)
                     .then(|| conns.get(&id).filter(|c| c.close_reason().is_none()).map(path::current))
                     .flatten();
+                let wallpaper = self.recent.wallpaper_tag(&key);
                 DeviceStatus {
                     endpoint_id: key,
                     state,
@@ -421,6 +503,7 @@ impl Prober {
                     sessions,
                     sessions_live: live,
                     sessions_at: at,
+                    wallpaper,
                 }
             })
             .collect()

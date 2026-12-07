@@ -193,6 +193,8 @@ pub(crate) struct ScreenSettingsView {
     disconnect_lock_delay_secs: u32,
     /// 多台设备远控画面默认合并到单窗口分页（支持 Ctrl+Tab 切换与拖出拆分）
     single_window_tabs: bool,
+    /// 配对过的设备能在首页卡片上看到本机壁纸
+    wallpaper_share: bool,
 }
 
 #[cfg(desktop)]
@@ -250,6 +252,7 @@ fn screen_settings_view(state: &AppState) -> ScreenSettingsView {
         disconnect_lock_enabled: s.screen_disconnect_lock.enabled,
         disconnect_lock_delay_secs: s.screen_disconnect_lock.normalized().delay_secs,
         single_window_tabs: !s.screen_single_window_off,
+        wallpaper_share: !s.wallpaper_share_off,
     }
 }
 
@@ -315,6 +318,15 @@ pub(crate) async fn set_screen_disconnect_lock(
     s.screen_disconnect_lock = cfg;
     save_settings(&state, s)?;
     state.node().host.set_disconnect_lock(cfg);
+    Ok(screen_settings_view(&state))
+}
+
+#[tauri::command]
+pub(crate) async fn screen_set_wallpaper_share(state: State<'_, AppState>, enabled: bool) -> Result<ScreenSettingsView, String> {
+    let _gate = state.config_gate.lock().await;
+    let mut s = state.settings.lock().unwrap().clone();
+    s.wallpaper_share_off = !enabled;
+    save_settings(&state, s)?;
     Ok(screen_settings_view(&state))
 }
 

@@ -174,12 +174,24 @@ pub struct HopRequest {
 }
 
 /// 界面层实现：弹窗问主人、显示谁连着本机
+/// 本机桌面壁纸的小图：标记（壁纸换了才变）和 JPEG
+#[derive(Debug, Clone)]
+pub struct WallpaperImage {
+    pub tag: String,
+    pub jpeg: Vec<u8>,
+}
+
 pub trait HostDelegate: Send + Sync + 'static {
     fn approve(&self, req: IncomingRequest) -> BoxFuture<Decision>;
     fn event(&self, ev: HostEvent);
     /// 没配对过的设备发文件来，问主人收不收；没有界面的默认不收
     fn approve_files(&self, _req: FileRequest) -> BoxFuture<bool> {
         Box::pin(async { false })
+    }
+    /// 本机壁纸的小图，配对过的设备在首页卡片上显示。会读文件、缩图，在阻塞线程上调。
+    /// 没有界面的、主人关掉了分享的，就是没有
+    fn wallpaper(&self) -> Option<WallpaperImage> {
+        None
     }
     /// 有设备要看本机画面，问主人（或按设置直接决定）；没有界面的默认不给看
     fn approve_screen(&self, _req: ScreenRequest) -> BoxFuture<ScreenDecision> {
@@ -691,6 +703,19 @@ impl Host {
                         }
                     }
                     PresenceReq::Sessions => PresenceResp::NotPaired,
+                    // 壁纸和会话列表一样，只给配对过、受信任的设备
+                    PresenceReq::Wallpaper { have } if host.trust.contains(&remote) || host.paired.contains(&remote) => {
+                        let delegate = host.delegate.clone();
+                        match tokio::task::spawn_blocking(move || delegate.wallpaper()).await.ok().flatten() {
+                            Some(w) if have.as_deref() == Some(w.tag.as_str()) => PresenceResp::WallpaperSame,
+                            Some(w) => {
+                                use base64::Engine as _;
+                                PresenceResp::Wallpaper { tag: w.tag, jpeg: base64::engine::general_purpose::STANDARD.encode(&w.jpeg) }
+                            }
+                            None => PresenceResp::NoWallpaper,
+                        }
+                    }
+                    PresenceReq::Wallpaper { .. } => PresenceResp::NotPaired,
                 };
                 if write_json(&mut send, &resp).await.is_ok() {
                     let _ = send.finish();
