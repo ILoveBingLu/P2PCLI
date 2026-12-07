@@ -1003,6 +1003,143 @@ html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
   display: flex;
   overflow-y: auto;
 }
+/* 首页设备卡片：有设备时首页是一排卡片，三个入口挪到右上角 */
+.home-devices {
+  width: 100%;
+  max-width: 1200px;
+  min-height: min-content;
+  margin-inline: auto;
+  padding: 24px 28px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.home-devices-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.home-devices-head h2 {
+  font-size: 17px;
+  font-weight: 650;
+}
+.device-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 16px;
+}
+.device-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+}
+.device-card:hover {
+  border-color: color-mix(in oklab, var(--accent) 45%, var(--border));
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.18);
+}
+.device-card-main {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  min-width: 0;
+  cursor: pointer;
+  outline: none;
+}
+.device-card-main:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--focus, var(--accent));
+}
+.device-card-main:disabled { cursor: default; }
+/* 对方设备的样子：先按系统给一个渐变，以后换成对方的壁纸 */
+.device-card-cover {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  background: linear-gradient(135deg, #3f4652, #1f242c);
+}
+.device-card-cover[data-platform="macos"] { background: radial-gradient(120% 90% at 85% 110%, #38bdf8 0%, transparent 55%), linear-gradient(135deg, #4c2fb8, #2563eb 60%, #0ea5e9); }
+.device-card-cover[data-platform="windows"] { background: radial-gradient(110% 90% at 20% 110%, #4cc2ff 0%, transparent 55%), linear-gradient(135deg, #0b2f73, #1463d9 60%, #2fa4ff); }
+.device-card-cover[data-platform="linux"] { background: radial-gradient(110% 90% at 85% 110%, #fbbf24 0%, transparent 55%), linear-gradient(135deg, #5b1d0c, #c2410c 60%, #f59e0b); }
+.device-card-cover[data-platform="ios"] { background: radial-gradient(110% 90% at 85% 110%, #f9a8d4 0%, transparent 55%), linear-gradient(135deg, #6d1d4f, #c0287a 60%, #f472b6); }
+.device-card-cover[data-platform="android"] { background: radial-gradient(110% 90% at 85% 110%, #bef264 0%, transparent 55%), linear-gradient(135deg, #064e3b, #059669 60%, #34d399); }
+.device-card-cover[data-platform="harmonyos"] { background: radial-gradient(110% 90% at 85% 110%, #fda4af 0%, transparent 55%), linear-gradient(135deg, #6b1020, #d0263a 60%, #fb7185); }
+.device-card-cover-icon .platform-icon {
+  width: 46px;
+  height: 46px;
+  background-color: rgb(255 255 255 / 0.85);
+  filter: drop-shadow(0 4px 14px rgb(0 0 0 / 0.25));
+}
+.device-card-status {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 20px);
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: #f8fafc;
+  background: rgb(0 0 0 / 0.45);
+  backdrop-filter: blur(8px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.device-card-status i {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+.device-card-status[data-kind="ipv6"] i,
+.device-card-status[data-kind="ipv4"] i,
+.device-card-status[data-kind="local"] i { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+.device-card-status[data-kind="relay"] i { background: #fbbf24; }
+.device-card-status[data-kind="hop"] i { background: #60a5fa; }
+.device-card-status[data-kind="checking"] i { background: #e2e8f0; animation: device-card-pulse 1.2s ease-in-out infinite; }
+@keyframes device-card-pulse { 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) {
+  .device-card-status[data-kind="checking"] i { animation: none; }
+}
+.device-card[data-offline] .device-card-cover { filter: grayscale(0.85) brightness(0.7); }
+.device-card[data-offline] .device-card-name { color: var(--muted-foreground); }
+.device-card-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px 4px;
+  font-size: 14px;
+}
+.device-card-name {
+  min-width: 0;
+  flex: 1;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device-card-sessions {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+.device-card-actions {
+  display: flex;
+  gap: 8px;
+  padding: 10px 14px 14px;
+}
 .welcome {
   width: min(100%, 560px);
   min-height: min-content;

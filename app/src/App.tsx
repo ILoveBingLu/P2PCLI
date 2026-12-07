@@ -38,6 +38,7 @@ import {
   type HostEvent,
   type IncomingRequest,
   type InstalledAgent,
+  type NearbyDevice,
   type Overview,
   type PathInfo,
   type RemoteInfo,
@@ -80,6 +81,7 @@ import { RemoteSessions, type SessionTarget } from "./components/RemoteSessions"
 import { ScreenPermissionGuide } from "./components/ScreenPermissions";
 import { SettingsPage } from "./components/SettingsPage";
 import { Welcome } from "./components/Welcome";
+import { DeviceCards, homeDevices } from "./components/DeviceCards";
 import { Titlebar } from "./components/Titlebar";
 import { SplashScreen } from "./components/SplashScreen";
 import { AppBackdrop } from "./components/AppBackdrop";
@@ -1179,6 +1181,27 @@ export default function App() {
     }
   };
 
+  // 侧边栏和首页设备卡片共用：连接、看会话、连上后要打开的会话
+  const connectByCode = (code: string) => void connection.doConnect(code, connection.password);
+  const connectLan = (device: NearbyDevice) => void connection.connectLan(device);
+  const setPendingOpen = (endpointId: string, sessionId: string | null) => {
+    pendingCollaborationDrafts.current.clear();
+    pendingOpen.current = { endpointId, sessionId };
+  };
+  const showSessions = (target: SessionTarget) => {
+    if (sessionTarget && sessionTarget.connId !== target.connId && !tabs.some((tab) => tab.connId === sessionTarget.connId))
+      void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
+    setSessionTarget(target);
+    setShowSettings(false);
+  };
+  const homeList = homeDevices(ov);
+  // 每台设备正连着的连接：正在看它的会话页优先，其次开着的终端标签
+  const homeTargets = new Map<string, SessionTarget>();
+  for (const tab of tabs) {
+    if (tab.state !== "closed" && !homeTargets.has(tab.info.endpoint_id)) homeTargets.set(tab.info.endpoint_id, tab);
+  }
+  if (sessionTarget) homeTargets.set(sessionTarget.info.endpoint_id, sessionTarget);
+
   return (
     <RemarksProvider snapshot={ov?.remarks}>
     <CollaborationProvider overview={ov} terminals={collaborationTerminals} transfers={transfers} open={showCollaboration}
@@ -1238,10 +1261,7 @@ export default function App() {
         onSessionEnded={sessionEnded}
         onSessionsChanged={() => setSessionsRev((v) => v + 1)}
         onSessionsLocalChange={updateLiveSessions}
-        onPendingOpen={(endpointId, sessionId) => {
-          pendingCollaborationDrafts.current.clear();
-          pendingOpen.current = { endpointId, sessionId };
-        }}
+        onPendingOpen={setPendingOpen}
         onPendingClear={(endpointId, sessionId) => {
           pendingCollaborationDrafts.current.clear();
           pendingOpen.current = { endpointId, sessionId, clear: true };
@@ -1261,19 +1281,14 @@ export default function App() {
         onToggleClipSync={(endpointId, connId, deviceName) => void toggleClipSync(endpointId, connId, deviceName)}
         onForwardsChanged={refreshForwards}
         onOpenSession={(target, id) => addTab(target.connId, target.info, target.code, id)}
-        onShowSessions={(target) => {
-          if (sessionTarget && sessionTarget.connId !== target.connId && !tabs.some((tab) => tab.connId === sessionTarget.connId))
-            void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
-          setSessionTarget(target);
-          setShowSettings(false);
-        }}
+        onShowSessions={showSessions}
         onSelectTab={(key) => {
           if (sessionTarget && !tabs.some((tab) => tab.connId === sessionTarget.connId))
             void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
           setActiveKey(key); setSessionTarget(null); setShowSettings(false);
         }}
-        onConnect={(code) => void connection.doConnect(code, connection.password)}
-        onConnectLan={(device) => void connection.connectLan(device)}
+        onConnect={connectByCode}
+        onConnectLan={connectLan}
         onHopConnected={(res) => onConnected(res.conn_id, res.info, res.code, res.path)}
         onRefresh={refresh}
       />}
@@ -1399,6 +1414,20 @@ export default function App() {
                   scanning={scanningNearby}
                   onSettings={() => setShowSettings(true)}
                   onConnect={() => setShowConnect(true)}
+                  cards={homeList.length ? (
+                    <DeviceCards
+                      ov={ov}
+                      devices={homeList}
+                      targets={homeTargets}
+                      paths={paths}
+                      busy={connection.busy}
+                      onConnect={connectByCode}
+                      onConnectLan={connectLan}
+                      onOpenSession={(target) => addTab(target.connId, target.info, target.code)}
+                      onShowSessions={showSessions}
+                      onPendingOpen={setPendingOpen}
+                    />
+                  ) : undefined}
                 />
               </Tabs.Panel>
               {tabs.map((tab) => (

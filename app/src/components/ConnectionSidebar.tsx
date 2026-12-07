@@ -27,6 +27,9 @@ const EXPANDED_DEVICES_KEY = "p2pcli.sidebar.expanded-devices";
 /** 本机那一行第一次出现时默认展开，之后听用户的 */
 const LOCAL_SEEDED_KEY = "p2pcli.sidebar.local-seeded";
 
+/** 侧边栏挂上时填好：别处（首页设备卡片）右键一台设备，弹出和侧边栏里一样的菜单 */
+export const deviceMenuBridge: { open?: (e: MouseEvent, endpointId: string) => void } = {};
+
 export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, clipSyncEndpoints = [], onToggleClipSync, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
   ov: Overview | null;
   liveSessions: Record<number, TerminalSessionSnapshot>;
@@ -273,10 +276,23 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
     const el = (e.target as HTMLElement).closest<HTMLElement>("[data-menu]");
     if (!el) return;
     const [kind, endpointId] = (el.dataset.menu ?? "").split(":");
+    const actions = menuActions(kind, endpointId);
+    if (actions.length) menu.open(e, actions);
+  };
+  // 首页的设备卡片右键时也弹这份菜单，两边一模一样
+  useEffect(() => {
+    deviceMenuBridge.open = (e, endpointId) => {
+      const kind = devices.some((d) => d.endpoint_id === endpointId) ? "device" : "nearby";
+      const actions = menuActions(kind, endpointId);
+      if (actions.length) menu.open(e, actions);
+    };
+    return () => { deviceMenuBridge.open = undefined; };
+  });
+  function menuActions(kind: string, endpointId: string): MenuAction[] {
     let actions: MenuAction[] = [];
     if (kind === "device") {
       const device = devices.find((d) => d.endpoint_id === endpointId);
-      if (!device) return;
+      if (!device) return [];
       const target = targetFor(endpointId);
       const offline = statuses.get(endpointId)?.state === "offline";
       actions = target
@@ -299,14 +315,14 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         { id: "forget", label: t("从连接历史移除"), icon: <Trash2 className="size-4" />, danger: true, separated: true, onAction: () => void forget(endpointId) },
       ];
     } else if (kind === "local") {
-      if (!localTarget) return;
+      if (!localTarget) return [];
       actions = [
         { id: "new", label: t("新建会话"), icon: <Plus className="size-4" />, onAction: () => onOpenSession(localTarget) },
         { id: "refresh", label: t("刷新会话"), icon: <RefreshCw className="size-4" />, onAction: onSessionsChanged },
       ];
     } else if (kind === "nearby") {
       const device = nearby.find((d) => d.endpoint_id === endpointId);
-      if (!device) return;
+      if (!device) return [];
       const target = targetFor(endpointId);
       actions = target
         ? [{ id: "new", label: t("新建会话"), icon: <Plus className="size-4" />, onAction: () => onOpenSession(target) }]
@@ -321,8 +337,8 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
       });
       actions = [...actions, ...sendActions(endpointId, !target && !device.online)];
     }
-    if (actions.length) menu.open(e, actions);
-  };
+    return actions;
+  }
 
   return (
     <aside id="connection-sidebar" className="connection-sidebar" data-collapsed={open ? undefined : ""} aria-label={t("连接历史")} onContextMenu={onContextMenu}>
