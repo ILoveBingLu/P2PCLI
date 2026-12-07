@@ -5,6 +5,7 @@ import Vision
 import VisionKit
 
 /// 扫码连接：扫电脑上 P2PCLI 显示的二维码（p2pcli://pair?…），里面有设备码和配对密码。
+/// 从底部弹出的面板里显示（顶到状态栏下面），不是全屏
 /// 用系统的扫码控件：iPhone Duo 开合、换屏时它自己换摄像头。扫不了（模拟器、没给相机权限）时可以从相册选二维码图片
 struct ScanScreen: View {
     @Environment(Core.self) private var core
@@ -69,13 +70,14 @@ struct ScanScreen: View {
             }
             .padding(.bottom, 20)
         }
-        .overlay(alignment: .topLeading) {
+        // 面板顶上有下拉条，关闭按钮放右上角，和别的面板一样
+        .overlay(alignment: .topTrailing) {
             Button { core.scanning = false } label: {
                 Icon("x", size: 20).foregroundStyle(.white).frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
             .heroCapsuleGlass(interactive: true)
-            .padding(16)
+            .padding(.top, 20).padding(.trailing, 16)
             .accessibilityLabel(t("关闭扫码"))
         }
         .task {

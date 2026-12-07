@@ -114,7 +114,13 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $core.prompt) { p in ConnectSheet(prompt: p) }
         .sheet(isPresented: $core.showSettings) { SettingsSheet() }
-        .fullScreenCover(isPresented: $core.scanning) { ScanScreen() }
+        // 扫码从底部弹出来，顶到状态栏下面为止，露出后面的页面，往下拉就关
+        .sheet(isPresented: $core.scanning) {
+            ScanScreen()
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(.black)
+        }
         .fullScreenCover(item: $core.screen) { s in RemoteScreenView(screen: s) }
         .alert(core.fileRequest.map { t("{{name}} 想发文件给你", ["name": $0.name]) } ?? "",
                isPresented: Binding(get: { core.fileRequest != nil }, set: { if !$0 { core.respondFiles(false) } }),

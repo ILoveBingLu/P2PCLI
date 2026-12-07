@@ -232,17 +232,30 @@ final class Core {
         connect(pair.code ?? pair.id, password: pair.password, endpointId: pair.id, name: pair.name.isEmpty ? nil : pair.name)
     }
 
+    /// 扫码页和连接面板都是从底部弹出的面板，同一时间只能弹一个：前一个收起来的动画走完再弹下一个，不然弹不出来
+    private static let sheetSwap: Duration = .milliseconds(450)
+
     /// 打开扫码页；从连接面板里点的先把面板关了
     func openScan() {
         guard connecting == nil else { return }
+        guard prompt != nil else {
+            scanning = true
+            return
+        }
         prompt = nil
-        scanning = true
+        Task {
+            try? await Task.sleep(for: Self.sheetSwap)
+            scanning = true
+        }
     }
 
     /// 扫码页里点“输入设备码”：换成连接面板
     func scanToManual() {
         scanning = false
-        prompt = ConnectPrompt()
+        Task {
+            try? await Task.sleep(for: Self.sheetSwap)
+            prompt = ConnectPrompt()
+        }
     }
 
     /// 扫到了电脑的二维码：关掉扫码页，用里面的设备码和密码去连
