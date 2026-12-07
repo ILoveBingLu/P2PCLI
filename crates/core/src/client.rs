@@ -669,12 +669,21 @@ impl RemoteHost {
             bail!("对方的 P2PCLI 版本较旧或系统不支持远程画面，请更新对方的 P2PCLI");
         }
         crate::screen::check_path_with_policy(&self.path(), &self.relay_policy.read().unwrap())?;
+        let mut open = open;
+        // 视频能走 WebRTC 就走：被连方也支持时回 started.webrtc，老版本不认得这项，照旧只走 QUIC
+        open.webrtc = crate::screen_rtc::enabled();
         let (send, mut recv) = self.open_stream(&Msg::ScreenOpen { open }).await?;
         // 对方可能要弹窗等主人点
         match timeout(APPROVE_TIMEOUT + Duration::from_secs(15), read_msg(&mut recv)).await.map_err(|_| anyhow!("对方一直没有响应"))?? {
             Msg::ScreenStarted { started } => {
                 let _ = send.set_priority(crate::screen::VIDEO_PRIORITY);
-                Ok((started, crate::screen::ScreenInput::new(send), crate::screen::ScreenOutput::new(recv)))
+                let input = crate::screen::ScreenInput::new(send);
+                let output = if started.webrtc {
+                    crate::screen::ScreenOutput::with_rtc(recv, &input).await
+                } else {
+                    crate::screen::ScreenOutput::new(recv)
+                };
+                Ok((started, input, output))
             }
             Msg::Error { message } => bail!("{message}"),
             other => bail!("意外的回复：{other:?}"),

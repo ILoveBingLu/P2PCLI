@@ -1523,6 +1523,7 @@ async fn run_rescue_screen(
         vdd_matched_display: None,
         service_control: false,
         host_privilege: None,
+        webrtc: false,
     };
     if out_tx
         .send(OutFrame::Control(RescueHostMsg::ScreenStarted { started }))
@@ -1795,6 +1796,7 @@ async fn run_rescue_screen(
                         encoder: slot.capture.encoder(),
                         encode_us: 0,
                         scale_percent: 100,
+                        webrtc: false,
                     };
                     if out_tx
                         .send(OutFrame::Control(RescueHostMsg::ScreenHost { msg }))

@@ -1898,6 +1898,8 @@ pub(crate) async fn screen_open(
         vdd_match,
         still_crisp,
         adaptive_resolution,
+        // open_screen 自己按本机支持填
+        webrtc: false,
     };
     let (started, mut input, mut output) = remote.open_screen(open).await.map_err(|e| format!("{e:#}"))?;
     let screen_id = state.next();

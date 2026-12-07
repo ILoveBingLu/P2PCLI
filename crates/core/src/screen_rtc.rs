@@ -1,0 +1,843 @@
+//! 远程画面的视频走 WebRTC（ICE 打洞 + DTLS 握手 + SRTP 加密 + RTP，丢包按 NACK 重传）。
+//!
+//! 只换视频帧的传输：解码配置、指针、键鼠、剪贴板、声音、统计都还走原来那条 QUIC 流，
+//! 码率和发帧节奏也还按观看方的帧确认来调（[`crate::screen`] 里的 RateControl）。
+//! 两边都用 str0m（纯 Rust），收到的帧交给各平台原来的解码器，界面不用改。
+//!
+//! 打洞：每个网卡地址绑一个 UDP 口当本机候选，IPv4 再向公共 STUN 问一下出口地址当反射候选；
+//! 不搭 TURN 中继。打不通、或者中途断了，视频自动回到 QUIC 那条路上，和没有 WebRTC 时一样。
+//! 信令（SDP、候选）借画面那条 QUIC 流传。
+//!
+//! 每帧第一个 RTP 包带一个自定义头扩展：帧序号、关键帧标记、解码配置代号、时间戳，
+//! 观看方靠它对上帧确认和解码配置。
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use str0m::bwe::{Bitrate, BweKind};
+use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::format::Codec;
+use str0m::media::{Direction, MediaKind, MediaTime, Mid};
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::{Extension, ExtensionSerializer, ExtensionValues};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::screen::VideoCodec;
+
+/// 自定义头扩展的名字和编号（两边都是本程序，编号写死）
+const FRAME_TAG_URI: &str = "urn:p2pcli:screen-frame:1";
+const FRAME_TAG_ID: u8 = 14;
+/// 一帧最多拆多少个包：4K 关键帧在高码率下几 MB，按 1100 字节一包算
+const MAX_FRAME_PACKETS: usize = 16 * 1024;
+/// 绑几个本机地址就够了（多网卡、虚拟网卡多的机器别绑一大堆）
+const MAX_SOCKETS: usize = 8;
+/// 公共 STUN：只用来问本机 IPv4 出口地址，不转发数据。`P2PCLI_STUN` 可以换（逗号分隔）
+const DEFAULT_STUN: &[&str] = &[
+    "stun.miwifi.com:3478",
+    "stun.chat.bilibili.com:3478",
+    "stun.cloudflare.com:3478",
+    "stun.l.google.com:19302",
+];
+/// 收到的帧排队多少个：解码跟不上时丢新帧并要关键帧，不越积越多
+pub(crate) const FRAME_QUEUE: usize = 64;
+
+/// 开关：`P2PCLI_SCREEN_WEBRTC=0` 关掉，视频只走 QUIC（排查用）
+pub fn enabled() -> bool {
+    !matches!(std::env::var("P2PCLI_SCREEN_WEBRTC").as_deref(), Ok("0") | Ok("off") | Ok("false"))
+}
+
+/// 两边之间传的信令
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum RtcSignal {
+    Offer { sdp: String },
+    Answer { sdp: String },
+    Candidate { candidate: String },
+}
+
+/// 一帧的身份：跟着 RTP 头扩展走
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameTag {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub key: bool,
+    /// 解码配置代号：被连方每发一次解码配置加一，观看方等配置到了再交出这帧
+    pub cfg_gen: u16,
+}
+
+const SEQ_BITS: u32 = 47;
+const SEQ_MASK: u64 = (1 << SEQ_BITS) - 1;
+
+impl FrameTag {
+    fn encode(&self) -> [u8; 16] {
+        let head = (self.seq & SEQ_MASK) | ((self.cfg_gen as u64 & 0x7FFF) << SEQ_BITS) | (u64::from(self.key) << 63);
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&head.to_be_bytes());
+        out[8..].copy_from_slice(&self.ts_us.to_be_bytes());
+        out
+    }
+    fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != 16 {
+            return None;
+        }
+        let head = u64::from_be_bytes(buf[..8].try_into().ok()?);
+        let ts_us = u64::from_be_bytes(buf[8..].try_into().ok()?);
+        Some(FrameTag { seq: head & SEQ_MASK, cfg_gen: ((head >> SEQ_BITS) & 0x7FFF) as u16, key: head >> 63 == 1, ts_us })
+    }
+}
+
+#[derive(Debug)]
+struct FrameTagSerializer;
+
+impl ExtensionSerializer for FrameTagSerializer {
+    fn write_to(&self, buf: &mut [u8], ev: &ExtensionValues) -> usize {
+        match ev.user_values.get::<FrameTag>() {
+            Some(tag) if buf.len() >= 16 => {
+                buf[..16].copy_from_slice(&tag.encode());
+                16
+            }
+            _ => 0,
+        }
+    }
+    fn parse_value(&self, buf: &[u8], ev: &mut ExtensionValues) -> bool {
+        match FrameTag::decode(buf) {
+            Some(tag) => {
+                ev.user_values.set(tag);
+                true
+            }
+            None => false,
+        }
+    }
+    fn is_video(&self) -> bool {
+        true
+    }
+    fn is_audio(&self) -> bool {
+        false
+    }
+}
+
+/// 收到的一帧（Annex B 格式，00 00 00 01 分隔）
+#[derive(Debug)]
+pub(crate) struct RtcFrame {
+    pub tag: FrameTag,
+    /// 和上一帧之间 RTP 包是连着的（中间没丢）
+    pub contiguous: bool,
+    pub data: Vec<u8>,
+}
+
+/// 两边共用的连接状态，给画面主循环读
+#[derive(Debug, Default)]
+pub(crate) struct RtcState {
+    connected: AtomicBool,
+    /// 用不了了（打洞超时、中途断了太久）：这次画面不再用
+    dead: AtomicBool,
+    keyframe_wanted: AtomicBool,
+    rtt_us: AtomicU64,
+    min_rtt_us: AtomicU64,
+    bwe_bps: AtomicU64,
+}
+
+impl RtcState {
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire) && !self.dead.load(Ordering::Acquire)
+    }
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+    pub fn kill(&self) {
+        self.dead.store(true, Ordering::Release);
+    }
+    pub fn take_keyframe_request(&self) -> bool {
+        self.keyframe_wanted.swap(false, Ordering::AcqRel)
+    }
+    /// （最小往返、当前往返、带宽估计）；还没量到时为空
+    pub fn link(&self) -> Option<(Duration, Duration, u64)> {
+        let rtt = self.rtt_us.load(Ordering::Relaxed);
+        let min = self.min_rtt_us.load(Ordering::Relaxed);
+        if rtt == 0 || min == 0 {
+            return None;
+        }
+        Some((Duration::from_micros(min), Duration::from_micros(rtt), self.bwe_bps.load(Ordering::Relaxed)))
+    }
+    fn set_rtt(&self, rtt: Duration) {
+        let us = (rtt.as_micros() as u64).max(1);
+        self.rtt_us.store(us, Ordering::Relaxed);
+        let min = self.min_rtt_us.load(Ordering::Relaxed);
+        if min == 0 || us < min {
+            self.min_rtt_us.store(us, Ordering::Relaxed);
+        }
+    }
+}
+
+enum Cmd {
+    Remote(RtcSignal),
+    Frame { tag: FrameTag, codec: VideoCodec, data: Vec<u8> },
+    Desired(u32),
+}
+
+/// 一端的 WebRTC：后台任务跑着，丢掉就关
+pub(crate) struct RtcLink {
+    cmd: mpsc::UnboundedSender<Cmd>,
+    pub state: Arc<RtcState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RtcLink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl RtcLink {
+    /// 被连方：等观看方的 offer。信令从 `sig_out` 发出去
+    pub async fn host(sig_out: mpsc::UnboundedSender<RtcSignal>, start_bitrate: u32) -> Result<Self> {
+        Self::start(Role::Host { start_bitrate }, sig_out, None).await
+    }
+
+    /// 观看方：发 offer，收到的帧从 `frames` 出来
+    pub async fn viewer(sig_out: mpsc::UnboundedSender<RtcSignal>, frames: mpsc::Sender<RtcFrame>) -> Result<Self> {
+        Self::start(Role::Viewer, sig_out, Some(frames)).await
+    }
+
+    async fn start(role: Role, sig_out: mpsc::UnboundedSender<RtcSignal>, frames: Option<mpsc::Sender<RtcFrame>>) -> Result<Self> {
+        let sockets = bind_sockets().await;
+        if sockets.is_empty() {
+            return Err(anyhow!("没有可用的网卡地址"));
+        }
+        let state = Arc::new(RtcState::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let driver = Driver::new(role, sockets, sig_out, frames, state.clone())?;
+        let task = tokio::spawn(driver.run(cmd_rx));
+        Ok(RtcLink { cmd: cmd_tx, state, task })
+    }
+
+    pub fn signal(&self, sig: RtcSignal) {
+        let _ = self.cmd.send(Cmd::Remote(sig));
+    }
+
+    /// 发一帧（带 4 字节长度前缀的 NAL 格式，和走 QUIC 时一样）
+    pub fn send_frame(&self, tag: FrameTag, codec: VideoCodec, data: &[u8]) {
+        let _ = self.cmd.send(Cmd::Frame { tag, codec, data: lengths_to_annexb(data) });
+    }
+
+    /// 被连方现在的目标码率：带宽估计按它去探
+    pub fn set_desired_bitrate(&self, bps: u32) {
+        let _ = self.cmd.send(Cmd::Desired(bps));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Host { start_bitrate: u32 },
+    Viewer,
+}
+
+struct Packet {
+    sock: usize,
+    from: SocketAddr,
+    data: Vec<u8>,
+}
+
+struct Driver {
+    rtc: Rtc,
+    role: Role,
+    sockets: Vec<Arc<UdpSocket>>,
+    locals: Vec<SocketAddr>,
+    sig_out: mpsc::UnboundedSender<RtcSignal>,
+    frames: Option<mpsc::Sender<RtcFrame>>,
+    state: Arc<RtcState>,
+    mid: Option<Mid>,
+    pending: Option<SdpPendingOffer>,
+    stun: Stun,
+    /// 观看方：帧队列满了丢过帧，下一帧要标成不连续
+    dropped: bool,
+    ever_connected: bool,
+    /// 上一帧的 RTP 时间：每帧必须不一样，不然收的那头会把两帧拼成一帧
+    last_rtp: u64,
+    started: Instant,
+    disconnected_at: Option<Instant>,
+}
+
+/// 打洞多久不通就放弃（视频继续走 QUIC）
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 接通以后断开这么久还没恢复就放弃
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+impl Driver {
+    fn new(
+        role: Role,
+        sockets: Vec<Arc<UdpSocket>>,
+        sig_out: mpsc::UnboundedSender<RtcSignal>,
+        frames: Option<mpsc::Sender<RtcFrame>>,
+        state: Arc<RtcState>,
+    ) -> Result<Self> {
+        let now = Instant::now();
+        let mut cfg = Rtc::builder()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_h265(true)
+            .set_extension(FRAME_TAG_ID, Extension::with_serializer(FRAME_TAG_URI, FrameTagSerializer))
+            .set_stats_interval(Some(Duration::from_secs(1)))
+            .set_reordering_size_video(MAX_FRAME_PACKETS)
+            .set_send_buffer_video(MAX_FRAME_PACKETS);
+        // 被连方开带宽估计：发包按估计的带宽匀着发（关键帧不一下子全砸出去），估计值也给码率控制参考。
+        // `P2PCLI_RTC_BWE=0` 关掉（排查用）：不估带宽、不匀速，包一出来就发
+        if let Role::Host { start_bitrate } = role
+            && !matches!(std::env::var("P2PCLI_RTC_BWE").as_deref(), Ok("0") | Ok("off"))
+        {
+            cfg = cfg.enable_bwe(Some(Bitrate::bps(start_bitrate.max(300_000) as u64)));
+        }
+        let mut rtc = cfg.build(now);
+        let locals: Vec<SocketAddr> = sockets.iter().filter_map(|s| s.local_addr().ok()).collect();
+        let mut cands = Vec::new();
+        for addr in &locals {
+            match Candidate::host(*addr, "udp") {
+                Ok(c) => {
+                    if let Some(c) = rtc.add_local_candidate(c) {
+                        cands.push(c.to_sdp_string());
+                    }
+                }
+                Err(e) => debug!(%addr, "本机候选不能用：{e}"),
+            }
+        }
+        let mut driver = Driver {
+            rtc,
+            role,
+            sockets,
+            locals,
+            sig_out,
+            frames,
+            state,
+            mid: None,
+            pending: None,
+            stun: Stun::default(),
+            dropped: false,
+            ever_connected: false,
+            last_rtp: 0,
+            started: now,
+            disconnected_at: None,
+        };
+        if let Role::Viewer = role {
+            let mut change = driver.rtc.sdp_api();
+            let mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            let (offer, pending) = change.apply().ok_or_else(|| anyhow!("生成 WebRTC offer 失败"))?;
+            driver.mid = Some(mid);
+            driver.pending = Some(pending);
+            let _ = driver.sig_out.send(RtcSignal::Offer { sdp: offer.to_sdp_string() });
+        }
+        for c in cands {
+            let _ = driver.sig_out.send(RtcSignal::Candidate { candidate: c });
+        }
+        Ok(driver)
+    }
+
+    async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
+        let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(1024);
+        let mut readers = Vec::new();
+        for (i, s) in self.sockets.iter().enumerate() {
+            let (s, tx) = (s.clone(), pkt_tx.clone());
+            readers.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                loop {
+                    match s.recv_from(&mut buf).await {
+                        Ok((n, from)) => {
+                            if tx.send(Packet { sock: i, from, data: buf[..n].to_vec() }).await.is_err() {
+                                return;
+                            }
+                        }
+                        // Windows 上对面口不通会收到 ICMP 引起的错误，忽略接着收
+                        Err(e) => {
+                            debug!("WebRTC 收包出错：{e}");
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                }
+            }));
+        }
+        drop(pkt_tx);
+        self.stun.start(&self.sockets).await;
+        let mut stun_tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            let deadline = match self.drain() {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!("WebRTC 出错，视频回到 QUIC：{e:#}");
+                    break;
+                }
+            };
+            if self.check_dead() {
+                break;
+            }
+            let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            tokio::select! {
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(cmd) => self.handle_cmd(cmd),
+                    None => break,
+                },
+                pkt = pkt_rx.recv() => match pkt {
+                    Some(p) => self.handle_packet(p),
+                    None => break,
+                },
+                _ = tokio::time::sleep(wait) => {
+                    if let Err(e) = self.rtc.handle_input(Input::Timeout(Instant::now())) {
+                        warn!("WebRTC 出错，视频回到 QUIC：{e:#}");
+                        break;
+                    }
+                }
+                _ = stun_tick.tick(), if self.stun.active() => self.stun.retry(&self.sockets),
+            }
+        }
+        self.state.kill();
+        self.state.connected.store(false, Ordering::Release);
+        self.rtc.disconnect();
+        for r in readers {
+            r.abort();
+        }
+    }
+
+    /// 超时没打通、或者断了太久：放弃，视频走 QUIC
+    fn check_dead(&mut self) -> bool {
+        if self.state.is_dead() {
+            return true;
+        }
+        let now = Instant::now();
+        if !self.ever_connected && now.duration_since(self.started) > CONNECT_TIMEOUT {
+            info!("WebRTC 打洞 {} 秒没接通，画面继续走 QUIC", CONNECT_TIMEOUT.as_secs());
+            return true;
+        }
+        if let Some(t) = self.disconnected_at
+            && now.duration_since(t) > RECONNECT_TIMEOUT
+        {
+            info!("WebRTC 断开 {} 秒没恢复，画面改走 QUIC", RECONNECT_TIMEOUT.as_secs());
+            return true;
+        }
+        false
+    }
+
+    /// 把 str0m 要发的包、事件都处理完，返回下次要叫醒它的时间
+    fn drain(&mut self) -> Result<Instant> {
+        loop {
+            match self.rtc.poll_output()? {
+                Output::Timeout(t) => return Ok(t),
+                Output::Transmit(t) => {
+                    let Some(i) = self.locals.iter().position(|a| *a == t.source) else {
+                        debug!(source = %t.source, "WebRTC 要从不认识的本机地址发包，跳过");
+                        continue;
+                    };
+                    // 发不出去（缓冲满）就算丢包，靠重传补
+                    let _ = self.sockets[i].try_send_to(&t.contents, t.destination);
+                }
+                Output::Event(e) => self.handle_event(e),
+            }
+        }
+    }
+
+    fn handle_event(&mut self, e: Event) {
+        match e {
+            Event::Connected => {
+                info!("WebRTC 接通了，画面改走 WebRTC");
+                self.ever_connected = true;
+                self.disconnected_at = None;
+                self.state.connected.store(true, Ordering::Release);
+            }
+            Event::IceConnectionStateChange(s) => {
+                debug!(?s, "WebRTC 连接状态");
+                match s {
+                    IceConnectionState::Disconnected => {
+                        if self.state.connected.swap(false, Ordering::AcqRel) {
+                            info!("WebRTC 断开，画面暂时回到 QUIC");
+                        }
+                        self.disconnected_at.get_or_insert_with(Instant::now);
+                    }
+                    IceConnectionState::Connected | IceConnectionState::Completed if self.ever_connected => {
+                        self.disconnected_at = None;
+                        if !self.state.connected.swap(true, Ordering::AcqRel) {
+                            info!("WebRTC 恢复，画面改回 WebRTC");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::MediaAdded(m) => {
+                if m.kind == MediaKind::Video && self.mid.is_none() {
+                    self.mid = Some(m.mid);
+                }
+            }
+            Event::MediaData(d) => self.on_media(d),
+            Event::KeyframeRequest(_) => self.state.keyframe_wanted.store(true, Ordering::Release),
+            Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                self.state.bwe_bps.store(estimate.as_u64(), Ordering::Relaxed);
+            }
+            Event::PeerStats(s) => {
+                if let Some(rtt) = s.rtt {
+                    self.state.set_rtt(rtt);
+                }
+            }
+            Event::MediaEgressStats(s) => {
+                if let Some(rtt) = s.rtt {
+                    self.state.set_rtt(rtt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_media(&mut self, d: str0m::media::MediaData) {
+        let Some(frames) = &self.frames else { return };
+        let Some(tag) = d.ext_vals.user_values.get::<FrameTag>().copied() else {
+            // 第一个包丢了、帧头扩展没收到：这帧对不上号，当丢了
+            self.dropped = true;
+            return;
+        };
+        let frame = RtcFrame { tag, contiguous: d.contiguous && !self.dropped, data: d.data.to_vec() };
+        match frames.try_send(frame) {
+            Ok(()) => self.dropped = false,
+            Err(mpsc::error::TrySendError::Full(_)) => self.dropped = true,
+            Err(mpsc::error::TrySendError::Closed(_)) => self.state.kill(),
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Remote(sig) => {
+                if let Err(e) = self.handle_signal(sig) {
+                    warn!("WebRTC 信令处理失败：{e:#}");
+                    self.state.kill();
+                }
+            }
+            Cmd::Frame { tag, codec, data } => {
+                if !self.state.connected() {
+                    return;
+                }
+                let Some(mid) = self.mid else { return };
+                let Some(writer) = self.rtc.writer(mid) else { return };
+                let want = match codec {
+                    VideoCodec::H264 => Codec::H264,
+                    VideoCodec::H265 => Codec::H265,
+                };
+                let Some(pt) = writer.payload_params().find(|p| p.spec().codec == want).map(|p| p.pt()) else {
+                    warn!(?codec, "WebRTC 没协商到这个编码格式，这次画面改走 QUIC");
+                    self.state.kill();
+                    return;
+                };
+                // RTP 时间按发出的时刻算（90 kHz），保证一帧一个
+                let mut rtp = (self.started.elapsed().as_micros() as u64).saturating_mul(9) / 100;
+                if rtp <= self.last_rtp {
+                    rtp = self.last_rtp + 1;
+                }
+                self.last_rtp = rtp;
+                let rtp_time = MediaTime::from_90khz(rtp);
+                if let Err(e) = writer.user_extension_value(tag).write(pt, Instant::now(), rtp_time, data) {
+                    debug!("WebRTC 发帧失败：{e}");
+                }
+            }
+            Cmd::Desired(bps) => {
+                if let Role::Host { .. } = self.role {
+                    let bps = bps as u64;
+                    // 最低不填：画面静止时不要拿填充包去探带宽
+                    self.rtc.bwe().set_bitrate(Bitrate::bps(0), Bitrate::bps(bps * 3 / 2));
+                }
+            }
+        }
+    }
+
+    fn handle_signal(&mut self, sig: RtcSignal) -> Result<()> {
+        match sig {
+            RtcSignal::Offer { sdp } => {
+                let offer = SdpOffer::from_sdp_string(&sdp).context("解析 offer")?;
+                let answer = self.rtc.sdp_api().accept_offer(offer).context("接受 offer")?;
+                let _ = self.sig_out.send(RtcSignal::Answer { sdp: answer.to_sdp_string() });
+            }
+            RtcSignal::Answer { sdp } => {
+                let answer = SdpAnswer::from_sdp_string(&sdp).context("解析 answer")?;
+                let pending = self.pending.take().ok_or_else(|| anyhow!("没发过 offer 却收到 answer"))?;
+                self.rtc.sdp_api().accept_answer(pending, answer).context("接受 answer")?;
+            }
+            RtcSignal::Candidate { candidate } => match Candidate::from_sdp_string(&candidate) {
+                Ok(c) => self.rtc.add_remote_candidate(c),
+                Err(e) => debug!("对方的候选解析不了：{e}"),
+            },
+        }
+        Ok(())
+    }
+
+    fn handle_packet(&mut self, p: Packet) {
+        let Some(&local) = self.locals.get(p.sock) else { return };
+        if let Some(mapped) = self.stun.on_packet(&p.data) {
+            match Candidate::server_reflexive(mapped, local, "udp") {
+                Ok(c) => {
+                    if let Some(c) = self.rtc.add_local_candidate(c) {
+                        debug!(%mapped, %local, "STUN 问到出口地址");
+                        let _ = self.sig_out.send(RtcSignal::Candidate { candidate: c.to_sdp_string() });
+                    }
+                }
+                Err(e) => debug!("反射候选不能用：{e}"),
+            }
+            return;
+        }
+        let Ok(recv) = Receive::new(Protocol::Udp, p.from, local, &p.data) else { return };
+        let input = Input::Receive(Instant::now(), recv);
+        if !self.rtc.accepts(&input) {
+            return;
+        }
+        if let Err(e) = self.rtc.handle_input(input) {
+            debug!("WebRTC 处理收到的包出错：{e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 本机地址
+
+fn usable_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast(),
+        // IPv6 只要全局地址（2000::/3）：链路本地要带网卡号，跨网也用不上
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xE000) == 0x2000,
+    }
+}
+
+async fn bind_sockets() -> Vec<Arc<UdpSocket>> {
+    let ips: Vec<IpAddr> = tokio::task::spawn_blocking(|| {
+        let mut ips = Vec::new();
+        for iface in netdev::get_interfaces() {
+            if !iface.is_up() || iface.is_loopback() {
+                continue;
+            }
+            ips.extend(iface.ipv4.iter().map(|n| IpAddr::V4(n.addr())));
+            ips.extend(iface.ipv6.iter().map(|n| IpAddr::V6(n.addr())));
+        }
+        ips
+    })
+    .await
+    .unwrap_or_default();
+    let mut seen = Vec::new();
+    // IPv4 排前面（一般有私网地址，局域网直接通；公网 IPv4 再靠 STUN），IPv6 全局地址随后
+    let mut ordered: Vec<IpAddr> = ips.iter().filter(|ip| ip.is_ipv4()).chain(ips.iter().filter(|ip| ip.is_ipv6())).copied().collect();
+    ordered.retain(usable_ip);
+    let mut out = Vec::new();
+    for ip in ordered {
+        if seen.contains(&ip) || out.len() >= MAX_SOCKETS {
+            continue;
+        }
+        seen.push(ip);
+        match bind_udp(SocketAddr::new(ip, 0)) {
+            Ok(s) => out.push(Arc::new(s)),
+            Err(e) => debug!(%ip, "WebRTC 绑本机地址失败：{e}"),
+        }
+    }
+    out
+}
+
+/// 收发缓冲：一个 4K 关键帧几 MB，按发包节奏也会成串到，缓冲太小就丢
+const SOCKET_BUFFER: usize = 8 << 20;
+
+fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if addr.is_ipv6() {
+        let _ = socket.set_only_v6(true);
+    }
+    // 系统不给这么大就用它给的
+    let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
+    let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
+    socket.bind(&addr.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// 是不是规规矩矩的“4 字节长度 + NAL”序列（长度刚好把整帧切完、没有空 NAL）。不是的话转不成 Annex B，不能走 WebRTC
+pub(crate) fn is_length_prefixed(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i < data.len() {
+        let Some(head) = data.get(i..i + 4) else { return false };
+        let len = u32::from_be_bytes(head.try_into().unwrap()) as usize;
+        if len == 0 || i + 4 + len > data.len() {
+            return false;
+        }
+        i += 4 + len;
+    }
+    !data.is_empty()
+}
+
+/// 带 4 字节长度前缀的 NAL 转成 Annex B（长度换成 00 00 00 01，长度一样，原地换）
+fn lengths_to_annexb(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    let mut i = 0;
+    while i + 4 <= out.len() {
+        let len = u32::from_be_bytes(out[i..i + 4].try_into().unwrap()) as usize;
+        out[i..i + 4].copy_from_slice(&[0, 0, 0, 1]);
+        i += 4 + len;
+    }
+    out
+}
+
+// ---------------------------------------------------------------- STUN：问本机 IPv4 出口地址
+
+const STUN_MAGIC: u32 = 0x2112_A442;
+
+#[derive(Default)]
+struct Stun {
+    servers: Vec<SocketAddr>,
+    /// 事务号 → 第几次发
+    pending: HashMap<[u8; 12], u8>,
+    tries: u8,
+    found: Vec<SocketAddr>,
+}
+
+impl Stun {
+    async fn start(&mut self, sockets: &[Arc<UdpSocket>]) {
+        if !sockets.iter().any(|s| s.local_addr().is_ok_and(|a| a.is_ipv4())) {
+            return;
+        }
+        let list: Vec<String> = match std::env::var("P2PCLI_STUN") {
+            Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            _ => DEFAULT_STUN.iter().map(|s| s.to_string()).collect(),
+        };
+        let lookups = list.into_iter().map(|host| async move {
+            tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(host)).await.ok().and_then(|r| r.ok())
+        });
+        for addrs in futures_util::future::join_all(lookups).await.into_iter().flatten() {
+            if let Some(a) = addrs.into_iter().find(|a| a.is_ipv4()) {
+                self.servers.push(a);
+            }
+        }
+        if self.servers.is_empty() {
+            debug!("STUN 服务器一个都解析不出来，只用本机地址打洞");
+        }
+        self.retry(sockets);
+    }
+
+    fn active(&self) -> bool {
+        !self.servers.is_empty() && self.tries < 4
+    }
+
+    fn retry(&mut self, sockets: &[Arc<UdpSocket>]) {
+        if !self.active() {
+            return;
+        }
+        self.tries += 1;
+        for s in sockets {
+            if !s.local_addr().is_ok_and(|a| a.is_ipv4()) {
+                continue;
+            }
+            for server in &self.servers {
+                let txid: [u8; 12] = rand::random();
+                let mut req = Vec::with_capacity(20);
+                req.extend_from_slice(&0x0001u16.to_be_bytes());
+                req.extend_from_slice(&0u16.to_be_bytes());
+                req.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+                req.extend_from_slice(&txid);
+                if s.try_send_to(&req, *server).is_ok() {
+                    self.pending.insert(txid, self.tries);
+                }
+            }
+        }
+    }
+
+    /// 是自己问的 STUN 回复：返回问到的出口地址（问到过的不再报）
+    fn on_packet(&mut self, buf: &[u8]) -> Option<SocketAddr> {
+        if buf.len() < 20 || u16::from_be_bytes([buf[0], buf[1]]) != 0x0101 || u32::from_be_bytes(buf[4..8].try_into().ok()?) != STUN_MAGIC {
+            return None;
+        }
+        let txid: [u8; 12] = buf[8..20].try_into().ok()?;
+        self.pending.remove(&txid)?;
+        let addr = parse_mapped(buf, &txid)?;
+        if self.found.contains(&addr) {
+            return None;
+        }
+        self.found.push(addr);
+        // 问到一个以后少问几次
+        self.tries = self.tries.max(3);
+        Some(addr)
+    }
+}
+
+fn parse_mapped(buf: &[u8], txid: &[u8; 12]) -> Option<SocketAddr> {
+    let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    let body = buf.get(20..20 + len)?;
+    let mut i = 0;
+    let mut plain = None;
+    while i + 4 <= body.len() {
+        let ty = u16::from_be_bytes([body[i], body[i + 1]]);
+        let alen = u16::from_be_bytes([body[i + 2], body[i + 3]]) as usize;
+        let v = body.get(i + 4..i + 4 + alen)?;
+        if (ty == 0x0020 || ty == 0x0001) && v.len() >= 8 && v[1] == 0x01 {
+            let mut port = u16::from_be_bytes([v[2], v[3]]);
+            let mut ip = [v[4], v[5], v[6], v[7]];
+            if ty == 0x0020 {
+                port ^= (STUN_MAGIC >> 16) as u16;
+                for (b, m) in ip.iter_mut().zip(STUN_MAGIC.to_be_bytes()) {
+                    *b ^= m;
+                }
+                return Some(SocketAddr::from((ip, port)));
+            }
+            plain = Some(SocketAddr::from((ip, port)));
+        }
+        let _ = txid;
+        i += 4 + alen.div_ceil(4) * 4;
+    }
+    plain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_tag_round_trip() {
+        let tag = FrameTag { seq: 123_456_789, ts_us: 9_876_543_210, key: true, cfg_gen: 77 };
+        assert_eq!(FrameTag::decode(&tag.encode()), Some(tag));
+        let tag = FrameTag { seq: SEQ_MASK, ts_us: u64::MAX, key: false, cfg_gen: 0x7FFF };
+        assert_eq!(FrameTag::decode(&tag.encode()), Some(tag));
+    }
+
+    #[test]
+    fn lengths_annexb_round_trip() {
+        let mut data = Vec::new();
+        for nal in [&[0x65u8, 1, 2, 3][..], &[0x41, 9, 9][..]] {
+            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            data.extend_from_slice(nal);
+        }
+        assert!(is_length_prefixed(&data));
+        assert!(!is_length_prefixed(&[0x65; 32]));
+        assert!(!is_length_prefixed(&[]));
+        let annexb = lengths_to_annexb(&data);
+        assert_eq!(annexb, vec![0, 0, 0, 1, 0x65, 1, 2, 3, 0, 0, 0, 1, 0x41, 9, 9]);
+        let back = crate::screen::annexb_to_lengths(&annexb, VideoCodec::H264);
+        assert_eq!(back.data, data);
+        assert!(back.key);
+    }
+
+    #[test]
+    fn stun_xor_mapped_address() {
+        let txid = [7u8; 12];
+        let ip = [203u8, 0, 113, 9];
+        let port = 54321u16;
+        let mut attr = vec![0x00, 0x01];
+        attr.extend_from_slice(&(port ^ (STUN_MAGIC >> 16) as u16).to_be_bytes());
+        for (b, m) in ip.iter().zip(STUN_MAGIC.to_be_bytes()) {
+            attr.push(b ^ m);
+        }
+        let mut msg = vec![0x01, 0x01];
+        msg.extend_from_slice(&((4 + attr.len()) as u16).to_be_bytes());
+        msg.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        msg.extend_from_slice(&txid);
+        msg.extend_from_slice(&0x0020u16.to_be_bytes());
+        msg.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&attr);
+        let mut stun = Stun::default();
+        stun.pending.insert(txid, 1);
+        assert_eq!(stun.on_packet(&msg), Some(SocketAddr::from((ip, port))));
+        // 同一个事务号不认第二次
+        assert_eq!(stun.on_packet(&msg), None);
+    }
+}

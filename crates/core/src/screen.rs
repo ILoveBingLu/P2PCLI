@@ -55,6 +55,8 @@ const PAUSE_CONNECTING_GRACE: Duration = Duration::from_millis(2500);
 const PAUSE_DIRECT_TO_RELAY_GRACE: Duration = Duration::from_millis(1200);
 /// 一帧画面最大多少字节。4K 关键帧在高码率下也就几 MB
 const MAX_SCREEN_FRAME: usize = 16 << 20;
+/// 走 WebRTC 时最早没确认的帧等这么久，就当这条路断了，回到 QUIC
+const RTC_STALL: Duration = Duration::from_secs(3);
 /// 视频流的优先级比终端低：同一条连接上终端的字先走
 pub const VIDEO_PRIORITY: i32 = -10;
 
@@ -798,6 +800,9 @@ pub struct ScreenOpen {
     /// 可选：会话启动即创建匹配观看端比例与 DPI 的专属虚拟显示器
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vdd_match: Option<crate::vdd::VddMatchRequest>,
+    /// 观看方能用 WebRTC 收视频（[`crate::screen_rtc`]）。`open_screen` 自己填，调用方不用管
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub webrtc: bool,
 }
 
 impl ScreenOpen {
@@ -884,6 +889,9 @@ pub struct ScreenStarted {
     /// 初始被控端权限与服务状态
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_privilege: Option<crate::vdd::HostPrivilegeStatus>,
+    /// 被连方要用 WebRTC 发视频：观看方发 offer 过来。为假时视频只走这条 QUIC 流
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub webrtc: bool,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -908,6 +916,8 @@ fn is_full_scale(v: &u8) -> bool {
 pub enum ViewerMsg {
     /// 收到了这一帧（和它之前的所有帧）
     Ack { seq: u64 },
+    /// WebRTC 信令（offer、候选）。只有被连方回了 `ScreenStarted.webrtc` 才发
+    Rtc { sig: crate::screen_rtc::RtcSignal },
     /// 解码出错或刚重新配置，要一个关键帧
     KeyFrame,
     Switch { display: String },
@@ -989,6 +999,9 @@ pub enum HostMsg {
         /// 弱网动态分辨率缩放比例（100 = 原比例，75 / 55 = 降采样；100 时省略以兼容旧协议）
         #[serde(default = "default_scale_percent", skip_serializing_if = "is_full_scale")]
         scale_percent: u8,
+        /// 这一秒视频走的是 WebRTC（假是走 QUIC）
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        webrtc: bool,
     },
     /// 指针挪了：相对当前屏幕的 0~1
     Cursor { x: f64, y: f64, visible: bool },
@@ -1025,7 +1038,36 @@ pub enum ScreenEvent {
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Wire {
     Host { msg: HostMsg },
-    Config { config: VideoConfig },
+    Config {
+        config: VideoConfig,
+        /// 解码配置代号：WebRTC 那条路上的帧带着它，观看方据此等配置先到
+        #[serde(default, rename = "gen", skip_serializing_if = "is_zero_u16")]
+        cfg_gen: u16,
+    },
+    /// WebRTC 信令（answer、候选）
+    Rtc { sig: crate::screen_rtc::RtcSignal },
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+/// 视频帧在流上的头：1 字节类型 + 4 字节长度 + 8 字节序号 + 8 字节时间戳 + 1 字节标志
+const VIDEO_HEADER_LEN: usize = VIDEO_FLAGS_OFFSET + 1;
+
+fn wire_buf(w: &Wire) -> Vec<u8> {
+    let body = serde_json::to_vec(w).unwrap_or_default();
+    let mut buf = Vec::with_capacity(5 + body.len());
+    buf.push(KIND_MSG);
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&body);
+    buf
+}
+
+/// 被连方发给写任务的东西：控制消息原样写进 QUIC 流；视频帧由写任务决定走 WebRTC 还是 QUIC
+enum Out {
+    Raw(Vec<u8>),
+    Video { buf: Vec<u8>, tag: crate::screen_rtc::FrameTag, codec: VideoCodec },
 }
 
 async fn write_raw<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, parts: &[&[u8]]) -> Result<()> {
@@ -1093,6 +1135,7 @@ fn direct(kind: PathKind) -> Result<(), PauseReason> {
     }
 }
 
+#[cfg(test)]
 fn is_video_keyframe_packet(buf: &[u8]) -> bool {
     buf.first() == Some(&KIND_VIDEO) && buf.get(VIDEO_FLAGS_OFFSET).is_some_and(|f| f & 1 == 1)
 }
@@ -2348,6 +2391,20 @@ where
     } else {
         crate::screen_keys::KeyProfile::Raw
     });
+    // 视频走 WebRTC：观看方支持、本机没关掉才开；开不起来就只走 QUIC
+    let (rtc_sig_tx, mut rtc_sig_rx) = mpsc::unbounded_channel::<crate::screen_rtc::RtcSignal>();
+    let rtc: Option<Arc<crate::screen_rtc::RtcLink>> = if open.webrtc && crate::screen_rtc::enabled() {
+        match crate::screen_rtc::RtcLink::host(rtc_sig_tx, rate.bitrate).await {
+            Ok(link) => Some(Arc::new(link)),
+            Err(e) => {
+                warn!("开不了 WebRTC，画面只走 QUIC：{e:#}");
+                None
+            }
+        }
+    } else {
+        drop(rtc_sig_tx);
+        None
+    };
     // 第一条用普通的控制消息格式回，观看方的 open_stream 按普通消息读
     crate::proto::write_msg(
         &mut send,
@@ -2375,6 +2432,7 @@ where
                 vdd_matched_display: matched_vdd_display.clone(),
                 service_control,
                 host_privilege: host_privilege.clone(),
+                webrtc: rtc.is_some(),
             },
         },
     )
@@ -2393,6 +2451,7 @@ where
     let inject_failed = Arc::new(AtomicBool::new(false));
     let reader = {
         let backend = backend.clone();
+        let reader_rtc = rtc.clone();
         let current_display = current_display.clone();
         let clip = clip.clone();
         let last_input_us = last_input_us.clone();
@@ -2441,6 +2500,11 @@ where
                                 inject_failed.store(true, Ordering::Relaxed);
                                 debug!("注入键鼠事件失败：{e:#}");
                             }
+                        }
+                    }
+                    Ok(Some(ViewerMsg::Rtc { sig })) => {
+                        if let Some(link) = &reader_rtc {
+                            link.signal(sig);
                         }
                     }
                     Ok(Some(ViewerMsg::TranslateKeys { on })) => {
@@ -2513,37 +2577,80 @@ where
     // 发：单独的任务，写满时只卡它自己
     // 写之前再看一眼线路：任何不可用状态（含 Relay 与 Connecting）均丢弃视频帧，绝不往 QUIC 不可撤回缓冲塞视频；
     // 一旦丢过视频帧，writer 本地在放行下一帧关键帧前持续跳过后续 P 帧并通知主循环补关键帧，防止参考链撕裂
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(4);
+    let (out_tx, mut out_rx) = mpsc::channel::<Out>(4);
     let writer_conn = conn.clone();
     let writer_policy = policy.clone();
     let writer_paused = Arc::new(AtomicBool::new(false));
     let writer_dropped_video = Arc::new(AtomicBool::new(false));
     let writer_paused_flag = writer_paused.clone();
     let writer_dropped_flag = writer_dropped_video.clone();
+    let writer_rtc = rtc.clone();
     let writer = tokio::spawn(async move {
         let mut wait_key = false;
-        while let Some(buf) = out_rx.recv().await {
-            if buf.first() == Some(&KIND_VIDEO) {
-                let blocked = writer_paused_flag.load(Ordering::Acquire)
-                    || writer_policy.read().unwrap().check(&path::current(&writer_conn)).is_err();
-                if blocked {
-                    wait_key = true;
-                    writer_dropped_flag.store(true, Ordering::Release);
-                    continue;
-                }
-                if wait_key {
-                    if !is_video_keyframe_packet(&buf) {
+        // 上一帧走的是不是 WebRTC：换路时要从关键帧重新开始
+        let mut last_via_rtc = false;
+        while let Some(out) = out_rx.recv().await {
+            let buf = match out {
+                Out::Raw(buf) => buf,
+                Out::Video { buf, tag, codec } => {
+                    let blocked = writer_paused_flag.load(Ordering::Acquire)
+                        || writer_policy.read().unwrap().check(&path::current(&writer_conn)).is_err();
+                    if blocked {
+                        wait_key = true;
+                        writer_dropped_flag.store(true, Ordering::Release);
                         continue;
                     }
-                    wait_key = false;
+                    let via_rtc = writer_rtc.as_ref().is_some_and(|r| r.state.connected());
+                    if via_rtc != last_via_rtc {
+                        last_via_rtc = via_rtc;
+                        if !tag.key {
+                            wait_key = true;
+                            writer_dropped_flag.store(true, Ordering::Release);
+                            continue;
+                        }
+                    }
+                    if wait_key {
+                        if !tag.key {
+                            continue;
+                        }
+                        wait_key = false;
+                    }
+                    if via_rtc && let Some(link) = &writer_rtc {
+                        let data = &buf[VIDEO_HEADER_LEN..];
+                        if crate::screen_rtc::is_length_prefixed(data) {
+                            link.send_frame(tag, codec, data);
+                            continue;
+                        }
+                        // 编码器吐的不是“长度 + NAL”，拆不成 RTP 包：这次画面不用 WebRTC
+                        warn!("画面帧格式不对，WebRTC 拆不了包，改走 QUIC");
+                        link.state.kill();
+                        last_via_rtc = false;
+                        if !tag.key {
+                            wait_key = true;
+                            writer_dropped_flag.store(true, Ordering::Release);
+                            continue;
+                        }
+                    }
+                    buf
                 }
-            }
+            };
             if send.write_all(&buf).await.is_err() {
                 return;
             }
         }
         let _ = send.shutdown().await;
     });
+    // WebRTC 信令（answer、候选）借这条流发给观看方
+    if rtc.is_some() {
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            while let Some(sig) = rtc_sig_rx.recv().await {
+                if out_tx.send(Out::Raw(wire_buf(&Wire::Rtc { sig }))).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
     // 指针：单独一个线程每 16 毫秒读一次（macOS 读指针样子要碰 AppKit，可能会阻塞一下），有变化才报
     let (cursor_tx, mut cursor_rx) = mpsc::channel::<CursorInfo>(4);
     if separate_cursor {
@@ -2577,6 +2684,11 @@ where
     let mut paused: Option<PauseReason> = None;
     let mut need_key = true;
     let mut last_config: Option<VideoConfig> = None;
+    // 解码配置代号：每发一次解码配置加一（WebRTC 帧带着它）
+    let mut cfg_gen: u16 = 0;
+    // 视频现在走不走 WebRTC：换路时清掉在途帧、从关键帧开始
+    let mut rtc_route = false;
+    let mut last_desired: u32 = 0;
     let mut frames_this_second = 0u32;
     let mut last_stats = Instant::now();
     // 上一秒读到的抓屏计数，和两次诊断日志之间最慢的一帧
@@ -2598,7 +2710,7 @@ where
         }
         buf
     };
-    let json = |w: &Wire| encode(KIND_MSG, &[&serde_json::to_vec(w).unwrap_or_default()]);
+    let json = |w: &Wire| Out::Raw(wire_buf(w));
 
     // 抓屏启动耗时后重读一次最新线路，同步修正中继码率上限并初始化暂停防抖状态机
     let post_start_eval = policy.read().unwrap().check(&path::current(&conn));
@@ -2646,6 +2758,19 @@ where
         if writer_dropped_video.swap(false, Ordering::AcqRel) {
             need_key = true;
             inflight.clear();
+        }
+        // WebRTC 接通、断开：视频换路，从关键帧重新开始；观看方丢了包要关键帧也在这里接
+        if let Some(link) = &rtc {
+            let now_rtc = link.state.connected();
+            if now_rtc != rtc_route {
+                rtc_route = now_rtc;
+                info!(webrtc = now_rtc, "远程画面换路：{}", if now_rtc { "视频改走 WebRTC" } else { "视频走 QUIC" });
+                need_key = true;
+                inflight.clear();
+            }
+            if link.state.take_keyframe_request() {
+                need_key = true;
+            }
         }
         let holding_video = debouncer.is_holding_video();
         // 能发就要下一帧（单次采样 loop_now，保证就绪判断与 pace_sleep 定时一致，无 250ms 空转缝隙）
@@ -2748,7 +2873,11 @@ where
                     && last_config.as_ref() != Some(config)
                 {
                     last_config = Some(config.clone());
-                    if out_tx.send(json(&Wire::Config { config: config.clone() })).await.is_err() { break Ok(()); }
+                    cfg_gen = (cfg_gen + 1) & 0x7FFF;
+                    if cfg_gen == 0 {
+                        cfg_gen = 1;
+                    }
+                    if out_tx.send(json(&Wire::Config { config: config.clone(), cfg_gen })).await.is_err() { break Ok(()); }
                 }
                 if last_config.is_none() {
                     // 还没有解码配置，这帧没法解，要关键帧
@@ -2761,7 +2890,11 @@ where
                 let flags = [u8::from(frame.key)];
                 let buf = encode(KIND_VIDEO, &[&head_seq, &ts, &flags, &frame.data]);
                 let bytes = buf.len();
-                if out_tx.send(buf).await.is_err() { break Ok(()); }
+                let tag = crate::screen_rtc::FrameTag { seq, ts_us: frame.ts_us, key: frame.key, cfg_gen };
+                let codec = last_config.as_ref().map_or(format.codec, |c| {
+                    if c.codec.starts_with("hvc1") || c.codec.starts_with("hev1") { VideoCodec::H265 } else { VideoCodec::H264 }
+                });
+                if out_tx.send(Out::Video { buf, tag, codec }).await.is_err() { break Ok(()); }
                 diag.frame(frame.key, bytes);
                 inflight.push_back(Inflight { seq, sent: Instant::now(), bytes });
                 frames_this_second += 1;
@@ -2784,6 +2917,8 @@ where
                     }
                 }
                 // 观看方解码出错或刚重建解码器：关键帧前面带上解码配置，让它重新配一遍
+                // 读消息的任务已经交给 WebRTC 了，到不了这里
+                Some(ViewerMsg::Rtc { .. }) => {}
                 Some(ViewerMsg::KeyFrame) => {
                     need_key = true;
                     last_config = None;
@@ -3265,10 +3400,26 @@ where
                     }
                     PauseAction::NoChange => {}
                 }
-                if let Some((min_rtt, srtt, link_bps)) = link_info(&conn) {
+                // 走 WebRTC 时按 WebRTC 那条路量到的往返和带宽估计算；还没量到就先用 QUIC 的
+                let rtc_link = rtc.as_ref().filter(|_| rtc_route).and_then(|l| l.state.link());
+                if let Some((min_rtt, srtt, link_bps)) = rtc_link.or_else(|| link_info(&conn)) {
                     rate.set_link(min_rtt, srtt, link_bps);
                 }
+                if let Some(link) = &rtc
+                    && rate.bitrate != last_desired
+                {
+                    last_desired = rate.bitrate;
+                    link.set_desired_bitrate(rate.bitrate);
+                }
                 let oldest = inflight.front().map(|f| f.sent.elapsed());
+                // 走 WebRTC 却好几秒没有确认：这条路可能悄悄断了，这次画面不再用它，回到 QUIC
+                if rtc_route
+                    && let Some(link) = &rtc
+                    && oldest.is_some_and(|age| age > RTC_STALL)
+                {
+                    warn!("WebRTC 上的画面 {} 秒没有确认，改走 QUIC", RTC_STALL.as_secs());
+                    link.state.kill();
+                }
                 if let Some(age) = oldest {
                     diag.max_oldest = diag.max_oldest.max(age);
                 }
@@ -3359,6 +3510,7 @@ where
                         encoder: running.as_ref().and_then(|r| r.capture.encoder()),
                         encode_us,
                         scale_percent: adaptive_scale.tier().percent(),
+                        webrtc: rtc_route,
                     };
                     let _ = out_tx.try_send(json(&Wire::Host { msg }));
                 }
@@ -3409,60 +3561,315 @@ where
 
 /// 观看方发消息的一头
 pub struct ScreenInput<S> {
-    send: S,
+    /// 和 WebRTC 信令、观看方自己补的确认共用这条流，一条消息整个写完才放开
+    send: Arc<tokio::sync::Mutex<S>>,
 }
 
 impl<S: AsyncWrite + Unpin> ScreenInput<S> {
     pub fn new(send: S) -> Self {
-        ScreenInput { send }
+        ScreenInput { send: Arc::new(tokio::sync::Mutex::new(send)) }
     }
     pub async fn send(&mut self, msg: &ViewerMsg) -> Result<()> {
-        write_json(&mut self.send, msg).await
+        write_json(&mut *self.send.lock().await, msg).await
     }
     pub async fn close(&mut self) {
-        let _ = self.send.shutdown().await;
+        let _ = self.send.lock().await.shutdown().await;
     }
 }
 
 /// 观看方收画面的一头
 pub struct ScreenOutput<R> {
-    recv: R,
+    recv: Option<R>,
+    merged: Option<Merged>,
+}
+
+/// 从 QUIC 流上读到的一条
+enum Incoming {
+    Host(HostMsg),
+    Config(VideoConfig, u16),
+    Rtc(crate::screen_rtc::RtcSignal),
+    Frame { seq: u64, ts_us: u64, key: bool, data: Bytes },
+}
+
+/// 读一条；不认识的跳过，流结束返回空
+async fn read_incoming<R: AsyncRead + Unpin>(recv: &mut R) -> Result<Option<Incoming>> {
+    loop {
+        let Some((kind, body)) = read_raw(recv).await? else { return Ok(None) };
+        match kind {
+            KIND_MSG => match serde_json::from_slice::<Wire>(&body) {
+                Ok(Wire::Host { msg }) => return Ok(Some(Incoming::Host(msg))),
+                Ok(Wire::Config { config, cfg_gen }) => return Ok(Some(Incoming::Config(config, cfg_gen))),
+                Ok(Wire::Rtc { sig }) => return Ok(Some(Incoming::Rtc(sig))),
+                Err(e) => {
+                    debug!("被连方发来不认识的控制消息，跳过：{e:#}");
+                    continue;
+                }
+            },
+            KIND_VIDEO => {
+                if body.len() < 17 {
+                    bail!("画面帧太短");
+                }
+                let seq = u64::from_be_bytes(body[0..8].try_into().unwrap());
+                let ts_us = u64::from_be_bytes(body[8..16].try_into().unwrap());
+                let key = body[16] & 1 == 1;
+                let data = Bytes::from(body).slice(17..);
+                return Ok(Some(Incoming::Frame { seq, ts_us, key, data }));
+            }
+            k => {
+                debug!("收到不认识的画面帧类型 {k}，跳过");
+                continue;
+            }
+        }
+    }
 }
 
 impl<R: AsyncRead + Unpin> ScreenOutput<R> {
     pub fn new(recv: R) -> Self {
-        ScreenOutput { recv }
+        ScreenOutput { recv: Some(recv), merged: None }
     }
 
     pub async fn next(&mut self) -> Result<Option<ScreenEvent>> {
+        if let Some(m) = self.merged.as_mut() {
+            return m.next().await;
+        }
+        let Some(recv) = self.recv.as_mut() else { return Ok(None) };
         loop {
-            let Some((kind, body)) = read_raw(&mut self.recv).await? else { return Ok(None) };
-            match kind {
-                KIND_MSG => match serde_json::from_slice::<Wire>(&body) {
-                    Ok(Wire::Host { msg }) => return Ok(Some(ScreenEvent::Host(msg))),
-                    Ok(Wire::Config { config }) => return Ok(Some(ScreenEvent::Config(config))),
-                    Err(e) => {
-                        debug!("被连方发来不认识的控制消息，跳过：{e:#}");
-                        continue;
-                    }
-                },
-                KIND_VIDEO => {
-                    if body.len() < 17 {
-                        bail!("画面帧太短");
-                    }
-                    let seq = u64::from_be_bytes(body[0..8].try_into().unwrap());
-                    let ts_us = u64::from_be_bytes(body[8..16].try_into().unwrap());
-                    let key = body[16] & 1 == 1;
-                    let data = Bytes::from(body).slice(17..);
-                    return Ok(Some(ScreenEvent::Frame { seq, ts_us, key, data }));
-                }
-                k => {
-                    debug!("收到不认识的画面帧类型 {k}，跳过");
-                    continue;
-                }
+            match read_incoming(recv).await? {
+                None => return Ok(None),
+                Some(Incoming::Host(msg)) => return Ok(Some(ScreenEvent::Host(msg))),
+                Some(Incoming::Config(config, _)) => return Ok(Some(ScreenEvent::Config(config))),
+                Some(Incoming::Rtc(_)) => continue,
+                Some(Incoming::Frame { seq, ts_us, key, data }) => return Ok(Some(ScreenEvent::Frame { seq, ts_us, key, data })),
             }
         }
     }
+}
+
+impl<R: AsyncRead + Unpin + Send + 'static> ScreenOutput<R> {
+    /// 被连方要用 WebRTC 发视频：开本机这头，视频从 WebRTC 和 QUIC 两条路上收，按帧序号合成一路。
+    /// 开不起来就只收 QUIC（被连方等不到 offer，过一会儿自己放弃 WebRTC）
+    pub async fn with_rtc<S: AsyncWrite + Unpin + Send + 'static>(recv: R, input: &ScreenInput<S>) -> Self {
+        let (frames_tx, frames_rx) = mpsc::channel(crate::screen_rtc::FRAME_QUEUE);
+        let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<crate::screen_rtc::RtcSignal>();
+        let link = match crate::screen_rtc::RtcLink::viewer(sig_tx, frames_tx).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!("开不了 WebRTC，画面只走 QUIC：{e:#}");
+                return ScreenOutput::new(recv);
+            }
+        };
+        // 观看方自己要发的：信令、替丢掉的帧补确认、要关键帧
+        let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<ViewerMsg>();
+        let send = input.send.clone();
+        let msg_task = tokio::spawn(async move {
+            while let Some(msg) = msg_rx.recv().await {
+                if write_json(&mut *send.lock().await, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let sig_msg = msg_tx.clone();
+        let sig_task = tokio::spawn(async move {
+            while let Some(sig) = sig_rx.recv().await {
+                if sig_msg.send(ViewerMsg::Rtc { sig }).is_err() {
+                    break;
+                }
+            }
+        });
+        // QUIC 流单独一个任务读，next() 里两边一起等也不会读断一半
+        let (quic_tx, quic_rx) = mpsc::channel::<Result<Incoming>>(8);
+        let mut recv = recv;
+        let reader = tokio::spawn(async move {
+            loop {
+                match read_incoming(&mut recv).await {
+                    Ok(Some(inc)) => {
+                        if quic_tx.send(Ok(inc)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(e) => {
+                        let _ = quic_tx.send(Err(e)).await;
+                        return;
+                    }
+                }
+            }
+        });
+        ScreenOutput {
+            recv: None,
+            merged: Some(Merged {
+                quic: quic_rx,
+                frames: frames_rx,
+                link: Some(link),
+                msg: msg_tx,
+                tasks: vec![msg_task, sig_task, reader],
+                last_seq: 0,
+                wait_key: false,
+                cfg_gen: 0,
+                held: VecDeque::new(),
+                last_key_req: None,
+            }),
+        }
+    }
+}
+
+/// 收到新解码配置之前先压着的 WebRTC 帧，最多这么多
+const MAX_HELD_FRAMES: usize = 120;
+/// 丢了帧要关键帧，最少隔这么久要一次
+const KEY_REQUEST_GAP: Duration = Duration::from_millis(500);
+
+/// WebRTC 和 QUIC 两条路收到的帧合成一路
+struct Merged {
+    quic: mpsc::Receiver<Result<Incoming>>,
+    frames: mpsc::Receiver<crate::screen_rtc::RtcFrame>,
+    link: Option<crate::screen_rtc::RtcLink>,
+    msg: mpsc::UnboundedSender<ViewerMsg>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// 交出去（或替它确认过）的最后一帧
+    last_seq: u64,
+    /// 丢过帧，等关键帧
+    wait_key: bool,
+    /// 收到的最新解码配置代号
+    cfg_gen: u16,
+    held: VecDeque<crate::screen_rtc::RtcFrame>,
+    last_key_req: Option<Instant>,
+}
+
+impl Drop for Merged {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// 15 位代号 a 比 b 新
+fn gen_newer(a: u16, b: u16) -> bool {
+    let d = a.wrapping_sub(b) & 0x7FFF;
+    d != 0 && d < 0x4000
+}
+
+impl Merged {
+    async fn next(&mut self) -> Result<Option<ScreenEvent>> {
+        loop {
+            if let Some(ev) = self.flush_held() {
+                return Ok(Some(ev));
+            }
+            tokio::select! {
+                biased;
+                inc = self.quic.recv() => match inc {
+                    None => return Ok(None),
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(Incoming::Rtc(sig))) => {
+                        if let Some(link) = &self.link {
+                            link.signal(sig);
+                        }
+                    }
+                    Some(Ok(Incoming::Host(msg))) => return Ok(Some(ScreenEvent::Host(msg))),
+                    Some(Ok(Incoming::Config(config, cfg_gen))) => {
+                        // 老被连方不带代号（0）：只会走 QUIC，代号用不上
+                        if cfg_gen != 0 {
+                            self.cfg_gen = cfg_gen;
+                        }
+                        return Ok(Some(ScreenEvent::Config(config)));
+                    }
+                    Some(Ok(Incoming::Frame { seq, ts_us, key, data })) => {
+                        if let Some(ev) = self.accept(seq, ts_us, key, true, data) {
+                            return Ok(Some(ev));
+                        }
+                    }
+                },
+                f = self.frames.recv(), if self.link.is_some() => match f {
+                    None => self.link = None,
+                    Some(f) => {
+                        if f.tag.cfg_gen != self.cfg_gen {
+                            if gen_newer(f.tag.cfg_gen, self.cfg_gen) && self.held.len() < MAX_HELD_FRAMES {
+                                self.held.push_back(f);
+                            } else {
+                                self.skip(f.tag.seq);
+                            }
+                            continue;
+                        }
+                        if let Some(ev) = self.accept_rtc(f) {
+                            return Ok(Some(ev));
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// 解码配置到了以后，把压着的帧放出来；比现在的配置还旧的扔掉
+    fn flush_held(&mut self) -> Option<ScreenEvent> {
+        while let Some(f) = self.held.front() {
+            if f.tag.cfg_gen == self.cfg_gen {
+                let f = self.held.pop_front().unwrap();
+                if let Some(ev) = self.accept_rtc(f) {
+                    return Some(ev);
+                }
+            } else if gen_newer(f.tag.cfg_gen, self.cfg_gen) {
+                return None;
+            } else {
+                let f = self.held.pop_front().unwrap();
+                self.skip(f.tag.seq);
+            }
+        }
+        None
+    }
+
+    fn accept_rtc(&mut self, f: crate::screen_rtc::RtcFrame) -> Option<ScreenEvent> {
+        // WebRTC 收到的是 Annex B，转回和 QUIC 上一样的带长度格式（不带参数集，参数集在解码配置里）
+        let data = annexb_to_lengths_any(&f.data);
+        self.accept(f.tag.seq, f.tag.ts_us, f.tag.key, f.contiguous, Bytes::from(data))
+    }
+
+    fn accept(&mut self, seq: u64, ts_us: u64, key: bool, contiguous: bool, data: Bytes) -> Option<ScreenEvent> {
+        if seq <= self.last_seq {
+            // 另一条路上已经交过更新的帧：这帧过时了
+            return None;
+        }
+        let gap = seq != self.last_seq + 1 || !contiguous;
+        if !key && (self.wait_key || gap) {
+            // 中间丢了帧，后面的 P 帧解不了：替它确认，等关键帧
+            self.wait_key = true;
+            self.skip(seq);
+            self.want_key();
+            return None;
+        }
+        self.wait_key = false;
+        self.last_seq = seq;
+        Some(ScreenEvent::Frame { seq, ts_us, key, data })
+    }
+
+    /// 不交给界面的帧也要确认，不然被连方以为还在路上，不再发新帧
+    fn skip(&mut self, seq: u64) {
+        if seq > self.last_seq {
+            self.last_seq = seq;
+            let _ = self.msg.send(ViewerMsg::Ack { seq });
+        }
+    }
+
+    fn want_key(&mut self) {
+        if self.last_key_req.is_some_and(|t| t.elapsed() < KEY_REQUEST_GAP) {
+            return;
+        }
+        self.last_key_req = Some(Instant::now());
+        debug!("WebRTC 丢了帧，要关键帧");
+        let _ = self.msg.send(ViewerMsg::KeyFrame);
+    }
+}
+
+/// Annex B 转成每个 NAL 带 4 字节长度，原样保留所有 NAL（不挑参数集，H.264、H.265 都适用）
+fn annexb_to_lengths_any(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 16);
+    for nal in split_annexb(data) {
+        if nal.is_empty() {
+            continue;
+        }
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    out
 }
 
 // ---------------------------------------------------------------- H.264 小工具（各平台的编码器都用）
@@ -4194,7 +4601,7 @@ mod tests {
         let legacy_started: ScreenStarted = serde_json::from_str(r#"{"displays":[],"display":"1","control":true}"#).unwrap();
         assert!(!legacy_started.adaptive_quality);
 
-        let full_stats = HostMsg::Stats { bitrate: 1_000_000, fps: 60, target_fps: 60, encoder: None, encode_us: 0, scale_percent: 100 };
+        let full_stats = HostMsg::Stats { bitrate: 1_000_000, fps: 60, target_fps: 60, encoder: None, encode_us: 0, scale_percent: 100, webrtc: false };
         let s = serde_json::to_string(&full_stats).unwrap();
         assert!(!s.contains("scale_percent"));
         let decoded: HostMsg = serde_json::from_str(r#"{"t":"stats","bitrate":1000000,"fps":60}"#).unwrap();
