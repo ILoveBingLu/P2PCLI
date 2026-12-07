@@ -26,9 +26,10 @@ pub struct WallpaperThumb {
 static CACHE: Mutex<Option<WallpaperThumb>> = Mutex::new(None);
 
 /// 读本机壁纸的小图。会读文件、解码、缩放，别在异步任务里直接调
-pub fn thumbnail() -> Option<WallpaperThumb> {
+/// fresh：对方手动刷新了，Mac 上不用留着的截图、重新截（30 秒内最多截一次）
+pub fn thumbnail(fresh: bool) -> Option<WallpaperThumb> {
     #[cfg(target_os = "macos")]
-    if let Some(live) = live_snapshot() {
+    if let Some(live) = live_snapshot(fresh) {
         return Some(live);
     }
     let path = source_path()?;
@@ -108,15 +109,17 @@ fn decode(path: &Path) -> anyhow::Result<image::DynamicImage> {
 /// 要有录屏权限（开远程控制时给过）；没有就不截，也不弹权限请求，退回读壁纸文件。
 /// 视频壁纸每次截都不一样，截一次留 20 分钟，免得对方每次来问都拿到新的
 #[cfg(target_os = "macos")]
-fn live_snapshot() -> Option<WallpaperThumb> {
+fn live_snapshot(fresh: bool) -> Option<WallpaperThumb> {
     use std::time::{Duration, Instant};
     static SNAP: Mutex<Option<(Instant, WallpaperThumb)>> = Mutex::new(None);
     const KEEP: Duration = Duration::from_secs(20 * 60);
+    /// 手动刷新最快多久重新截一次：免得有人狂点刷新，这台电脑一直在截屏
+    const FRESH_MIN: Duration = Duration::from_secs(30);
     if !objc2_core_graphics::CGPreflightScreenCaptureAccess() {
         return None;
     }
     if let Some((at, thumb)) = SNAP.lock().unwrap().as_ref()
-        && at.elapsed() < KEEP
+        && at.elapsed() < if fresh { FRESH_MIN } else { KEEP }
     {
         return Some(thumb.clone());
     }
@@ -283,13 +286,13 @@ mod tests {
     #[test]
     #[ignore]
     fn reads_this_machines_wallpaper() {
-        let thumb = thumbnail().expect("读不到本机壁纸");
+        let thumb = thumbnail(false).expect("读不到本机壁纸");
         let out = std::env::temp_dir().join("p2pcli-wallpaper-test.jpg");
         std::fs::write(&out, &thumb.jpeg).unwrap();
         println!("tag={} bytes={} -> {}", thumb.tag, thumb.jpeg.len(), out.display());
         assert!(thumb.jpeg.len() > 1000);
         // 第二次直接用缓存，标记不变
-        assert_eq!(thumbnail().unwrap().tag, thumb.tag);
+        assert_eq!(thumbnail(false).unwrap().tag, thumb.tag);
     }
 
     /// 在 Mac 真机上看“只有桌面背景”的截图对不对（要录屏权限）：
@@ -302,7 +305,7 @@ mod tests {
         let out = std::env::temp_dir().join("p2pcli-desktop-background.png");
         std::fs::write(&out, &shot.png).unwrap();
         println!("{}x{} -> {}", shot.width, shot.height, out.display());
-        let live = live_snapshot();
+        let live = live_snapshot(true);
         println!("live_snapshot: {:?}", live.as_ref().map(|t| (&t.tag, t.jpeg.len())));
     }
 

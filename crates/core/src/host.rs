@@ -189,8 +189,8 @@ pub trait HostDelegate: Send + Sync + 'static {
         Box::pin(async { false })
     }
     /// 本机壁纸的小图，配对过的设备在首页卡片上显示。会读文件、缩图，在阻塞线程上调。
-    /// 没有界面的、主人关掉了分享的，就是没有
-    fn wallpaper(&self) -> Option<WallpaperImage> {
+    /// fresh：对方手动刷新了，别用留着的截图（实现里要限频率）。没有界面的、主人关掉了分享的，就是没有
+    fn wallpaper(&self, _fresh: bool) -> Option<WallpaperImage> {
         None
     }
     /// 有设备要看本机画面，问主人（或按设置直接决定）；没有界面的默认不给看
@@ -709,9 +709,9 @@ impl Host {
                     }
                     PresenceReq::Sessions => PresenceResp::NotPaired,
                     // 壁纸和会话列表一样，只给配对过、受信任的设备
-                    PresenceReq::Wallpaper { have } if host.trust.contains(&remote) || host.paired.contains(&remote) => {
+                    PresenceReq::Wallpaper { have, fresh } if host.trust.contains(&remote) || host.paired.contains(&remote) => {
                         let delegate = host.delegate.clone();
-                        match tokio::task::spawn_blocking(move || delegate.wallpaper()).await.ok().flatten() {
+                        match tokio::task::spawn_blocking(move || delegate.wallpaper(fresh)).await.ok().flatten() {
                             Some(w) if have.as_deref() == Some(w.tag.as_str()) => PresenceResp::WallpaperSame,
                             Some(w) => {
                                 use base64::Engine as _;
