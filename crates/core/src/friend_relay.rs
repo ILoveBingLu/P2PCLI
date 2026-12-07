@@ -436,6 +436,52 @@ pub struct FriendRelayUsageView {
     pub total_bytes: u64,
 }
 
+/// 自动签发的口令（连通测试、自动借出）的标签前缀：这些由程序自己管，不列在手动签发的口令里
+pub const AUTO_TOKEN_PREFIX: &str = "自动·";
+
+/// 外面连不连得进本机的中继：请一台不在同一局域网的好友设备从它那边连一次才算数
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReachState {
+    /// 没开分享
+    #[default]
+    Idle,
+    /// 正在请好友测
+    Checking,
+    /// 好友从外面连通了
+    Reachable { url: String, witness: String, rtt_ms: Option<u64>, at: u64 },
+    /// 试过的好友都连不进来；hint 是按端口映射情况猜的原因
+    Unreachable { hint: String, tried: Vec<ReachAttempt>, at: u64 },
+    /// 没有能帮忙测的好友在线（要配对过、不在同一局域网、版本够新）
+    NoWitness { at: u64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReachAttempt {
+    pub url: String,
+    pub witness: String,
+    pub error: String,
+}
+
+/// 自动借给了谁、对方收没收
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LentPeerView {
+    pub endpoint_id: String,
+    pub name: String,
+    pub url: String,
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoShareView {
+    pub reach: ReachState,
+    pub lent: Vec<LentPeerView>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FriendRelayStatus {
     pub running: bool,
@@ -460,6 +506,9 @@ pub struct FriendRelayStatus {
     pub tokens: Vec<IssuedTokenView>,
     pub blocked_peers: Vec<BlockedPeerRecord>,
     pub hop_sessions: Vec<HopSessionView>,
+    /// 一键借出的进展：外面连不连得进来、自动借给了谁
+    #[serde(default)]
+    pub auto_share: AutoShareView,
 }
 
 struct FriendRelayRuntime {
@@ -729,6 +778,8 @@ pub struct FriendRelayManager {
     hop_sessions_fn: RwLock<Option<Arc<dyn Fn() -> Vec<HopSessionView> + Send + Sync>>>,
     /// 测试用回调：当流量熔断跳闸时立即通知
     on_quota_trip: RwLock<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// 一键借出的进展，由界面层的后台任务更新
+    auto_share: RwLock<AutoShareView>,
 }
 
 #[derive(Debug, Clone)]
@@ -789,6 +840,7 @@ impl FriendRelayManager {
             snapshot_meta: RwLock::new(None),
             hop_sessions_fn: RwLock::new(None),
             on_quota_trip: RwLock::new(None),
+            auto_share: RwLock::new(AutoShareView::default()),
         })
     }
 
@@ -1150,6 +1202,17 @@ impl FriendRelayManager {
         bound_endpoint_id: Option<&str>,
         ttl_secs: u64,
     ) -> Result<(IssuedTokenRecord, Option<String>, Option<RelayOfferCard>)> {
+        self.issue_token_at(label, bound_endpoint_id, ttl_secs, None)
+    }
+
+    /// 和 [`Self::issue_token`] 一样，但名片和链接里用指定的地址（好友实测连得通的那个），不用默认的第一个
+    fn issue_token_at(
+        &self,
+        label: &str,
+        bound_endpoint_id: Option<&str>,
+        ttl_secs: u64,
+        url: Option<&str>,
+    ) -> Result<(IssuedTokenRecord, Option<String>, Option<RelayOfferCard>)> {
         let ttl = ttl_secs.clamp(60, 30 * 24 * 3600);
         let bound = bound_endpoint_id
             .map(str::trim)
@@ -1221,7 +1284,12 @@ impl FriendRelayManager {
         };
 
         let cfg = self.config();
-        let meta = self.snapshot_meta.read().unwrap().clone();
+        let meta = self.snapshot_meta.read().unwrap().clone().map(|mut m| {
+            if let Some(url) = url {
+                m.primary_url = url.to_string();
+            }
+            m
+        });
         let (share_link, offer_card) = if let Some(meta) = meta {
             let relay_name = cfg
                 .display_name
@@ -1468,6 +1536,7 @@ impl FriendRelayManager {
             let tokens: Vec<IssuedTokenView> = persisted
                 .tokens
                 .iter()
+                .filter(|t| !t.label.starts_with(AUTO_TOKEN_PREFIX))
                 .map(|t| {
                     let share_link = meta.as_ref().and_then(|m| {
                         build_relay_link(&RelayEntry {
@@ -1514,6 +1583,7 @@ impl FriendRelayManager {
             .unwrap_or_default();
 
         let effective_per_client_mbps = self.runtime.effective_per_client_mbps();
+        let auto_share = self.auto_share();
 
         match meta {
             Some(meta) => FriendRelayStatus {
@@ -1533,6 +1603,7 @@ impl FriendRelayManager {
                 tokens,
                 blocked_peers,
                 hop_sessions,
+                auto_share: auto_share.clone(),
             },
             None => FriendRelayStatus {
                 running: false,
@@ -1551,6 +1622,7 @@ impl FriendRelayManager {
                 tokens,
                 blocked_peers,
                 hop_sessions,
+                auto_share,
             },
         }
     }
@@ -1572,6 +1644,95 @@ impl FriendRelayManager {
         card.lender_name = lender_name;
         Ok(card)
     }
+
+    /// 自动借出、连通测试用：给指定设备签一张只它能用的名片，地址用指定的那个。口令不列在手动签发的口令里
+    pub fn auto_card(
+        &self,
+        peer_endpoint_id: &str,
+        purpose: &str,
+        url: &str,
+        ttl_secs: u64,
+        lender_name: Option<String>,
+    ) -> Result<RelayOfferCard> {
+        if !self.is_running() {
+            bail!("本机好友共享中继没在运行");
+        }
+        let label = format!("{AUTO_TOKEN_PREFIX}{purpose}");
+        let (_rec, _link, card) = self.issue_token_at(&label, Some(peer_endpoint_id), ttl_secs, Some(url))?;
+        let mut card = card.ok_or_else(|| anyhow!("无法生成好友中继名片"))?;
+        card.lender_name = lender_name;
+        Ok(card)
+    }
+
+    /// 可以请外面的好友来测的地址：去掉本机回环、局域网地址（那些外面肯定连不上）
+    pub fn share_candidates(&self) -> Vec<String> {
+        let Some(meta) = self.snapshot_meta.read().unwrap().clone() else {
+            return Vec::new();
+        };
+        meta.reachable_urls.into_iter().filter(|u| url_is_public(u)).collect()
+    }
+
+    /// 外面连不进来时按端口映射的情况猜原因，给界面一句人话
+    pub fn unreachable_hint(&self) -> String {
+        let Some(meta) = self.snapshot_meta.read().unwrap().clone() else {
+            return "中继没在运行".into();
+        };
+        let p = &meta.pinhole;
+        let mapped_v4 = p
+            .ipv4_mapped_tcp
+            .as_deref()
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .and_then(|a| match a.ip() {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            });
+        let has_v6 = meta.reachable_urls.iter().any(|u| u.contains('[') && url_is_public(u));
+        match mapped_v4 {
+            Some(ip) if is_cgnat_or_private(ip) => {
+                "路由器开了端口，但路由器外面还有一层运营商级 NAT（拿到的不是公网 IP），外面连不进来".into()
+            }
+            Some(_) => "路由器开了端口，外面还是连不进来，可能是运营商级 NAT 或防火墙拦住了".into(),
+            None if has_v6 => "路由器没开 UPnP，IPv6 地址外面也连不进来（可能被路由器防火墙拦了）".into(),
+            None => "路由器没开 UPnP / NAT-PMP，也没有公网 IPv6，外面连不进来".into(),
+        }
+    }
+
+    pub fn auto_share(&self) -> AutoShareView {
+        self.auto_share.read().unwrap().clone()
+    }
+
+    pub fn set_reach(&self, reach: ReachState) {
+        self.auto_share.write().unwrap().reach = reach;
+    }
+
+    pub fn set_lent(&self, lent: Vec<LentPeerView>) {
+        self.auto_share.write().unwrap().lent = lent;
+    }
+}
+
+/// 读出好友中继口令里写的过期时间（不验签名），见 [`crate::relay::relay_token_expires_at`]
+pub fn token_expires_at(token: &str) -> Option<u64> {
+    crate::relay::relay_token_expires_at(token)
+}
+
+/// 中继地址的主机是不是外面能连的：不是回环、局域网、链路本地、运营商级 NAT 内网
+fn url_is_public(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else { return false };
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => !(v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || is_cgnat_or_private(v4)),
+        Some(url::Host::Ipv6(v6)) => {
+            let seg = v6.segments()[0];
+            !(v6.is_loopback() || v6.is_unspecified() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80)
+        }
+        Some(url::Host::Domain(d)) => d != "localhost",
+        None => false,
+    }
+}
+
+/// 私有地址或者运营商级 NAT 用的 100.64.0.0/10
+fn is_cgnat_or_private(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private() || (o[0] == 100 && (64..128).contains(&o[1]))
 }
 
 fn strip_brackets(host: &str) -> String {
@@ -1957,6 +2118,39 @@ mod tests {
         assert!(hour_in_window(10, 9, 17));
         assert!(!hour_in_window(17, 9, 17));
         assert!(hour_in_window(12, 0, 0));
+    }
+
+    /// 自动借出：能从口令里读出过期时间；自动签的口令不列在手动口令里；外面能连的地址才拿去请好友测
+    #[test]
+    fn auto_share_helpers() {
+        let dir = std::env::temp_dir().join(format!("p2pcli-fr-auto-{:x}", rand::random::<u64>()));
+        let me = SecretKey::generate().public();
+        let friend = SecretKey::generate().public();
+        let trust = Arc::new(TrustStore::open(&dir));
+        let paired = Arc::new(TrustStore::open_file(&dir, "paired.json"));
+        let mgr = FriendRelayManager::with_gate(&dir, me, trust, paired, FriendRelayConfig::default(), FixedGate::new(true, 12));
+
+        let (manual, _, _) = mgr.issue_token("给小明", Some(&friend.to_string()), 3600).unwrap();
+        let (auto, _, _) = mgr
+            .issue_token(&format!("{AUTO_TOKEN_PREFIX}借给 小明"), Some(&friend.to_string()), 7200)
+            .unwrap();
+        assert_eq!(token_expires_at(&manual.token), Some(manual.expires_at));
+        assert_eq!(token_expires_at(&auto.token), Some(auto.expires_at));
+        assert_eq!(token_expires_at("不是口令"), None);
+        let listed: Vec<String> = mgr.status(None).tokens.into_iter().map(|t| t.id).collect();
+        assert_eq!(listed, vec![manual.id.clone()]);
+        // 没在运行时签不了自动名片
+        assert!(mgr.auto_card(&friend.to_string(), "测试", "https://1.2.3.4:18443", 600, None).is_err());
+
+        assert!(url_is_public("https://183.192.37.139:18443"));
+        assert!(url_is_public("https://[2409:8a1e::1]:18443"));
+        assert!(!url_is_public("https://127.0.0.1:18443"));
+        assert!(!url_is_public("https://192.168.1.5:18443"));
+        assert!(!url_is_public("https://100.87.0.9:18443"));
+        assert!(!url_is_public("https://[fd00::1]:18443"));
+        assert!(!url_is_public("https://[fe80::1]:18443"));
+        assert!(is_cgnat_or_private("100.64.0.1".parse().unwrap()));
+        assert!(!is_cgnat_or_private("100.128.0.1".parse().unwrap()));
     }
 
     #[test]

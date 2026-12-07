@@ -4,10 +4,11 @@ import {
   Activity,
   Ban,
   Cable,
+  CheckCircle2,
+  ChevronRight,
   Copy,
   KeyRound,
   LoaderCircle,
-  Lock,
   Monitor,
   Network,
   Power,
@@ -25,6 +26,7 @@ import { Label, ListBox, Select, Switch, ToggleButton, ToggleButtonGroup } from 
 import { renderSVG } from "uqr";
 import {
   api,
+  type AutoShareView,
   type CreateFriendRelayTokenResult,
   type FriendRelayConfig,
   type FriendRelayStatus,
@@ -68,6 +70,122 @@ function ttlLabel(key: TtlPresetKey): string {
     case "30d":
       return t("30 天");
   }
+}
+
+/** 一键借出的进展：请外面的好友测过没有、结果怎样、自动借给了谁 */
+function AutoShareStatus({
+  view,
+  running,
+  nowSec,
+  disabled,
+}: {
+  view?: AutoShareView;
+  running: boolean;
+  nowSec: number;
+  disabled?: boolean;
+}) {
+  const [rechecking, setRechecking] = useState(false);
+  const reach = view?.reach ?? { state: "idle" as const };
+  const lent = view?.lent ?? [];
+  const recheck = async () => {
+    setRechecking(true);
+    try {
+      await api.friendRelayRecheck();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      window.setTimeout(() => setRechecking(false), 1500);
+    }
+  };
+  const checking = reach.state === "checking" || (running && reach.state === "idle");
+
+  return (
+    <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/20 p-3 text-xs">
+      <div className="flex items-start gap-2">
+        {checking ? (
+          <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin text-muted-foreground" />
+        ) : reach.state === "reachable" ? (
+          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
+        ) : reach.state === "unreachable" ? (
+          <Ban className="mt-0.5 size-4 shrink-0 text-destructive" />
+        ) : (
+          <Users className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+        )}
+        <div className="min-w-0 flex-1">
+          {checking && <div className="font-medium">{t("正在请在线的好友从外面连一次本机…")}</div>}
+          {reach.state === "reachable" && (
+            <>
+              <div className="font-medium">{t("外面连得进来")}</div>
+              <div className="mt-0.5 text-muted-foreground">
+                {reach.rtt_ms != null
+                  ? t("{{name}} 从外面连通了（{{ms}} ms）", { name: reach.witness, ms: reach.rtt_ms })
+                  : t("{{name}} 从外面连通了", { name: reach.witness })}
+                {" · "}
+                <code className="font-mono text-[11px]">{reach.url}</code>
+              </div>
+            </>
+          )}
+          {reach.state === "unreachable" && (
+            <>
+              <div className="font-medium">{t("外面连不进来，好友借不了")}</div>
+              <div className="mt-0.5 text-muted-foreground">{reach.hint}</div>
+              {reach.tried.length > 0 && (
+                <ul className="mt-1 flex flex-col gap-0.5 text-[11px] text-muted-foreground">
+                  {reach.tried.map((a, i) => (
+                    <li key={i} className="truncate">
+                      {a.witness} → <code className="font-mono">{a.url}</code>：{a.error}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="mt-1.5 text-muted-foreground">
+                {t("好友连不上你的时候，可以在设备列表里右键选“通过此好友跳板连接…”，经过一台两边都能直连的电脑转发。开着这个开关时，两边都是受信任设备的跳板请求会自动放行。")}
+              </div>
+            </>
+          )}
+          {reach.state === "no_witness" && (
+            <>
+              <div className="font-medium">{t("等一台好友的电脑在线后再测")}</div>
+              <div className="mt-0.5 text-muted-foreground">
+                {t("要一台配对过本机、不在同一个局域网、版本够新的电脑帮忙从外面连一次。有这样的设备上线后会自动测。")}
+              </div>
+            </>
+          )}
+        </div>
+        <Button type="button" size="xs" variant="ghost" disabled={disabled || rechecking || checking || !running} onClick={() => void recheck()}>
+          <RefreshCw data-icon="inline-start" className={rechecking ? "animate-spin" : undefined} />
+          {t("重新检测")}
+        </Button>
+      </div>
+
+      {reach.state === "reachable" && (
+        <div className="flex flex-col gap-1.5 border-t border-border pt-2">
+          <div className="font-medium">
+            {t("自动借给受信任的电脑（{{count}}）", { count: lent.filter((l) => l.accepted).length })}
+          </div>
+          {lent.length === 0 ? (
+            <div className="text-muted-foreground">{t("受信任的电脑在线时会自动收到，现在还没有在线的。")}</div>
+          ) : (
+            lent.map((l) => (
+              <div key={l.endpoint_id} className="flex flex-wrap items-center gap-1.5">
+                <span className="font-medium">{l.name}</span>
+                {l.accepted ? (
+                  <Badge variant="success">{t("已用上")}</Badge>
+                ) : (
+                  <Badge variant="outline">{t("没用上")}</Badge>
+                )}
+                <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                  {l.accepted
+                    ? t("{{days}} 天后自动续期", { days: Math.max(0, Math.ceil((l.expires_at - nowSec - 2 * 86_400) / 86_400)) })
+                    : l.message ?? ""}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function FriendRelaySection({
@@ -292,7 +410,7 @@ export function FriendRelaySection({
       <div className="flex flex-wrap items-start gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-semibold">{t("好友本机共享中继")}</h3>
+            <h3 className="text-sm font-semibold">{t("让好友借用我的网络")}</h3>
             {status?.running ? (
               status.quota_tripped_reason ? (
                 <Badge variant="destructive">{t("配额已熔断")}</Badge>
@@ -310,13 +428,13 @@ export function FriendRelaySection({
             </Badge>
           </div>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            {t("将本机作为好友中继分享给亲友：严格仅放行受信好友、已配对好友与短期邀请 Token，陌生人一律 403 拒绝。内置防 PCDN 限速与配额熔断。")}
+            {t("打开后会请在线的好友从外面连一次本机，连得进来就自动借给所有受信任的电脑，对方不用做任何设置。只放行受信任、配对过的设备；本机只转发加密数据，看不到对方的终端、文件和画面。")}
           </p>
         </div>
         <div className="flex items-center gap-2">
           {toggling && <LoaderCircle className="size-4 animate-spin text-muted-foreground" />}
           <Switch
-            aria-label={t("将本机作为好友中继分享给亲友")}
+            aria-label={t("让好友借用我的网络")}
             isSelected={status?.config.enabled ?? false}
             isDisabled={disabled || toggling}
             onChange={(val) => void toggleEnabled(val)}
@@ -328,14 +446,15 @@ export function FriendRelaySection({
         </div>
       </div>
 
-      {/* 端到端零知识隐私提示 */}
-      <Alert>
-        <Lock className="size-4" />
-        <AlertTitle>{t("端到端 QUIC 零知识转发保证")}</AlertTitle>
-        <AlertDescription>
-          {t("本机仅转发端到端加密数据包，无法解密也看不到亲友的终端命令、文件内容与屏幕画面。")}
-        </AlertDescription>
-      </Alert>
+      {/* 一键借出的进展：外面连不连得进来、借给了谁 */}
+      {status?.config.enabled && (
+        <AutoShareStatus
+          view={status.auto_share}
+          running={status.running}
+          nowSec={nowSec}
+          disabled={disabled}
+        />
+      )}
 
       {/* 暂停或配额熔断警告 */}
       {(status?.quota_tripped_reason || status?.paused_reason) && (
@@ -354,6 +473,13 @@ export function FriendRelaySection({
         </Alert>
       )}
 
+      {/* 地址、打洞、配额、口令、限速：一般不用动，收起来 */}
+      <details className="group rounded-lg border border-border">
+        <summary className="flex cursor-pointer select-none items-center gap-1.5 px-3 py-2 text-xs font-medium text-muted-foreground [&::-webkit-details-marker]:hidden">
+          <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+          {t("高级设置：地址、流量配额、手动签发口令、限速")}
+        </summary>
+        <div className="flex flex-col gap-4 border-t border-border p-3">
       {/* 运行地址、端口打洞与指纹详情 */}
       {status?.running && (
         <div className="grid gap-3 rounded-lg border border-border bg-muted/25 p-3 text-xs sm:grid-cols-2">
@@ -917,6 +1043,9 @@ export function FriendRelaySection({
           </FieldDescription>
         </div>
       )}
+
+        </div>
+      </details>
 
       {/* 邀请二维码弹窗 */}
       <Dialog open={!!qrModal} onOpenChange={(open) => !open && setQrModal(null)}>

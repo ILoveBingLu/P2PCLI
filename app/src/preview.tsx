@@ -9,6 +9,55 @@ import type {
 
 const s = new URLSearchParams(location.search).get("s") ?? "empty";
 
+/** s=relay-reachable / relay-unreachable / relay-nowitness / relay-checking：一键借出的几种状态 */
+function previewRelayShare() {
+  const now = Math.floor(Date.now() / 1000);
+  const reach =
+    s === "relay-reachable"
+      ? { state: "reachable", url: "https://58.182.78.44:18443", witness: "Forrest 的 Windows", rtt_ms: 86, at: now }
+      : s === "relay-unreachable"
+        ? {
+            state: "unreachable",
+            hint: "路由器开了端口，但路由器外面还有一层运营商级 NAT（拿到的不是公网 IP），外面连不进来",
+            tried: [
+              { url: "https://100.87.12.9:18443", witness: "Sam 的 Mac mini", error: "连不上 100.87.12.9:18443" },
+              { url: "https://[2409:8a1e:9742:3910::20a7]:18443", witness: "Sam 的 Mac mini", error: "连接超时" },
+            ],
+            at: now,
+          }
+        : s === "relay-nowitness"
+          ? { state: "no_witness", at: now }
+          : { state: "checking" };
+  return {
+    running: true,
+    reachable_urls: ["https://58.182.78.44:18443"],
+    primary_url: "https://58.182.78.44:18443",
+    tls_fingerprint: "a".repeat(64),
+    effective_per_client_mbps: 20,
+    pinhole: { ipv4_mapped_tcp: "58.182.78.44:18443", upnp_available: true, nat_pmp_available: false, pcp_v4_available: false, pcp_v6_supported: false, detail: "UPnP 已映射 TCP 18443" },
+    config: {
+      enabled: true, https_port: 18443, quic_port: 17842, per_client_mbps: 20, total_mbps: 40, daily_quota_mb: 5120,
+      monthly_quota_mb: 102400, max_concurrent_friends: 4, allow_screen: true, max_screen_mbps: 12, require_ac_power: false,
+      idle_only: false, idle_start_hour: 23, idle_end_hour: 8, auto_portmap: true,
+    },
+    usage: { day_key: "2026-12-07", month_key: "2026-12", day_bytes: 0, daily_limit_bytes: 5 * 1024 ** 3, month_bytes: 0, monthly_limit_bytes: 100 * 1024 ** 3, total_bytes: 0 },
+    active_peers: [],
+    tokens: [],
+    blocked_peers: [],
+    hop_sessions: [],
+    auto_share: {
+      reach,
+      lent:
+        s === "relay-reachable"
+          ? [
+              { endpoint_id: "x".repeat(64), name: "Forrest 的 Windows", url: "https://58.182.78.44:18443", accepted: true, at: now, expires_at: now + 7 * 86400 },
+              { endpoint_id: "y".repeat(64), name: "办公室 PC", url: "https://58.182.78.44:18443", accepted: false, message: "对方的 P2PCLI 版本太旧，不支持自动借出", at: now, expires_at: 0 },
+            ]
+          : [],
+    },
+  };
+}
+
 const ov: Overview = {
   name: "我的 MacBook Pro",
   platform: "macos",
@@ -1456,6 +1505,11 @@ mockIPC(
         previewSettings.agent_commands = args.agentCommands ?? {};
         ov.name = previewSettings.device_name ?? "我的 MacBook Pro";
         return null;
+      case "relay_auto_adopt":
+      case "set_relay_auto_adopt":
+        return (args as { enabled?: boolean })?.enabled ?? true;
+      case "friend_relay_recheck":
+        return null;
       case "relay_probe_pool": {
         const pool = args.pool ?? previewSettings.relay_pool;
         const custom = (pool.entries ?? []).map((e: any, i: number) => ({
@@ -1702,6 +1756,7 @@ mockIPC(
         );
       case "friend_relay_status":
       case "friend_relay_reset_quota":
+        if (s.startsWith("relay-")) return previewRelayShare();
         return {
           running: false,
           paused_reason: null,

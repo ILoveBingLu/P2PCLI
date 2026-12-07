@@ -1110,6 +1110,38 @@ export interface FriendRelayStatus {
   tokens: IssuedTokenView[];
   blocked_peers: BlockedPeerRecord[];
   hop_sessions: HopSessionView[];
+  /** 一键借出的进展：外面连不连得进来、自动借给了谁（旧版本没有这一项） */
+  auto_share?: AutoShareView;
+}
+
+/** 外面连不连得进本机中继：请一台不在同一局域网的好友设备从它那边连一次才算数 */
+export type ReachState =
+  | { state: "idle" }
+  | { state: "checking" }
+  | { state: "reachable"; url: string; witness: string; rtt_ms?: number | null; at: number }
+  | { state: "unreachable"; hint: string; tried: ReachAttempt[]; at: number }
+  | { state: "no_witness"; at: number };
+
+export interface ReachAttempt {
+  url: string;
+  witness: string;
+  error: string;
+}
+
+/** 自动借给了谁、对方收没收 */
+export interface LentPeerView {
+  endpoint_id: string;
+  name: string;
+  url: string;
+  accepted: boolean;
+  message?: string | null;
+  at: number;
+  expires_at: number;
+}
+
+export interface AutoShareView {
+  reach: ReachState;
+  lent: LentPeerView[];
 }
 
 export interface CreateFriendRelayTokenResult {
@@ -1908,6 +1940,11 @@ export const api = {
   friendRelayLendToPeer: (connId: number, peerName?: string | null, ttlSecs?: number | null) =>
     invoke<LendRelayResult>("friend_relay_lend_to_peer", { connId, peerName: peerName ?? null, ttlSecs: ttlSecs ?? null }),
   respondRelayOffer: (id: number, accept: boolean) => invoke<void>("respond_relay_offer", { id, accept }),
+  /** 马上请外面的好友重新测一次本机中继，测通了重新借出 */
+  friendRelayRecheck: () => invoke<void>("friend_relay_recheck"),
+  /** 受信任的设备借出的中继是否自动采用（默认是） */
+  relayAutoAdopt: () => invoke<boolean>("relay_auto_adopt"),
+  setRelayAutoAdopt: (enabled: boolean) => invoke<boolean>("set_relay_auto_adopt", { enabled }),
   respondHopRequest: (id: number, allow: boolean) => invoke<void>("respond_hop_request", { id, allow }),
   friendHopStopSession: (sessionId: number) => invoke<boolean>("friend_hop_stop_session", { sessionId }),
   friendHopRegisterStandby: (helper: string) => invoke<void>("friend_hop_register_standby", { helper }),
