@@ -366,11 +366,75 @@ mod host_impl {
         relay_state: Arc<StdMutex<RelayState>>,
         relay_running: Arc<StdMutex<bool>>,
         ctrl_routes: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>>>,
+        /// 自带浏览器的独立配置目录：没有现成 CDP 时，用本机已装的 Chrome/Edge 另开一个实例
+        browser_profile_dir: PathBuf,
+        browser_launch: Arc<AsyncMutex<()>>,
+        daily: Arc<DailyRelay>,
+    }
+
+    /// 本机已装的 Chromium 系浏览器候选路径，靠前的优先
+    #[cfg(target_os = "macos")]
+    fn browser_candidates() -> Vec<PathBuf> {
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(h) = dirs::home_dir() {
+            roots.push(h.join("Applications"));
+        }
+        let mut out = Vec::new();
+        for name in ["Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser"] {
+            for root in &roots {
+                out.push(root.join(format!("{name}.app")).join("Contents").join("MacOS").join(name));
+            }
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    fn browser_candidates() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for rel in [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Chromium\Application\chrome.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        ] {
+            for var in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] {
+                if let Some(base) = std::env::var_os(var) {
+                    out.push(PathBuf::from(base).join(rel));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn browser_candidates() -> Vec<PathBuf> {
+        let Some(path) = std::env::var_os("PATH") else {
+            return Vec::new();
+        };
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let mut out = Vec::new();
+        for name in [
+            "google-chrome",
+            "google-chrome-stable",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+        ] {
+            for d in &dirs {
+                out.push(d.join(name));
+            }
+        }
+        out
     }
 
     impl ManagerCore {
-        fn new() -> Self {
+        fn new(data_dir: &Path) -> Self {
             Self {
+                browser_profile_dir: data_dir.join("web-window-browser"),
+                browser_launch: Arc::new(AsyncMutex::new(())),
+                daily: Arc::new(DailyRelay::new()),
                 override_cdp_port: Arc::new(StdMutex::new(None)),
                 pending_initial_url: Arc::new(StdMutex::new(None)),
                 relay_state: Arc::new(StdMutex::new(RelayState::idle())),
@@ -414,6 +478,119 @@ mod host_impl {
             }
             let p = dirs::home_dir()?.join(".local").join("bin").join("cdp-relay");
             p.is_file().then_some(p)
+        }
+
+        fn find_browser_bin() -> Option<PathBuf> {
+            if let Ok(raw) = std::env::var("P2PCLI_BROWSER_BIN")
+                && !raw.trim().is_empty()
+            {
+                let p = PathBuf::from(raw.trim());
+                return p.is_file().then_some(p);
+            }
+            browser_candidates().into_iter().find(|p| p.is_file())
+        }
+
+        /// 自带浏览器实例当前的调试端口：启动参数给的是 0，浏览器把实际端口写在配置目录里
+        fn managed_browser_port(&self) -> Option<u16> {
+            let raw = std::fs::read_to_string(self.browser_profile_dir.join("DevToolsActivePort")).ok()?;
+            raw.lines().next()?.trim().parse::<u16>().ok().filter(|&p| p > 0)
+        }
+
+        async fn probe_managed_browser(&self, client: &reqwest::Client) -> Option<CdpEndpoint> {
+            let port = self.managed_browser_port()?;
+            let mut ep = self.probe_direct_cdp(client, port).await?;
+            ep.detail = "已就绪（P2PCLI 自动启动的浏览器）".into();
+            Some(ep)
+        }
+
+        /// 没有现成 CDP 时，用本机已装的 Chrome/Edge 带独立配置目录起一个实例。
+        /// 新版 Chrome 不允许在日常配置上开调试端口，所以必须是独立目录，登录状态与日常浏览器分开。
+        async fn ensure_managed_browser(&self) -> std::result::Result<CdpEndpoint, String> {
+            let _guard = self.browser_launch.lock().await;
+            let client = Self::build_http_client().map_err(|e| format!("{e:#}"))?;
+            if let Some(ep) = self.probe_managed_browser(&client).await {
+                return Ok(ep);
+            }
+            let Some(bin) = Self::find_browser_bin() else {
+                return Err("对方电脑上没找到 Chrome、Edge 这类浏览器，装一个就能用，不用再做别的设置".into());
+            };
+            if let Err(e) = std::fs::create_dir_all(&self.browser_profile_dir) {
+                return Err(format!("创建浏览器配置目录失败：{e}"));
+            }
+            let mut cmd = tokio::process::Command::new(&bin);
+            cmd.arg("--remote-debugging-port=0")
+                .arg(format!("--user-data-dir={}", self.browser_profile_dir.display()))
+                .arg("--no-first-run")
+                .arg("--no-default-browser-check")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(not(any(target_os = "macos", windows)))]
+            if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                cmd.arg("--headless=new");
+            }
+            cmd.arg("about:blank");
+            let mut child = cmd.spawn().map_err(|e| format!("启动浏览器失败（{}）：{e}", bin.display()))?;
+            // 浏览器留着给后面复用，这里只负责回收退出状态
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Some(ep) = self.probe_managed_browser(&client).await {
+                    debug!("已自动启动浏览器用于远程网页窗口：{}", bin.display());
+                    return Ok(ep);
+                }
+            }
+            Err(format!("已启动浏览器（{}），但调试端口一直没就绪", bin.display()))
+        }
+
+        /// 对方日常 Chrome 开了「允许远程调试」时的端点：已授权就绪，或者等对方点「允许」
+        async fn daily_endpoint(&self) -> Option<CdpEndpoint> {
+            if self.daily.disabled.load(Ordering::SeqCst) {
+                return None;
+            }
+            let connected = self.daily.current().is_some();
+            if !connected {
+                self.daily.available().await?;
+            }
+            let port = if connected { (*self.daily.server_port.lock().await).unwrap_or(0) } else { 0 };
+            let ready = connected && port > 0;
+            Some(CdpEndpoint {
+                backend: DAILY_BACKEND.into(),
+                port,
+                token: self.daily.token.clone(),
+                running: true,
+                upstream_connected: ready,
+                no_focus: false,
+                browser_ws_url: if ready { format!("ws://127.0.0.1:{port}/devtools/browser") } else { String::new() },
+                can_trigger_cdp_relay: true,
+                detail: if ready {
+                    "已就绪（对方的日常浏览器）".into()
+                } else {
+                    "对方 Chrome 已打开「允许远程调试」，请在对方电脑的 Chrome 上点一下「允许」".into()
+                },
+            })
+        }
+
+        /// 先探测现成的 CDP；什么都没有、也没指定端口时，自动起一个浏览器
+        async fn detect_or_launch_cdp_endpoint(&self) -> CdpEndpoint {
+            let mut ep = self.detect_cdp_endpoint(None).await;
+            if ep.backend == DAILY_BACKEND && !ep.upstream_connected {
+                self.daily.kick_connect(self.relay_state.clone());
+                return ep;
+            }
+            if ep.running || self.override_cdp_port.lock().unwrap().is_some() {
+                return ep;
+            }
+            match self.ensure_managed_browser().await {
+                Ok(launched) => launched,
+                Err(msg) => {
+                    ep.detail = msg;
+                    ep
+                }
+            }
         }
 
         async fn probe_cdp_share(&self, client: &reqwest::Client, port: u16, token: &str) -> Option<CdpEndpoint> {
@@ -509,7 +686,8 @@ mod host_impl {
 
         async fn detect_cdp_endpoint(&self, override_port: Option<u16>) -> CdpEndpoint {
             let port_pref = override_port.or_else(|| *self.override_cdp_port.lock().unwrap());
-            let relay_avail = Self::find_cdp_relay_bin().is_some();
+            let browser_avail = Self::find_browser_bin().is_some();
+            let relay_avail = Self::find_cdp_relay_bin().is_some() || browser_avail;
             let token = Self::read_cdp_share_token();
             let Ok(client) = Self::build_http_client() else {
                 return CdpEndpoint {
@@ -563,6 +741,14 @@ mod host_impl {
                 return direct;
             }
 
+            if let Some(daily) = self.daily_endpoint().await {
+                return daily;
+            }
+
+            if let Some(managed) = self.probe_managed_browser(&client).await {
+                return managed;
+            }
+
             if let Some(ep) = share_ep {
                 return ep;
             }
@@ -576,7 +762,9 @@ mod host_impl {
                 no_focus: false,
                 browser_ws_url: String::new(),
                 can_trigger_cdp_relay: relay_avail,
-                detail: if relay_avail {
+                detail: if browser_avail {
+                    "浏览器还没启动，打开网页时会自动启动对方电脑上的 Chrome / Edge".into()
+                } else if relay_avail {
                     "未检测到 cdp-share（9333）或浏览器调试端口（9222），可点击唤醒中继".into()
                 } else {
                     "未检测到浏览器 CDP（9333 cdp-share 或 9222 Chrome/Edge --remote-debugging-port=9222）".into()
@@ -585,6 +773,9 @@ mod host_impl {
         }
 
         async fn list_targets(&self, ep: &CdpEndpoint) -> Result<Vec<TargetItem>> {
+            if ep.backend == DAILY_BACKEND {
+                return Ok(Self::targets_from_json(self.daily.list_targets_json().await?));
+            }
             let client = Self::build_http_client()?;
             let url = format!("http://127.0.0.1:{}/json/list", ep.port);
             let mut req = client.get(&url);
@@ -597,6 +788,10 @@ mod host_impl {
             }
             let bytes = resp.bytes().await?;
             let list: Vec<serde_json::Value> = serde_json::from_slice(&bytes).context("解析标签列表 JSON 失败")?;
+            Ok(Self::targets_from_json(list))
+        }
+
+        fn targets_from_json(list: Vec<serde_json::Value>) -> Vec<TargetItem> {
             let mut items: Vec<TargetItem> = list
                 .into_iter()
                 .filter_map(|t| {
@@ -630,7 +825,7 @@ mod host_impl {
                 })
                 .collect();
             items.sort_by_key(|a| std::cmp::Reverse(a.is_gemini));
-            Ok(items)
+            items
         }
 
         async fn browser_rpc(&self, ep: &CdpEndpoint, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
@@ -869,14 +1064,37 @@ mod host_impl {
                 });
             }
 
-            let Some(bin) = Self::find_cdp_relay_bin() else {
+            if ep.backend == DAILY_BACKEND {
                 *self.relay_running.lock().unwrap() = false;
-                let mut rs = self.relay_state.lock().unwrap();
-                rs.status = "error".into();
-                rs.message = "当前设备未配置 ~/.local/bin/cdp-relay（可直接用浏览器 --remote-debugging-port=9222）".into();
-                rs.updated_at = Some(crate::store::now_secs());
+                self.daily.kick_connect(self.relay_state.clone());
+                let rs = self.relay_state.lock().unwrap().clone();
                 return serde_json::json!({
                     "started": false,
+                    "pending": true,
+                    "status": rs.status,
+                    "message": rs.message,
+                    "updatedAt": rs.updated_at,
+                });
+            }
+
+            let Some(bin) = Self::find_cdp_relay_bin() else {
+                let launched = self.ensure_managed_browser().await;
+                *self.relay_running.lock().unwrap() = false;
+                let mut rs = self.relay_state.lock().unwrap();
+                let started = launched.is_ok();
+                match launched {
+                    Ok(_) => {
+                        rs.status = "connected".into();
+                        rs.message = "已自动启动对方电脑上的浏览器".into();
+                    }
+                    Err(msg) => {
+                        rs.status = "error".into();
+                        rs.message = msg;
+                    }
+                }
+                rs.updated_at = Some(crate::store::now_secs());
+                return serde_json::json!({
+                    "started": started,
                     "status": rs.status,
                     "message": rs.message,
                     "updatedAt": rs.updated_at,
@@ -946,6 +1164,384 @@ mod host_impl {
         }
     }
 
+    // ---- 日常浏览器：走 Chrome 官方的「允许远程调试」开关（chrome://inspect/#remote-debugging）----
+    //
+    // 这种方式下浏览器只给一条浏览器级 WebSocket，没有 /json/list，也没有按标签页的地址，
+    // 而且每连一次对方都要点一次「允许」。所以这里只连一次，在本机回环上起一个带口令的小中继，
+    // 把这一条连接按会话分给现有的按标签页连接的代码用。
+
+    const DAILY_BACKEND: &str = "chrome-daily";
+
+    enum MuxPending {
+        Internal(oneshot::Sender<serde_json::Value>),
+        Client {
+            tx: mpsc::UnboundedSender<String>,
+            orig_id: serde_json::Value,
+        },
+        Ignore,
+    }
+
+    #[derive(Default)]
+    struct MuxShared {
+        next_id: u64,
+        pending: HashMap<u64, MuxPending>,
+        sessions: HashMap<String, mpsc::UnboundedSender<String>>,
+    }
+
+    #[derive(Clone)]
+    struct DailyUpstream {
+        tx: mpsc::UnboundedSender<String>,
+        shared: Arc<StdMutex<MuxShared>>,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        abort: AbortHandle,
+    }
+
+    impl DailyUpstream {
+        fn forward(&self, mut v: serde_json::Value, session: Option<&str>, pending: MuxPending) -> bool {
+            let id = {
+                let mut sh = self.shared.lock().unwrap();
+                sh.next_id += 1;
+                let id = sh.next_id;
+                sh.pending.insert(id, pending);
+                id
+            };
+            let Some(obj) = v.as_object_mut() else {
+                self.shared.lock().unwrap().pending.remove(&id);
+                return true;
+            };
+            obj.insert("id".into(), id.into());
+            if let Some(sid) = session {
+                obj.insert("sessionId".into(), sid.into());
+            }
+            self.tx.send(v.to_string()).is_ok()
+        }
+
+        async fn call(&self, method: &str, params: serde_json::Value, session: Option<&str>) -> Result<serde_json::Value> {
+            let (tx, rx) = oneshot::channel();
+            if !self.forward(serde_json::json!({ "method": method, "params": params }), session, MuxPending::Internal(tx)) {
+                bail!("与日常浏览器的连接已断开");
+            }
+            let v = tokio::time::timeout(Duration::from_secs(8), rx)
+                .await
+                .with_context(|| format!("日常浏览器调用超时: {method}"))?
+                .map_err(|_| anyhow!("与日常浏览器的连接已断开"))?;
+            if let Some(err) = v.get("error") {
+                bail!("{}", err.get("message").and_then(|m| m.as_str()).unwrap_or(method));
+            }
+            Ok(v.get("result").cloned().unwrap_or_else(|| serde_json::json!({})))
+        }
+    }
+
+    /// 上游连接的收发泵：按 id 把应答送回发起方，按 sessionId 把事件送给对应的标签页连接
+    async fn run_daily_upstream(
+        ws: CdpWsStream,
+        mut rx: mpsc::UnboundedReceiver<String>,
+        shared: Arc<StdMutex<MuxShared>>,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let (mut sink, mut stream) = ws.split();
+        loop {
+            tokio::select! {
+                out = rx.recv() => {
+                    let Some(text) = out else { break };
+                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                inc = stream.next() => {
+                    let text = match inc {
+                        Some(Ok(Message::Text(t))) => t,
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        Some(Ok(_)) => continue,
+                    };
+                    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                    if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
+                        let pending = shared.lock().unwrap().pending.remove(&id);
+                        match pending {
+                            Some(MuxPending::Internal(tx)) => {
+                                let _ = tx.send(v);
+                            }
+                            Some(MuxPending::Client { tx, orig_id }) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("id".into(), orig_id);
+                                    obj.remove("sessionId");
+                                }
+                                let _ = tx.send(v.to_string());
+                            }
+                            Some(MuxPending::Ignore) | None => {}
+                        }
+                        continue;
+                    }
+                    let sid = v.get("sessionId").and_then(|x| x.as_str()).map(ToString::to_string);
+                    if let Some(sid) = sid {
+                        let tx = shared.lock().unwrap().sessions.get(&sid).cloned();
+                        if let Some(tx) = tx {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.remove("sessionId");
+                            }
+                            let _ = tx.send(v.to_string());
+                        }
+                    } else if v.get("method").and_then(|x| x.as_str()) == Some("Target.detachedFromTarget")
+                        && let Some(gone) = v.get("params").and_then(|p| p.get("sessionId")).and_then(|x| x.as_str())
+                        && let Some(tx) = shared.lock().unwrap().sessions.remove(gone)
+                    {
+                        // 空串是给标签页连接的收尾信号
+                        let _ = tx.send(String::new());
+                    }
+                }
+            }
+        }
+        alive.store(false, Ordering::SeqCst);
+        let mut sh = shared.lock().unwrap();
+        for (_, p) in sh.pending.drain() {
+            if let MuxPending::Client { tx, .. } = p {
+                let _ = tx.send(String::new());
+            }
+        }
+        for (_, tx) in sh.sessions.drain() {
+            let _ = tx.send(String::new());
+        }
+    }
+
+    struct DailyRelay {
+        token: String,
+        server_port: AsyncMutex<Option<u16>>,
+        upstream: StdMutex<Option<DailyUpstream>>,
+        connecting: std::sync::atomic::AtomicBool,
+        /// 用户这一次选了「改用独立浏览器」
+        disabled: std::sync::atomic::AtomicBool,
+    }
+
+    impl DailyRelay {
+        fn new() -> Self {
+            Self {
+                token: hex::encode(rand::random::<[u8; 16]>()),
+                server_port: AsyncMutex::new(None),
+                upstream: StdMutex::new(None),
+                connecting: std::sync::atomic::AtomicBool::new(false),
+                disabled: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        /// 日常浏览器默认数据目录，开了开关的浏览器会在里面写 DevToolsActivePort
+        fn user_data_dirs() -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            #[cfg(target_os = "macos")]
+            if let Some(h) = dirs::home_dir() {
+                let base = h.join("Library").join("Application Support");
+                out.push(base.join("Google").join("Chrome"));
+                out.push(base.join("Microsoft Edge"));
+            }
+            #[cfg(windows)]
+            if let Some(base) = std::env::var_os("LocalAppData").map(PathBuf::from) {
+                out.push(base.join("Google").join("Chrome").join("User Data"));
+                out.push(base.join("Microsoft").join("Edge").join("User Data"));
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            if let Some(h) = dirs::home_dir() {
+                out.push(h.join(".config").join("google-chrome"));
+                out.push(h.join(".config").join("microsoft-edge"));
+            }
+            out
+        }
+
+        /// 读端口文件：第一行端口，第二行浏览器级 WebSocket 的路径
+        fn read_port_file() -> Option<(u16, String)> {
+            Self::user_data_dirs().into_iter().find_map(|dir| {
+                let raw = std::fs::read_to_string(dir.join("DevToolsActivePort")).ok()?;
+                let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+                let port = lines.next()?.parse::<u16>().ok().filter(|&p| p > 0)?;
+                let path = lines.next()?.to_string();
+                path.starts_with('/').then_some((port, path))
+            })
+        }
+
+        /// 开关开着且浏览器在跑。只试 TCP，不做 WebSocket 握手，免得对方弹授权框
+        async fn available(&self) -> Option<(u16, String)> {
+            let (port, path) = Self::read_port_file()?;
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+                .await
+                .ok()?
+                .ok()?;
+            Some((port, path))
+        }
+
+        fn current(&self) -> Option<DailyUpstream> {
+            let mut guard = self.upstream.lock().unwrap();
+            if guard.as_ref().is_some_and(|u| !u.alive.load(Ordering::SeqCst)) {
+                *guard = None;
+            }
+            guard.clone()
+        }
+
+        fn disconnect(&self) {
+            if let Some(up) = self.upstream.lock().unwrap().take() {
+                up.abort.abort();
+                up.alive.store(false, Ordering::SeqCst);
+                let mut sh = up.shared.lock().unwrap();
+                sh.pending.clear();
+                for (_, tx) in sh.sessions.drain() {
+                    let _ = tx.send(String::new());
+                }
+            }
+        }
+
+        async fn ensure_server(self: &Arc<Self>) -> Result<u16> {
+            let mut guard = self.server_port.lock().await;
+            if let Some(p) = *guard {
+                return Ok(p);
+            }
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .context("绑定日常浏览器中继端口失败")?;
+            let port = listener.local_addr()?.port();
+            let relay = self.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(serve_daily_client(relay.clone(), stream));
+                }
+            });
+            *guard = Some(port);
+            Ok(port)
+        }
+
+        /// 后台发起一次连接。对方 Chrome 会弹「允许」，握手一直等到对方点了为止
+        fn kick_connect(self: &Arc<Self>, relay_state: Arc<StdMutex<RelayState>>) {
+            if self.current().is_some() || self.connecting.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let set_state = move |status: &str, message: String| {
+                let mut rs = relay_state.lock().unwrap();
+                rs.status = status.into();
+                rs.message = message;
+                rs.updated_at = Some(crate::store::now_secs());
+            };
+            set_state("starting", "请在对方电脑的 Chrome 上点一下「允许」…".into());
+            let relay = self.clone();
+            tokio::spawn(async move {
+                let res: Result<()> = async {
+                    let (port, path) = relay.available().await.ok_or_else(|| anyhow!("对方 Chrome 没在运行，或没打开「允许远程调试」"))?;
+                    relay.ensure_server().await?;
+                    let url = format!("ws://127.0.0.1:{port}{path}");
+                    let ws = connect_local_ws_within(&url, "", Duration::from_secs(120)).await?;
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let shared = Arc::new(StdMutex::new(MuxShared::default()));
+                    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    let pump = tokio::spawn(run_daily_upstream(ws, rx, shared.clone(), alive.clone()));
+                    *relay.upstream.lock().unwrap() = Some(DailyUpstream {
+                        tx,
+                        shared,
+                        alive,
+                        abort: pump.abort_handle(),
+                    });
+                    Ok(())
+                }
+                .await;
+                relay.connecting.store(false, Ordering::SeqCst);
+                match res {
+                    Ok(()) => set_state("connected", "已连接对方的日常浏览器".into()),
+                    Err(e) => set_state("error", format!("没连上对方的日常浏览器（对方没点「允许」或已超时）：{e:#}")),
+                }
+            });
+        }
+
+        async fn list_targets_json(&self) -> Result<Vec<serde_json::Value>> {
+            let up = self.current().ok_or_else(|| anyhow!("与日常浏览器的连接已断开"))?;
+            let res = up.call("Target.getTargets", serde_json::json!({}), None).await?;
+            let infos = res.get("targetInfos").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            Ok(infos
+                .into_iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "id": t.get("targetId").cloned().unwrap_or_default(),
+                        "type": t.get("type").cloned().unwrap_or_default(),
+                        "title": t.get("title").cloned().unwrap_or_default(),
+                        "url": t.get("url").cloned().unwrap_or_default(),
+                    })
+                })
+                .collect())
+        }
+    }
+
+    /// 中继上的一条本机连接：/devtools/page/<id> 绑到一个标签页会话，其余当浏览器级连接
+    async fn serve_daily_client(relay: Arc<DailyRelay>, stream: TcpStream) {
+        let mut path = String::new();
+        let want = format!("Bearer {}", relay.token);
+        let cb = |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
+            // 只认带口令的连接；带 Origin 的是网页发起的，一律不接
+            let authed = req.headers().get("authorization").and_then(|v| v.to_str().ok()) == Some(want.as_str());
+            if !authed || req.headers().contains_key("origin") {
+                return Err(reject_ws(StatusCode::UNAUTHORIZED, "unauthorized"));
+            }
+            path = req.uri().path().to_string();
+            Ok(resp)
+        };
+        let Ok(Ok(ws)) = tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::accept_hdr_async(stream, cb)).await else {
+            return;
+        };
+        let (mut sink, mut incoming) = ws.split();
+        let Some(up) = relay.current() else {
+            let _ = sink.close().await;
+            return;
+        };
+        let (ctx, mut crx) = mpsc::unbounded_channel::<String>();
+        let mut session: Option<String> = None;
+        if let Some(raw_id) = path.strip_prefix("/devtools/page/") {
+            let target_id = url::form_urlencoded::parse(format!("x={raw_id}").as_bytes())
+                .next()
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            let attached = up
+                .call("Target.attachToTarget", serde_json::json!({ "targetId": target_id, "flatten": true }), None)
+                .await
+                .ok()
+                .and_then(|v| v.get("sessionId").and_then(|x| x.as_str()).map(ToString::to_string));
+            let Some(sid) = attached else {
+                let _ = sink.close().await;
+                return;
+            };
+            up.shared.lock().unwrap().sessions.insert(sid.clone(), ctx.clone());
+            session = Some(sid);
+        }
+        loop {
+            tokio::select! {
+                out = crx.recv() => {
+                    match out {
+                        Some(text) if !text.is_empty() => {
+                            if sink.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                inc = incoming.next() => {
+                    match inc {
+                        Some(Ok(Message::Text(text))) => {
+                            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                            let orig_id = v.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                            if !up.forward(v, session.as_deref(), MuxPending::Client { tx: ctx.clone(), orig_id }) {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+        if let Some(sid) = session {
+            up.shared.lock().unwrap().sessions.remove(&sid);
+            let _ = up.forward(
+                serde_json::json!({ "method": "Target.detachFromTarget", "params": { "sessionId": sid } }),
+                None,
+                MuxPending::Ignore,
+            );
+        }
+        let _ = sink.close().await;
+    }
+
     fn pick_best_gemini_target(targets: &[TargetItem]) -> Option<TargetItem> {
         let geminis: Vec<&TargetItem> = targets.iter().filter(|t| t.is_gemini).collect();
         if geminis.is_empty() {
@@ -967,6 +1563,10 @@ mod host_impl {
     }
 
     async fn connect_local_ws(ws_url: &str, token: &str) -> Result<CdpWsStream> {
+        connect_local_ws_within(ws_url, token, Duration::from_secs(5)).await
+    }
+
+    async fn connect_local_ws_within(ws_url: &str, token: &str, handshake: Duration) -> Result<CdpWsStream> {
         let parsed = Url::parse(ws_url).context("无效的本地 WebSocket 地址")?;
         if parsed.scheme() != "ws" {
             bail!("仅支持本地明文 ws:// 连接");
@@ -996,7 +1596,7 @@ mod host_impl {
         }
 
         let (ws, _) = tokio::time::timeout(
-            Duration::from_secs(5),
+            handshake,
             tokio_tungstenite::client_async_tls_with_config(req, tcp, None, Some(Connector::Plain)),
         )
         .await
@@ -3598,6 +4198,18 @@ mod host_impl {
                 let _ = write_http_response(&mut stream, code.0, code.1, "application/json; charset=utf-8", res.to_string().as_bytes(), false).await;
                 return;
             }
+            if head.path == "/api/cdp/use-managed" {
+                core.daily.disabled.store(true, Ordering::SeqCst);
+                core.daily.disconnect();
+                let res = core.ensure_managed_browser().await;
+                let body = match res {
+                    Ok(_) => serde_json::json!({ "started": true }),
+                    Err(msg) => serde_json::json!({ "started": false, "message": msg }),
+                }
+                .to_string();
+                let _ = write_http_response(&mut stream, 200, "OK", "application/json; charset=utf-8", body.as_bytes(), false).await;
+                return;
+            }
             if head.path == "/api/window/wake" {
                 let (ok, msg) = activate_remote_browser_window().await;
                 let body = serde_json::json!({ "ok": ok, "message": msg }).to_string();
@@ -3686,7 +4298,7 @@ mod host_impl {
             let _ = out_tx.send(Message::Text(v.to_string().into()));
         };
 
-        let ep = core.detect_cdp_endpoint(None).await;
+        let ep = core.detect_or_launch_cdp_endpoint().await;
         if !ep.running || !ep.upstream_connected {
             if let Some(old) = active_session.take() {
                 old.stop().await;
@@ -3830,7 +4442,7 @@ mod host_impl {
                     return;
                 };
                 let open_in_new = msg.get("newTab").and_then(|x| x.as_bool()).unwrap_or(false) || active_session.is_none();
-                let ep = core.detect_cdp_endpoint(None).await;
+                let ep = core.detect_or_launch_cdp_endpoint().await;
                 if !ep.running || !ep.upstream_connected {
                     send_json(serde_json::json!({ "type": "error", "message": ep.detail }));
                     return;
@@ -4102,9 +4714,9 @@ mod host_impl {
     }
 
     impl WebWindowManager {
-        pub fn new(_data_dir: &Path) -> Self {
+        pub fn new(data_dir: &Path) -> Self {
             Self {
-                core: ManagerCore::new(),
+                core: ManagerCore::new(data_dir),
                 state: AsyncMutex::new(None),
                 last_port: StdMutex::new(None),
             }
@@ -4127,6 +4739,7 @@ mod host_impl {
 
         pub async fn start(&self, req: WebWindowStartRequest) -> Result<WebWindowReadyInfo> {
             *self.core.override_cdp_port.lock().unwrap() = req.cdp_port;
+            self.core.daily.disabled.store(false, Ordering::SeqCst);
             let validated_url = match req.initial_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw) => Some(
                     normalize_web_url(raw)
@@ -4161,6 +4774,8 @@ mod host_impl {
             let srv = self.state.lock().await.take();
             *self.last_port.lock().unwrap() = None;
             *self.core.pending_initial_url.lock().unwrap() = None;
+            // 断开后对方 Chrome 上「正受到自动测试软件的控制」的提示条才会消失
+            self.core.daily.disconnect();
             if let Some(s) = srv {
                 s.accept_abort.abort();
                 let handles: Vec<AbortHandle> = s.conn_aborts.lock().unwrap().drain().map(|(_, h)| h).collect();

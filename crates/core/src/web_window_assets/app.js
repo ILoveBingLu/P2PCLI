@@ -110,6 +110,7 @@ const overlayTitle = document.getElementById('overlay-title');
 const overlayDesc = document.getElementById('overlay-desc');
 const btnWakeCdp = document.getElementById('btn-wake-cdp');
 const btnRetry = document.getElementById('btn-retry');
+const btnUseManaged = document.getElementById('btn-use-managed');
 const toastEl = document.getElementById('toast');
 
 let ws = null;
@@ -234,6 +235,7 @@ function setStatus(state, title, desc, showWakeBtn = false) {
   if (state === 'error' || state === 'needCdp') {
     statusDot.classList.add('is-error');
   }
+  if (state !== 'needCdp') btnUseManaged.classList.add('hidden');
   overlayTitle.textContent = title || '連線中…';
   overlayDesc.textContent = desc || '';
   btnWakeCdp.classList.toggle('hidden', !showWakeBtn);
@@ -753,8 +755,16 @@ function connectWsClient() {
         const msgText =
           msg?.message ||
           msg?.relayTrigger?.message ||
-          '遠端尚未偵測到可用的 CDP 服務（cdp-share 9333 或瀏覽器 9222）。';
-        setStatus('needCdp', '需要啟動或授權遠端瀏覽器 CDP 連線', msgText, canWake);
+          '遠端電腦上未找到可用的瀏覽器（需要 Chrome 或 Edge）。';
+        // 對方日常 Chrome 已開啟遠端偵錯：等對方點「允許」，同時給改用獨立瀏覽器的退路
+        const waitingDaily = msg?.status?.backend === 'chrome-daily';
+        if (waitingDaily) {
+          setStatus('needCdp', '等待對方在 Chrome 上點「允許」', msgText, false);
+          startCdpPolling();
+        } else {
+          setStatus('needCdp', '需要啟動或授權遠端瀏覽器 CDP 連線', msgText, canWake);
+        }
+        btnUseManaged.classList.toggle('hidden', !waitingDaily);
         break;
       }
       case 'targets': {
@@ -1465,6 +1475,26 @@ btnWakeCdp.addEventListener('click', () => {
 
 btnRetry.addEventListener('click', () => {
   connectWsClient();
+});
+
+btnUseManaged.addEventListener('click', async () => {
+  btnUseManaged.disabled = true;
+  stopCdpPolling();
+  overlayTitle.textContent = '正在啟動獨立瀏覽器…';
+  try {
+    const res = await fetch('/api/cdp/use-managed', { method: 'POST' });
+    const data = await res.json();
+    if (data?.started) {
+      btnUseManaged.classList.add('hidden');
+      sendWs({ type: 'reconnect', ...viewportConfig(true) });
+    } else {
+      overlayDesc.textContent = data?.message || '啟動獨立瀏覽器失敗';
+    }
+  } catch (err) {
+    overlayDesc.textContent = err?.message || '啟動獨立瀏覽器失敗';
+  } finally {
+    btnUseManaged.disabled = false;
+  }
 });
 
 syncPrefsUi();
