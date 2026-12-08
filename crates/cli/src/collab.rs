@@ -533,7 +533,7 @@ pub async fn run(cli: Cli, dir: &Path, json_output: bool) -> Result<ExitCode> {
                 "collab deliveries does not accept coordinator, project, session-file, or request-id");
             let mut result = None;
             let mut error = None;
-            control::request(dir, &control::Request::CollabDeliveries, |reply| match reply {
+            crate::runtime::request(dir, &control::Request::CollabDeliveries, |reply| match reply {
                 control::Reply::CollabDeliveries { deliveries } => result = Some(deliveries),
                 control::Reply::Error { message } => error = Some(message),
                 _ => {}

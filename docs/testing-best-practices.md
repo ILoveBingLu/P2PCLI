@@ -142,7 +142,7 @@
    - **Windows NSIS 覆盖安装 / 卸载**：在存在后台 `psmux.exe` 会话与已安装运行中 `P2PCLIService` 时运行新版 `*-setup.exe` 覆盖安装，确认不卡死在“文件被占用”、`*.old` 在更新/卸载后按 `/REBOOTOK` 清理、`service-ipc.token` 与固定数据目录正常工作。
    - **macOS 同证书保权限与只读卷防护**：确认 Release CI 使用同一 `MACOS_CERTIFICATE` 签名后，覆盖安装保留“录屏”与“辅助功能”系统权限；验证直接从 `/Volumes/...` DMG 或经 `AppTranslocation` 路径运行不会写入永久 `LaunchAgent` plist，移入 `/Applications` 后正常生效。
    - **Android 覆盖升级**：正式发版包必须使用同一个 Release Keystore 签名覆盖安装成功（注意：`ci/**` 分支构建的 APK 使用调试密钥签名，仅可用于卸载重装试玩，不可直接覆盖正式版）。
-   - **发布清单与产物校验**：跑通 `node --test scripts/check-app-release.test.mjs`，核对 `latest.json`（涵盖 11 个桌面更新条目、Linux 按 AppImage/DEB/RPM 隔离、Windows 便携版不进入自动更新清单）与 `SHA256SUMS`（含手机安装包在内的 30 个文件哈希完整无空文件）。
+   - **发布清单与产物校验**：跑通 `node --test scripts/check-app-release.test.mjs`，核对 `latest.json`（涵盖 11 个桌面更新条目、Linux 按 AppImage/DEB/RPM 隔离、Windows 便携版与独立纯命令行包不进入自动更新清单）与 `SHA256SUMS`（含手机安装包和 7 个独立命令行分发包在内的 37 个文件哈希完整无空文件）。
 
 #### 3.2.1 Canary 转正式版（`canary-*` → `main` / `vX.Y.Z`）强制跨版本兼容性矩阵门禁
 
@@ -277,7 +277,7 @@ pnpm run build:rescue
 - [ ] 已用独立 `P2PCLI_DATA_DIR` 验证旧版真实数据目录原位升级到新版后身份、受信设备与设置无损？
 - [ ] 已核对 Windows NSIS 在 `psmux.exe` / `P2PCLIService` 运行时覆盖安装与卸载 `.old` 清理逻辑？
 - [ ] 已核对 macOS 正式包沿用同一 `MACOS_CERTIFICATE` 保权限，且 `/Volumes/...` / `AppTranslocation` 不写永久 `LaunchAgent`？
-- [ ] 已核对 Android 正式包沿用同一 Release Keystore，且 `scripts/check-app-release.test.mjs` 通过（11 更新条目 / 30 哈希）？
+- [ ] 已核对 Android 正式包沿用同一 Release Keystore，且 `scripts/check-app-release.test.mjs` 通过（11 更新条目 / 37 哈希）？
 - [ ] 所有未在当前机器实测的跨版本二进制与 Windows 特权项是否已拆入待排实机验收单并写明边界？
 
 ### Checklist C：多 PR 并入整合分支 / 整合分支合入 `main` 必查 8 项

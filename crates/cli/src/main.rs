@@ -8,21 +8,31 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
+use p2pcli_core::channel::ReleaseChannel;
 use p2pcli_core::control::{self, Reply, Request};
 use p2pcli_core::files::{InboxItem, Transfer, TransferState};
 use p2pcli_core::node::KnownDevice;
 use p2pcli_core::presence::PresenceState;
 
 mod collab;
+mod daemon;
 mod fs;
+mod manage;
 mod mcp;
+mod net;
+mod runtime;
+mod shell;
 mod worker;
 
 /// 等对方同意超过这么久才提示，配对过的设备一般马上就收
 const WAITING_HINT_AFTER: Duration = Duration::from_millis(1500);
 
 #[derive(Parser)]
-#[command(name = "p2pcli", version, about = "让正在运行的 P2PCLI 发文件、拉文件、在别的设备上跑命令、直接读写别的设备上的文件、列设备、看收到的文件")]
+#[command(
+    name = "p2pcli",
+    version,
+    about = "纯命令行优先的 P2P 远控与开发协作工具：直接配对连接、管理无头守护进程、交互式终端、端口转发、远端命令执行与文件编辑"
+)]
 struct Cli {
     /// 输出 JSON，方便程序和 AI 读
     #[arg(long, global = true)]
@@ -30,6 +40,12 @@ struct Cli {
     /// P2PCLI 的数据目录，一般不用填；也可以用环境变量 P2PCLI_DATA_DIR
     #[arg(long, global = true, hide = true)]
     data_dir: Option<PathBuf>,
+    /// 指定读取/启动哪一个通道的数据目录（stable 或 canary）
+    #[arg(long, global = true, value_parser = ["stable", "canary"])]
+    channel: Option<String>,
+    /// 强制以纯命令行独立节点运行（若当前数据目录已有 GUI/守护进程则会直接报错，避免双实例冲突）
+    #[arg(long, global = true)]
+    standalone: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -38,8 +54,119 @@ struct Cli {
 enum Cmd {
     /// 项目、会话、任务、消息和产物协作
     Collab(collab::Cli),
+    /// 首次配对或主动连接一台新设备（支持 9 位设备码、p2pcli://pair、p2pcli://connect、双码邀请文本、公钥）
+    Connect {
+        /// 连接目标：设备码、完整口令文本、pair/connect 链接、设备名或公钥
+        target: String,
+        /// 配对密码（也可用环境变量 P2PCLI_PASSWORD）
+        #[arg(short = 'p', long)]
+        password: Option<String>,
+        /// 从标准输入读取一行配对密码（避免密码留在进程命令行）
+        #[arg(long)]
+        password_stdin: bool,
+        /// 同时把对方加入本机受信名单（方便双向免密直连）
+        #[arg(long)]
+        mutual: bool,
+    },
+    /// 无头守护进程管理（start / stop / status / run）
+    Daemon(daemon::DaemonArgs),
+    /// 查看本机设备码、公钥、牵线服务器状态，可选输出配对口令或自包含连接票据
+    Info {
+        /// 显示本机当前配对密码
+        #[arg(long)]
+        show_password: bool,
+        /// 输出一次性/固定配对链接（p2pcli://pair?...）
+        #[arg(long)]
+        pair_link: bool,
+        /// 输出不绑定单个牵线服务器的自包含连接票据（p2pcli://connect?...）
+        #[arg(long)]
+        ticket: bool,
+        /// 生成的连接票据内附带当前配对密码（需配合 --ticket 或自动启用 --ticket）
+        #[arg(long)]
+        include_password: bool,
+    },
+    /// 查看或管理本机配对密码
+    Password {
+        #[command(subcommand)]
+        cmd: manage::PasswordCmd,
+    },
     /// 列出知道的设备：在不在线、延迟、发文件要不要对方同意
     Devices,
+    /// 扫描并列出同一局域网里发现的 P2PCLI 设备
+    Nearby {
+        /// 不触发新一轮主动扫描，只返回当前缓存列表
+        #[arg(long)]
+        no_scan: bool,
+    },
+    /// 管理已知设备的历史记录与备注
+    Device {
+        #[command(subcommand)]
+        cmd: manage::DeviceCmd,
+    },
+    /// 管理受信设备名单（来连不用密码、不弹窗）
+    Trust {
+        #[command(subcommand)]
+        cmd: manage::TrustCmd,
+    },
+    /// 管理已配对（同意过）设备名单
+    Paired {
+        #[command(subcommand)]
+        cmd: manage::PairedCmd,
+    },
+    /// 查看当前连入本机的活跃远程会话
+    Sessions,
+    /// 强制断开一个连入本机的活跃会话
+    Kick { session: u64 },
+    /// 打开或附着对方（或 local）电脑上的交互式 PTY 终端
+    Shell {
+        /// 设备名、9 位设备码、公钥前缀，或写 local 连本机
+        device: String,
+        /// 附着到指定的持久化终端会话 ID（默认自动附着或新建）
+        #[arg(long)]
+        session: Option<String>,
+        /// 使用临时 PTY（不进 tmux/psmux 持久化列表）
+        #[arg(long)]
+        ephemeral: bool,
+    },
+    /// 管理对方（或 local）电脑上的持久化终端会话
+    Term {
+        #[command(subcommand)]
+        cmd: manage::TermCmd,
+    },
+    /// 列出对方（或 local）电脑上已安装的命令行 AI
+    Agents {
+        device: String,
+        /// 忽略缓存，重新扫描系统路径
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// 列出对方（或 local）正在监听的本地端口
+    Ports {
+        /// 目标设备（默认 local 查看本机）
+        #[arg(default_value = "local")]
+        target: String,
+    },
+    /// 把对方电脑上 localhost 的端口转发到本机 127.0.0.1（持续运行直到 Ctrl-C）
+    Forward {
+        device: String,
+        /// 对方本机监听的端口
+        remote_port: u16,
+        /// 本机绑定端口（默认与 remote_port 相同）
+        #[arg(long)]
+        local: Option<u16>,
+    },
+    /// 把本机端口或本机出口网络（借网）反向分享给对方（持续运行直到 Ctrl-C）
+    Reverse {
+        device: String,
+        /// 本机目标：写 `direct` 开启借网 HTTP 代理，或写端口号（如 7890）、host:port
+        local_target: String,
+        /// 让对方监听的端口（默认自动分配）
+        #[arg(long)]
+        remote: Option<u16>,
+        /// 代理协议提示：http 或 socks5
+        #[arg(long)]
+        proxy: Option<String>,
+    },
     /// 把文件或文件夹发给另一台设备，对方收好后打印文件在对方电脑上的路径
     Send {
         /// 设备名（可以只写一部分）、9 位设备码或公钥开头几位
@@ -48,7 +175,6 @@ enum Cmd {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
         /// 放到对方电脑上的这个目录（不存在会建，同名文件会被盖掉）；不写就放进对方的收件目录。
-        /// 要对方点过同意、勾了受信，或者这边连过它并记住了密码
         #[arg(long)]
         to: Option<String>,
     },
@@ -63,10 +189,25 @@ enum Cmd {
         #[arg(long)]
         to: Option<PathBuf>,
     },
+    /// 查看最近文件传输记录
+    Transfers,
+    /// 对另一台设备的屏幕截图并保存为本地 PNG 文件
+    Screenshot {
+        device: String,
+        /// 显示器 ID（默认主屏）
+        #[arg(long)]
+        display: Option<String>,
+        /// 按最大宽度缩放图片（像素）
+        #[arg(long)]
+        max_width: Option<u32>,
+        /// 保存路径（默认 ./p2pcli-screenshot-<时间戳>.png）
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
     /// 在另一台设备上跑一条命令，输出原样回来，退出码就是命令的退出码（超时 124，P2PCLI 自己出错 255）。
-    /// 命令交给对方的 shell 去解析，要引号自己写好，用法同 ssh。命令的输入是空的，不能交互
+    /// 支持用 `-p <密码>` 首次直连免先配对；命令交给对方的 shell 去解析，前面可加 -- 隔开
     Exec {
-        /// 设备名（可以只写一部分）、9 位设备码或公钥开头几位
+        /// 设备名、9 位设备码、配对口令/链接或公钥
         device: String,
         /// 命令在对方电脑上的哪个目录跑，默认是对方的用户目录
         #[arg(long)]
@@ -74,6 +215,15 @@ enum Cmd {
         /// 跑超过这么多秒就结束它
         #[arg(long)]
         timeout: Option<u64>,
+        /// 首次配对或免先 `connect` 时直接携带的配对密码（也可用 P2PCLI_PASSWORD）
+        #[arg(short = 'p', long)]
+        password: Option<String>,
+        /// 从标准输入读取一行配对密码
+        #[arg(long)]
+        password_stdin: bool,
+        /// 若本次触发首次连接，同时设为互相受信
+        #[arg(long)]
+        mutual: bool,
         /// 要跑的命令，前面加 -- 隔开
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -85,12 +235,32 @@ enum Cmd {
     Pipe {
         /// 设备名（可以只写一部分）、9 位设备码或公钥开头几位
         device: String,
-        /// 对方电脑 localhost 上的端口；写 ssh 是接对方的 SSH 服务（Mac、Linux 上不用开远程登录，
-        /// 用 P2PCLI 管的密钥免密码登录）
+        /// 对方电脑 localhost 上的端口；写 ssh 是接对方的 SSH 服务
         port: String,
     },
-    /// 作为 MCP 服务运行（stdio）：让 Cursor、Claude Desktop、Cline 这类 AI 直接操作别的设备。
-    /// 在 AI 的 MCP 设置里填命令 p2pcli、参数 mcp
+    /// 运行网络诊断与 IPv6 体检
+    Diag,
+    /// 管理与探测自建/分享中继节点池
+    Relay {
+        #[command(subcommand)]
+        cmd: net::RelayCmd,
+    },
+    /// 读取或修改 P2PCLI 配置（config.json，与桌面端共享并保留所有 GUI 字段）
+    Config {
+        #[command(subcommand)]
+        cmd: manage::ConfigCmd,
+    },
+    /// 为本机检测到的命令行 AI（Claude Code / Codex / Gemini CLI / Antigravity / Qwen）管理 p2pcli 技能说明
+    Skill {
+        #[command(subcommand)]
+        cmd: manage::SkillCmd,
+    },
+    /// 生成或安装 ~/.ssh/p2pcli_hosts SSH 代理配置
+    Ssh {
+        #[command(subcommand)]
+        cmd: manage::SshCmd,
+    },
+    /// 作为 MCP 服务运行（stdio）：让 Cursor、Claude Desktop、Cline 这类 AI 直接操作别的设备
     Mcp,
     /// 看最近收到的文件
     Inbox {
@@ -100,13 +270,15 @@ enum Cmd {
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
     // 跑命令时 p2pcli 自己出错用 255，和 ssh 一样，免得和命令自己的退出码混起来
     let failed = if matches!(cli.cmd, Cmd::Exec { .. }) { ExitCode::from(255) } else { ExitCode::FAILURE };
-    match run(cli).await {
+    let res = run(cli).await;
+    runtime::shutdown_standalone().await;
+    match res {
         Ok(code) => code,
         Err(e) => {
             if json {
@@ -120,9 +292,55 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
-    let dir = cli.data_dir.or_else(control::data_dir).ok_or_else(|| anyhow!("找不到 P2PCLI 的数据目录"))?;
+    let channel = match cli.channel.as_deref() {
+        Some("stable") => Some(ReleaseChannel::Stable),
+        Some("canary") => Some(ReleaseChannel::Canary),
+        Some(other) => bail!("未知发布通道：{other}（可选 stable 或 canary）"),
+        None => None,
+    };
+    runtime::init(runtime::RuntimeOpts {
+        data_dir: cli.data_dir,
+        channel,
+        standalone: cli.standalone,
+    });
+    let dir = runtime::resolve_data_dir()?;
     match cli.cmd {
         Cmd::Collab(options) => return collab::run(options, &dir, cli.json).await,
+        Cmd::Connect { target, password, password_stdin, mutual } => {
+            manage::connect(&dir, target, password, password_stdin, mutual, cli.json).await?;
+        }
+        Cmd::Daemon(args) => daemon::run(args, &dir, cli.json).await?,
+        Cmd::Info { show_password, pair_link, ticket, include_password } => {
+            manage::info(&dir, show_password, pair_link, ticket, include_password, cli.json).await?;
+        }
+        Cmd::Password { cmd } => manage::password(&dir, cmd, cli.json).await?,
+        Cmd::Nearby { no_scan } => manage::nearby(&dir, no_scan, cli.json).await?,
+        Cmd::Device { cmd } => manage::device(&dir, cmd, cli.json).await?,
+        Cmd::Trust { cmd } => manage::trust(&dir, cmd, cli.json).await?,
+        Cmd::Paired { cmd } => manage::paired(&dir, cmd, cli.json).await?,
+        Cmd::Sessions => manage::sessions(&dir, cli.json).await?,
+        Cmd::Kick { session } => manage::kick(&dir, session, cli.json).await?,
+        Cmd::Shell { device, session, ephemeral } => {
+            return shell::run(&dir, &device, session, ephemeral).await;
+        }
+        Cmd::Term { cmd } => manage::term(&dir, cmd, cli.json).await?,
+        Cmd::Agents { device, refresh } => manage::agents(&dir, device, refresh, cli.json).await?,
+        Cmd::Ports { target } => net::ports(&dir, target, cli.json).await?,
+        Cmd::Forward { device, remote_port, local } => {
+            net::forward(&dir, device, remote_port, local, cli.json).await?;
+        }
+        Cmd::Reverse { device, local_target, remote, proxy } => {
+            net::reverse(&dir, device, local_target, remote, proxy, cli.json).await?;
+        }
+        Cmd::Transfers => manage::transfers(&dir, cli.json).await?,
+        Cmd::Screenshot { device, display, max_width, output } => {
+            manage::screenshot(&dir, device, display, max_width, output, cli.json).await?;
+        }
+        Cmd::Diag => net::diag(&dir, cli.json).await?,
+        Cmd::Relay { cmd } => net::relay(&dir, cmd, cli.json).await?,
+        Cmd::Config { cmd } => manage::config(&dir, cmd, cli.json).await?,
+        Cmd::Skill { cmd } => manage::skill_cmd(cmd, cli.json)?,
+        Cmd::Ssh { cmd } => manage::ssh(&dir, cmd, cli.json).await?,
         Cmd::Fs(cmd) => return fs::run(cmd, &dir, cli.json).await,
         Cmd::Mcp => mcp::run(&dir).await?,
         Cmd::Pipe { device, port } => {
@@ -175,8 +393,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let to = std::path::absolute(to.unwrap_or_else(|| PathBuf::from(".")))?;
             transfer(&dir, Request::Pull { target: device, paths, to }, Verb::Pull, cli.json).await?
         }
-        Cmd::Exec { device, cwd, timeout, command } => {
-            let request = Request::Exec { target: device, command: command.join(" "), cwd, timeout_secs: timeout };
+        Cmd::Exec { device, cwd, timeout, password, password_stdin, mutual, command } => {
+            let pw = manage::resolve_password(password, password_stdin)?;
+            let request = Request::Exec {
+                target: device,
+                command: command.join(" "),
+                cwd,
+                timeout_secs: timeout,
+                password: pw,
+                mutual,
+            };
             return exec(&dir, request, cli.json).await;
         }
     }
@@ -186,7 +412,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 /// 标准输入输出接到对方电脑的端口上，直到一边关掉。标准输出只放对方端口来的字节
 async fn pipe(dir: &Path, device: &str, to: control::PipeTo) -> Result<()> {
     let mut hinted = false;
-    let (mut stream, relay) = control::open_pipe(dir, device, to, |message| {
+    let (mut stream, relay) = runtime::open_pipe(dir, device, to, |message| {
         // 对方可能要点同意：提示一次就好，免得刷屏
         if !hinted {
             eprintln!("p2pcli：{message}…");
@@ -206,18 +432,8 @@ async fn pipe(dir: &Path, device: &str, to: control::PipeTo) -> Result<()> {
 }
 
 /// 发一个请求，取第一条想要的回复；软件回了错误就报错
-async fn ask<T>(dir: &Path, req: Request, pick: impl Fn(Reply) -> Option<T>) -> Result<T> {
-    let (mut out, mut err) = (None, None);
-    control::request(dir, &req, |reply| match reply {
-        Reply::Error { message } => err = Some(message),
-        other if out.is_none() => out = pick(other),
-        _ => {}
-    })
-    .await?;
-    if let Some(message) = err {
-        bail!(message);
-    }
-    out.ok_or_else(|| anyhow!("P2PCLI 没有回结果"))
+async fn ask<T>(dir: &Path, req: Request, pick: impl FnMut(Reply) -> Option<T>) -> Result<T> {
+    runtime::ask(dir, req, pick).await
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -234,7 +450,7 @@ async fn transfer(dir: &Path, request: Request, verb: Verb, json: bool) -> Resul
     let (mut waiting_since, mut hinted) = (None::<Instant>, false);
     // 走中继时提示一次：中继只是兜底，会比较慢
     let mut relay_hinted = false;
-    control::request(dir, &request, |reply| match reply {
+    runtime::request(dir, &request, |reply| match reply {
         Reply::Progress { transfer } => match transfer.state {
             // 连接中也提示：用终端连接认证的操作，对方可能要点同意
             TransferState::Waiting | TransferState::Connecting => {
@@ -309,7 +525,7 @@ async fn exec(dir: &Path, request: Request, json: bool) -> Result<ExitCode> {
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
     let (mut out_buf, mut err_buf) = (Vec::<u8>::new(), Vec::<u8>::new());
     let (mut done, mut err, mut write_err, mut hinted) = (None, None, None::<std::io::Error>, false);
-    control::request_while(dir, &request, |reply| match reply {
+    runtime::request_while(dir, &request, |reply| match reply {
         Reply::Status { message } => {
             if !json && !hinted {
                 eprintln!("{message}…（对方可能要点同意）");
@@ -392,7 +608,7 @@ fn progress_line(t: &Transfer, elapsed: Duration, verb: Verb) -> String {
 
 fn print_devices(devices: &[KnownDevice]) {
     if devices.is_empty() {
-        println!("还没有设备，先在 P2PCLI 里连一台");
+        println!("还没有设备；请运行 `p2pcli connect <设备码或口令> -p <配对密码>` 连接，或 `p2pcli nearby` 扫描局域网");
         return;
     }
     for d in devices {

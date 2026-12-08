@@ -761,7 +761,14 @@ impl Node {
         let statuses: HashMap<String, DeviceStatus> = self.devices().into_iter().map(|d| (d.endpoint_id.clone(), d)).collect();
         let mut out: Vec<KnownDevice> = Vec::new();
         let recent = self.recent.list().into_iter().map(|d| (d.endpoint_id, d.name, d.platform, Some(d.code)));
-        let others = self.host.paired.list().into_iter().chain(self.host.trust.list()).map(|(id, d)| (id, d.name, d.platform, None));
+        let others = self
+            .host
+            .paired
+            .list()
+            .into_iter()
+            .chain(self.host.trust.list())
+            .chain(self.host.connected.list())
+            .map(|(id, d)| (id, d.name, d.platform, None));
         for (id, name, platform, code) in recent.chain(others) {
             if let Some(d) = out.iter_mut().find(|d| d.endpoint_id == id) {
                 d.code = d.code.take().or(code);
@@ -812,7 +819,7 @@ impl Node {
             return all
                 .into_iter()
                 .find(|d| d.code.as_deref() == Some(code.as_str()))
-                .ok_or_else(|| anyhow!("连接历史里没有设备码 {code}，先在 P2PCLI 里连一次"));
+                .ok_or_else(|| anyhow!("连接历史里没有设备码 {code}，先运行 p2pcli connect {code} -p <配对密码>（或在 P2PCLI 里连一次）"));
         }
         let lower = q.to_lowercase();
         let pick = |found: Vec<&KnownDevice>| -> Option<Result<KnownDevice>> {
@@ -915,7 +922,7 @@ impl Node {
         let remote = match connected {
             Ok(remote) => Arc::new(remote),
             Err(ConnectError::Rejected(RejectCode::NeedPassword | RejectCode::BadPassword)) => bail!(
-                "需要 {} 的配对密码：它没有连接过本机，本机也没连过它，所以要先在 P2PCLI 里连一次这台设备并输入它的配对密码（它那边点允许，勾选“以后不用确认”就不用再点）。\
+                "需要 {} 的配对密码：它没有连接过本机，本机也没连过它，请运行 `p2pcli connect <设备码或口令> -p <配对密码>`（或在 P2PCLI 里连一次并输入配对密码）。\
                  连接是单向授权的：只有它连过本机、或本机连过它，另一边才能靠“点允许”连上，不需要密码",
                 device.name
             ),
@@ -931,6 +938,81 @@ impl Node {
         if let Ok(id) = remote.info.endpoint_id.parse::<EndpointId>() {
             self.remotes.lock().unwrap().insert(id, remote);
         }
+    }
+
+    /// 解析任意连接目标（设备码 / 配对链接 / 连接票据 / 双码邀请文本 / 公钥 / 公钥@地址）并完成认证连接，
+    /// 成功后缓存连接供后续命令复用，可选同时加入受信设备（互相信任）。
+    pub async fn connect_target(
+        &self,
+        raw_target: &str,
+        password: Option<String>,
+        mutual: bool,
+    ) -> Result<(Arc<RemoteHost>, Option<String>, bool), ConnectError> {
+        let clean_pw = password
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let (remote, resolved_code) = match crate::passcode::parse_connect_target(raw_target) {
+            Ok(parsed) => {
+                let effective_pw = clean_pw.or(parsed.password);
+                match parsed.target {
+                    crate::passcode::ConnectTarget::Code(code) => {
+                        let r = self.connect_code(&code, effective_pw).await?;
+                        (r, Some(code))
+                    }
+                    crate::passcode::ConnectTarget::Ticket(ticket) => {
+                        let r = self.connect_ticket_str(&ticket, effective_pw).await?;
+                        (r, None)
+                    }
+                    crate::passcode::ConnectTarget::Endpoint(id) => {
+                        let r = self.connect_endpoint(id, effective_pw).await?;
+                        (r, None)
+                    }
+                    crate::passcode::ConnectTarget::Addr(addr) => {
+                        if addr.id == self.id() {
+                            return Err(anyhow!("这是本机的设备地址").into());
+                        }
+                        let r = self
+                            .with_saved_password(addr.id, effective_pw, |pw| {
+                                self.connect_addr(addr.clone(), pw)
+                            })
+                            .await?;
+                        (r, None)
+                    }
+                }
+            }
+            Err(parse_err) => {
+                let dev = self.find_device(raw_target).map_err(|_| ConnectError::Other(parse_err))?;
+                if let Some(code) = dev.code {
+                    let r = self.connect_code(&code, clean_pw).await?;
+                    (r, Some(code))
+                } else {
+                    let id: EndpointId = dev
+                        .endpoint_id
+                        .parse()
+                        .map_err(|_| ConnectError::Other(anyhow!("设备公钥不对")))?;
+                    let r = self.connect_endpoint(id, clean_pw).await?;
+                    (r, None)
+                }
+            }
+        };
+        let remote = Arc::new(remote);
+        let mutual_done = mutual
+            && match remote.info.endpoint_id.parse::<EndpointId>() {
+                Ok(id) => match self
+                    .host
+                    .trust
+                    .add(&id, &remote.info.name, &remote.info.platform)
+                {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("记互相信任失败：{e:#}");
+                        false
+                    }
+                },
+                Err(_) => false,
+            };
+        self.adopt_remote(remote.clone());
+        Ok((remote, resolved_code, mutual_done))
     }
 
     /// 在后台把本机的文件推到对方电脑上指定的目录，马上返回传输编号

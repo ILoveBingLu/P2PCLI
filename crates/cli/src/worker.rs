@@ -34,7 +34,7 @@ use p2pcli_core::collaboration::model::{
     Action, Reply as CollabReply, Request as CollabRequest, Response, SessionAuth, SessionMode,
     Task, TaskResult, TaskState, new_id,
 };
-use p2pcli_core::control::{self, Reply as ControlReply, Request as ControlRequest};
+use p2pcli_core::control::{Reply as ControlReply, Request as ControlRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -731,7 +731,7 @@ async fn control_collab(
     let mut error = None;
     tokio::time::timeout(
         Duration::from_secs(5),
-        control::request_while(data_dir, &control_request, |reply| match reply {
+        crate::runtime::request_while(data_dir, &control_request, |reply| match reply {
             ControlReply::Collab { reply } => {
                 result = Some(reply);
                 false

@@ -1,0 +1,215 @@
+use std::path::PathBuf;
+
+use p2pcli_core::control::{ConnectedInfo, ControlMode, LocalInfo, PasswordAction, Reply, Request, ServerMeta};
+use p2pcli_core::headless::{load_relay_pool, read_config_object, save_relay_pool, set_config_key, unset_config_key};
+use p2pcli_core::path::{PathInfo, PathKind};
+use p2pcli_core::relay::parse_relay_entry_str;
+use serde_json::json;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "p2pcli-compat-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn exec_wire_format_is_backward_and_forward_compatible() {
+    // 1. 旧版控制口客户端只发 4 个字段（不含 password/mutual）也能正常反序列化
+    let legacy_json = json!({
+        "cmd": "exec",
+        "target": "win10",
+        "command": "whoami",
+        "cwd": null,
+        "timeout_secs": 30
+    });
+    let req: Request = serde_json::from_value(legacy_json).unwrap();
+    match req {
+        Request::Exec {
+            target,
+            command,
+            cwd,
+            timeout_secs,
+            password,
+            mutual,
+        } => {
+            assert_eq!(target, "win10");
+            assert_eq!(command, "whoami");
+            assert_eq!(cwd, None);
+            assert_eq!(timeout_secs, Some(30));
+            assert_eq!(password, None);
+            assert!(!mutual);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    // 2. 新版在未传 password/mutual 时序列化不输出多余字段，避免旧版 GUI 控制口反序列化失败
+    let req_plain = Request::Exec {
+        target: "mac".into(),
+        command: "ls".into(),
+        cwd: None,
+        timeout_secs: None,
+        password: None,
+        mutual: false,
+    };
+    let wire = serde_json::to_value(&req_plain).unwrap();
+    assert!(wire.get("password").is_none(), "unexpected password field: {wire}");
+    assert!(wire.get("mutual").is_none(), "unexpected mutual field: {wire}");
+
+    // 3. 携带首次直连密码时正确序列化并往返
+    let req_with_pw = Request::Exec {
+        target: "353327342".into(),
+        command: "uname -a".into(),
+        cwd: Some("~".into()),
+        timeout_secs: Some(60),
+        password: Some("UDG24B".into()),
+        mutual: true,
+    };
+    let encoded = serde_json::to_string(&req_with_pw).unwrap();
+    let decoded: Request = serde_json::from_str(&encoded).unwrap();
+    assert!(matches!(
+        decoded,
+        Request::Exec {
+            password: Some(ref p),
+            mutual: true,
+            ..
+        } if p == "UDG24B"
+    ));
+}
+
+#[test]
+fn new_cli_control_requests_and_replies_roundtrip() {
+    let connect_req: Request = serde_json::from_value(json!({
+        "cmd": "connect",
+        "target": "353327342",
+        "password": "UDG24B",
+        "mutual": true
+    }))
+    .unwrap();
+    assert!(matches!(
+        connect_req,
+        Request::Connect {
+            ref target,
+            password: Some(ref pw),
+            mutual: true,
+        } if target == "353327342" && pw == "UDG24B"
+    ));
+
+    let pw_req = Request::Password {
+        action: PasswordAction::Set {
+            password: "new_pass_1".into(),
+            fix: true,
+        },
+    };
+    let pw_json = serde_json::to_string(&pw_req).unwrap();
+    let pw_back: Request = serde_json::from_str(&pw_json).unwrap();
+    assert!(matches!(
+        pw_back,
+        Request::Password {
+            action: PasswordAction::Set {
+                ref password,
+                fix: true,
+            }
+        } if password == "new_pass_1"
+    ));
+
+    let pong = Reply::DaemonPong {
+        meta: ServerMeta {
+            pid: 1234,
+            mode: ControlMode::Daemon,
+            channel: "stable".into(),
+            version: "0.1.38".into(),
+            data_dir: "/tmp/p2pcli".into(),
+        },
+    };
+    let pong_back: Reply = serde_json::from_str(&serde_json::to_string(&pong).unwrap()).unwrap();
+    assert!(matches!(
+        pong_back,
+        Reply::DaemonPong {
+            meta: ServerMeta {
+                pid: 1234,
+                mode: ControlMode::Daemon,
+                ..
+            }
+        }
+    ));
+
+    let connected = Reply::Connected {
+        info: ConnectedInfo {
+            endpoint_id: "ab".repeat(32),
+            name: "Win10".into(),
+            platform: "windows".into(),
+            code: Some("353327342".into()),
+            path: PathInfo {
+                kind: PathKind::Ipv6,
+                rtt_ms: Some(18),
+                remote: None,
+            },
+            mutual: true,
+        },
+    };
+    let connected_back: Reply =
+        serde_json::from_str(&serde_json::to_string(&connected).unwrap()).unwrap();
+    assert!(matches!(
+        connected_back,
+        Reply::Connected {
+            info: ConnectedInfo { mutual: true, .. }
+        }
+    ));
+
+    let local_info = Reply::Info {
+        info: LocalInfo {
+            name: "Box".into(),
+            platform: "linux".into(),
+            endpoint_id: "cd".repeat(32),
+            code: Some("111222333".into()),
+            servers: vec![],
+            password: None,
+            password_fixed: true,
+            pair_link: None,
+            ticket: None,
+            data_dir: "/var/lib/p2pcli".into(),
+            inbox_dir: "/var/lib/p2pcli/inbox".into(),
+        },
+    };
+    let info_back: Reply = serde_json::from_str(&serde_json::to_string(&local_info).unwrap()).unwrap();
+    assert!(matches!(info_back, Reply::Info { .. }));
+}
+
+#[test]
+fn cli_config_and_relay_writes_preserve_gui_keys() {
+    let dir = temp_dir("gui-preserve");
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "theme": "light",
+            "ai_hint_auto": true,
+            "gui_window_bounds": { "w": 1200, "h": 800 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    set_config_key(&dir, "device_name", "HeadlessBox").unwrap();
+    let mut pool = load_relay_pool(&dir).unwrap();
+    pool.entries
+        .push(parse_relay_entry_str("https://relay.example.com").unwrap());
+    save_relay_pool(&dir, pool).unwrap();
+    unset_config_key(&dir, "device_name").unwrap();
+
+    let after = read_config_object(&dir).unwrap();
+    assert_eq!(after.get("theme").and_then(|v| v.as_str()), Some("light"));
+    assert_eq!(after.get("ai_hint_auto").and_then(|v| v.as_bool()), Some(true));
+    assert!(after.get("gui_window_bounds").is_some());
+    assert!(after.get("device_name").is_none());
+    assert!(after.get("relay_pool").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
