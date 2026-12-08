@@ -349,6 +349,7 @@ impl Driver {
             match Candidate::host(*addr, "udp") {
                 Ok(c) => {
                     if let Some(c) = rtc.add_local_candidate(c) {
+                        debug!(%addr, "WebRTC 本机候选");
                         cands.push(c.to_sdp_string());
                     }
                 }
@@ -661,7 +662,10 @@ impl Driver {
                 self.rtc.sdp_api().accept_answer(pending, answer).context("接受 answer")?;
             }
             RtcSignal::Candidate { candidate } => match Candidate::from_sdp_string(&candidate) {
-                Ok(c) => self.rtc.add_remote_candidate(c),
+                Ok(c) => {
+                    debug!(%candidate, "WebRTC 对方候选");
+                    self.rtc.add_remote_candidate(c)
+                }
                 Err(e) => debug!("对方的候选解析不了：{e}"),
             },
             RtcSignal::Ready => {
