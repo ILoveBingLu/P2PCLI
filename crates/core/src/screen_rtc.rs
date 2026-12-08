@@ -714,11 +714,16 @@ impl Driver {
             }
             return;
         }
-        let Ok(recv) = Receive::new(Protocol::Udp, p.from, local, &p.data) else { return };
+        let Ok(recv) = Receive::new(Protocol::Udp, p.from, local, &p.data) else {
+            trace!(from = %p.from, %local, len = p.data.len(), "WebRTC 收到认不出的包");
+            return;
+        };
         let input = Input::Receive(Instant::now(), recv);
         if !self.rtc.accepts(&input) {
+            trace!(from = %p.from, %local, len = p.data.len(), "WebRTC 收到的包不归这个连接");
             return;
         }
+        trace!(from = %p.from, %local, len = p.data.len(), "WebRTC 收包");
         if let Err(e) = self.rtc.handle_input(input) {
             debug!("WebRTC 处理收到的包出错：{e}");
         }
