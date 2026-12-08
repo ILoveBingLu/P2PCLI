@@ -1394,7 +1394,7 @@ export struct RemoteScreenPage {
               }
               .width('100%').padding(3).borderRadius(10).backgroundColor(Hero.background)
               if (this.screen.fps >= 0) {
-                Text(`${this.screen.fps} fps · ${(this.screen.bitrate / 1000000).toFixed(1)} Mbps`)
+                Text(`${this.screen.fps} fps · ${(this.screen.bitrate / 1000000).toFixed(1)} Mbps · ${this.screen.webrtc ? 'WebRTC' : 'QUIC'}`)
                   .fontSize(12.5).fontColor(Hero.muted).fontFamily('monospace').width('100%')
               }
             }

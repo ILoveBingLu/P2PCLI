@@ -38,6 +38,8 @@ export class RemoteScreenModel {
   @Trace mode: string = 'trackpad';
   @Trace fps: number = -1;
   @Trace bitrate: number = 0;
+  /** 视频这一秒走的是 WebRTC（假是走 QUIC） */
+  @Trace webrtc: boolean = false;
   /** 粘住的修饰键（ControlLeft、AltLeft、MetaLeft、ShiftLeft）：下一次按键、点击带上它们，之后松开 */
   @Trace modifiers: string[] = [];
   /** 已经出过画面 */
@@ -421,6 +423,7 @@ export class RemoteScreenModel {
       case 'stats':
         this.fps = ev.fps ?? 0;
         this.bitrate = ev.bitrate ?? 0;
+        this.webrtc = ev.webrtc ?? false;
         break;
       case 'unsupported': {
         const args: [string, number][] = [['w', ev.width ?? 0], ['h', ev.height ?? 0]];
