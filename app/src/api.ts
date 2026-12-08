@@ -1150,6 +1150,14 @@ export interface CreateFriendRelayTokenResult {
   offer?: RelayOfferCard | null;
 }
 
+/** 「复制给好友」的分享口令 */
+export interface FriendRelayShareLink {
+  link: string;
+  expires_at: number;
+  /** 外面的好友实测连通过；假是还没人帮忙测过 */
+  verified: boolean;
+}
+
 export interface LendRelayResult {
   accepted: boolean;
   message?: string | null;
@@ -1942,6 +1950,7 @@ export const api = {
   respondRelayOffer: (id: number, accept: boolean) => invoke<void>("respond_relay_offer", { id, accept }),
   /** 马上请外面的好友重新测一次本机中继，测通了重新借出 */
   friendRelayRecheck: () => invoke<void>("friend_relay_recheck"),
+  friendRelayShareLink: () => invoke<FriendRelayShareLink>("friend_relay_share_link"),
   /** 受信任的设备借出的中继是否自动采用（默认是） */
   relayAutoAdopt: () => invoke<boolean>("relay_auto_adopt"),
   setRelayAutoAdopt: (enabled: boolean) => invoke<boolean>("set_relay_auto_adopt", { enabled }),
