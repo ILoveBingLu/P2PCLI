@@ -4,9 +4,11 @@
 #[cfg(desktop)]
 use tracing::info;
 
+#[cfg(any(desktop, test))]
+pub use p2pcli_core::skill::State;
+
 pub use p2pcli_core::skill::{
-    Row, State, Target, file_of, install, install_target, local_targets, remove, remove_target,
-    rows,
+    Row, Target, file_of, install, install_target, local_targets, remove, remove_target, rows,
 };
 
 /// 软件启动时调用：自动安装开着就装或更新。开发版不去动开发者自己的 AI 配置，和命令行工具的自动安装一样

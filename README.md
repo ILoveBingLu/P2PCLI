@@ -66,7 +66,7 @@ Devices you have connected to stay on the left, and one click connects again. Se
 - [The p2pcli command-line tool](docs/cli.en.md): send files, run commands on the other computer, read and edit its files in place
 - [Self-hosting the rendezvous server and relay](docs/self-hosting.en.md): the default server works out of the box; read this to run your own
 - [Development](docs/development.en.md): how it works, building, releasing, environment variables
-- [Canary release & multi-developer collaboration guide (ZH)](docs/canary-release.md): dual-track updater design, publisher-attributed versioning, human/Agent SOP, and multi-developer guardrails
+- [Canary release & collaboration guide (ZH)](docs/canary-release.md): dual-track updater design, `canary/<username>` branch convention, default live Canary releases for dev testing, and Agent guardrails
 - [Compatibility, cross-version, and branch-merge testing best practices (ZH)](docs/testing-best-practices.md): protocol forward/backward compatibility, cross-version interop and upgrade checks, branch-merge and pre-release audit workflow
 
 ## License

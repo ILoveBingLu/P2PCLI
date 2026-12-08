@@ -183,7 +183,7 @@ P2PCLI_DATA_DIR="$PWD/.tmp-compat-new" RUST_LOG=info ./target/debug/p2pcli-dev c
   1. 从最新 `origin/dev/<track>` 切出 `feat/<slug>` 或 `fix/<slug>`（文档改动可用 `docs/<slug>`）；
   2. 提 PR `--base dev/<track>`，通过门禁后再并入 `dev/<track>`。
 - `ci/<slug>`：用于触发 `.github/workflows/app-release.yml` 九平台编译试打包的临时分支（自动跳过发布步骤，产物保留在 Actions Artifacts）；合入或确认后应及时清理远端临时 `ci/*` 分支。
-- `canary-ci/<slug>` 与 `Canary 预览版发布`：用于全桌面 7 平台 Canary 试编或发布 `P2PCLI Canary` 预览版（`canary-v<base>-canary.<N>.<publisher>`），完整操作与多人防覆盖守则见 [Canary 预览版发版与多人协作指南](canary-release.md)。
+- `canary/<username>` 与 `Canary 预览版发布`：推荐所有开发者新建带自己用户名的专属 Canary 分支（如 `canary/hanshou101`，保持同步最新 `origin/main`），开发型修改通过 `--ref canary/<username>` 触发 `dry_run=false` 直接发布 `P2PCLI Canary` 预览版（`canary-v<base>-canary.<N>.<publisher>`）供实测；**未明令正式发版前严禁直接合入 `main`**。`canary-ci/<slug>` 仅作全桌面 7 平台纯试编用。完整操作与 Agent 守则见 [Canary 预览版发版与协作规范指南](canary-release.md)。
 - `vX.Y.Z` / `server-vX.Y.Z`：仅在 `main` 准备正式发版时推送，触发完整构建并生成 GitHub Release。
 
 ### 4.2 合并前必做核验（防操作事故与静默语义冲突）
