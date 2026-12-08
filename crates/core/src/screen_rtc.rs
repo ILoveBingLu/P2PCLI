@@ -32,7 +32,7 @@ use str0m::rtp::{Extension, ExtensionSerializer, ExtensionValues};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::screen::VideoCodec;
 
@@ -783,7 +783,8 @@ impl Pacer {
                 // 系统发送缓冲满了：等一下再发这个包
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(now + Duration::from_millis(1)),
                 // 别的错（对方地址不可达之类）：这个包算丢了
-                _ => {}
+                Err(e) => trace!(%to, "WebRTC 发包失败：{e}"),
+                Ok(_) => {}
             }
             let (_, _, data) = self.queue.pop_front().unwrap();
             self.queued -= data.len();
