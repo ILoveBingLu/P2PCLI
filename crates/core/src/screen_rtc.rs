@@ -43,7 +43,7 @@ const FRAME_TAG_ID: u8 = 14;
 const MAX_FRAME_PACKETS: usize = 16 * 1024;
 /// 绑几个本机地址就够了（多网卡、虚拟网卡多的机器别绑一大堆）
 const MAX_SOCKETS: usize = 8;
-/// 公共 STUN：只用来问本机 IPv4 出口地址，不转发数据。`P2PCLI_STUN` 可以换（逗号分隔）
+/// 公共 STUN：只用来问本机出口地址（IPv4，和 IPv6——手机热点之类会给 IPv6 也做地址转换），不转发数据。`P2PCLI_STUN` 可以换（逗号分隔）
 const DEFAULT_STUN: &[&str] = &[
     "stun.miwifi.com:3478",
     "stun.chat.bilibili.com:3478",
@@ -901,9 +901,6 @@ struct Stun {
 
 impl Stun {
     async fn start(&mut self, sockets: &[Arc<UdpSocket>]) {
-        if !sockets.iter().any(|s| s.local_addr().is_ok_and(|a| a.is_ipv4())) {
-            return;
-        }
         let list: Vec<String> = match std::env::var("P2PCLI_STUN") {
             Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             _ => DEFAULT_STUN.iter().map(|s| s.to_string()).collect(),
@@ -912,9 +909,10 @@ impl Stun {
             tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(host)).await.ok().and_then(|r| r.ok())
         });
         for addrs in futures_util::future::join_all(lookups).await.into_iter().flatten() {
-            if let Some(a) = addrs.into_iter().find(|a| a.is_ipv4()) {
-                self.servers.push(a);
-            }
+            // IPv4、IPv6 各留一个：IPv6 的出口地址也要问，本机看到的 IPv6 地址不一定是外面看到的
+            let addrs: Vec<SocketAddr> = addrs.collect();
+            self.servers.extend(addrs.iter().find(|a| a.is_ipv4()));
+            self.servers.extend(addrs.iter().find(|a| a.is_ipv6()));
         }
         if self.servers.is_empty() {
             debug!("STUN 服务器一个都解析不出来，只用本机地址打洞");
@@ -932,10 +930,8 @@ impl Stun {
         }
         self.tries += 1;
         for s in sockets {
-            if !s.local_addr().is_ok_and(|a| a.is_ipv4()) {
-                continue;
-            }
-            for server in &self.servers {
+            let Ok(local) = s.local_addr() else { continue };
+            for server in self.servers.iter().filter(|a| a.is_ipv4() == local.is_ipv4()) {
                 let txid: [u8; 12] = rand::random();
                 let mut req = Vec::with_capacity(20);
                 req.extend_from_slice(&0x0001u16.to_be_bytes());
@@ -976,7 +972,19 @@ fn parse_mapped(buf: &[u8], txid: &[u8; 12]) -> Option<SocketAddr> {
         let ty = u16::from_be_bytes([body[i], body[i + 1]]);
         let alen = u16::from_be_bytes([body[i + 2], body[i + 3]]) as usize;
         let v = body.get(i + 4..i + 4 + alen)?;
-        if (ty == 0x0020 || ty == 0x0001) && v.len() >= 8 && v[1] == 0x01 {
+        if (ty == 0x0020 || ty == 0x0001) && v.len() >= 20 && v[1] == 0x02 {
+            let mut port = u16::from_be_bytes([v[2], v[3]]);
+            let mut ip: [u8; 16] = v[4..20].try_into().ok()?;
+            if ty == 0x0020 {
+                port ^= (STUN_MAGIC >> 16) as u16;
+                let mask: Vec<u8> = STUN_MAGIC.to_be_bytes().into_iter().chain(txid.iter().copied()).collect();
+                for (b, m) in ip.iter_mut().zip(mask) {
+                    *b ^= m;
+                }
+                return Some(SocketAddr::from((ip, port)));
+            }
+            plain = Some(SocketAddr::from((ip, port)));
+        } else if (ty == 0x0020 || ty == 0x0001) && v.len() >= 8 && v[1] == 0x01 {
             let mut port = u16::from_be_bytes([v[2], v[3]]);
             let mut ip = [v[4], v[5], v[6], v[7]];
             if ty == 0x0020 {
@@ -988,7 +996,6 @@ fn parse_mapped(buf: &[u8], txid: &[u8; 12]) -> Option<SocketAddr> {
             }
             plain = Some(SocketAddr::from((ip, port)));
         }
-        let _ = txid;
         i += 4 + alen.div_ceil(4) * 4;
     }
     plain
@@ -1231,5 +1238,23 @@ mod tests {
         assert_eq!(stun.on_packet(&msg), Some(SocketAddr::from((ip, port))));
         // 同一个事务号不认第二次
         assert_eq!(stun.on_packet(&msg), None);
+    }
+
+    /// RFC 5769 2.3 的 IPv6 样例：XOR-MAPPED-ADDRESS 是 [2001:db8:1234:5678:11:2233:4455:6677]:32853
+    #[test]
+    fn stun_xor_mapped_address_v6() {
+        let txid = [0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae];
+        let attr = [
+            0x00, 0x20, 0x00, 0x14, 0x00, 0x02, 0xa1, 0x47, 0x01, 0x13, 0xa9, 0xfa, 0xa5, 0xd3, 0xf1, 0x79, 0xbc, 0x25, 0xf4, 0xb5, 0xbe,
+            0xd2, 0xb9, 0xd9,
+        ];
+        let mut msg = vec![0x01, 0x01];
+        msg.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        msg.extend_from_slice(&txid);
+        msg.extend_from_slice(&attr);
+        let mut stun = Stun::default();
+        stun.pending.insert(txid, 1);
+        assert_eq!(stun.on_packet(&msg), Some("[2001:db8:1234:5678:11:2233:4455:6677]:32853".parse().unwrap()));
     }
 }
