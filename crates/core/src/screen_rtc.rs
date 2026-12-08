@@ -421,6 +421,7 @@ impl Driver {
         self.stun.start(&self.sockets).await;
         let mut stun_tick = tokio::time::interval(Duration::from_millis(500));
         let mut last_forced = Instant::now();
+        self.kick();
         loop {
             let deadline = match self.drain() {
                 Ok(t) => t,
@@ -662,17 +663,27 @@ impl Driver {
         }
     }
 
+    /// 主动推 str0m 一下。ICE 没被推过就不会自己定下次什么时候发打洞检查，
+    /// 只能等对方的检查包来叫醒；对方的包被防火墙、NAT 挡住时两边就干等到超时
+    fn kick(&mut self) {
+        if let Err(e) = self.rtc.handle_input(Input::Timeout(Instant::now())) {
+            debug!("WebRTC 处理超时出错：{e}");
+        }
+    }
+
     fn handle_signal(&mut self, sig: RtcSignal) -> Result<()> {
         match sig {
             RtcSignal::Offer { sdp } => {
                 let offer = SdpOffer::from_sdp_string(&sdp).context("解析 offer")?;
                 let answer = self.rtc.sdp_api().accept_offer(offer).context("接受 offer")?;
                 let _ = self.sig_out.send(RtcSignal::Answer { sdp: answer.to_sdp_string() });
+                self.kick();
             }
             RtcSignal::Answer { sdp } => {
                 let answer = SdpAnswer::from_sdp_string(&sdp).context("解析 answer")?;
                 let pending = self.pending.take().ok_or_else(|| anyhow!("没发过 offer 却收到 answer"))?;
                 self.rtc.sdp_api().accept_answer(pending, answer).context("接受 answer")?;
+                self.kick();
             }
             RtcSignal::Candidate { candidate } => match Candidate::from_sdp_string(&candidate) {
                 Ok(c) => {
