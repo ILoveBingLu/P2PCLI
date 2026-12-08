@@ -439,6 +439,12 @@ pub struct FriendRelayUsageView {
 /// 自动签发的口令（连通测试、自动借出）的标签前缀：这些由程序自己管，不列在手动签发的口令里
 pub const AUTO_TOKEN_PREFIX: &str = "自动·";
 
+/// 「复制给好友」签的口令：列在手动签发的口令里，可以在那里收回
+const SHARE_TOKEN_LABEL: &str = "复制给好友的口令";
+const SHARE_TOKEN_TTL_SECS: u64 = 7 * 86_400;
+/// 剩不到这么久就签新的，免得好友刚导入没两天就过期
+const SHARE_TOKEN_RENEW_SECS: u64 = 2 * 86_400;
+
 /// 外面连不连得进本机的中继：请一台不在同一局域网的好友设备从它那边连一次才算数
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -1662,6 +1668,47 @@ impl FriendRelayManager {
         let mut card = card.ok_or_else(|| anyhow!("无法生成好友中继名片"))?;
         card.lender_name = lender_name;
         Ok(card)
+    }
+
+    /// 复制给好友的分享口令：不绑设备，谁拿到都能导入；地址用外面实测连通的那个。
+    /// 已有一张还剩 2 天以上的就接着用（每点一次复制都签新的，口令列表会越堆越多），快过期了才签新的 7 天口令。
+    /// 返回口令和到期时间（秒）
+    pub fn share_link(&self, url: &str) -> Result<(String, u64)> {
+        if !self.is_running() {
+            bail!("本机好友共享中继没在运行");
+        }
+        let now = now_secs();
+        let reusable = {
+            let persisted = self.runtime.persisted.lock().unwrap();
+            persisted
+                .tokens
+                .iter()
+                .find(|t| {
+                    t.label == SHARE_TOKEN_LABEL
+                        && t.bound_endpoint_id.is_none()
+                        && t.revoked_at.is_none()
+                        && t.expires_at > now + SHARE_TOKEN_RENEW_SECS
+                })
+                .cloned()
+        };
+        let record = match reusable {
+            Some(rec) => rec,
+            None => self.issue_token_at(SHARE_TOKEN_LABEL, None, SHARE_TOKEN_TTL_SECS, Some(url))?.0,
+        };
+        let meta = self.snapshot_meta.read().unwrap().clone().ok_or_else(|| anyhow!("本机好友共享中继没在运行"))?;
+        let cfg = self.config();
+        let entry = RelayEntry {
+            id: String::new(),
+            name: cfg.display_name.clone().unwrap_or_else(|| "好友共享中继".to_string()),
+            url: url.to_string(),
+            token: Some(record.token.clone()),
+            tls_fingerprint: Some(meta.tls_fingerprint.clone()),
+            enabled: true,
+            allow_screen: cfg.allow_screen,
+            max_screen_mbps: Some(cfg.max_screen_mbps),
+            quic_port: meta.quic_addr.map(|a| a.port()),
+        };
+        Ok((build_relay_link(&entry)?, record.expires_at))
     }
 
     /// 可以请外面的好友来测的地址：去掉本机回环、局域网地址（那些外面肯定连不上）

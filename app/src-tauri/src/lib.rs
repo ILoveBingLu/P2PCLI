@@ -3517,6 +3517,7 @@ pub fn run() {
             friend_relay::relay_auto_adopt,
             friend_relay::set_relay_auto_adopt,
             friend_relay::friend_relay_recheck,
+            friend_relay::friend_relay_share_link,
             friend_relay::respond_hop_request,
             friend_relay::friend_hop_stop_session,
             friend_relay::friend_hop_register_standby,

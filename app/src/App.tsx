@@ -120,6 +120,7 @@ import {
 } from "@/components/ui/dialog";
 import { isMobile } from "./lib/platform";
 import { parseRelayLink, relayEntryFromShare, upsertRelayEntry } from "./lib/pairLink";
+import { checkImportedRelay } from "./lib/relayImportCheck";
 import { type ParsedConnectPasscode } from "./lib/passcode";
 import { parseConnectText } from "./lib/connectText";
 import {
@@ -421,7 +422,7 @@ export default function App() {
         s.dual_rendezvous,
         s.proxy_mode,
       );
-      toast.success(t("已导入中继节点「{{name}}」并生效", { name: pasteRelayImport.name }));
+      void checkImportedRelay(pasteRelayImport);
       setPasteRelayImport(null);
       refresh();
     } catch (e) {

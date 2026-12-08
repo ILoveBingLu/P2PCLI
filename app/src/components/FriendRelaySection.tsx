@@ -16,6 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Send,
   ShieldCheck,
   ShieldOff,
   Trash2,
@@ -188,6 +189,61 @@ function AutoShareStatus({
   );
 }
 
+/** 发给没配对过的好友：复制一条口令（或出二维码），好友在主窗口粘贴就能导入。外面测通了（或还没人能测）才显示 */
+function ShareToFriend({
+  verified,
+  disabled,
+  onQr,
+}: {
+  verified: boolean;
+  disabled?: boolean;
+  onQr: (link: string) => void;
+}) {
+  const [busy, setBusy] = useState<"copy" | "qr" | null>(null);
+  const share = async (what: "copy" | "qr") => {
+    if (busy) return;
+    setBusy(what);
+    try {
+      const res = await api.friendRelayShareLink();
+      if (what === "copy") {
+        await writeClipboardText(res.link);
+        toast.success(t("口令已复制，发给好友就行"));
+      } else {
+        onQr(res.link);
+      }
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/20 p-3 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <Send className="size-4 shrink-0 text-muted-foreground" />
+        <div className="min-w-0 flex-1 font-medium">{t("发给没配对过的好友")}</div>
+        <Button type="button" size="xs" disabled={disabled || busy != null} onClick={() => void share("copy")}>
+          {busy === "copy" ? <LoaderCircle data-icon="inline-start" className="animate-spin" /> : <Copy data-icon="inline-start" />}
+          {t("复制口令")}
+        </Button>
+        <Button type="button" size="xs" variant="outline" disabled={disabled || busy != null} onClick={() => void share("qr")}>
+          <QrCode data-icon="inline-start" />
+          {t("二维码")}
+        </Button>
+      </div>
+      <div className="text-muted-foreground">
+        {t("用微信、QQ 把口令发给好友，好友打开 P2PCLI 主窗口按 Ctrl+V（Mac 上 ⌘V）粘贴、点导入就能用，导入时会自动测一次连不连得上。口令 7 天有效，在高级设置的口令列表里随时可以收回。")}
+      </div>
+      {!verified && (
+        <div className="text-warning">
+          {t("还没有外面的设备帮忙测过，不确定好友能不能连进来；好友导入时连不上会看到原因。")}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function FriendRelaySection({
   ov,
   disabled,
@@ -206,7 +262,7 @@ export function FriendRelaySection({
   const [tokenBoundId, setTokenBoundId] = useState("");
   const [issuingToken, setIssuingToken] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [qrModal, setQrModal] = useState<{ title: string; link: string; token: string } | null>(null);
+  const [qrModal, setQrModal] = useState<{ title: string; link: string; token?: string } | null>(null);
 
   const loadStatus = useCallback(async (syncDraft = false) => {
     try {
@@ -398,6 +454,7 @@ export function FriendRelaySection({
   };
 
   const cfg = draft ?? status?.config;
+  const shareReach = status?.auto_share?.reach.state;
   const nowSec = Math.floor(Date.now() / 1000);
   const dailyPct = status ? quotaPercent(status.usage.day_bytes, status.usage.daily_limit_bytes) : 0;
   const monthlyPct = status ? quotaPercent(status.usage.month_bytes, status.usage.monthly_limit_bytes) : 0;
@@ -453,6 +510,15 @@ export function FriendRelaySection({
           running={status.running}
           nowSec={nowSec}
           disabled={disabled}
+        />
+      )}
+
+      {/* 外面连得进来（或者还没人能帮忙测）：可以复制口令发给没配对过的好友 */}
+      {status?.config.enabled && status.running && (shareReach === "reachable" || shareReach === "no_witness") && (
+        <ShareToFriend
+          verified={shareReach === "reachable"}
+          disabled={disabled}
+          onQr={(link) => setQrModal({ title: t("发给好友"), link })}
         />
       )}
 
@@ -1070,9 +1136,11 @@ export function FriendRelaySection({
             </div>
           )}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => qrModal && copyWithToast(qrModal.token, t("Token 已复制"))}>
-              {t("仅复制 Token")}
-            </Button>
+            {qrModal?.token && (
+              <Button type="button" variant="outline" onClick={() => qrModal.token && copyWithToast(qrModal.token, t("Token 已复制"))}>
+                {t("仅复制 Token")}
+              </Button>
+            )}
             <Button type="button" onClick={() => qrModal && copyWithToast(qrModal.link, t("中继分享口令已复制"))}>
               <Copy data-icon="inline-start" />
               {t("复制分享口令")}

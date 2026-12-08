@@ -1510,6 +1510,8 @@ mockIPC(
         return (args as { enabled?: boolean })?.enabled ?? true;
       case "friend_relay_recheck":
         return null;
+      case "friend_relay_share_link":
+        return { link: "p2pcli://relay?url=https%3A%2F%2F203.0.113.7%3A18443&token=frt1.preview&name=%E5%A5%BD%E5%8F%8B%E5%85%B1%E4%BA%AB%E4%B8%AD%E7%BB%A7&screen=1", expires_at: Math.floor(Date.now() / 1000) + 7 * 86400, verified: true };
       case "relay_probe_pool": {
         const pool = args.pool ?? previewSettings.relay_pool;
         const custom = (pool.entries ?? []).map((e: any, i: number) => ({

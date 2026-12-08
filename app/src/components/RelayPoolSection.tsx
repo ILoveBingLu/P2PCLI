@@ -52,6 +52,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
 import { t } from "@/i18n";
+import { checkImportedRelay } from "@/lib/relayImportCheck";
 
 const INSTALL_SH_URL = "https://raw.githubusercontent.com/ILoveBingLu/P2PCLI/main/crates/server/install.sh";
 type DeployMode = "auto" | "sslip" | "nip" | "domain" | "self-signed";
@@ -222,9 +223,10 @@ export function RelayPoolSection({
         ...pool,
         entries: upsertRelayEntry(pool.entries, entry),
       };
-      await commitPool(next, persistNow ? t("已导入中继节点「{{name}}」并生效", { name: entry.name }) : undefined);
+      await commitPool(next);
       setImportOpen(false);
       setImportText("");
+      if (persistNow) void checkImportedRelay(entry);
       void probeAll(next);
     } catch (e) {
       toast.error(String(e));

@@ -2430,5 +2430,20 @@
   "任意网页地址（留空则复用远端当前标签页）": "Any web URL (leave empty to reuse active remote tab)",
   "CDP 端口": "CDP port",
   "留空自动探测（优先 cdp-share 9333，其次浏览器 9222）": "Auto-detect when blank (cdp-share 9333 first, then browser 9222)",
-  "立即打开远程网页窗口": "Open Remote Web Window"
+  "立即打开远程网页窗口": "Open Remote Web Window",
+  "口令已复制，发给好友就行": "Code copied. Just send it to your friend.",
+  "发给没配对过的好友": "Send to a friend who hasn't paired",
+  "复制口令": "Copy code",
+  "二维码": "QR code",
+  "用微信、QQ 把口令发给好友，好友打开 P2PCLI 主窗口按 Ctrl+V（Mac 上 ⌘V）粘贴、点导入就能用，导入时会自动测一次连不连得上。口令 7 天有效，在高级设置的口令列表里随时可以收回。": "Send the code to your friend over any chat app. They open the P2PCLI main window, press Ctrl+V (⌘V on Mac) and click Import. Importing tests the connection right away. The code is valid for 7 days, and you can revoke it anytime in the code list under Advanced settings.",
+  "还没有外面的设备帮忙测过，不确定好友能不能连进来；好友导入时连不上会看到原因。": "No device outside your network has tested this yet, so it's not certain your friend can connect. If they can't, they'll see why when they import it.",
+  "发给好友": "Send to a friend",
+  "口令过期或被收回了，请好友重新复制一条发过来": "The code expired or was revoked. Ask your friend to copy a new one.",
+  "证书对不上，好友那边可能重装过，请好友重新复制一条口令": "The certificate doesn't match. Your friend may have reinstalled. Ask them to copy a new code.",
+  "连接被对方断开：好友可能没开着共享，或者本机开着代理软件（TUN / 增强模式）把连接转走了。关掉代理再试，或请好友确认共享开着": "The connection was reset. Your friend may not have sharing on, or a proxy app on this computer (TUN / enhanced mode) is redirecting the connection. Turn off the proxy and try again, or ask your friend to check that sharing is on.",
+  "好友那边没开着共享，或者电脑关机、睡眠了": "Your friend doesn't have sharing on, or their computer is off or asleep.",
+  "连接超时：好友的电脑可能不在线，或者外面连不进好友的网络": "Connection timed out. Your friend's computer may be offline, or their network can't be reached from outside.",
+  "「{{name}}」连通了（{{ms}} 毫秒），直连不上时会经它转发": "“{{name}}” is connected ({{ms}} ms). Traffic goes through it when a direct connection isn't possible.",
+  "「{{name}}」连通了，直连不上时会经它转发": "“{{name}}” is connected. Traffic goes through it when a direct connection isn't possible.",
+  "「{{name}}」已导入，但现在连不上": "“{{name}}” was imported but can't be reached right now"
 }
