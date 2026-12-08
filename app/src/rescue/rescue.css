@@ -51,13 +51,24 @@
   position: relative;
   overflow: hidden;
   background: #050608;
+  -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .rescue-canvas {
   position: absolute;
   outline: none;
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.rescue-stage::selection,
+.rescue-stage *::selection,
+.rescue-canvas::selection {
+  background: transparent;
 }
 
 /* 接中文输入法的隐藏输入框：放在屏幕外，焦点在它上面才能用输入法 */
@@ -68,6 +79,8 @@
   width: 1px;
   height: 1px;
   opacity: 0;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .rescue-ime-pill {

@@ -1522,6 +1522,18 @@ export function supportsP3Video(): Promise<boolean> {
  * 量的是网页实际能画多快（系统、内核限到 60 时就是 60），对方的帧率不超过它，多了也显示不出来。
  * 窗口看不见时它不触发，量不出来就是 0，由对方按自己的屏幕定
  */
+const STANDARD_REFRESH_HZ = [30, 60, 75, 90, 120, 144, 165, 240];
+
+/** 将 rAF 实测帧率吸附到相邻 ±2 Hz 的标准刷新率（例如 WKWebView 60 Hz 屏常测出 59 Hz，避免被压成 59 fps） */
+export function snapRefreshHz(measuredHz: number): number {
+  if (!Number.isFinite(measuredHz) || measuredHz < 20 || measuredHz > 1000) return 0;
+  const rounded = Math.round(measuredHz);
+  for (const std of STANDARD_REFRESH_HZ) {
+    if (Math.abs(rounded - std) <= 2) return std;
+  }
+  return rounded;
+}
+
 let refreshProbe: Promise<number> | null = null;
 export function displayRefreshHz(): Promise<number> {
   refreshProbe ??= new Promise<number>((resolve) => {
@@ -1532,8 +1544,7 @@ export function displayRefreshHz(): Promise<number> {
       window.clearTimeout(timer);
       const gaps = stamps.slice(1).map((t, i) => t - stamps[i]).filter((g) => g > 0).sort((a, b) => a - b);
       if (gaps.length < 8) return resolve(0);
-      const hz = Math.round(1000 / gaps[Math.floor(gaps.length / 2)]);
-      resolve(hz >= 20 && hz <= 1000 ? hz : 0);
+      resolve(snapRefreshHz(1000 / gaps[Math.floor(gaps.length / 2)]));
     };
     const step = (t: number) => {
       stamps.push(t);

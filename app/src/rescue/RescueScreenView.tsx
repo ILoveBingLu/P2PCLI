@@ -688,7 +688,20 @@ export function RescueScreenView({
         </div>
       )}
 
-      <div ref={stageRef} className="rescue-stage">
+      <div
+        ref={stageRef}
+        className="rescue-stage"
+        onMouseDown={(e) => {
+          if (e.button === 2) {
+            e.preventDefault();
+            window.getSelection()?.removeAllRanges();
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          window.getSelection()?.removeAllRanges();
+        }}
+      >
         <input
           ref={imeInputRef}
           className="rescue-ime-proxy"
@@ -736,12 +749,21 @@ export function RescueScreenView({
           tabIndex={0}
           style={canvasStyle}
           onPointerMove={onPointerMove}
+          onMouseDown={(e) => {
+            if (e.button === 2) {
+              e.preventDefault();
+              window.getSelection()?.removeAllRanges();
+            }
+          }}
           onPointerDown={(e) => onPointerButton(e, true)}
           onPointerUp={(e) => onPointerButton(e, false)}
           onPointerLeave={() => {
             insideRef.current = false;
           }}
-          onContextMenu={(e) => e.preventDefault()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            window.getSelection()?.removeAllRanges();
+          }}
         />
 
         {phase === "live" && !effectiveControl && look && remoteCursor?.visible && frameSize.width > 0 && (() => {
