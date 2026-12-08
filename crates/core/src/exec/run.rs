@@ -45,7 +45,15 @@ where
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]
-    cmd.process_group(0);
+    unsafe {
+        // 新建会话并脱离控制终端（pgid == pid），避免 zsh -lic 因继承到父进程 TTY 而触发 SIGTTOU 挂起
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd.spawn().context("启动命令失败")?;
@@ -223,6 +231,8 @@ fn build(command: &str, cwd: Option<&str>) -> Result<Command> {
     let mut cmd = Command::new(&shell);
     cmd.arg(flag).arg(command);
     cmd.current_dir(work_dir(cwd)?);
+    // 禁用 macOS Apple Terminal 会话恢复/保存提示，避免污染无头远程执行的 stdout/stderr
+    cmd.env("SHELL_SESSIONS_DISABLE", "1");
     // 从访达启动的程序常常没有 LANG，中文会变成转义
     if std::env::var_os("LANG").is_none() {
         cmd.env("LANG", "en_US.UTF-8");

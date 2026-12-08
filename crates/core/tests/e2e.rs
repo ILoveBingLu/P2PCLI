@@ -1227,7 +1227,7 @@ async fn control_socket_runs_exec_pull_and_put() {
         }
     };
 
-    let replies = ask(Request::Exec { target: "被连机".into(), command: "echo hi-ctl; echo oops 1>&2; exit 3".into(), cwd: None, timeout_secs: None }).await;
+    let replies = ask(Request::Exec { target: "被连机".into(), command: "echo hi-ctl; echo oops 1>&2; exit 3".into(), cwd: None, timeout_secs: None, password: None, mutual: false }).await;
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut done = None;
     for r in &replies {
@@ -1244,7 +1244,7 @@ async fn control_socket_runs_exec_pull_and_put() {
     assert_eq!(done, Some((Some(3), None, false)));
 
     // 找不到设备：给错误，不是卡住
-    let replies = ask(Request::Exec { target: "不存在的设备".into(), command: "true".into(), cwd: None, timeout_secs: None }).await;
+    let replies = ask(Request::Exec { target: "不存在的设备".into(), command: "true".into(), cwd: None, timeout_secs: None, password: None, mutual: false }).await;
     assert!(matches!(replies.last(), Some(Reply::Error { message }) if message.contains("没找到")), "{replies:?}");
 
     // 拉和推
@@ -1265,7 +1265,7 @@ async fn control_socket_runs_exec_pull_and_put() {
     let marker = temp_dir("control-cancel");
     std::fs::create_dir_all(&marker).unwrap();
     let pidfile = marker.join("pid");
-    let req = Request::Exec { target: "被连机".into(), command: format!("echo $$ > {} ; sleep 60", pidfile.display()), cwd: None, timeout_secs: None };
+    let req = Request::Exec { target: "被连机".into(), command: format!("echo $$ > {} ; sleep 60", pidfile.display()), cwd: None, timeout_secs: None, password: None, mutual: false };
     let dir = data_dir.clone();
     let cli = tokio::spawn(async move { control::request(&dir, &req, |_| {}).await });
     tokio::time::timeout(Duration::from_secs(20), async {

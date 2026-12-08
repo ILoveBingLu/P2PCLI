@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 use iroh::address_lookup::{AddressLookup, EndpointData, EndpointInfo, Error as AddressLookupError, Item, UserData};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr, endpoint::presets};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::identity::DeviceInfo;
@@ -34,7 +34,7 @@ const RESPONSE_RATE: f32 = 15.0;
 const SCAN_SETTLE_WAIT: Duration = Duration::from_millis(1500);
 
 /// 局域网里发现的一台 P2PCLI 设备
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NearbyDevice {
     pub endpoint_id: String,
     pub name: String,

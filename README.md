@@ -12,11 +12,27 @@ A peer-to-peer remote terminal. Enter another computer's device code and pairing
 - **Files, port forwarding, remote control**: drop files into a terminal to send them, forward the other side's dev server to this computer in one click, and view or control its screen with a shared clipboard (text, images and files, any size).
 - **Proxy sharing and reverse forwarding**: when the other computer can't reach the internet, share your proxy with the terminals you open there in one click; ports on this computer can be made available on the other one too.
 - **Open in local VS Code**: VS Code and Cursor Remote-SSH connect through P2PCLI; a Mac or Linux computer needs no Remote Login and no password.
-- **The `p2pcli` command-line tool**: send files, run commands, and read or edit files on other devices from a terminal. Your local AI can use it too, and `p2pcli mcp` serves AIs like Cursor, Claude Desktop and Cline, including screenshots of the other screen.
+- **Pure-CLI-first (`p2pcli`)**: works standalone without a GUI or as a headless daemon (`p2pcli daemon start`), pairs directly from CLI (`p2pcli connect`), opens interactive shells (`shell`), forwards ports (`forward`/`reverse`), reads/edits files in place, runs remote commands, and diagnoses networks; `p2pcli mcp` serves Cursor, Claude Desktop, and Cline
 
 The interface follows the system language: Chinese locales use Simplified Chinese, every other locale uses English. Change it under Settings → General → Language.
 
 ## Download and install
+
+### Standalone CLI One-Line Install (macOS / Linux / Windows, no GUI needed)
+
+```sh
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/ILoveBingLu/P2PCLI/main/scripts/install-cli.sh | bash
+```
+
+```powershell
+# Windows PowerShell
+irm https://raw.githubusercontent.com/ILoveBingLu/P2PCLI/main/scripts/install-cli.ps1 | iex
+```
+
+See [the CLI guide](docs/cli.en.md) for headless daemon, pairing, and AI agent workflows.
+
+### Desktop Installers
 
 Download a build from [Releases](../../releases):
 

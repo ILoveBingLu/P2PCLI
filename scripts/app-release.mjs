@@ -72,6 +72,24 @@ export function mobileArtifacts(version) {
   return [`P2PCLI_${version}_android-arm64.apk`, `P2PCLI_${version}_ios-unsigned.ipa`];
 }
 
+const CLI_ARCHIVE_MAP = [
+  ["darwin-aarch64", "aarch64-apple-darwin.tar.gz"],
+  ["darwin-x86_64", "x86_64-apple-darwin.tar.gz"],
+  ["windows-x86_64", "x86_64-pc-windows-msvc.zip"],
+  ["windows-aarch64", "aarch64-pc-windows-msvc.zip"],
+  ["windows-i686", "i686-pc-windows-msvc.zip"],
+  ["linux-x86_64", "x86_64-unknown-linux-gnu.tar.gz"],
+  ["linux-aarch64", "aarch64-unknown-linux-gnu.tar.gz"],
+];
+
+/** 独立纯命令行分发包（p2pcli-cli_<ver>_<triple>.{tar.gz,zip}）：不进 latest.json，只进发布页与 SHA256SUMS */
+export function cliArtifacts(version, { targets } = {}) {
+  const wanted = targets ? new Set(targets) : null;
+  return CLI_ARCHIVE_MAP
+    .filter(([target]) => !wanted || wanted.has(target))
+    .map(([, suffix]) => `p2pcli-cli_${version}_${suffix}`);
+}
+
 const CANARY_VERSION_RE = /^\d+\.\d+\.\d+-canary\.(?:0|[1-9]\d*)(?:\.(?!\d+$)[a-z0-9]{1,20})?$/;
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -180,6 +198,7 @@ export async function prepareRelease({
     ...dmgArtifacts(version, { prefix, targets: selectedTargets }),
     ...Object.values(artifacts).flatMap((file) => [file, `${file}.sig`]),
     ...portableArtifacts(version, { prefix, targets: selectedTargets }),
+    ...cliArtifacts(version, { targets: selectedTargets }),
     ...(isCanary ? [] : mobileArtifacts(version)),
   ];
   for (const file of files) {

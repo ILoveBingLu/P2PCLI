@@ -245,6 +245,24 @@ runs:
             test -f "$p/$f" || { echo "::error::便携版里缺 $f"; exit 1; }
           done
         fi
+        # 独立纯命令行二进制分发包（不进官网安装器正则、不进 latest.json，进 Releases 附件与 SHA256SUMS）
+        rm -rf target/cli-pkg
+        mkdir -p target/cli-pkg
+        if [ -d "$b/macos" ]; then
+          cp "$b/macos/${app_name}.app/Contents/MacOS/p2pcli" target/cli-pkg/p2pcli
+          chmod +x target/cli-pkg/p2pcli
+          tar -czf "dist/p2pcli-cli_${ver}_${{ inputs.target }}.tar.gz" -C target/cli-pkg p2pcli
+          test -f "dist/p2pcli-cli_${ver}_${{ inputs.target }}.tar.gz"
+        elif [ "$RUNNER_OS" = "Linux" ]; then
+          cp "app/src-tauri/binaries/p2pcli-${{ inputs.target }}" target/cli-pkg/p2pcli
+          chmod +x target/cli-pkg/p2pcli
+          tar -czf "dist/p2pcli-cli_${ver}_${{ inputs.target }}.tar.gz" -C target/cli-pkg p2pcli
+          test -f "dist/p2pcli-cli_${ver}_${{ inputs.target }}.tar.gz"
+        else
+          cp "app/src-tauri/binaries/p2pcli-${{ inputs.target }}.exe" target/cli-pkg/p2pcli.exe
+          (cd target/cli-pkg && 7z a -tzip -mx=9 "../../dist/p2pcli-cli_${ver}_${{ inputs.target }}.zip" p2pcli.exe > /dev/null)
+          test -f "dist/p2pcli-cli_${ver}_${{ inputs.target }}.zip"
+        fi
         ls -la dist
 
     - uses: actions/upload-artifact@v4

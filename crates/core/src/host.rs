@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
@@ -225,7 +225,7 @@ pub trait HostDelegate: Send + Sync + 'static {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub session: u64,
     pub remote: String,
@@ -566,6 +566,24 @@ impl Host {
 
     pub fn set_password(&self, p: &str) {
         *self.password.write().unwrap() = p.trim().to_lowercase();
+    }
+
+    /// 手动设置本机配对密码（校验格式；若当前已固定密码则同步写入持久化文件）
+    pub fn update_password(&self, p: &str) -> Result<String> {
+        let normalized = p.trim().to_ascii_lowercase();
+        if !(4..=32).contains(&normalized.len())
+            || !normalized
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            || normalized.chars().all(|c| matches!(c, '.' | '_' | '-'))
+        {
+            bail!("配对密码需为 4-32 位字母或数字（可含 . _ -）");
+        }
+        *self.password.write().unwrap() = normalized.clone();
+        if self.password_fixed() {
+            write_private(&self.password_file, normalized.as_bytes())?;
+        }
+        Ok(normalized)
     }
 
     pub fn sessions(&self) -> Vec<SessionSummary> {

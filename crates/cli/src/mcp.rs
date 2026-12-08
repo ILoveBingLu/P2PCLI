@@ -27,10 +27,11 @@ const READ_LINES: usize = 2000;
 /// 一次回给 AI 的文字最多这么多字符，再多截掉并说明
 const MAX_TEXT: usize = 200_000;
 
-const INSTRUCTIONS: &str = "Tools for working on other computers paired in P2PCLI (the P2PCLI app must be running on this computer). \
-Name the target with `device`: a device name (a unique part is enough), a 9-digit device code, or the first characters of its public key; \
-call p2p_devices to see them. Remote paths are absolute, start with `~`, or are relative to the remote user's home directory. \
-Prefer p2p_read_file / p2p_edit_file / p2p_write_file over shell commands for files.";
+const INSTRUCTIONS: &str = "Tools for working on other computers in P2PCLI (uses the running P2PCLI GUI/daemon if open, or starts an in-process standalone node automatically). \
+If a computer has not been paired yet, call `p2p_connect` first (with `target` and optional `password`, or full invite/pair/connect link), or pass `password` directly to `p2p_exec`. \
+Otherwise name a known target with `device`: a device name (a unique part is enough), a 9-digit device code, or the first characters of its public key; \
+call `p2p_devices` to list known devices and `p2p_info` to check local device code/pubkey. Remote paths are absolute, start with `~`, or are relative to the remote user's home directory. \
+Prefer `p2p_read_file` / `p2p_edit_file` / `p2p_write_file` over shell commands for files.";
 
 pub async fn run(dir: &Path) -> Result<()> {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -155,6 +156,35 @@ fn tools() -> Value {
     let path = |d: &str| json!({ "type": "string", "description": d });
     json!([
         {
+            "name": "p2p_connect",
+            "title": "Connect / pair a device",
+            "description": "Connect or pair with another P2PCLI device using a 9-digit device code, p2pcli://pair?... link, p2pcli://connect?... ticket, labeled invite text (e.g. 设备ID/设备验证码), 64-hex public key, or saved device name. Saves the pairing password for subsequent tool calls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "9-digit device code, invite text, pair/connect URL, public key, or device name" },
+                    "password": { "type": "string", "description": "Pairing password (optional if embedded in target or already saved/trusted)" },
+                    "mutual": { "type": "boolean", "description": "Also add the peer to the local trusted list after connecting" },
+                },
+                "required": ["target"],
+            },
+            "annotations": { "openWorldHint": true },
+        },
+        {
+            "name": "p2p_info",
+            "title": "Local P2PCLI info",
+            "description": "Show this machine's P2PCLI device name, platform, 9-digit code, public key, rendezvous status, and optionally pairing password / pair link / self-contained connect ticket.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "show_password": { "type": "boolean", "description": "Include the local pairing password and pair_link" },
+                    "include_ticket": { "type": "boolean", "description": "Include a self-contained p2pcli://connect?... ticket" },
+                    "ticket_with_password": { "type": "boolean", "description": "Include the pairing password inside the generated connect ticket" },
+                },
+            },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
             "name": "p2p_devices",
             "title": "List devices",
             "description": "List the devices P2PCLI knows: online state, connection path (direct or relay) and latency, whether sending files needs approval, device code.",
@@ -164,7 +194,7 @@ fn tools() -> Value {
         {
             "name": "p2p_exec",
             "title": "Run a command",
-            "description": "Run a shell command on another device and return stdout, stderr and the exit code. The command is parsed by the remote shell (zsh/bash on macOS/Linux, PowerShell on Windows). Stdin is empty; it cannot be interactive.",
+            "description": "Run a shell command on another device and return stdout, stderr and the exit code. Supports first-time connection in one step when given `password` or a pair/connect target. Stdin is empty; it cannot be interactive.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -172,6 +202,8 @@ fn tools() -> Value {
                     "command": { "type": "string", "description": "Command line to run" },
                     "cwd": path("Working directory on the remote device; defaults to the remote user's home directory"),
                     "timeout_secs": { "type": "integer", "minimum": 1, "description": "Kill the command after this many seconds" },
+                    "password": { "type": "string", "description": "Optional pairing password for first-time connection" },
+                    "mutual": { "type": "boolean", "description": "Also add the peer to trusted devices if pairing succeeds" },
                 },
                 "required": ["device", "command"],
             },
@@ -296,6 +328,26 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": true },
         },
         {
+            "name": "p2p_ports",
+            "title": "List listening ports",
+            "description": "List TCP ports listening on another device's localhost (or `local` for this machine), along with process name and PID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "Target device or `local`" },
+                },
+                "required": ["device"],
+            },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "p2p_diag",
+            "title": "Network diagnostics",
+            "description": "Run network and IPv6/NAT/STUN/relay/rendezvous diagnostics on this machine and return structured checkup JSON.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
             "name": "p2p_send_files",
             "title": "Send files",
             "description": "Send files or folders from this computer to another device. Without `to` they go to the remote inbox; with `to` they go to that remote directory (created if missing, same-name files are overwritten). Returns the paths on the remote device.",
@@ -379,6 +431,51 @@ async fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Output> {
 
 async fn call(dir: &Path, name: &str, args: &Value) -> Result<String> {
     match name {
+        "p2p_connect" => {
+            let req = Request::Connect {
+                target: s(args, "target")?,
+                password: opt_s(args, "password"),
+                mutual: flag(args, "mutual"),
+            };
+            let info = ask(dir, req, |r| match r {
+                Reply::Connected { info } => Some(info),
+                _ => None,
+            })
+            .await?;
+            Ok(serde_json::to_string_pretty(&info)?)
+        }
+        "p2p_info" => {
+            let show_password = flag(args, "show_password");
+            let ticket_with_password = flag(args, "ticket_with_password");
+            let include_ticket = flag(args, "include_ticket") || ticket_with_password;
+            let req = Request::Info {
+                show_password,
+                include_ticket,
+                ticket_with_password,
+            };
+            let info = ask(dir, req, |r| match r {
+                Reply::Info { info } => Some(info),
+                _ => None,
+            })
+            .await?;
+            Ok(serde_json::to_string_pretty(&info)?)
+        }
+        "p2p_ports" => {
+            let ports = ask(dir, Request::Ports { target: s(args, "device")? }, |r| match r {
+                Reply::Ports { ports } => Some(ports),
+                _ => None,
+            })
+            .await?;
+            Ok(serde_json::to_string_pretty(&ports)?)
+        }
+        "p2p_diag" => {
+            let diagnosis = ask(dir, Request::Diagnose, |r| match r {
+                Reply::Diagnose { diagnosis } => Some(diagnosis),
+                _ => None,
+            })
+            .await?;
+            Ok(serde_json::to_string_pretty(&diagnosis)?)
+        }
         "p2p_devices" => {
             let devices = ask(dir, Request::Devices, |r| match r {
                 Reply::Devices { devices } => Some(devices),
@@ -386,11 +483,22 @@ async fn call(dir: &Path, name: &str, args: &Value) -> Result<String> {
             })
             .await?;
             if devices.is_empty() {
-                return Ok("还没有设备，先在 P2PCLI 里连一台".into());
+                return Ok("还没有设备；先调用 p2p_connect 配对连接一台，或运行 `p2pcli nearby` 查看局域网设备".into());
             }
             Ok(devices.iter().map(device_line).collect::<Vec<_>>().join("\n"))
         }
-        "p2p_exec" => exec(dir, Request::Exec { target: s(args, "device")?, command: s(args, "command")?, cwd: opt_s(args, "cwd"), timeout_secs: opt_u(args, "timeout_secs") }).await,
+        "p2p_exec" => exec(
+            dir,
+            Request::Exec {
+                target: s(args, "device")?,
+                command: s(args, "command")?,
+                cwd: opt_s(args, "cwd"),
+                timeout_secs: opt_u(args, "timeout_secs"),
+                password: opt_s(args, "password"),
+                mutual: flag(args, "mutual"),
+            },
+        )
+        .await,
         "p2p_read_file" => {
             let (meta, text) = ask(dir, Request::ReadFile { target: s(args, "device")?, path: remote_path(&s(args, "path")?) }, |r| match r {
                 Reply::File { meta, text } => Some((meta, text)),
@@ -542,7 +650,7 @@ async fn call(dir: &Path, name: &str, args: &Value) -> Result<String> {
 async fn exec(dir: &Path, request: Request) -> Result<String> {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let (mut done, mut failed) = (None, None);
-    control::request(dir, &request, |reply| match reply {
+    crate::runtime::request(dir, &request, |reply| match reply {
         Reply::ExecOut { stderr, data } => {
             let bytes = control::decode_output(&data);
             if stderr { err.extend_from_slice(&bytes) } else { out.extend_from_slice(&bytes) }
@@ -580,7 +688,7 @@ async fn exec(dir: &Path, request: Request) -> Result<String> {
 /// 发文件、拉文件：等到结束，失败就报错
 async fn transfer(dir: &Path, request: Request) -> Result<Transfer> {
     let (mut done, mut failed) = (None, None);
-    control::request(dir, &request, |reply| match reply {
+    crate::runtime::request(dir, &request, |reply| match reply {
         Reply::Done { transfer } => done = Some(transfer),
         Reply::Error { message } => failed = Some(message),
         _ => {}
@@ -616,6 +724,7 @@ mod tests {
                 assert!(schema["properties"].get(req.as_str().unwrap()).is_some(), "{name} 的必填参数 {req} 没定义");
             }
         }
+        assert!(names.contains("p2p_connect") && names.contains("p2p_info") && names.contains("p2p_ports") && names.contains("p2p_diag"));
         assert!(names.contains("p2p_exec") && names.contains("p2p_edit_file") && names.contains("p2p_pull_files"));
     }
 
@@ -630,11 +739,14 @@ mod tests {
 
     #[tokio::test]
     async fn tools_report_errors_instead_of_failing() {
-        let dir = std::env::temp_dir().join(format!("p2pcli-mcp-none-{}", std::process::id()));
-        let err = call(&dir, "p2p_devices", &json!({})).await.unwrap_err();
-        assert!(format!("{err:#}").contains("没在运行"), "{err:#}");
-        let err = call(&dir, "p2p_exec", &json!({ "device": "x" })).await.unwrap_err();
+        // 无效数据目录（是普通文件而非目录）时应 cleanly 返回错误而非 panic
+        let bad_dir = std::env::temp_dir().join(format!("p2pcli-mcp-file-{}", std::process::id()));
+        std::fs::write(&bad_dir, b"not a directory").unwrap();
+        let err = call(&bad_dir, "p2p_devices", &json!({})).await.unwrap_err();
+        let _ = std::fs::remove_file(&bad_dir);
+        assert!(!format!("{err:#}").is_empty(), "{err:#}");
+        let err = call(&bad_dir, "p2p_exec", &json!({ "device": "x" })).await.unwrap_err();
         assert!(format!("{err:#}").contains("command"), "{err:#}");
-        assert!(call(&dir, "nope", &json!({})).await.is_err());
+        assert!(call(&bad_dir, "nope", &json!({})).await.is_err());
     }
 }

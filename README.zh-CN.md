@@ -12,9 +12,25 @@
 - **传文件、端口转发、远程控制**：拖进终端就能发文件；对方的开发服务器一键转发到本机；能看、能操作对方的屏幕，两边剪贴板互通（文字、图片、文件，不限大小）
 - **借网、反向端口转发**：对方上不了外网时，一键把本机代理借给它新开的终端；本机的端口也能接到对方电脑上
 - **用本机 VS Code 打开**：VS Code、Cursor 的 Remote-SSH 经 P2PCLI 连过去；对方是 Mac、Linux 时不用开远程登录、不用密码
-- **命令行工具 `p2pcli`**：在终端里对别的设备传文件、跑命令、读改文件，本机的 AI 也会用；`p2pcli mcp` 给 Cursor、Claude Desktop、Cline 这类 AI 用，还能截对方屏幕给 AI 看
+- **纯命令行第一公民（`p2pcli`）**：不打开桌面 GUI 也能独立运行、首次直接配对（`p2pcli connect`）、常驻无头守护进程（`p2pcli daemon start`）、开交互式终端（`shell`）、转发端口（`forward`/`reverse`）、读写改搜文件、跑命令、体检网络，本机 AI 也能用；`p2pcli mcp` 给 Cursor、Claude Desktop、Cline 用
 
 ## 下载和安装
+
+### 纯命令行独立安装（macOS / Linux / Windows，无需先装桌面端）
+
+```sh
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/ILoveBingLu/P2PCLI/main/scripts/install-cli.sh | bash
+```
+
+```powershell
+# Windows PowerShell
+irm https://raw.githubusercontent.com/ILoveBingLu/P2PCLI/main/scripts/install-cli.ps1 | iex
+```
+
+更多无头服务器与 AI 用法见 [命令行工具文档](docs/cli.md)。
+
+### 桌面端安装包
 
 到 [Releases](../../releases) 下载：
 
