@@ -707,6 +707,9 @@ fn pacing_rate(bitrate: u32) -> u64 {
 
 /// 一次最多连着发多少字节（约 16 个包）
 const PACER_BURST: f64 = 20_000.0;
+/// 醒晚了最多补发多少时间的量。Windows 上定时器最短约 15.6 ms，每次醒来只发 20 KB 的话
+/// 最多只有 10 Mbps；醒晚多久就补多久该发的，补够 20 ms 也够 Windows 一个定时器周期
+const PACER_CATCH_UP: f64 = 0.02;
 /// 排队超过这么多字节就丢最早的包（靠重传补，码率控制那边早就看到确认变慢在降码率了）
 const PACER_MAX_QUEUE: usize = 8 << 20;
 
@@ -738,8 +741,9 @@ impl Pacer {
         if self.rate_bps == u64::MAX {
             self.tokens = f64::MAX;
         } else {
-            let add = now.duration_since(self.last).as_secs_f64() * self.rate_bps as f64 / 8.0;
-            self.tokens = (self.tokens + add).min(PACER_BURST);
+            let per_sec = self.rate_bps as f64 / 8.0;
+            let add = now.duration_since(self.last).as_secs_f64() * per_sec;
+            self.tokens = (self.tokens + add).min(PACER_BURST.max(add.min(per_sec * PACER_CATCH_UP)));
         }
         self.last = now;
         while let Some((sock, to, data)) = self.queue.front() {
