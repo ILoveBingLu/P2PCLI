@@ -191,7 +191,7 @@ impl ScreenCapture for FakeCapture {
                 key: is_key,
                 ts_us: 0,
                 // 超过 4 KiB，确保单帧与多帧均产生可观密文转发字节
-                data: vec![if is_key { 0x65 } else { 0x41 }; if is_key { 24_000 } else { 6_000 }],
+                data: avcc_nal(if is_key { 0x65 } else { 0x41 }, if is_key { 24_000 } else { 6_000 }),
                 config: is_key.then(|| VideoConfig {
                     codec: "avc1.640028".into(),
                     width: 1920,
@@ -1288,4 +1288,12 @@ async fn alpn_hop_dual_symmetric_nat_terminal_and_screen_zero_knowledge() {
     node_a.shutdown().await;
     node_b.shutdown().await;
     node_c.shutdown().await;
+}
+
+/// 一个 NAL 的帧（4 字节长度 + NAL），和真编码器出的格式一样
+fn avcc_nal(head: u8, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 4);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out.resize(len + 4, head);
+    out
 }

@@ -436,7 +436,7 @@ impl ScreenCapture for FakeCapture {
             Ok(EncodedFrame {
                 key,
                 ts_us: 0,
-                data: vec![if key { 0x65 } else { 0x41 }; if key { 60_000 } else { 8_000 }],
+                data: avcc_nal(if key { 0x65 } else { 0x41 }, if key { 60_000 } else { 8_000 }),
                 config: key.then(|| VideoConfig { codec: "avc1.640028".into(), width: 1920, height: 1080, description: "AQ==".into(), full_range: false, primaries: Default::default(), chroma444: false }),
             })
         })
@@ -539,7 +539,8 @@ async fn view_and_control_over_direct_link() {
                 if first_key.is_none() {
                     first_key = Some(key);
                 }
-                assert_eq!(data[0], if key { 0x65 } else { 0x41 });
+                // 4 字节长度后面是 NAL 头
+                assert_eq!(data[4], if key { 0x65 } else { 0x41 });
                 frames += 1;
                 input.send(&ViewerMsg::Ack { seq }).await.unwrap();
             }
@@ -597,6 +598,82 @@ async fn view_and_control_over_direct_link() {
     assert!(n.host.host.screen_viewers().is_empty());
     assert!(delegate.events.lock().unwrap().iter().any(|e| matches!(e, HostEvent::ScreenStopped { .. })));
     assert!(matches!(fake.inputs.lock().unwrap().last(), Some((_, InputEvent::ReleaseAll))));
+    n.shutdown().await;
+}
+
+/// 本机有没有能用的网卡地址（不是回环）：没有的话 WebRTC 没有候选，只能走 QUIC
+fn has_lan_address() -> bool {
+    let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") else { return false };
+    if s.connect("192.0.2.1:9").is_err() {
+        return false;
+    }
+    s.local_addr().is_ok_and(|a| !a.ip().is_loopback() && !a.ip().is_unspecified())
+}
+
+/// 视频改走 WebRTC：两边打通以后统计里报 webrtc，帧照样按序到、能确认；换屏、要关键帧照常
+#[tokio::test(flavor = "multi_thread")]
+async fn video_switches_to_webrtc() {
+    if !has_lan_address() {
+        eprintln!("本机没有网卡地址，跳过 WebRTC 测试");
+        return;
+    }
+    let fake = Arc::new(Fake::default());
+    let (n, _) = pair(ScreenDecision { allow: true, control: true, privacy: false }, Some(fake.clone())).await;
+    let (started, mut input, mut output) =
+        n.remote.open_screen(ScreenOpen { quality: Quality::Balanced, control: true, ..Default::default() }).await.unwrap();
+    assert!(started.webrtc, "新版本两边都支持，被连方要开 WebRTC");
+
+    let mut saw_config = false;
+    let mut last_seq = 0u64;
+    let mut over_rtc = false;
+    let mut frames_after = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while frames_after < 90 {
+        let ev = tokio::time::timeout_at(deadline, output.next()).await.expect("20 秒内要切到 WebRTC 并收满帧").unwrap().unwrap();
+        match ev {
+            ScreenEvent::Config(_) => saw_config = true,
+            ScreenEvent::Frame { seq, key, data, .. } => {
+                assert!(saw_config, "解码配置要在帧之前");
+                assert!(seq > last_seq, "帧序号要往上走：{seq} <= {last_seq}");
+                last_seq = seq;
+                assert_eq!(&data[..4], &((data.len() - 4) as u32).to_be_bytes(), "交给解码器的还是带长度的格式");
+                assert_eq!(data[4], if key { 0x65 } else { 0x41 });
+                input.send(&ViewerMsg::Ack { seq }).await.unwrap();
+                if over_rtc {
+                    frames_after += 1;
+                }
+            }
+            ScreenEvent::Host(HostMsg::Stats { webrtc, .. }) => over_rtc |= webrtc,
+            ScreenEvent::Host(_) => {}
+        }
+    }
+    assert!(over_rtc);
+
+    // 走 WebRTC 时要关键帧、换屏都照常
+    for (what, msg) in [("要关键帧", ViewerMsg::KeyFrame), ("换屏", ViewerMsg::Switch { display: "2".into() })] {
+        let keys_before = fake.keyframes.load(Ordering::Relaxed);
+        input.send(&msg).await.unwrap();
+        let mut got_key = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(ev) = tokio::time::timeout_at(deadline, output.next()).await {
+            if let ScreenEvent::Frame { seq, key, .. } = ev.unwrap().unwrap() {
+                input.send(&ViewerMsg::Ack { seq }).await.unwrap();
+                if key && fake.keyframes.load(Ordering::Relaxed) > keys_before {
+                    got_key = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_key, "{what}以后要收到关键帧");
+    }
+    // 观看方关掉：被连方很快收尾（WebRTC 那头不能拖着画面会话不退）
+    input.close().await;
+    drop(output);
+    let closed_at = tokio::time::Instant::now();
+    while !n.host.host.screen_viewers().is_empty() {
+        assert!(closed_at.elapsed() < Duration::from_secs(1), "观看方走了 1 秒，被连方的画面会话还没结束");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     n.shutdown().await;
 }
 
@@ -1648,4 +1725,12 @@ async fn uipi_privilege_hint_and_legacy_viewer_compatibility() {
     assert_eq!(started.host_privilege, None);
     assert_eq!(started.vdd_matched_display, None);
     n.shutdown().await;
+}
+
+/// 一个 NAL 的帧（4 字节长度 + NAL），和真编码器出的格式一样
+fn avcc_nal(head: u8, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 4);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out.resize(len + 4, head);
+    out
 }

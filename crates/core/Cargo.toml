@@ -49,6 +49,10 @@ blake3 = "1"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 # QUIC 的拥塞控制算法（BBR3、Cubic）：iroh 没有重新导出，选算法要直接用它；版本要和 iroh 用的一致
 noq-proto = "=1.4.0"
+# 远程画面的视频走 WebRTC（ICE + DTLS + SRTP + RTP，带丢包重传）。纯 Rust 加密，手机、鸿蒙上也能直接编
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+# WebRTC 的 UDP 口要把收发缓冲调大（Windows 默认 64 KB，高码率关键帧一下就溢出）
+socket2 = "0.6"
 # 控制口里命令输出的原始字节用 base64 装进 JSON
 base64 = "0.22"
 # 系统“下载”文件夹的真实位置：Windows 上能挪到别的盘，要问系统（SHGetKnownFolderPath）

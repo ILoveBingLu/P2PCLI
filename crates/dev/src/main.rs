@@ -486,7 +486,7 @@ async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p
     let mut last_frame: Option<Instant> = None;
     let mut gaps: Vec<f64> = Vec::new();
     let (mut sec_max, mut sec_slow) = (0f64, 0u32);
-    let mut host_stats: Option<(u32, u32, u32)> = None;
+    let mut host_stats: Option<(u32, u32, u32, bool)> = None;
     let mut last_encoder = None;
     // 本机发出去的（确认）丢了多少：反方向丢包会让对方以为网络堵了
     let mut sent_lost = { let s = remote.stats(endpoint); (s.sent_packets, s.lost_packets) };
@@ -579,8 +579,8 @@ async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p
                     }
                 }
             }
-            Some(ScreenEvent::Host(HostMsg::Stats { bitrate, fps, target_fps, encoder, encode_us, .. })) => {
-                host_stats = Some((fps, bitrate, target_fps));
+            Some(ScreenEvent::Host(HostMsg::Stats { bitrate, fps, target_fps, encoder, encode_us, webrtc, .. })) => {
+                host_stats = Some((fps, bitrate, target_fps, webrtc));
                 if encoder != last_encoder {
                     eprintln!("对方编码器：{encoder:?}，这一秒每帧编 {:.1} ms", encode_us as f64 / 1000.0);
                     last_encoder = encoder;
@@ -601,7 +601,7 @@ async fn watch_screen(remote: &RemoteHost, endpoint: &iroh::Endpoint, quality: p
             eprintln!(
                 "{:>4.0}s  {:>3} 帧/秒  {:>6.2} Mbps  关键帧 {}  最长间隔 {:>4.0} ms  超 25 ms {:>2} 次  对方 {:?}  线路 {:?} {}ms",
                 started.elapsed().as_secs_f64(), (frames as f64 / secs).round(), bytes as f64 * 8.0 / secs / 1e6, keys,
-                sec_max, sec_slow, host_stats.map(|(f, b, t)| format!("{f}/{t} 帧 {:.1} Mbps", b as f64 / 1e6)).unwrap_or_default(),
+                sec_max, sec_slow, host_stats.map(|(f, b, t, w)| format!("{f}/{t} 帧 {:.1} Mbps 视频走{}", b as f64 / 1e6, if w { "WebRTC" } else { "QUIC" })).unwrap_or_default(),
                 path.kind, path.rtt_ms.unwrap_or(0)
             );
             (frames, bytes, keys, sec_max, sec_slow) = (0, 0, 0, 0.0, 0);
