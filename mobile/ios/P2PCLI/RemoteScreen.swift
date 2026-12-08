@@ -33,6 +33,8 @@ final class RemoteScreen: Identifiable {
     struct Stats: Equatable {
         var bitrate: UInt32
         var fps: UInt32
+        /// 视频这一秒走的是 WebRTC（假是走 QUIC）
+        var webrtc: Bool
     }
 
     let id = UUID()
@@ -354,7 +356,7 @@ final class RemoteScreen: Identifiable {
     fileprivate func onPaused(relay: Bool) { if case .live = phase { phase = .paused(relay: relay) } }
     fileprivate func onResumed() { if case .paused = phase { phase = .live } }
     fileprivate func onSwitched(_ d: String) { display = d }
-    fileprivate func onStats(bitrate: UInt32, fps: UInt32) { stats = Stats(bitrate: bitrate, fps: fps) }
+    fileprivate func onStats(bitrate: UInt32, fps: UInt32, webrtc: Bool) { stats = Stats(bitrate: bitrate, fps: fps, webrtc: webrtc) }
     fileprivate func onAudioClosed(_ reason: String?, from player: ScreenAudioPlayer) {
         // 关了又开过：旧的那路的回调不管
         guard audio === player else { return }
@@ -421,7 +423,7 @@ private final class ScreenBridge: ScreenListener, @unchecked Sendable {
     func onPaused(relay: Bool) { main { $0.onPaused(relay: relay) } }
     func onResumed() { main { $0.onResumed() } }
     func onSwitched(display: String) { main { $0.onSwitched(display) } }
-    func onStats(bitrate: UInt32, fps: UInt32) { main { $0.onStats(bitrate: bitrate, fps: fps) } }
+    func onStats(bitrate: UInt32, fps: UInt32, webrtc: Bool) { main { $0.onStats(bitrate: bitrate, fps: fps, webrtc: webrtc) } }
     func onClosed(reason: String?) { main { $0.onClosed(reason) } }
 }
 

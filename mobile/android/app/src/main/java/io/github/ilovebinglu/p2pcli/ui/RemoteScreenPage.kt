@@ -553,7 +553,7 @@ private fun ControlSheet(
                 }
                 screen.stats?.let { s ->
                     GroupDivider()
-                    Text("${s.fps} fps · ${"%.1f".format(s.bitrate.toDouble() / 1_000_000)} Mbps", color = Hero.Muted, fontSize = 12.5.sp,
+                    Text("${s.fps} fps · ${"%.1f".format(s.bitrate.toDouble() / 1_000_000)} Mbps · ${if (s.webrtc) "WebRTC" else "QUIC"}", color = Hero.Muted, fontSize = 12.5.sp,
                         fontFamily = Hero.Mono, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
                 }
             }

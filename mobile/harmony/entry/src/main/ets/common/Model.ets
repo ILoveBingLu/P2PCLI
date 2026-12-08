@@ -206,6 +206,8 @@ export interface ScreenEvent {
   display?: string;
   bitrate?: number;
   fps?: number;
+  /** stats：视频这一秒走的是 WebRTC（假是走 QUIC） */
+  webrtc?: boolean;
   reason?: string | null;
 }
 

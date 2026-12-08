@@ -164,8 +164,8 @@ pub trait ScreenListener: Send + Sync {
     fn on_resumed(&self);
     /// 换了屏幕
     fn on_switched(&self, display: String);
-    /// 每秒一次：对方现在的码率、帧率
-    fn on_stats(&self, bitrate: u32, fps: u32);
+    /// 每秒一次：对方现在的码率、帧率，视频这一秒走没走 WebRTC（假是走 QUIC）
+    fn on_stats(&self, bitrate: u32, fps: u32, webrtc: bool);
     /// 画面结束了：reason 有值是出错或连接断了，空是正常关掉
     fn on_closed(&self, reason: Option<String>);
 }
@@ -496,7 +496,7 @@ pub(crate) async fn open(
                     HostMsg::Paused { reason } => listener.on_paused(reason == PauseReason::Relay),
                     HostMsg::Resumed => listener.on_resumed(),
                     HostMsg::Switched { display } => listener.on_switched(display),
-                    HostMsg::Stats { bitrate, fps, .. } => listener.on_stats(bitrate, fps),
+                    HostMsg::Stats { bitrate, fps, webrtc, .. } => listener.on_stats(bitrate, fps, webrtc),
                     HostMsg::Cursor { x, y, visible } => listener.on_cursor(x, y, visible),
                     HostMsg::CursorShape { shape } => {
                         if let Some(s) = shape_view(shape) {
