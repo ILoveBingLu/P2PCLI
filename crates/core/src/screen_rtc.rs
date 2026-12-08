@@ -420,6 +420,7 @@ impl Driver {
         drop(pkt_tx);
         self.stun.start(&self.sockets).await;
         let mut stun_tick = tokio::time::interval(Duration::from_millis(500));
+        let mut last_forced = Instant::now();
         loop {
             let deadline = match self.drain() {
                 Ok(t) => t,
@@ -431,8 +432,20 @@ impl Driver {
             if self.check_dead() {
                 break;
             }
+            // 到点了直接处理，不靠下面的 sleep：别的分支（发帧、码率变化）来得勤时，每圈重建的 sleep
+            // 永远轮不上——Windows 上定时器最短约 15.6 ms，发帧比它还勤，打洞检查一次都发不出去
+            // 一毫秒内最多这样处理一次，str0m 万一一直给过去的时间也不会空转
+            let now = Instant::now();
+            if deadline <= now && now.duration_since(last_forced) >= Duration::from_millis(1) {
+                last_forced = now;
+                if let Err(e) = self.rtc.handle_input(Input::Timeout(now)) {
+                    warn!("WebRTC 出错，视频回到 QUIC：{e:#}");
+                    break;
+                }
+                continue;
+            }
             let pace_at = self.pacer.flush(&self.sockets);
-            let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            let wait_until = deadline.max(now + Duration::from_millis(1));
             let pace_wait = pace_at.map(|t| t.saturating_duration_since(Instant::now()));
             tokio::select! {
                 _ = async { tokio::time::sleep(pace_wait.unwrap_or_default()).await }, if pace_wait.is_some() => {}
@@ -444,7 +457,7 @@ impl Driver {
                     Some(p) => self.handle_packet(p),
                     None => break,
                 },
-                _ = tokio::time::sleep(wait) => {
+                _ = tokio::time::sleep_until(wait_until.into()) => {
                     if let Err(e) = self.rtc.handle_input(Input::Timeout(Instant::now())) {
                         warn!("WebRTC 出错，视频回到 QUIC：{e:#}");
                         break;
