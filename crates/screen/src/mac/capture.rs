@@ -22,8 +22,8 @@ use objc2_core_graphics::{
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCWindow,
-    SCStreamOutputType,
+    SCCaptureDynamicRange, SCCaptureResolutionType, SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use p2pcli_core::host::BoxFuture;
 use p2pcli_core::screen::{CaptureOptions, CaptureStats, ColorFormat, DisplayInfo, EncodedFrame, Primaries, ScreenCapture, VideoCodec};
@@ -297,14 +297,23 @@ impl MacCapture {
             // Mac 内建屏多是广色域（Display P3），但外接普通显示器多是 sRGB：只有双方都支持广色域才按 P3 抓，
             // 否则让系统抓屏时直接输出 sRGB，避免白做色域转换或触发观看端解码器丢 P3 标记造成二次偏色
             config.setColorSpaceName(if p3 { kCGColorSpaceDisplayP3 } else { kCGColorSpaceSRGB });
+            // macOS 15+ 显式锁定 SDR 动态范围，防止 Liquid Retina XDR 等 EDR 屏把 HDR 色调映射带进 8 位 SDR 码流
+            if config.respondsToSelector(objc2::sel!(setCaptureDynamicRange:)) {
+                config.setCaptureDynamicRange(SCCaptureDynamicRange::SDR);
+            }
+            // macOS 14+ 显式要求最佳采集分辨率，与 Sunshine / OBS 的 ScreenCaptureKit 配置保持一致
+            if config.respondsToSelector(objc2::sel!(setCaptureResolution:)) {
+                config.setCaptureResolution(SCCaptureResolutionType::Best);
+            }
             // 最短间隔比一帧短一成：正好卡在 1/60 秒时，屏幕刷新稍微早一点的那帧会被系统扔掉（120 Hz 的屏幕
             // 上隔一帧取一帧，抖一下就变成隔两帧），帧率到不了 60。短一成以后最多比 fps 多一成
             config.setMinimumFrameInterval(CMTime::new(9, 10 * opts.fps.max(1) as i32));
             // 能单独读指针时不画进画面：观看方用本机的系统指针画，跟手
             config.setShowsCursor(opts.show_cursor);
             config.setScalesToFit(true);
-            // 编码器里最多两帧，这里存着最新的和上一次编的，系统那边还要有空闲的缓冲
-            config.setQueueDepth(6);
+            // 流水线最多同时占住 5 帧缓冲（2 帧在编 + 1 帧待编 + 1 帧末帧留底 + 1 帧回调交接），
+            // 参照 Sunshine / OBS 将队列深度设为 8，避免 WindowServer 侧缓冲枯竭丢帧
+            config.setQueueDepth(8);
         }
         let color = ColorFormat { full_range: opts.full_range, primaries: if p3 { Primaries::P3 } else { Primaries::Bt709 }, ..Default::default() };
         let pipe = Pipe { encoder, fps: opts.fps, codec: opts.codec, p3 };
