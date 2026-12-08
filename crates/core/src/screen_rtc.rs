@@ -746,20 +746,57 @@ const PACER_CATCH_UP: f64 = 0.02;
 /// 排队超过这么多字节就丢最早的包（靠重传补，码率控制那边早就看到确认变慢在降码率了）
 const PACER_MAX_QUEUE: usize = 8 << 20;
 
+/// 量进来的速度的窗口
+const PACER_INPUT_WINDOW: Duration = Duration::from_millis(250);
+
 struct Pacer {
+    /// 按目标码率定的速度
     rate_bps: u64,
     tokens: f64,
     last: Instant,
     queue: std::collections::VecDeque<(usize, SocketAddr, Vec<u8>)>,
     queued: usize,
+    /// 实际进来的速度：编码器常常比目标码率出得多（画面动得厉害时好几倍），只按目标码率发会越积越多、
+    /// 确认越来越慢，码率控制当成堵了把帧率压下去。发的速度不低于实际进来的两倍
+    in_bytes: usize,
+    in_since: Instant,
+    input_bps: u64,
 }
 
 impl Pacer {
     fn new(rate_bps: u64) -> Self {
-        Pacer { rate_bps, tokens: PACER_BURST, last: Instant::now(), queue: Default::default(), queued: 0 }
+        let now = Instant::now();
+        Pacer {
+            rate_bps,
+            tokens: PACER_BURST,
+            last: now,
+            queue: Default::default(),
+            queued: 0,
+            in_bytes: 0,
+            in_since: now,
+            input_bps: 0,
+        }
+    }
+
+    /// 现在按多快发
+    fn effective_rate(&self) -> u64 {
+        self.rate_bps.max(self.input_bps.saturating_mul(2))
+    }
+
+    /// 每个窗口结一次进来的速度：涨了马上跟，降了每个窗口减一半
+    fn measure_input(&mut self, now: Instant) {
+        let elapsed = now.duration_since(self.in_since);
+        if elapsed < PACER_INPUT_WINDOW {
+            return;
+        }
+        let bps = (self.in_bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
+        self.input_bps = bps.max(self.input_bps / 2);
+        self.in_bytes = 0;
+        self.in_since = now;
     }
 
     fn push(&mut self, sock: usize, to: SocketAddr, data: Vec<u8>) {
+        self.in_bytes += data.len();
         self.queued += data.len();
         self.queue.push_back((sock, to, data));
         while self.queued > PACER_MAX_QUEUE {
@@ -771,10 +808,12 @@ impl Pacer {
     /// 能发的发掉；还有没发完的，返回什么时候再来
     fn flush(&mut self, sockets: &[Arc<UdpSocket>]) -> Option<Instant> {
         let now = Instant::now();
-        if self.rate_bps == u64::MAX {
+        self.measure_input(now);
+        let rate = self.effective_rate();
+        if rate == u64::MAX {
             self.tokens = f64::MAX;
         } else {
-            let per_sec = self.rate_bps as f64 / 8.0;
+            let per_sec = rate as f64 / 8.0;
             let add = now.duration_since(self.last).as_secs_f64() * per_sec;
             self.tokens = (self.tokens + add).min(PACER_BURST.max(add.min(per_sec * PACER_CATCH_UP)));
         }
@@ -782,7 +821,7 @@ impl Pacer {
         while let Some((sock, to, data)) = self.queue.front() {
             if self.tokens <= 0.0 {
                 let need = -self.tokens + 1.0;
-                return Some(now + Duration::from_secs_f64(need * 8.0 / self.rate_bps as f64));
+                return Some(now + Duration::from_secs_f64(need * 8.0 / rate as f64));
             }
             match sockets[*sock].try_send_to(data, *to) {
                 // 系统发送缓冲满了：等一下再发这个包
@@ -793,7 +832,7 @@ impl Pacer {
             }
             let (_, _, data) = self.queue.pop_front().unwrap();
             self.queued -= data.len();
-            if self.rate_bps != u64::MAX {
+            if rate != u64::MAX {
                 self.tokens -= data.len() as f64;
             }
         }
@@ -1238,6 +1277,21 @@ mod tests {
         assert_eq!(stun.on_packet(&msg), Some(SocketAddr::from((ip, port))));
         // 同一个事务号不认第二次
         assert_eq!(stun.on_packet(&msg), None);
+    }
+
+    /// 编码器出得比目标码率多时，发的速度跟着实际进来的速度走；进来的少了再慢慢降回去
+    #[test]
+    fn pacer_follows_input_rate() {
+        let mut p = Pacer::new(pacing_rate(4_000_000));
+        assert_eq!(p.effective_rate(), 10_000_000);
+        let t0 = Instant::now();
+        p.in_since = t0;
+        p.in_bytes = 1_000_000; // 250 ms 进来 1 MB = 32 Mbps
+        p.measure_input(t0 + Duration::from_millis(250));
+        assert_eq!(p.effective_rate(), 64_000_000);
+        // 后面一个窗口没东西进来：减一半，不是一下掉到底
+        p.measure_input(t0 + Duration::from_millis(500));
+        assert_eq!(p.effective_rate(), 32_000_000);
     }
 
     /// RFC 5769 2.3 的 IPv6 样例：XOR-MAPPED-ADDRESS 是 [2001:db8:1234:5678:11:2233:4455:6677]:32853
