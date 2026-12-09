@@ -46,7 +46,7 @@ pub(crate) enum PrivacyAllow {
 pub(crate) struct PrivacySettings {
     #[serde(default)]
     pub allow: PrivacyAllow,
-    /// 背景："black"、"preset0" ~ "preset9"（内置主题）、"image"（自己选的图片，存在数据目录里）
+    /// 背景："black"、"preset0" ~ "preset10"（内置主题）、"image"（自己选的图片，存在数据目录里）
     #[serde(default)]
     pub background: String,
     /// 不显示时钟；默认显示
