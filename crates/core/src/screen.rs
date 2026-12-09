@@ -643,7 +643,7 @@ pub enum PrivacyBackground {
 }
 
 /// 内置背景主题有几种（深海、暮色、森林、极光、星空、日落、晨雾、石墨、樱花、海湾）
-pub const PRIVACY_PRESETS: u8 = 10;
+pub const PRIVACY_PRESETS: u8 = 11;
 
 /// 一路正在抓的画面。丢掉就停止
 pub trait ScreenCapture: Send + Sync {

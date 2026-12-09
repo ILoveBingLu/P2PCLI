@@ -230,7 +230,7 @@ function DisconnectLockSection({ s, onChange }: { s: ScreenSettingsView; onChang
 }
 
 /** 内置背景主题的名字，顺序和被控端画的一致 */
-const presetNames = () => [t("远山"), t("沙丘"), t("流光"), t("极光"), t("星夜"), t("海面"), t("雾林"), t("石墨"), t("等高线"), t("柔光")];
+const presetNames = () => [t("远山"), t("沙丘"), t("流光"), t("极光"), t("星夜"), t("海面"), t("雾林"), t("石墨"), t("等高线"), t("柔光"), t("标志")];
 
 /** 隐私屏：谁能开、盖上时本机屏幕上显示什么，可以预览 */
 function PrivacySection({ s, onChange }: { s: ScreenSettingsView; onChange: (s: ScreenSettingsView) => void }) {

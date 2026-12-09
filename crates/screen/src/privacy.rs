@@ -1,7 +1,7 @@
 //! 隐私屏两个平台共用的部分：按样式画背景（纯黑、内置主题、自定义图片铺满），时钟的字，
 //! 远程注入的键鼠打的标记（拦本机键鼠时认这个放行）。
 //!
-//! 内置主题是程序画出来的风景和抽象画（远山、沙丘、流光、极光……）：天空渐变、一层层带雾的山脊、
+//! 内置主题是程序画出来的风景和抽象画（远山、沙丘、流光、极光……），最后一张是黑底加 P2PCLI 的标志：天空渐变、一层层带雾的山脊、
 //! 丝带、光幕、星星、等高线，最后加暗角和一点颗粒（放大以后不出色带）。同样的主题每次画得一样。
 //! 设置页里的小样也用这里画，看到的就是盖上以后的样子。
 //!
@@ -206,7 +206,7 @@ impl Canvas {
         let size = (h as f32 / 1080.0).clamp(0.4, 2.0);
         for _ in 0..count {
             let (x, y) = ((rng.unit() * (w - 1) as f32) as i32, (rng.unit().powf(1.4) * below * (h - 1) as f32) as i32);
-            let bright = (60.0 + rng.unit().powi(3) * 195.0) * size.min(1.0);
+            let bright = (70.0 + rng.unit().powi(3) * 185.0) * size.clamp(0.8, 1.0);
             let big = rng.unit() > 0.96;
             let tint = if rng.unit() > 0.7 { [0.8, 0.88, 1.0] } else if rng.unit() > 0.85 { [1.0, 0.92, 0.8] } else { [1.0, 1.0, 1.0] };
             let mut add = |px: i32, py: i32, k: f32| {
@@ -222,6 +222,54 @@ impl Canvas {
                 for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                     add(x + dx, y + dy, 0.35);
                 }
+            }
+        }
+    }
+
+    /// P2PCLI 的标志（app/src/assets/logo.svg 的图形：提示符、下划线、指针和四道点击的光），
+    /// 中心在 (u, v)，高 size（以屏幕高为 1）。按距离场画，多大都清楚
+    fn logo(&mut self, u: f32, v: f32, size: f32) {
+        const GREEN: Rgb = [52.0, 211.0, 153.0];
+        const GRAY: Rgb = [229.0, 231.0, 235.0];
+        const BLUE: Rgb = [96.0, 165.0, 250.0];
+        // 指针的轮廓（svg 里的圆角用弦代替，描 30 的圆边以后看不出来）
+        const POINTER: [(f32, f32); 8] = [
+            (578.89, 424.56),
+            (594.56, 408.89),
+            (858.56, 516.89),
+            (856.78, 539.66),
+            (752.41, 564.65),
+            (734.65, 582.38),
+            (709.69, 686.78),
+            (686.89, 688.56),
+        ];
+        let (w, h) = (self.w as f32, self.h as f32);
+        let px = size * h / 760.0; // 标志里一个单位多少像素
+        let (cx, cy) = (u * (w - 1.0), v * (h - 1.0));
+        let half = 380.0 * px + 2.0;
+        let (x0, x1) = (((cx - half).floor().max(0.0)) as usize, ((cx + half).ceil().min(w - 1.0)) as usize);
+        let (y0, y1) = (((cy - half).floor().max(0.0)) as usize, ((cy + half).ceil().min(h - 1.0)) as usize);
+        let aa = |d: f32| (0.5 - d * px).clamp(0.0, 1.0);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                // 换成 svg 里的坐标（图形中心是 521, 483）
+                let (lx, ly) = (521.0 + (x as f32 - cx) / px, 483.0 + (y as f32 - cy) / px);
+                let p = (lx, ly);
+                let mut c = self.px[y * self.w + x];
+                let green = sd_segment(p, (196.0, 420.0), (356.0, 565.0)).min(sd_segment(p, (356.0, 565.0), (196.0, 710.0))) - 42.0;
+                c = mix(c, GREEN, aa(green));
+                let pointer = sd_polygon(p, &POINTER);
+                // 下划线在指针周围挖掉一圈
+                let bar = sd_segment(p, (466.0, 710.0), (698.0, 710.0)) - 42.0;
+                c = mix(c, GRAY, aa(bar.max(-(pointer - 66.0))));
+                c = mix(c, BLUE, aa(pointer - 30.0));
+                let rays = [((698.0, 290.4), (650.0, 336.0)), ((484.4, 384.0), (414.8, 364.8)), ((506.0, 480.0), (460.4, 528.0)), ((534.8, 244.8), (554.0, 314.4))]
+                    .iter()
+                    .map(|&(a, b)| sd_segment(p, a, b))
+                    .fold(f32::MAX, f32::min)
+                    - 30.0;
+                c = mix(c, BLUE, aa(rays));
+                self.px[y * self.w + x] = c;
             }
         }
     }
@@ -245,6 +293,27 @@ impl Canvas {
             image::Rgba([px[0], px[1], px[2], 255])
         })
     }
+}
+
+/// 点到线段的距离
+fn sd_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (pa, ba) = ((p.0 - a.0, p.1 - a.1), (b.0 - a.0, b.1 - a.1));
+    let t = ((pa.0 * ba.0 + pa.1 * ba.1) / (ba.0 * ba.0 + ba.1 * ba.1)).clamp(0.0, 1.0);
+    ((pa.0 - ba.0 * t).powi(2) + (pa.1 - ba.1 * t).powi(2)).sqrt()
+}
+
+/// 点到多边形的有向距离：里面是负的
+fn sd_polygon(p: (f32, f32), pts: &[(f32, f32)]) -> f32 {
+    let mut d = f32::MAX;
+    let mut inside = false;
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        d = d.min(sd_segment(p, a, b));
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+            inside = !inside;
+        }
+    }
+    if inside { -d } else { d }
 }
 
 /// 滤色：像光一样叠上去
@@ -277,18 +346,29 @@ fn ridge(u: f32, base: f32, amp: f32, freq: f32, seed: u32) -> f32 {
     base - amp * (0.55 * smooth_part + 0.45 * peaks * peaks)
 }
 
-/// 一层层的山：从远到近，颜色从 far 到 near，远的雾大
-fn mountains(c: &mut Canvas, layers: &[(f32, f32, f32)], far: Rgb, near: Rgb, fog: Rgb, rim: Rgb, seed: u32) {
+/// 一层层的山：从远到近，颜色从 far 到 near。每层山顶颜色实、往下越来越化进雾里（fog），
+/// 前一层压在后一层的雾上，层次就出来了。trees 不是 0 时山脊上加一排参差的树梢
+fn mountains(c: &mut Canvas, layers: &[(f32, f32, f32)], far: Rgb, near: Rgb, fog: Rgb, trees: f32, seed: u32) {
     let n = layers.len().max(2) as f32 - 1.0;
     for (i, &(base, amp, freq)) in layers.iter().enumerate() {
         let t = i as f32 / n;
         let col = mix(far, near, t);
-        let deeper = mix(col, [col[0] * 0.75, col[1] * 0.75, col[2] * 0.8], 1.0);
+        let s = seed + i as u32 * 7;
+        // 越近的树越大
+        let tree = trees * (0.4 + 0.6 * t);
         c.layer(
-            |u| ridge(u, base, amp, freq, seed + i as u32 * 7),
-            |d, _| mix(col, deeper, (d / 0.25).min(1.0)),
-            Some((rim, 0.18 * (1.0 - t))),
-            Some((fog, 0.55 * (1.0 - t * 0.85), 0.07)),
+            move |u| {
+                let r = ridge(u, base, amp, freq, s);
+                if tree > 0.0 {
+                    let n = noise1(u * (260.0 - 120.0 * t), s ^ 0x77);
+                    r - tree * (1.0 - (2.0 * n - 1.0).abs()).powi(3)
+                } else {
+                    r
+                }
+            },
+            move |d, _| mix(col, fog, 0.55 * (1.0 - t * 0.6) * smoothstep(0.0, 0.16, d)),
+            None,
+            None,
         );
     }
 }
@@ -301,17 +381,17 @@ fn render_theme(index: u8, w: u32, h: u32, text: bool) -> RgbaImage {
     match index {
         // 远山：蓝调时刻，月亮，一层层带雾的山
         0 => {
-            c.sky(&[(0.0, rgb([10, 14, 40])), (0.45, rgb([38, 48, 100])), (0.68, rgb([104, 104, 156])), (0.8, rgb([178, 150, 172]))]);
-            c.light(0.72, 0.24, 0.16, rgb([150, 150, 200]), 0.35);
-            c.disc(0.72, 0.24, 0.032, rgb([236, 234, 228]));
-            c.light(0.72, 0.24, 0.05, rgb([255, 255, 245]), 0.25);
+            c.sky(&[(0.0, rgb([12, 16, 44])), (0.4, rgb([40, 50, 104])), (0.62, rgb([96, 98, 152])), (0.75, rgb([172, 146, 172]))]);
+            c.light(0.74, 0.22, 0.18, rgb([150, 150, 210]), 0.35);
+            c.disc(0.74, 0.22, 0.03, rgb([238, 236, 228]));
+            c.light(0.74, 0.22, 0.05, rgb([255, 255, 245]), 0.25);
             mountains(
                 &mut c,
-                &[(0.66, 0.12, 2.0), (0.72, 0.1, 2.8), (0.79, 0.09, 3.6), (0.86, 0.07, 4.4), (0.94, 0.05, 5.2)],
-                rgb([112, 110, 158]),
-                rgb([12, 14, 34]),
-                rgb([170, 150, 180]),
-                rgb([220, 210, 240]),
+                &[(0.6, 0.16, 1.5), (0.68, 0.15, 2.1), (0.76, 0.13, 2.8), (0.85, 0.11, 3.5), (0.95, 0.09, 4.2)],
+                rgb([112, 108, 160]),
+                rgb([10, 12, 30]),
+                rgb([168, 146, 176]),
+                0.0,
                 11,
             );
         }
@@ -404,20 +484,21 @@ fn render_theme(index: u8, w: u32, h: u32, text: bool) -> RgbaImage {
         }
         // 星夜：满天星星，斜跨一道带暗尘的银河，地平线一点光，近处低矮的山影
         4 => {
-            c.sky(&[(0.0, rgb([3, 5, 18])), (0.55, rgb([12, 18, 50])), (0.88, rgb([40, 44, 92]))]);
+            c.sky(&[(0.0, rgb([6, 10, 32])), (0.5, rgb([20, 30, 78])), (0.82, rgb([62, 62, 124])), (0.95, rgb([120, 90, 140]))]);
             let aspect = c.aspect();
             c.each(|u, v, col| {
-                // 银河：一条斜线附近的光带，噪声让它一团团的，再压几道暗尘
-                let d = (v - (0.85 - 0.75 * u)) / (1.0 + 0.75f32.powi(2)).sqrt();
-                let band = (-(d / 0.11).powi(2)).exp();
+                // 银河：一条斜线附近的光带，噪声让它一团团的，中间亮、偏暖，再压几道暗尘
+                let d = (v - (0.9 - 0.8 * u)) / (1.0 + 0.8f32.powi(2)).sqrt();
+                let band = (-(d / 0.13).powi(2)).exp();
+                let core = (-(d / 0.045).powi(2)).exp();
                 let cloud = fbm2(u * aspect * 4.0, v * 4.0, 7, 5);
-                let dust = smoothstep(0.55, 0.75, fbm2(u * aspect * 7.0 + 3.0, v * 7.0, 8, 4)) * (-(d / 0.04).powi(2)).exp();
-                let k = band * (0.35 + 0.65 * cloud) * (1.0 - 0.7 * dust) * 0.32;
-                screen(col, [190.0, 180.0, 230.0], k)
+                let dust = smoothstep(0.52, 0.72, fbm2(u * aspect * 7.0 + 3.0, v * 7.0, 8, 4)) * (-(d / 0.05).powi(2)).exp();
+                let k = (band * 0.55 + core * 0.35) * (0.3 + 0.7 * cloud) * (1.0 - 0.75 * dust);
+                screen(col, mix([170.0, 170.0, 235.0], [250.0, 225.0, 220.0], core), k)
             });
-            c.stars(700, 0.9, 4);
-            c.glow(0.5, 1.05, 0.35, 3.0, rgb([90, 70, 130]), 0.5);
-            c.layer(|u| ridge(u, 0.95, 0.05, 2.5, 51), |_, _| [4.0, 5.0, 12.0], None, None);
+            c.stars(1100, 0.92, 4);
+            c.glow(0.3, 1.0, 0.4, 3.0, rgb([150, 90, 150]), 0.35);
+            c.layer(|u| ridge(u, 0.97, 0.07, 2.2, 51), |_, _| [6.0, 7.0, 18.0], Some(([120.0, 110.0, 170.0], 0.15)), None);
         }
         // 海面：黄昏的海，太阳在海平线上，海面上一道碎金
         5 => {
@@ -445,18 +526,18 @@ fn render_theme(index: u8, w: u32, h: u32, text: bool) -> RgbaImage {
         }
         // 雾林：清晨的雾，一层层的山林，远处几乎化在雾里
         6 => {
-            c.sky(&[(0.0, rgb([70, 92, 104])), (0.6, rgb([126, 146, 150])), (0.75, rgb([150, 166, 166]))]);
-            c.light(0.3, 0.2, 0.35, rgb([230, 230, 210]), 0.25);
+            c.sky(&[(0.0, rgb([46, 66, 74])), (0.45, rgb([104, 124, 126])), (0.66, rgb([158, 170, 164]))]);
+            c.light(0.28, 0.24, 0.3, rgb([240, 236, 214]), 0.3);
             mountains(
                 &mut c,
-                &[(0.62, 0.08, 2.5), (0.69, 0.08, 3.5), (0.77, 0.07, 5.0), (0.85, 0.06, 7.0), (0.93, 0.05, 9.0)],
-                rgb([118, 138, 140]),
-                rgb([20, 38, 40]),
-                rgb([150, 166, 166]),
-                rgb([230, 240, 230]),
+                &[(0.6, 0.1, 1.8), (0.68, 0.1, 2.4), (0.77, 0.09, 3.0), (0.86, 0.08, 3.6), (0.96, 0.07, 4.4)],
+                rgb([112, 132, 128]),
+                rgb([10, 24, 22]),
+                rgb([164, 176, 168]),
+                0.025,
                 61,
             );
-            vignette = 0.28;
+            vignette = 0.26;
         }
         // 石墨：近黑，左上一束柔和的光，极淡的等高线
         7 => {
@@ -473,13 +554,20 @@ fn render_theme(index: u8, w: u32, h: u32, text: bool) -> RgbaImage {
             contours(&mut c, 80, 2.4, 22.0, [110.0, 220.0, 210.0], 0.2, 0.42);
         }
         // 柔光：几团鲜艳的色光融在一起，像手机的默认壁纸
-        _ => {
+        9 => {
             c.sky(&[(0.0, rgb([22, 16, 66])), (1.0, rgb([40, 14, 70]))]);
             c.glow(0.08, 0.05, 0.65, 1.5, rgb([70, 50, 210]), 0.85);
             c.glow(0.2, 0.95, 0.6, 1.6, rgb([30, 120, 240]), 0.75);
             c.glow(0.92, 0.92, 0.7, 1.5, rgb([255, 90, 100]), 0.85);
             c.glow(1.0, 0.35, 0.5, 1.4, rgb([255, 160, 80]), 0.7);
             c.glow(0.55, 0.45, 0.4, 2.0, rgb([190, 60, 170]), 0.45);
+        }
+        // 标志：近黑的底，下面放 P2PCLI 的标志，背后一点点光
+        _ => {
+            c.sky(&[(0.0, rgb([8, 9, 12])), (1.0, rgb([4, 4, 6]))]);
+            c.glow(0.5, 0.84, 0.28, 1.6, rgb([22, 30, 40]), 0.8);
+            c.logo(0.5, 0.84, 0.12);
+            vignette = 0.15;
         }
     }
     c.finish(vignette, text, index as u64)
@@ -597,7 +685,8 @@ mod tests {
             let img = render_theme(index, 160, 90, false);
             let sum: u64 = img.pixels().map(|p| p.0[0] as u64 + p.0[1] as u64 + p.0[2] as u64).sum();
             let mean = sum / (160 * 90 * 3);
-            assert!(mean > 8, "主题 {index} 太黑了：{mean}");
+            // 标志那张本来就是黑底
+            assert!(mean > 8 || index == PRIVACY_PRESETS - 1, "主题 {index} 太黑了：{mean}");
             means.push((img.get_pixel(20, 20).0, img.get_pixel(140, 70).0));
         }
         for i in 0..means.len() {
