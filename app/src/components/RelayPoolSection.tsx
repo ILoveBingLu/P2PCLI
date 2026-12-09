@@ -25,6 +25,7 @@ import {
   type RelayEntry,
   type RelayPoolConfig,
   type RelayProbeResult,
+  type SharedRelay,
 } from "../api";
 import {
   buildRelayLink,
@@ -132,6 +133,18 @@ export function RelayPoolSection({
 
   // 一键部署向导弹窗
   const [deployOpen, setDeployOpen] = useState(false);
+
+  // 连接过的设备共享来的中继
+  const [sharedRelays, setSharedRelays] = useState<SharedRelay[]>([]);
+  const loadShared = useCallback(() => {
+    if (isMobile) return;
+    api.relaySharedList().then(setSharedRelays).catch(() => {});
+  }, []);
+  useEffect(() => {
+    loadShared();
+    const timer = window.setInterval(loadShared, 15000);
+    return () => window.clearInterval(timer);
+  }, [loadShared]);
 
   const probeAll = useCallback(async (targetPool: RelayPoolConfig) => {
     setProbing(true);
@@ -598,6 +611,35 @@ export function RelayPoolSection({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {/* 连接过的设备共享来的中继：自动收下，不进上面的列表；可以拿掉 */}
+      {!isMobile && sharedRelays.length > 0 && (
+        <div className="mt-3 flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <Share2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
+            <span className="text-sm font-medium">{t("连过的设备共享来的中继")}</span>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {t("连过的设备会自动把它们的自建中继共享给本机，本机的也会共享给它们；换了中继不用重新配对，连不上直连时照样能经对方的中继找到它。")}
+          </p>
+          {sharedRelays.map((s) => (
+            <div key={s.entry.url} className="flex items-center gap-2 rounded-lg border border-border bg-card/60 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm">{s.entry.name}</div>
+                <div className="truncate text-xs text-muted-foreground">
+                  {t("来自 {{name}}", { name: s.from_name || s.from.slice(0, 8) })} · {s.entry.url}
+                </div>
+              </div>
+              {s.entry.allow_screen && <Badge variant="outline"><Monitor className="mr-1 size-3" />{t("允许画面")}</Badge>}
+              <Button type="button" size="icon-sm" variant="ghost" disabled={disabled}
+                title={t("不用这个中继")} aria-label={t("不用这个中继")}
+                onClick={() => void api.relaySharedRemove(s.entry.url).then(loadShared).catch((e) => toast.error(String(e)))}>
+                <Trash2 className="size-3.5 text-destructive" />
+              </Button>
+            </div>
+          ))}
         </div>
       )}
 

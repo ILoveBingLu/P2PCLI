@@ -95,6 +95,8 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.5.1")
     implementation("androidx.camera:camera-view:1.5.1")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
+    // 分享中继口令时生成二维码（纯 Java，只用编码部分）
+    implementation("com.google.zxing:core:3.5.3")
     // 终端模拟（Apache 2.0，见 termux-app 的 LICENSE.md）：解析终端输出、画字；连接、键盘是自己写的
     implementation("com.github.termux.termux-app:terminal-view:v0.118.3")
     implementation("com.github.termux.termux-app:terminal-emulator:v0.118.3")

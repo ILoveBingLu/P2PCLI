@@ -160,6 +160,7 @@ private fun Screens(core: Core, stack: List<Screen>, detail: Boolean) {
             is Screen.Device -> DeviceScreen(core, top.endpointId)
             is Screen.Term -> TerminalScreen(core, top.key)
             Screen.Settings -> SettingsScreen(core)
+            Screen.Relays -> RelayScreen(core)
             Screen.Scan -> {}
         }
     }

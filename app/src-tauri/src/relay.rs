@@ -102,3 +102,15 @@ pub(crate) async fn relay_easy_deploy(req: serde_json::Value) -> Result<serde_js
     let _ = req;
     Err(crate::MOBILE_UNSUPPORTED.into())
 }
+
+/// 连接过的设备共享给本机的中继（只读；可以拿掉）
+#[tauri::command]
+pub(crate) fn relay_shared_list(state: State<'_, AppState>) -> Vec<p2pcli_core::relay_share::SharedRelay> {
+    state.node().shared_relays()
+}
+
+#[tauri::command]
+pub(crate) async fn relay_shared_remove(state: State<'_, AppState>, url: String) -> Result<bool, String> {
+    let node = state.node();
+    Ok(node.remove_shared_relay(&url).await)
+}

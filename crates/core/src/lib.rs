@@ -44,6 +44,7 @@ pub mod pty;
 pub mod tmux_control;
 pub mod rdv_ws;
 pub mod relay;
+pub mod relay_share;
 pub mod rendezvous;
 pub mod rescue;
 #[cfg(feature = "host")]

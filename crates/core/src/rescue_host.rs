@@ -1797,6 +1797,7 @@ async fn run_rescue_screen(
                         encode_us: 0,
                         scale_percent: 100,
                         webrtc: false,
+                        webrtc_relay: false,
                     };
                     if out_tx
                         .send(OutFrame::Control(RescueHostMsg::ScreenHost { msg }))

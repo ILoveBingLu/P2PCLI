@@ -3512,6 +3512,8 @@ pub fn run() {
             relay::relay_build_link,
             relay::relay_pick_qr_image,
             relay::relay_decode_qr_bytes,
+            relay::relay_shared_list,
+            relay::relay_shared_remove,
             #[cfg(desktop)]
             relay_deploy::relay_easy_deploy,
             #[cfg(mobile)]

@@ -679,7 +679,7 @@ impl RemoteHost {
                 let _ = send.set_priority(crate::screen::VIDEO_PRIORITY);
                 let input = crate::screen::ScreenInput::new(send);
                 let output = if started.webrtc {
-                    crate::screen::ScreenOutput::with_rtc(recv, &input).await
+                    crate::screen::ScreenOutput::with_rtc(recv, &input, self.conn().ok().cloned()).await
                 } else {
                     crate::screen::ScreenOutput::new(recv)
                 };

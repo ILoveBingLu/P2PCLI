@@ -750,7 +750,7 @@ export type ScreenHostMsg =
   | { t: "paused"; reason: "relay" | "connecting" }
   | { t: "resumed" }
   | { t: "switched"; display: string }
-  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number; scale_percent?: number; webrtc?: boolean }
+  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number; scale_percent?: number; webrtc?: boolean; webrtc_relay?: boolean }
   | { t: "cursor"; x: number; y: number; visible: boolean }
   | { t: "cursor_shape"; shape: ScreenCursorShape }
   /** 被连方的锁定键状态变化 */
@@ -924,6 +924,14 @@ export interface RelayProbeResult {
   error: string | null;
 }
 
+/** 连接过的设备共享给本机的中继 */
+export interface SharedRelay {
+  entry: RelayEntry;
+  /** 共享它的设备公钥 */
+  from: string;
+  from_name: string;
+  added_at: number;
+}
 /** 一键部署自建中继：服务器登录信息 + 可选域名，其余自动 */
 export interface EasyDeployRequest {
   host: string;
@@ -1977,6 +1985,9 @@ export const api = {
   relayBuildLink: (entry: RelayEntry) => invoke<string>("relay_build_link", { entry }),
   relayPickQrImage: () => invoke<string | null>("relay_pick_qr_image"),
   relayDecodeQrBytes: (bytes: number[]) => invoke<string>("relay_decode_qr_bytes", { bytes }),
+  /** 连接过的设备共享给本机的中继；可以拿掉 */
+  relaySharedList: () => invoke<SharedRelay[]>("relay_shared_list"),
+  relaySharedRemove: (url: string) => invoke<boolean>("relay_shared_remove", { url }),
   /** 一键部署自建中继：软件里 SSH 登录服务器，装好、测通，进度从 onEvent 实时送回 */
   relayEasyDeploy: (req: EasyDeployRequest, onEvent: (ev: EasyDeployEvent) => void) => {
     const events = new Channel<EasyDeployEvent>();
