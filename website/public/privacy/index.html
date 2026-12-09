@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P2PCLI 隐私政策 · Privacy Policy</title>
+<meta name="description" content="P2PCLI 隐私政策：不需要账号，不做统计和跟踪，终端内容端到端加密。">
+<link rel="icon" href="/favicon.ico">
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --bg: #fff; --line: #e5e5ea; --accent: #0a84ff; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --muted: #a1a1a6; --bg: #000; --line: #2c2c2e; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.7 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 24px 80px; }
+  header a { color: var(--muted); text-decoration: none; font-size: 14px; }
+  nav { margin: 8px 0 32px; font-size: 14px; }
+  nav a { color: var(--accent); text-decoration: none; margin-right: 16px; }
+  h1 { font-size: 32px; line-height: 1.25; margin: 24px 0 4px; }
+  h2 { font-size: 20px; margin: 36px 0 8px; }
+  .date { color: var(--muted); font-size: 14px; margin: 0 0 24px; }
+  p, li { margin: 8px 0; }
+  ul { padding-left: 22px; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 64px 0 0; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+<header><a href="/">← P2PCLI</a></header>
+<nav><a href="#zh">简体中文</a><a href="#en">English</a></nav>
+
+<section id="zh" lang="zh-CN">
+<h1>P2PCLI 隐私政策</h1>
+<p class="date">生效日期：2026 年 12 月 9 日</p>
+
+<p>P2PCLI 是点对点远程终端软件，用来连接和使用你自己的电脑。本政策适用于 P2PCLI 的 iPhone / iPad App，以及 macOS、Windows、Linux 和安卓版本。</p>
+<p>简单来说：P2PCLI 不需要注册账号，不含广告，不做统计分析，也不跟踪你；你在终端里输入和看到的内容只在你自己的设备之间端到端加密传输，我们看不到，也不保存。</p>
+
+<h2>我们处理哪些信息</h2>
+<p><strong>1. 牵线服务器上的设备登记信息。</strong>为了让你的设备能互相找到，App 会连接“牵线服务器”（默认由 P2PCLI 运营，你也可以在设置里换成自己部署的服务器）。服务器会保存：</p>
+<ul>
+  <li>设备公钥：App 第一次启动时在本机随机生成，用来识别这台设备，和你的身份、手机硬件编号都无关；</li>
+  <li>9 位设备码；</li>
+  <li>设备名称和系统类型（例如“iPhone”“iOS”）；</li>
+  <li>首次登记时间和最近一次在线时间。</li>
+</ul>
+<p>设备在线时，服务器还会看到设备的网络地址（IP 地址和端口），用来帮两台设备建立直连。网络地址不写入设备登记数据库，只用于建立连接；服务器的运行日志可能短期记录它，用于排查故障。</p>
+
+<p><strong>2. 中继转发的加密数据。</strong>两台设备无法直连时，数据会经过中继服务器转发。这些数据在你的两台设备之间端到端加密，中继服务器无法读取内容，也不保存。</p>
+
+<p><strong>3. 终端内容、文件、远程画面和剪贴板。</strong>这些内容只在你的设备之间端到端加密传输，不会发给我们，也不会保存在我们的服务器上。</p>
+
+<p><strong>4. 保存在你设备上的信息。</strong>连接过的设备列表、你给设备起的备注、配对信息、设置和本机的设备密钥保存在你自己的设备上。删除 App 后，这些信息随之删除。</p>
+
+<p><strong>5. 电脑版检查更新。</strong>macOS、Windows、Linux 版会定期从 GitHub 下载版本信息和更新包，这时 GitHub 会看到你的网络地址，适用 GitHub 自己的隐私政策。iPhone / iPad 版通过 App Store 更新，不做这项检查。</p>
+
+<h2>App 用到的权限</h2>
+<ul>
+  <li><strong>相机：</strong>只在你点“扫码连接”时用来扫描电脑上显示的二维码。画面在手机上识别，不保存、不上传。</li>
+  <li><strong>本地网络：</strong>用来发现同一网络里运行 P2PCLI 的电脑，并直接连接它们。</li>
+</ul>
+
+<h2>我们不做的事</h2>
+<ul>
+  <li>不要求注册账号，不收集你的姓名、电话、邮箱或通讯录；</li>
+  <li>不集成广告、统计分析、崩溃上报或其他第三方跟踪工具；</li>
+  <li>不出售、不出租你的任何信息，也不和第三方共享，法律要求的情况除外。</li>
+</ul>
+
+<h2>保存多久、怎么删除</h2>
+<p>牵线服务器上的设备登记信息在设备继续使用期间保留，用来让同一台设备始终拿到同一个设备码。如果你想删除某台设备的登记信息，可以在 GitHub Issues 提出并附上设备码（设备码不涉及你的身份，可以公开）。你也可以改用自己部署的牵线服务器，这样登记信息只存在你自己的服务器上。</p>
+
+<h2>儿童</h2>
+<p>P2PCLI 是面向开发者和电脑用户的工具，不面向 13 岁以下儿童，我们也不会有意收集儿童的信息。</p>
+
+<h2>政策更新</h2>
+<p>本政策如有变化，我们会更新本页面并修改上方的生效日期。</p>
+
+<h2>联系我们</h2>
+<p>对本政策或你的信息有任何问题，请在 <a href="https://github.com/ILoveBingLu/P2PCLI/issues">GitHub Issues</a> 提出。</p>
+</section>
+
+<hr>
+
+<section id="en" lang="en">
+<h1>P2PCLI Privacy Policy</h1>
+<p class="date">Effective date: December 9, 2026</p>
+
+<p>P2PCLI is peer-to-peer remote terminal software for connecting to and using your own computers. This policy covers the P2PCLI app for iPhone and iPad, as well as the macOS, Windows, Linux and Android versions.</p>
+<p>In short: P2PCLI needs no account, has no ads, does no analytics and does not track you. What you type and see in a terminal travels only between your own devices, end-to-end encrypted. We cannot see it and we do not store it.</p>
+
+<h2>Information we process</h2>
+<p><strong>1. Device registration on the rendezvous server.</strong> So that your devices can find each other, the app connects to a "rendezvous server" (run by P2PCLI by default; you can switch to a server you host yourself in Settings). The server stores:</p>
+<ul>
+  <li>the device public key, generated randomly on the device the first time the app starts and used to identify that device. It is not tied to your identity or to any hardware identifier;</li>
+  <li>the 9-digit device code;</li>
+  <li>the device name and platform (for example "iPhone", "iOS");</li>
+  <li>when the device first registered and when it was last online.</li>
+</ul>
+<p>While a device is online, the server also sees its network address (IP address and port) in order to help two devices connect directly. Network addresses are not written to the device registration database and are used only to set up connections; the server's operational logs may keep them for a short time for troubleshooting.</p>
+
+<p><strong>2. Encrypted data forwarded by relays.</strong> When two devices cannot connect directly, traffic is forwarded through a relay server. It is end-to-end encrypted between your two devices; the relay cannot read it and does not store it.</p>
+
+<p><strong>3. Terminal content, files, remote screen and clipboard.</strong> These travel only between your devices, end-to-end encrypted. They are never sent to us and never stored on our servers.</p>
+
+<p><strong>4. Information kept on your device.</strong> The list of devices you have connected to, the notes you give them, pairing information, settings and the device key are stored on your own device and are deleted when you delete the app.</p>
+
+<p><strong>5. Update checks on desktop.</strong> The macOS, Windows and Linux versions periodically download version information and updates from GitHub, which sees your network address when they do; GitHub's own privacy policy applies. The iPhone and iPad app is updated through the App Store and does not do this.</p>
+
+<h2>Permissions the app uses</h2>
+<ul>
+  <li><strong>Camera:</strong> only when you tap "Scan to connect", to read the QR code shown on your computer. The image is processed on the phone and is neither saved nor uploaded.</li>
+  <li><strong>Local network:</strong> to discover computers running P2PCLI on the same network and connect to them directly.</li>
+</ul>
+
+<h2>What we do not do</h2>
+<ul>
+  <li>We do not require an account and do not collect your name, phone number, email address or contacts.</li>
+  <li>We do not include advertising, analytics, crash reporting or any other third-party tracking tools.</li>
+  <li>We do not sell, rent or share any of your information with third parties, except where required by law.</li>
+</ul>
+
+<h2>Retention and deletion</h2>
+<p>Device registration information on the rendezvous server is kept while the device remains in use, so that the same device always gets the same device code. To have a device's registration deleted, open an issue on GitHub Issues with the device code (a device code does not identify you and is safe to share). You can also use a rendezvous server you host yourself, in which case registration information exists only on your own server.</p>
+
+<h2>Children</h2>
+<p>P2PCLI is a tool for developers and computer users. It is not directed to children under 13, and we do not knowingly collect information from children.</p>
+
+<h2>Changes</h2>
+<p>If this policy changes, we will update this page and the effective date above.</p>
+
+<h2>Contact</h2>
+<p>For questions about this policy or your information, open an issue on <a href="https://github.com/ILoveBingLu/P2PCLI/issues">GitHub Issues</a>.</p>
+</section>
+</main>
+</body>
+</html>
