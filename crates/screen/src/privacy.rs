@@ -1,7 +1,8 @@
 //! 隐私屏两个平台共用的部分：按样式画背景（纯黑、内置主题、自定义图片铺满），时钟的字，
 //! 远程注入的键鼠打的标记（拦本机键鼠时认这个放行）。
 //!
-//! 内置主题是“几团柔和的色光叠在底色上”，再加暗角和一点颗粒（放大以后不出色带），星空、极光再撒些星星。
+//! 内置主题是程序画出来的风景和抽象画（远山、沙丘、流光、极光……）：天空渐变、一层层带雾的山脊、
+//! 丝带、光幕、星星、等高线，最后加暗角和一点颗粒（放大以后不出色带）。同样的主题每次画得一样。
 //! 设置页里的小样也用这里画，看到的就是盖上以后的样子。
 //!
 //! 遮挡窗口、拦键鼠各平台自己做：
@@ -18,138 +19,238 @@ use p2pcli_core::screen::{PRIVACY_PRESETS, PrivacyBackground, PrivacyStyle};
 /// 隐私屏拦本机键鼠时，带这个标记的放行
 pub(crate) const INPUT_TAG: u32 = 0x5032_4349;
 
-/// 一团色光：中心（0~1）、半径（以屏幕高为 1）、横向拉长多少倍、颜色、浓度
-struct Glow {
-    x: f32,
-    y: f32,
-    r: f32,
-    stretch: f32,
-    color: [u8; 3],
-    a: f32,
+type Rgb = [f32; 3];
+
+fn rgb(c: [u8; 3]) -> Rgb {
+    c.map(f32::from)
 }
 
-/// 一条光带（极光、银河）：沿一条起伏的曲线，下边沿亮、往上慢慢淡，带竖着的光丝
-struct Band {
-    /// 曲线的高度、起伏、起伏的快慢、相位
-    y: f32,
-    amp: f32,
-    freq: f32,
-    phase: f32,
-    /// 往上淡出的距离、下边沿的软硬
-    height: f32,
-    edge: f32,
-    /// 竖光丝的明显程度（0 是没有）
-    rays: f32,
-    color: [u8; 3],
-    a: f32,
+// ---------------------------------------------------------------- 噪声
+
+/// 整数格点上的伪随机数（0~1），同样的输入每次一样
+fn hash(x: i32, y: i32, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    (h & 0xFF_FFFF) as f32 / 16_777_215.0
 }
 
-struct Theme {
-    /// 底色：上面一个、下面一个，竖着渐变
-    top: [u8; 3],
-    bottom: [u8; 3],
-    glows: &'static [Glow],
-    bands: &'static [Band],
-    /// 每百万像素撒多少颗星
-    stars: u32,
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
 }
 
-const fn g(x: f32, y: f32, r: f32, stretch: f32, color: [u8; 3], a: f32) -> Glow {
-    Glow { x, y, r, stretch, color, a }
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    smooth(((x - a) / (b - a)).clamp(0.0, 1.0))
 }
 
-#[allow(clippy::too_many_arguments)]
-const fn band(y: f32, amp: f32, freq: f32, phase: f32, height: f32, edge: f32, rays: f32, color: [u8; 3], a: f32) -> Band {
-    Band { y, amp, freq, phase, height, edge, rays, color, a }
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-/// 内置主题，顺序和设置页一致（老版本存的 0~2 还是深海、暮色、森林）
-const THEMES: [Theme; PRIVACY_PRESETS as usize] = [
-    // 深海：深蓝底，左上一片青光，右下一片靛蓝
-    Theme {
-        top: [5, 20, 34],
-        bottom: [3, 10, 22],
-        glows: &[g(0.1, 0.05, 0.8, 1.6, [24, 104, 136], 0.7), g(0.95, 1.0, 0.85, 1.5, [30, 58, 124], 0.6), g(0.55, 0.6, 0.6, 2.2, [16, 96, 120], 0.22)],
-        bands: &[],
-        stars: 0,
-    },
-    // 暮色：紫底，右下晚霞的玫红和橘
-    Theme {
-        top: [30, 14, 60],
-        bottom: [40, 16, 58],
-        glows: &[g(0.05, 0.05, 0.8, 1.5, [76, 34, 132], 0.65), g(0.95, 1.05, 0.85, 1.6, [204, 78, 104], 0.7), g(0.8, 0.75, 0.5, 1.8, [236, 132, 96], 0.3)],
-        bands: &[],
-        stars: 0,
-    },
-    // 森林：墨绿底，左下一片青绿，右上一点嫩绿
-    Theme {
-        top: [8, 34, 32],
-        bottom: [4, 22, 20],
-        glows: &[g(0.1, 0.95, 0.85, 1.6, [40, 114, 82], 0.7), g(0.9, 0.05, 0.75, 1.5, [92, 150, 100], 0.45), g(0.5, 0.5, 0.6, 2.4, [20, 72, 62], 0.35)],
-        bands: &[],
-        stars: 0,
-    },
-    // 极光：夜空里三条起伏的光带，绿的最亮，带竖光丝
-    Theme {
-        top: [2, 5, 16],
-        bottom: [6, 16, 32],
-        glows: &[g(0.5, 1.1, 0.7, 2.0, [10, 40, 54], 0.6)],
-        bands: &[
-            band(0.58, 0.07, 0.9, 0.3, 0.3, 0.06, 0.35, [56, 232, 160], 0.75),
-            band(0.47, 0.06, 1.4, 1.7, 0.22, 0.05, 0.4, [64, 150, 240], 0.42),
-            band(0.4, 0.05, 1.9, 3.1, 0.16, 0.045, 0.45, [176, 96, 232], 0.32),
-        ],
-        stars: 240,
-    },
-    // 星空：深夜蓝，一道斜跨的淡银河，满天星星
-    Theme {
-        top: [2, 4, 14],
-        bottom: [12, 16, 42],
-        glows: &[g(0.5, 1.15, 0.8, 2.0, [64, 50, 130], 0.5)],
-        bands: &[band(0.55, 0.25, 0.45, 2.4, 0.22, 0.12, 0.0, [150, 140, 200], 0.16)],
-        stars: 950,
-    },
-    // 日落：上面紫，地平线一片橘红
-    Theme {
-        top: [36, 20, 68],
-        bottom: [112, 40, 64],
-        glows: &[g(0.5, 1.1, 0.75, 2.2, [255, 148, 80], 0.8), g(0.12, 0.7, 0.6, 1.6, [230, 82, 110], 0.45), g(0.88, 0.15, 0.6, 1.6, [86, 50, 142], 0.5)],
-        bands: &[],
-        stars: 0,
-    },
-    // 晨雾：灰蓝，柔和的亮雾
-    Theme {
-        top: [74, 90, 112],
-        bottom: [52, 64, 86],
-        glows: &[g(0.2, 0.1, 0.8, 1.8, [146, 164, 188], 0.55), g(0.85, 0.95, 0.8, 1.6, [92, 106, 140], 0.55)],
-        bands: &[],
-        stars: 0,
-    },
-    // 石墨：近黑，上方一点冷光
-    Theme {
-        top: [22, 22, 25],
-        bottom: [10, 10, 12],
-        glows: &[g(0.5, 0.15, 0.8, 2.2, [64, 66, 74], 0.55)],
-        bands: &[],
-        stars: 0,
-    },
-    // 樱花：粉紫
-    Theme {
-        top: [62, 28, 60],
-        bottom: [40, 20, 52],
-        glows: &[g(0.15, 0.2, 0.75, 1.6, [232, 136, 170], 0.5), g(0.85, 0.85, 0.75, 1.6, [148, 106, 204], 0.5), g(0.55, 0.0, 0.5, 2.0, [250, 190, 204], 0.22)],
-        bands: &[],
-        stars: 0,
-    },
-    // 海湾：青绿和海蓝
-    Theme {
-        top: [3, 38, 66],
-        bottom: [2, 22, 46],
-        glows: &[g(0.05, 0.95, 0.75, 1.6, [0, 156, 164], 0.55), g(0.95, 0.05, 0.75, 1.6, [40, 90, 200], 0.55), g(0.5, 0.6, 0.5, 2.4, [16, 110, 150], 0.22)],
-        bands: &[],
-        stars: 0,
-    },
-];
+/// 一维平滑噪声（0~1）
+fn noise1(x: f32, seed: u32) -> f32 {
+    let i = x.floor();
+    let t = smooth(x - i);
+    let i = i as i32;
+    hash(i, 0, seed) + (hash(i + 1, 0, seed) - hash(i, 0, seed)) * t
+}
+
+/// 一维分形噪声（0~1）：几层越来越细、越来越淡的噪声叠起来，像山脊、云的边
+fn fbm1(x: f32, seed: u32, octaves: u32) -> f32 {
+    let (mut sum, mut amp, mut freq, mut norm) = (0.0, 1.0, 1.0, 0.0);
+    for k in 0..octaves {
+        sum += amp * noise1(x * freq, seed.wrapping_add(k * 101));
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.03;
+    }
+    sum / norm
+}
+
+/// 二维平滑噪声（0~1）
+fn noise2(x: f32, y: f32, seed: u32) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let (tx, ty) = (smooth(x - ix), smooth(y - iy));
+    let (ix, iy) = (ix as i32, iy as i32);
+    let a = hash(ix, iy, seed) + (hash(ix + 1, iy, seed) - hash(ix, iy, seed)) * tx;
+    let b = hash(ix, iy + 1, seed) + (hash(ix + 1, iy + 1, seed) - hash(ix, iy + 1, seed)) * tx;
+    a + (b - a) * ty
+}
+
+fn fbm2(x: f32, y: f32, seed: u32, octaves: u32) -> f32 {
+    let (mut sum, mut amp, mut freq, mut norm) = (0.0, 1.0, 1.0, 0.0);
+    for k in 0..octaves {
+        sum += amp * noise2(x * freq + k as f32 * 17.3, y * freq - k as f32 * 9.1, seed.wrapping_add(k * 131));
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.01;
+    }
+    sum / norm
+}
+
+// ---------------------------------------------------------------- 画布
+
+/// 浮点的画布（0~255），u、v 是横竖的位置（0~1），竖着以屏幕高为 1 量距离
+struct Canvas {
+    w: usize,
+    h: usize,
+    px: Vec<Rgb>,
+}
+
+impl Canvas {
+    fn new(w: u32, h: u32) -> Self {
+        let (w, h) = (w.max(2) as usize, h.max(2) as usize);
+        Canvas { w, h, px: vec![[0.0; 3]; w * h] }
+    }
+
+    fn aspect(&self) -> f32 {
+        self.w as f32 / self.h as f32
+    }
+
+    /// 一个像素在 v 方向上有多高（边缘抗锯齿用）
+    fn pv(&self) -> f32 {
+        1.0 / self.h as f32
+    }
+
+    /// 每个像素按 (u, v, 原来的颜色) 换成新颜色
+    fn each(&mut self, mut f: impl FnMut(f32, f32, Rgb) -> Rgb) {
+        let (w, h) = (self.w, self.h);
+        for y in 0..h {
+            let v = y as f32 / (h - 1) as f32;
+            for x in 0..w {
+                let u = x as f32 / (w - 1) as f32;
+                let i = y * w + x;
+                self.px[i] = f(u, v, self.px[i]);
+            }
+        }
+    }
+
+    /// 竖着的渐变：几个停靠点（位置、颜色），中间平滑过渡
+    fn sky(&mut self, stops: &[(f32, Rgb)]) {
+        self.each(|_, v, _| {
+            let mut c = stops[0].1;
+            for pair in stops.windows(2) {
+                let ((a, ca), (b, cb)) = (pair[0], pair[1]);
+                if v >= a {
+                    c = mix(ca, cb, smooth(((v - a) / (b - a)).clamp(0.0, 1.0)));
+                }
+            }
+            c
+        });
+    }
+
+    /// 一团柔和的色光，往 color 上靠（像网格渐变）。r 以屏幕高为 1，stretch 是横向拉长多少倍
+    fn glow(&mut self, x: f32, y: f32, r: f32, stretch: f32, color: Rgb, a: f32) {
+        let aspect = self.aspect();
+        self.each(|u, v, c| {
+            let (dx, dy) = ((u - x) * aspect / stretch, v - y);
+            let k = a * (-(dx * dx + dy * dy) / (r * r)).exp();
+            mix(c, color, k)
+        });
+    }
+
+    /// 发光：滤色叠上去，只会更亮
+    fn light(&mut self, x: f32, y: f32, r: f32, color: Rgb, a: f32) {
+        let aspect = self.aspect();
+        self.each(|u, v, c| {
+            let (dx, dy) = ((u - x) * aspect, v - y);
+            let k = a * (-(dx * dx + dy * dy) / (r * r)).exp();
+            screen(c, color, k)
+        });
+    }
+
+    /// 实心的圆（太阳、月亮），边缘抗锯齿
+    fn disc(&mut self, x: f32, y: f32, r: f32, color: Rgb) {
+        let (aspect, pv) = (self.aspect(), self.pv());
+        self.each(|u, v, c| {
+            let d = (((u - x) * aspect).powi(2) + (v - y).powi(2)).sqrt();
+            mix(c, color, ((r - d) / pv + 0.5).clamp(0.0, 1.0))
+        });
+    }
+
+    /// 一层山、沙丘、海面：edge(u) 是上沿的位置，往下填 fill(往下多深, u) 的颜色。
+    /// 上沿抗锯齿；rim 是上沿一道细细的亮边（像逆光），fog 是上沿往下的一层雾（颜色、浓度、厚度）
+    fn layer(&mut self, edge: impl Fn(f32) -> f32, fill: impl Fn(f32, f32) -> Rgb, rim: Option<(Rgb, f32)>, fog: Option<(Rgb, f32, f32)>) {
+        let pv = self.pv();
+        let edges: Vec<f32> = (0..self.w).map(|x| edge(x as f32 / (self.w - 1) as f32)).collect();
+        let w = self.w;
+        let mut x = 0;
+        self.each(|u, v, c| {
+            let e = edges[x];
+            x = (x + 1) % w;
+            let d = v - e;
+            let cover = (d / pv + 0.5).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                return c;
+            }
+            let mut col = fill(d.max(0.0), u);
+            if let Some((fc, a, depth)) = fog {
+                col = mix(col, fc, a * (-d.max(0.0) / depth).exp());
+            }
+            if let Some((rc, a)) = rim {
+                col = screen(col, rc, a * (-d.max(0.0) / (pv * 2.5)).exp());
+            }
+            mix(c, col, cover)
+        });
+    }
+
+    /// 撒星星：每百万像素 density 颗，只撒在 v < below 的地方，越往下越少
+    fn stars(&mut self, density: u32, below: f32, seed: u64) {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+        let (w, h) = (self.w as i32, self.h as i32);
+        let count = (density as u64 * w as u64 * h as u64 / 1_000_000) as u32;
+        // 画布小（小样）的时候星星也不能太大
+        let size = (h as f32 / 1080.0).clamp(0.4, 2.0);
+        for _ in 0..count {
+            let (x, y) = ((rng.unit() * (w - 1) as f32) as i32, (rng.unit().powf(1.4) * below * (h - 1) as f32) as i32);
+            let bright = (60.0 + rng.unit().powi(3) * 195.0) * size.min(1.0);
+            let big = rng.unit() > 0.96;
+            let tint = if rng.unit() > 0.7 { [0.8, 0.88, 1.0] } else if rng.unit() > 0.85 { [1.0, 0.92, 0.8] } else { [1.0, 1.0, 1.0] };
+            let mut add = |px: i32, py: i32, k: f32| {
+                if px >= 0 && py >= 0 && px < w && py < h {
+                    let p = &mut self.px[py as usize * w as usize + px as usize];
+                    for (ch, t) in p.iter_mut().zip(tint) {
+                        *ch = (*ch + bright * k * t).min(255.0);
+                    }
+                }
+            };
+            add(x, y, 1.0);
+            if big && size >= 0.8 {
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    add(x + dx, y + dy, 0.35);
+                }
+            }
+        }
+    }
+
+    /// 收尾：四周压暗一点，有字时中间再压一圈暗晕，加一点颗粒（放大以后不出色带），转成 8 位
+    fn finish(self, vignette: f32, text: bool, seed: u64) -> RgbaImage {
+        let aspect = self.aspect();
+        let (w, h) = (self.w as u32, self.h as u32);
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D ^ seed);
+        RgbaImage::from_fn(w, h, |x, y| {
+            let (u, v) = (x as f32 / (w - 1) as f32, y as f32 / (h - 1) as f32);
+            let c = self.px[(y * w + x) as usize];
+            let (cx, cy) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
+            let mut shade = 1.0 - vignette * (cx * cx * 0.5 + cy * cy).min(1.6);
+            if text {
+                let (tx, ty) = ((u - 0.5) * aspect / 1.5, (v - 0.48) / 0.45);
+                shade *= 1.0 - 0.28 * (-(tx * tx + ty * ty) * 2.0).exp();
+            }
+            let n = (rng.unit() - 0.5) * 5.0;
+            let px = [0, 1, 2].map(|i| (c[i] * shade + n).clamp(0.0, 255.0) as u8);
+            image::Rgba([px[0], px[1], px[2], 255])
+        })
+    }
+}
+
+/// 滤色：像光一样叠上去
+fn screen(c: Rgb, light: Rgb, k: f32) -> Rgb {
+    [0, 1, 2].map(|i| 255.0 - (255.0 - c[i]) * (1.0 - k.clamp(0.0, 1.0) * light[i] / 255.0))
+}
 
 /// 简单的伪随机数，同一个种子每次画出来一样（星星不会每次换位置）
 struct Rng(u64);
@@ -166,80 +267,245 @@ impl Rng {
     }
 }
 
+// ---------------------------------------------------------------- 主题
+
+/// 山脊线：平滑的起伏加上尖一点的峰（ridged 噪声），base 是平均高度，amp 是起伏
+fn ridge(u: f32, base: f32, amp: f32, freq: f32, seed: u32) -> f32 {
+    let smooth_part = fbm1(u * freq, seed, 5);
+    let n = fbm1(u * freq * 1.7 + 3.1, seed ^ 0x55, 4);
+    let peaks = 1.0 - (2.0 * n - 1.0).abs();
+    base - amp * (0.55 * smooth_part + 0.45 * peaks * peaks)
+}
+
+/// 一层层的山：从远到近，颜色从 far 到 near，远的雾大
+fn mountains(c: &mut Canvas, layers: &[(f32, f32, f32)], far: Rgb, near: Rgb, fog: Rgb, rim: Rgb, seed: u32) {
+    let n = layers.len().max(2) as f32 - 1.0;
+    for (i, &(base, amp, freq)) in layers.iter().enumerate() {
+        let t = i as f32 / n;
+        let col = mix(far, near, t);
+        let deeper = mix(col, [col[0] * 0.75, col[1] * 0.75, col[2] * 0.8], 1.0);
+        c.layer(
+            |u| ridge(u, base, amp, freq, seed + i as u32 * 7),
+            |d, _| mix(col, deeper, (d / 0.25).min(1.0)),
+            Some((rim, 0.18 * (1.0 - t))),
+            Some((fog, 0.55 * (1.0 - t * 0.85), 0.07)),
+        );
+    }
+}
+
 /// 按 w×h 画第 index 个内置主题。text 为真时在中间压一圈柔和的暗晕，白字更清楚
 fn render_theme(index: u8, w: u32, h: u32, text: bool) -> RgbaImage {
-    let index = (index as usize).min(THEMES.len() - 1);
-    let theme = &THEMES[index];
-    let (w, h) = (w.max(2), h.max(2));
-    let aspect = w as f32 / h as f32;
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ index as u64);
-    let tau = std::f32::consts::TAU;
-    let mut img = RgbaImage::from_fn(w, h, |x, y| {
-        let (u, v) = (x as f32 / (w - 1) as f32, y as f32 / (h - 1) as f32);
-        let mut c: [f32; 3] = std::array::from_fn(|i| theme.top[i] as f32 + (theme.bottom[i] as f32 - theme.top[i] as f32) * v);
-        for glow in theme.glows {
-            let (dx, dy) = ((u - glow.x) * aspect / glow.stretch, v - glow.y);
-            let k = glow.a * (-1.6 * (dx * dx + dy * dy) / (glow.r * glow.r)).exp();
-            for (ch, target) in c.iter_mut().zip(glow.color) {
-                *ch += (target as f32 - *ch) * k;
+    let index = index.min(PRIVACY_PRESETS - 1);
+    let mut c = Canvas::new(w, h);
+    let mut vignette = 0.22;
+    match index {
+        // 远山：蓝调时刻，月亮，一层层带雾的山
+        0 => {
+            c.sky(&[(0.0, rgb([10, 14, 40])), (0.45, rgb([38, 48, 100])), (0.68, rgb([104, 104, 156])), (0.8, rgb([178, 150, 172]))]);
+            c.light(0.72, 0.24, 0.16, rgb([150, 150, 200]), 0.35);
+            c.disc(0.72, 0.24, 0.032, rgb([236, 234, 228]));
+            c.light(0.72, 0.24, 0.05, rgb([255, 255, 245]), 0.25);
+            mountains(
+                &mut c,
+                &[(0.66, 0.12, 2.0), (0.72, 0.1, 2.8), (0.79, 0.09, 3.6), (0.86, 0.07, 4.4), (0.94, 0.05, 5.2)],
+                rgb([112, 110, 158]),
+                rgb([12, 14, 34]),
+                rgb([170, 150, 180]),
+                rgb([220, 210, 240]),
+                11,
+            );
+        }
+        // 沙丘：黄昏，落到沙丘后面的太阳，平滑的沙丘，迎光的一面亮
+        1 => {
+            c.sky(&[(0.0, rgb([34, 26, 72])), (0.32, rgb([110, 58, 112])), (0.56, rgb([222, 116, 104])), (0.7, rgb([252, 188, 132]))]);
+            c.light(0.56, 0.68, 0.35, rgb([255, 170, 120]), 0.5);
+            c.disc(0.56, 0.66, 0.06, rgb([255, 228, 180]));
+            let dunes: [(f32, f32, f32, f32, [u8; 3]); 4] =
+                [(0.7, 0.05, 1.3, 0.4, [204, 112, 100]), (0.77, 0.06, 1.7, 2.1, [160, 76, 90]), (0.86, 0.06, 1.2, 4.0, [104, 46, 74]), (0.95, 0.05, 1.6, 5.3, [54, 24, 52])];
+            for (base, amp, freq, phase, col) in dunes {
+                let col = col.map(f32::from);
+                let edge = move |u: f32| base - amp * ((u * freq * std::f32::consts::TAU + phase).sin() * 0.7 + (u * freq * 2.3 * std::f32::consts::TAU + phase * 1.7).sin() * 0.3);
+                c.layer(
+                    edge,
+                    |d, u| {
+                        // 坡朝着太阳（左边高右边低）的一面亮一点
+                        let slope = (edge(u + 0.002) - edge(u - 0.002)) / 0.004;
+                        let lit = (slope * 2.5).clamp(-1.0, 1.0);
+                        let c = [col[0] * (1.0 + 0.16 * lit), col[1] * (1.0 + 0.12 * lit), col[2] * (1.0 + 0.06 * lit)];
+                        mix(c, [col[0] * 0.7, col[1] * 0.65, col[2] * 0.75], (d / 0.2).min(1.0))
+                    },
+                    Some((rgb([255, 210, 170]), 0.25)),
+                    None,
+                );
             }
         }
-        for b in theme.bands {
-            let curve = b.y + b.amp * (u * b.freq * tau + b.phase).sin() + b.amp * 0.35 * (u * b.freq * 2.7 * tau + b.phase * 1.9).sin();
-            let d = v - curve;
-            let mut k = if d > 0.0 { (-(d / b.edge).powi(2)).exp() } else { (d / b.height).exp() };
-            if b.rays > 0.0 {
-                let ray = 0.5 + 0.5 * (u * 140.0 + (u * 11.0).sin() * 6.0).sin() * (u * 37.0 + 1.3).sin();
-                k *= 1.0 - b.rays + b.rays * ray;
-            }
-            // 两头淡出
-            k *= b.a * (u * std::f32::consts::PI).sin().powf(0.6);
-            // 滤色叠加：只会更亮，像光
-            for (ch, light) in c.iter_mut().zip(b.color) {
-                *ch = 255.0 - (255.0 - *ch) * (1.0 - k * light as f32 / 255.0);
+        // 流光：暗底上几条丝带一样的光，带高光和阴影
+        2 => {
+            c.sky(&[(0.0, rgb([8, 8, 22])), (1.0, rgb([14, 10, 32]))]);
+            c.glow(0.85, 0.85, 0.6, 1.6, rgb([40, 24, 90]), 0.6);
+            c.glow(0.1, 0.1, 0.5, 1.6, rgb([16, 30, 70]), 0.5);
+            #[allow(clippy::type_complexity)]
+            let ribbons: [(f32, f32, f32, f32, [u8; 3], [u8; 3]); 4] = [
+                (0.78, 0.16, 1.1, 0.4, [56, 40, 160], [140, 90, 255]),
+                (0.86, 0.14, 0.9, 2.2, [20, 60, 170], [80, 170, 255]),
+                (0.93, 0.12, 1.3, 4.1, [20, 110, 150], [90, 230, 230]),
+                (0.72, 0.1, 0.7, 5.0, [120, 30, 120], [240, 110, 200]),
+            ];
+            let tau = std::f32::consts::TAU;
+            for (i, (base, amp, freq, phase, dark, bright)) in ribbons.into_iter().enumerate() {
+                let (dark, bright) = (dark.map(f32::from), bright.map(f32::from));
+                // 从左下斜着往右上飘
+                let center = move |u: f32| base - 0.32 * u - amp * (u * freq * tau + phase).sin();
+                let thick = move |u: f32| 0.05 + 0.04 * (u * freq * 1.3 * tau + phase * 2.0).sin().abs() + 0.01 * i as f32;
+                let pv = c.pv();
+                c.each(|u, v, col| {
+                    let (m, t) = (center(u), thick(u));
+                    let s = (v - m) / t; // -1 上沿，1 下沿
+                    // 下面落一点阴影
+                    let shadow = if s > 1.0 { 0.35 * (-(s - 1.0) * 2.5).exp() } else { 0.0 };
+                    let col = [col[0] * (1.0 - shadow), col[1] * (1.0 - shadow), col[2] * (1.0 - shadow)];
+                    let cover = ((1.0 - s.abs()) * t / pv + 0.5).clamp(0.0, 1.0);
+                    if cover <= 0.0 {
+                        return col;
+                    }
+                    // 横截面：上面亮、下面暗，靠上有一道高光，像弯着的绸子
+                    let shade = mix(bright, dark, smoothstep(-1.0, 1.0, s));
+                    let spec = (-((s + 0.55) / 0.18).powi(2)).exp() * 0.5;
+                    let ribbon = screen(shade, [255.0, 255.0, 255.0], spec);
+                    // 两头淡出
+                    let fade = smoothstep(0.0, 0.25, u) * smoothstep(1.0, 0.75, u).max(0.35);
+                    mix(col, ribbon, cover * (0.55 + 0.4 * fade))
+                });
             }
         }
-        // 暗角：四周压暗一点，目光落在中间
-        let (cx, cy) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
-        let mut shade = 1.0 - 0.28 * (cx * cx * 0.6 + cy * cy).min(1.6);
-        // 字后面一圈暗晕
-        if text {
-            let (tx, ty) = ((u - 0.5) * aspect / 1.6, (v - 0.5) / 0.5);
-            shade *= 1.0 - 0.3 * (-(tx * tx + ty * ty) * 2.0).exp();
+        // 极光：夜空、星星，柔和的光幕往上淡出，底下一道山影
+        3 => {
+            c.sky(&[(0.0, rgb([2, 6, 18])), (0.6, rgb([6, 20, 38])), (0.85, rgb([12, 40, 56]))]);
+            c.stars(260, 0.85, 3);
+            for (base, amp, freq, phase, height, seed, a) in [(0.5, 0.07, 0.8, 0.3, 0.26, 1u32, 0.85f32), (0.38, 0.05, 1.3, 2.0, 0.2, 2, 0.5)] {
+                c.each(|u, v, col| {
+                    let bottom = base + amp * (u * freq * std::f32::consts::TAU + phase).sin() + 0.03 * (fbm1(u * 3.0, seed, 3) - 0.5);
+                    let d = bottom - v;
+                    // 光幕的高度沿着横向慢慢变，出来自然的竖纹
+                    let tall = height * (0.55 + 0.45 * fbm1(u * 26.0, seed + 9, 3));
+                    let k = if d >= 0.0 { (-d / tall).exp() } else { (-(d / 0.012).powi(2)).exp() };
+                    let strength = a * (0.4 + 0.6 * fbm1(u * 2.2 + 5.0, seed + 3, 3)) * (u * std::f32::consts::PI).sin().powf(0.5);
+                    let hue = mix([60.0, 240.0, 160.0], [60.0, 150.0, 220.0], smoothstep(0.0, 0.18, d));
+                    let hue = mix(hue, [140.0, 90.0, 210.0], smoothstep(0.12, 0.3, d));
+                    screen(col, hue, k * strength)
+                });
+            }
+            c.layer(
+                |u| ridge(u, 0.92, 0.07, 3.0, 41),
+                |_, _| [4.0, 8.0, 16.0],
+                Some(([80.0, 200.0, 170.0], 0.12)),
+                None,
+            );
         }
-        let px = [0, 1, 2].map(|i| (c[i] * shade).clamp(0.0, 255.0) as u8);
-        image::Rgba([px[0], px[1], px[2], 255])
+        // 星夜：满天星星，斜跨一道带暗尘的银河，地平线一点光，近处低矮的山影
+        4 => {
+            c.sky(&[(0.0, rgb([3, 5, 18])), (0.55, rgb([12, 18, 50])), (0.88, rgb([40, 44, 92]))]);
+            let aspect = c.aspect();
+            c.each(|u, v, col| {
+                // 银河：一条斜线附近的光带，噪声让它一团团的，再压几道暗尘
+                let d = (v - (0.85 - 0.75 * u)) / (1.0 + 0.75f32.powi(2)).sqrt();
+                let band = (-(d / 0.11).powi(2)).exp();
+                let cloud = fbm2(u * aspect * 4.0, v * 4.0, 7, 5);
+                let dust = smoothstep(0.55, 0.75, fbm2(u * aspect * 7.0 + 3.0, v * 7.0, 8, 4)) * (-(d / 0.04).powi(2)).exp();
+                let k = band * (0.35 + 0.65 * cloud) * (1.0 - 0.7 * dust) * 0.32;
+                screen(col, [190.0, 180.0, 230.0], k)
+            });
+            c.stars(700, 0.9, 4);
+            c.glow(0.5, 1.05, 0.35, 3.0, rgb([90, 70, 130]), 0.5);
+            c.layer(|u| ridge(u, 0.95, 0.05, 2.5, 51), |_, _| [4.0, 5.0, 12.0], None, None);
+        }
+        // 海面：黄昏的海，太阳在海平线上，海面上一道碎金
+        5 => {
+            let horizon = 0.62;
+            c.sky(&[(0.0, rgb([28, 36, 86])), (0.35, rgb([86, 92, 156])), (0.55, rgb([232, 160, 150])), (horizon, rgb([255, 204, 160]))]);
+            c.light(0.5, horizon, 0.3, rgb([255, 180, 130]), 0.55);
+            c.disc(0.5, horizon - 0.01, 0.045, rgb([255, 236, 200]));
+            let aspect = c.aspect();
+            c.layer(
+                |_| horizon,
+                |d, u| {
+                    let base = mix([72.0, 70.0, 110.0], [8.0, 14.0, 38.0], smoothstep(0.0, 0.38, d));
+                    // 碎金：太阳底下一竖条，越往下越宽，由一道道横着的波光组成
+                    let width = 0.02 + d * 0.45;
+                    let col = (-((u - 0.5) * aspect / width).powi(2)).exp();
+                    let wave = fbm2(u * aspect * 18.0, d * 220.0 / (0.3 + d * 4.0), 21, 3);
+                    let glint = col * smoothstep(0.45, 0.8, wave) * (1.0 - smoothstep(0.0, 0.38, d) * 0.6);
+                    // 远处的海也有一点反光的横纹
+                    let ripple = smoothstep(0.6, 0.85, fbm2(u * aspect * 6.0, d * 140.0, 22, 3)) * 0.12 * (1.0 - smoothstep(0.0, 0.2, d));
+                    screen(screen(base, [255.0, 196.0, 150.0], glint * 0.9), [255.0, 190.0, 170.0], ripple)
+                },
+                None,
+                None,
+            );
+        }
+        // 雾林：清晨的雾，一层层的山林，远处几乎化在雾里
+        6 => {
+            c.sky(&[(0.0, rgb([70, 92, 104])), (0.6, rgb([126, 146, 150])), (0.75, rgb([150, 166, 166]))]);
+            c.light(0.3, 0.2, 0.35, rgb([230, 230, 210]), 0.25);
+            mountains(
+                &mut c,
+                &[(0.62, 0.08, 2.5), (0.69, 0.08, 3.5), (0.77, 0.07, 5.0), (0.85, 0.06, 7.0), (0.93, 0.05, 9.0)],
+                rgb([118, 138, 140]),
+                rgb([20, 38, 40]),
+                rgb([150, 166, 166]),
+                rgb([230, 240, 230]),
+                61,
+            );
+            vignette = 0.28;
+        }
+        // 石墨：近黑，左上一束柔和的光，极淡的等高线
+        7 => {
+            c.sky(&[(0.0, rgb([30, 30, 34])), (1.0, rgb([12, 12, 14]))]);
+            c.glow(0.15, -0.1, 0.9, 1.4, rgb([72, 74, 82]), 0.6);
+            contours(&mut c, 70, 3.0, 14.0, [200.0, 205.0, 215.0], 0.05, 0.1);
+            vignette = 0.3;
+        }
+        // 等高线：深青色，地形图一样的细线，每五条一条粗的
+        8 => {
+            c.sky(&[(0.0, rgb([8, 30, 40])), (1.0, rgb([4, 14, 22]))]);
+            c.glow(0.8, 0.2, 0.7, 1.5, rgb([16, 64, 72]), 0.6);
+            c.glow(0.1, 0.9, 0.6, 1.5, rgb([10, 46, 60]), 0.5);
+            contours(&mut c, 80, 2.4, 22.0, [110.0, 220.0, 210.0], 0.2, 0.42);
+        }
+        // 柔光：几团鲜艳的色光融在一起，像手机的默认壁纸
+        _ => {
+            c.sky(&[(0.0, rgb([22, 16, 66])), (1.0, rgb([40, 14, 70]))]);
+            c.glow(0.08, 0.05, 0.65, 1.5, rgb([70, 50, 210]), 0.85);
+            c.glow(0.2, 0.95, 0.6, 1.6, rgb([30, 120, 240]), 0.75);
+            c.glow(0.92, 0.92, 0.7, 1.5, rgb([255, 90, 100]), 0.85);
+            c.glow(1.0, 0.35, 0.5, 1.4, rgb([255, 160, 80]), 0.7);
+            c.glow(0.55, 0.45, 0.4, 2.0, rgb([190, 60, 170]), 0.45);
+        }
+    }
+    c.finish(vignette, text, index as u64)
+}
+
+/// 等高线：二维噪声当地形，按 levels 层切开画细线，每五条一条粗的（a_major）
+fn contours(c: &mut Canvas, seed: u32, scale: f32, levels: f32, color: Rgb, a: f32, a_major: f32) {
+    let (aspect, pv) = (c.aspect(), c.pv());
+    let height = |u: f32, v: f32| fbm2(u * aspect * scale, v * scale, seed, 4) * levels;
+    c.each(|u, v, col| {
+        let z = height(u, v);
+        // 线宽按坡度换算成像素，陡的地方线不会变粗、缓的地方不会断
+        let gx = height(u + pv, v) - z;
+        let gy = height(u, v + pv) - z;
+        let grad = (gx * gx + gy * gy).sqrt().max(1e-5);
+        let dist = (z - z.round()).abs() / grad;
+        let major = (z.round() as i32).rem_euclid(5) == 0;
+        let width = if major { 1.2 } else { 0.7 } * (c_px_scale(pv));
+        let k = (1.0 - (dist - width * 0.5).max(0.0)).clamp(0.0, 1.0);
+        screen(col, color, k * if major { a_major } else { a })
     });
-    // 一点颗粒：放大以后不出一圈圈的色带
-    for p in img.pixels_mut() {
-        let n = (rng.next() % 7) as i16 - 3;
-        for c in &mut p.0[..3] {
-            *c = (*c as i16 + n).clamp(0, 255) as u8;
-        }
-    }
-    // 星星：大多是一个点，少数亮的带一圈光；越往下越少（地平线那边亮）
-    let count = (theme.stars as u64 * w as u64 * h as u64 / 1_000_000) as u32;
-    for _ in 0..count {
-        let (x, y) = ((rng.unit() * (w - 1) as f32) as i32, (rng.unit().powf(1.3) * (h - 1) as f32 * 0.9) as i32);
-        let bright = 100.0 + rng.unit().powi(3) * 155.0;
-        let big = rng.unit() > 0.965;
-        let tint = if rng.unit() > 0.7 { [0.82, 0.9, 1.0] } else { [1.0, 1.0, 1.0] };
-        let mut add = |px: i32, py: i32, k: f32| {
-            if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                let p = img.get_pixel_mut(px as u32, py as u32);
-                for (ch, t) in p.0.iter_mut().zip(tint) {
-                    *ch = (*ch as f32 + bright * k * t).min(255.0) as u8;
-                }
-            }
-        };
-        add(x, y, 1.0);
-        if big {
-            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                add(x + dx, y + dy, 0.4);
-            }
-        }
-    }
-    img
+}
+
+/// 线宽随画布大小变：小样里细一点
+fn c_px_scale(pv: f32) -> f32 {
+    (1.0 / (pv * 1080.0)).clamp(0.6, 2.0)
 }
 
 /// 背景图，宽高是屏幕的像素。纯黑返回空（平台自己涂黑，不用传一大张图）。
@@ -250,8 +516,8 @@ pub(crate) fn background(style: &PrivacyStyle, width: u32, height: u32) -> Resul
     match &style.background {
         PrivacyBackground::Black => Ok(None),
         PrivacyBackground::Preset { index } => {
-            // 色光很柔，按一半大小画（长边不超过 1920）再交给系统放大，省时间
-            let scale = (0.5f32).min(1920.0 / width.max(height) as f32);
+            // 山脊、细线要清楚：按屏幕大小画，太大的屏幕长边按 2560 画再交给系统放大
+            let scale = (1.0f32).min(2560.0 / width.max(height) as f32);
             Ok(Some(render_theme(*index, ((width as f32 * scale) as u32).max(2), ((height as f32 * scale) as u32).max(2), has_text)))
         }
         PrivacyBackground::Image { path } => {
@@ -319,12 +585,12 @@ mod tests {
     fn backgrounds() {
         let style = |background| PrivacyStyle { background, clock: false, message: String::new(), blackout: false };
         assert!(background(&style(PrivacyBackground::Black), 1920, 1080).unwrap().is_none());
-        // 主题按一半大小画
+        // 主题按屏幕大小画
         let g = background(&style(PrivacyBackground::Preset { index: 1 }), 1920, 1080).unwrap().unwrap();
-        assert_eq!(g.dimensions(), (960, 540));
-        // 4K 屏长边不超过 1920
-        let g = background(&style(PrivacyBackground::Preset { index: 4 }), 3840, 2160).unwrap().unwrap();
         assert_eq!(g.dimensions(), (1920, 1080));
+        // 4K 屏长边不超过 2560
+        let g = background(&style(PrivacyBackground::Preset { index: 4 }), 3840, 2160).unwrap().unwrap();
+        assert_eq!(g.dimensions(), (2560, 1440));
         // 每个主题都画得出来，而且彼此不一样、不是一片黑
         let mut means = Vec::new();
         for index in 0..PRIVACY_PRESETS {

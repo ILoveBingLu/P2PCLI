@@ -1,7 +1,7 @@
 //! 隐私屏实测：盖上以后远程截图里看不到它（看到的是底下的桌面）、本机的键鼠被拦住、远程注入的照常能用，
 //! 撤掉以后本机键鼠恢复。截图存到给的目录里，眼看一下：
 //! cargo run -p p2pcli-screen --example privacy_check -- 输出目录 [背景:black|0~9|图片路径] [秒数]
-//! 加环境变量 P2PCLI_PRIVACY_BLACKOUT=1 试增强模式（macOS：本机屏幕整个变黑，远程照样看得到）
+//! 加环境变量 P2PCLI_PRIVACY_BLACKOUT=1 试关掉本机显示（本机屏幕整个变黑，远程照样看得到）
 //!
 //! macOS 上遮挡窗口要在主线程建，这里主线程跑 run loop，检查放在别的线程里做。
 use std::path::PathBuf;
@@ -68,6 +68,7 @@ fn check(out: &std::path::Path, style: &PrivacyStyle, hold: u64) -> anyhow::Resu
 
     let before = backend.screenshot(&main.id, 1280)?;
     std::fs::write(out.join("1-盖上前.png"), &before.png)?;
+    let lum_before = untagged::capture_brightness(&main.id);
     let p0 = untagged::cursor();
     // 看本机按键有没有被拦：在事件送到程序前的最后一层听着有没有收到
     let keys = untagged::KeyProbe::start();
@@ -86,6 +87,22 @@ fn check(out: &std::path::Path, style: &PrivacyStyle, hold: u64) -> anyhow::Resu
     std::fs::write(out.join("2-盖着时远程看到的.png"), &during.png)?;
     let d = diff(&before.png, &during.png);
     println!("远程截图和盖上前差 {d:.1}（小于 20 算看到的是桌面）");
+    // 远程画面用的抓屏：亮度应该和盖上前差不多（关掉本机显示时也是）
+    let capture_ok = match (lum_before, untagged::capture_brightness(&main.id)) {
+        (Some(a), Some(b)) => {
+            let ok = (a - b).abs() < 20.0 && (a < 5.0 || b > 5.0);
+            println!("远程画面的抓屏平均亮度：盖上前 {a:.1}，盖着 {b:.1}，{}", if ok { "看到的是桌面" } else { "不对" });
+            ok
+        }
+        _ => true,
+    };
+    // 本机指针藏起来，远程读到的指针还是原来的样子
+    let cursor_hidden = untagged::local_cursor_hidden();
+    if let Some(h) = cursor_hidden {
+        println!("本机指针：{}", if h { "藏起来了" } else { "还看得见" });
+    }
+    let remote_cursor = backend.cursor(&main.id).and_then(|c| c.shape).map(|s| s.width);
+    println!("远程读到的指针图案：{}", match remote_cursor { Some(w) => format!("有（{w} 像素宽）"), None => "没有".into() });
     // 本机屏幕上实际显示的：应该是隐私屏
     if let Some(local) = untagged::local_screenshot(&out.join("3-盖着时本机屏幕.png")) {
         println!("本机屏幕截图：{local}");
@@ -141,8 +158,21 @@ fn check(out: &std::path::Path, style: &PrivacyStyle, hold: u64) -> anyhow::Resu
         println!("撤掉后本机屏幕{}", if black_after == Some(true) { "还是黑的" } else { "亮回来了" });
     }
     let black_ok = !style.blackout || (black_during == Some(true) && black_after == Some(false));
+    let cursor_back = untagged::local_cursor_hidden();
+    if let Some(h) = cursor_back {
+        println!("撤掉后本机指针：{}", if h { "还藏着" } else { "回来了" });
+    }
+    let cursor_ok = cursor_hidden.unwrap_or(true) && !cursor_back.unwrap_or(false) && remote_cursor.is_some();
 
-    let ok = d < 20.0 && blocked && moved && free && keys_blocked.unwrap_or(true) && keys_free.unwrap_or(true) && black_ok;
+    let ok = d < 20.0
+        && blocked
+        && moved
+        && free
+        && keys_blocked.unwrap_or(true)
+        && keys_free.unwrap_or(true)
+        && black_ok
+        && capture_ok
+        && cursor_ok;
     println!("结果：{}", if ok { "全部通过" } else { "有问题" });
     if !ok {
         anyhow::bail!("隐私屏有一项不对");
@@ -221,6 +251,16 @@ mod untagged {
         Some(p2pcli_screen::mac_screens_black())
     }
 
+    /// 抓屏本来就排除隐私屏窗口，截图那一项已经查过
+    pub fn capture_brightness(_display: &str) -> Option<f64> {
+        None
+    }
+
+    /// 读不到系统的指针藏没藏，眼看
+    pub fn local_cursor_hidden() -> Option<bool> {
+        None
+    }
+
     /// 本机按一下 F13（没什么程序用它）
     pub fn press_f13() {
         for down in [true, false] {
@@ -287,7 +327,21 @@ mod untagged {
     pub fn press_f13() {}
 
     pub fn screens_black() -> Option<bool> {
-        None
+        Some(p2pcli_screen::win_privacy_state().0)
+    }
+
+    pub fn capture_brightness(display: &str) -> Option<f64> {
+        match p2pcli_screen::win_capture_brightness(display) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                println!("抓屏读不了亮度：{e:#}");
+                None
+            }
+        }
+    }
+
+    pub fn local_cursor_hidden() -> Option<bool> {
+        Some(p2pcli_screen::win_privacy_state().1)
     }
 
     /// Windows 上系统截屏也会排除隐私屏窗口，看不到本机实际显示的

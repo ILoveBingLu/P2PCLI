@@ -230,7 +230,7 @@ function DisconnectLockSection({ s, onChange }: { s: ScreenSettingsView; onChang
 }
 
 /** 内置背景主题的名字，顺序和被控端画的一致 */
-const presetNames = () => [t("深海"), t("暮色"), t("森林"), t("极光"), t("星空"), t("日落"), t("晨雾"), t("石墨"), t("樱花"), t("海湾")];
+const presetNames = () => [t("远山"), t("沙丘"), t("流光"), t("极光"), t("星夜"), t("海面"), t("雾林"), t("石墨"), t("等高线"), t("柔光")];
 
 /** 隐私屏：谁能开、盖上时本机屏幕上显示什么，可以预览 */
 function PrivacySection({ s, onChange }: { s: ScreenSettingsView; onChange: (s: ScreenSettingsView) => void }) {
@@ -291,7 +291,7 @@ function PrivacySection({ s, onChange }: { s: ScreenSettingsView; onChange: (s: 
       <div className="flex flex-col gap-1">
         <h3 className="text-sm font-medium">{t("隐私屏")}</h3>
         <p className="text-xs text-muted-foreground">
-          {t("对方远程操作时可以盖住本机的屏幕：本机屏幕上只显示下面选的画面，本机的键盘鼠标也被拦住；对方那边照常看到桌面、照常操作。断开、关掉画面、P2PCLI 退出时都会自动撤掉。Windows 上按 Ctrl+Alt+Del 可以锁屏。")}
+          {t("对方远程操作时，本机旁边的人看不到对方在做什么：本机屏幕被盖住、指针藏起来，本机的键盘鼠标也被拦住；对方那边照常看到桌面、照常操作。断开、关掉画面、P2PCLI 退出时都会自动恢复。Windows 上按 Ctrl+Alt+Del 可以锁屏。")}
         </p>
       </div>
 
@@ -306,17 +306,20 @@ function PrivacySection({ s, onChange }: { s: ScreenSettingsView; onChange: (s: 
       </Select>
 
       {p.allow !== "off" && s.privacy_blackout_supported && (
-        <Checkbox isSelected={blackout} onChange={(on) => void save({ blackout: on })} isDisabled={busy || disabled}>
-          <Checkbox.Content className="items-start gap-3 text-sm">
-            <Checkbox.Control className="mt-0.5"><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
-            <span className="flex flex-col gap-0.5">
-              {t("增强模式：本机屏幕整个变黑")}
-              <span className="text-xs text-muted-foreground">
-                {t("连指针、通知、锁屏都看不见，看起来像关了屏幕，下面选的画面也不显示。对方那边照常看到桌面。")}
-              </span>
-            </span>
-          </Checkbox.Content>
-        </Checkbox>
+        <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label={t("隐私屏模式")}>
+          {([
+            [false, t("盖上画面"), t("本机屏幕显示下面选的画面和时钟，指针藏起来。")],
+            [true, t("关闭本机显示"), t("本机屏幕整个变黑，像关了显示器，通知、弹窗也看不见。")],
+          ] as const).map(([on, title, desc]) => (
+            <button key={String(on)} type="button" role="radio" aria-checked={blackout === on} disabled={busy || disabled}
+              onClick={() => blackout !== on && void save({ blackout: on })}
+              className="flex flex-col items-start gap-0.5 rounded-lg border px-3 py-2 text-left text-sm transition hover:bg-muted disabled:opacity-50 data-[on]:border-primary data-[on]:bg-primary/5"
+              data-on={blackout === on ? "" : undefined}>
+              <span className="font-medium">{title}</span>
+              <span className="text-xs text-muted-foreground">{desc}</span>
+            </button>
+          ))}
+        </div>
       )}
 
       {p.allow !== "off" && <>

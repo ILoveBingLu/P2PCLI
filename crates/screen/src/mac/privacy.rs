@@ -2,12 +2,15 @@
 //! 抓屏时把这些窗口排除掉，远程画面里看到的是底下的桌面；再用事件拦截（event tap）拦住本机的键盘鼠标，
 //! 只放行远程注入的（事件源带着 [`INPUT_TAG`]）。
 //!
+//! 指针画在所有窗口上面，窗口盖不住它：盖着的时候把指针藏起来（[`HiddenCursor`]），
+//! 抓屏本来就不画指针，观看方照常用读到的位置和样子自己画。
+//!
 //! 窗口只能在主线程上建：P2PCLI 的界面程序主线程一直在跑；命令行、测试里要自己在主线程上跑 run loop，
 //! 不然等 3 秒报错。丢掉时不等主线程，排好撤窗口的活就返回。
 
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -19,10 +22,13 @@ use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSColor, NSFont, NSImage, NSImageScaling, NSImageView, NSScreen, NSTextAlignment,
     NSShadow, NSTextField, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGFloat, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
+use objc2_core_foundation::{
+    CFBoolean, CFMachPort, CFRetained, CFRunLoop, CFString, CGFloat, CGPoint, CGRect, CGSize, kCFBooleanTrue, kCFRunLoopCommonModes,
+    kCFRunLoopDefaultMode,
+};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
-    CGShieldingWindowLevel, CGWarpMouseCursorPosition,
+    CGDisplayHideCursor, CGDisplayShowCursor, CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMainDisplayID, CGShieldingWindowLevel, CGWarpMouseCursorPosition,
 };
 use objc2_foundation::NSString;
 use p2pcli_core::screen::PrivacyStyle;
@@ -50,6 +56,7 @@ pub struct MacPrivacy {
     stop: Arc<AtomicBool>,
     block: Option<InputBlock>,
     blackout: Option<super::blackout::Blackout>,
+    cursor: HiddenCursor,
 }
 
 /// 在主线程上跑 f，等它跑完拿结果；主线程不在跑时等 [`MAIN_TIMEOUT`] 报错（那时 f 也不会再跑）
@@ -231,6 +238,7 @@ impl MacPrivacy {
             }
         })?;
         let stop = Arc::new(AtomicBool::new(false));
+        let cursor = HiddenCursor::start();
         spawn_clock(covers.clone(), stop.clone());
         // 增强：窗口盖好以后屏幕再整个变黑（伽马表被系统改回去的一瞬间，看到的还是隐私屏）
         let blackout = match blackout {
@@ -244,7 +252,7 @@ impl MacPrivacy {
             false => None,
         };
         info!(screens = window_ids.len(), block_input, blackout = blackout.is_some(), "隐私屏盖上了");
-        Ok(MacPrivacy { covers, window_ids, stop, block, blackout })
+        Ok(MacPrivacy { covers, window_ids, stop, block, blackout, cursor })
     }
 }
 
@@ -272,8 +280,9 @@ fn spawn_clock(covers: Arc<Mutex<Option<MainOnly<Vec<Cover>>>>>, stop: Arc<Atomi
 impl Drop for MacPrivacy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // 先放开键鼠、屏幕亮回来，再撤窗口
+        // 先放开键鼠、指针和屏幕亮回来，再撤窗口
         self.block.take();
+        self.cursor.show();
         self.blackout.take();
         let covers = self.covers.clone();
         DispatchQueue::main().exec_async(move || {
@@ -291,6 +300,53 @@ impl Drop for MacPrivacy {
             super::capture::set_excluded(&[], &ids);
         });
         info!("隐私屏撤掉了");
+    }
+}
+
+// ---------------------------------------------------------------- 藏指针
+
+// 系统私有的接口：程序不在前台时也能藏指针（公开的接口只在自己是前台程序时管用）
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGSMainConnectionID() -> i32;
+    fn CGSSetConnectionProperty(cid: i32, target: i32, key: &CFString, value: &CFBoolean) -> i32;
+}
+
+/// 本机屏幕上的指针藏起来（所有屏幕）。系统按次数算，藏了几次就要亮几次；程序退出时系统自动亮回来
+struct HiddenCursor {
+    hides: Arc<AtomicU32>,
+}
+
+impl HiddenCursor {
+    fn start() -> Self {
+        let hides = Arc::new(AtomicU32::new(0));
+        let h = hides.clone();
+        let done = on_main(move |_| {
+            if let Some(yes) = unsafe { kCFBooleanTrue } {
+                let cid = unsafe { CGSMainConnectionID() };
+                let key = CFString::from_static_str("SetsCursorInBackground");
+                let _ = unsafe { CGSSetConnectionProperty(cid, cid, &key, yes) };
+            }
+            if CGDisplayHideCursor(CGMainDisplayID()).0 == 0 {
+                h.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        if done.is_err() {
+            warn!("指针藏不了：主线程没在跑");
+        }
+        HiddenCursor { hides }
+    }
+
+    /// 藏了几次亮几次
+    fn show(&self) {
+        let n = self.hides.swap(0, Ordering::SeqCst);
+        if n > 0 {
+            DispatchQueue::main().exec_async(move || {
+                for _ in 0..n {
+                    let _ = CGDisplayShowCursor(CGMainDisplayID());
+                }
+            });
+        }
     }
 }
 
