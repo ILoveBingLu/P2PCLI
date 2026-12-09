@@ -3320,6 +3320,8 @@ pub fn run() {
                     WindowEvent::Destroyed => {
                         window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
                         screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
+                        #[cfg(desktop)]
+                        web_window::window_closed(window.label());
                     }
                     #[cfg(desktop)]
                     WindowEvent::Focused(focused) => {
@@ -3443,6 +3445,11 @@ pub fn run() {
             web_window::web_window_status,
             web_window::web_window_start,
             web_window::web_window_stop,
+            web_window::web_window_boot,
+            web_window::web_window_ws_open,
+            web_window::web_window_ws_send,
+            web_window::web_window_ws_close,
+            web_window::web_window_http,
             kick,
             remove_trusted,
             forget_recent,

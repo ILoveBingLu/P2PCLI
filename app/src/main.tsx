@@ -20,6 +20,9 @@ const EditorWindow = lazy(() => import("./components/editor/EditorWindow"));
 // 远程画面的单独窗口（index.html?window=screen）
 const isScreenWindow = new URLSearchParams(location.search).get("window") === "screen";
 const ScreenWindow = lazy(() => import("./components/ScreenWindow"));
+// 远程网页的单独窗口（index.html?window=web）
+const isWebWindow = new URLSearchParams(location.search).get("window") === "web";
+const WebWindow = lazy(() => import("./components/webwindow/WebWindow"));
 // 手机端是另一套界面（mobile/），桌面的 App 不在手机上用
 const MobileApp = lazy(() => import("./mobile/MobileApp"));
 
@@ -43,11 +46,12 @@ void (async () => {
         <ErrorBoundary>
           {isEditorWindow ? <Suspense fallback={null}><EditorWindow /></Suspense>
             : isScreenWindow ? <Suspense fallback={null}><ScreenWindow /></Suspense>
+            : isWebWindow ? <Suspense fallback={null}><WebWindow /></Suspense>
             : isMobile ? <Suspense fallback={null}><MobileApp /></Suspense>
             : <App />}
         </ErrorBoundary>
       </LocaleRoot>
     </React.StrictMode>,
   );
-  if (!isEditorWindow && !isScreenWindow) startSelftest();
+  if (!isEditorWindow && !isScreenWindow && !isWebWindow) startSelftest();
 })();

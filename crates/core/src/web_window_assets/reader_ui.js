@@ -62,7 +62,7 @@ function sanitizeNodeInto(srcNode, dstParent, doc) {
   }
   if (tag === 'IMG') {
     const alt = (srcNode.getAttribute?.('alt') || '').trim();
-    dstParent.appendChild(doc.createTextNode(alt ? `[圖片: ${alt}]` : '[圖片]'));
+    dstParent.appendChild(doc.createTextNode(alt ? `[图片: ${alt}]` : '[图片]'));
     return;
   }
 
@@ -138,7 +138,7 @@ export function sanitizeHtmlToString(rawHtml, ParserCtor = globalThis.DOMParser)
     const selfRe = new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi');
     s = s.replace(selfRe, '');
   }
-  s = s.replace(/<img\b[^>]*>/gi, '[圖片]');
+  s = s.replace(/<img\b[^>]*>/gi, '[图片]');
   s = s.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
   s = s.replace(/\sstyle\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
   s = s.replace(/\shref\s*=\s*("javascript:[^"]*"|'javascript:[^']*'|javascript:[^\s>]+)/gi, '');
@@ -222,7 +222,7 @@ function htmlToMarkdownText(html) {
   s = s.replace(/<br\s*\/?>/gi, '\n');
   s = s.replace(/<\/(p|div|blockquote|tr|table|ul|ol)>/gi, '\n\n');
   s = s.replace(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi, (_m, inner) => `| ${stripTags(inner).replace(/\s+/g, ' ').trim()} `);
-  s = s.replace(/<span[^>]*class="p2p-img-ph"[^>]*data-alt="([^"]*)"[^>]*>[\s\S]*?<\/span>/gi, (_m, alt) => `[圖片: ${decodeEntities(alt || '圖片')}]`);
+  s = s.replace(/<span[^>]*class="p2p-img-ph"[^>]*data-alt="([^"]*)"[^>]*>[\s\S]*?<\/span>/gi, (_m, alt) => `[图片: ${decodeEntities(alt || '图片')}]`);
   return decodeEntities(stripTags(s))
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -249,13 +249,13 @@ export function conversationToMarkdown(state) {
     lines.push(`# ${state.title}`, '');
   }
   if (state.url) {
-    lines.push(`> 來源：${state.url}`, '');
+    lines.push(`> 来源：${state.url}`, '');
   }
   for (const t of state.turns || []) {
     if (t.role === 'user') {
-      lines.push('## 使用者提問', '', htmlToMarkdownText(t.html), '');
+      lines.push('## 用户提问', '', htmlToMarkdownText(t.html), '');
     } else if (t.role === 'assistant') {
-      lines.push('## AI 回覆', '', htmlToMarkdownText(t.html), '');
+      lines.push('## AI 回复', '', htmlToMarkdownText(t.html), '');
     } else {
       lines.push(htmlToMarkdownText(t.html), '');
     }
@@ -323,7 +323,7 @@ const SITE_LABELS = {
   chatgpt: 'ChatGPT',
   claude: 'Claude',
   grok: 'Grok',
-  article: '📖 極速閱讀',
+  article: '📖 极速阅读',
 };
 
 const READER_CACHE_KEY = 'p2pcli_web_window_reader_cache_v1';
@@ -446,7 +446,7 @@ export function createReaderController({
     const text = state?.activeDialog?.text || dialogOverrideText || '';
     dialogBannerEl.classList.toggle('hidden', !text);
     if (text) {
-      dialogTextEl.textContent = `⚠️ 遠端彈出確認視窗：「${text}」— 請切到完整畫面點擊允許`;
+      dialogTextEl.textContent = `⚠️ 远程弹出确认窗口：「${text}」— 请切到完整画面点击允许`;
     }
   }
 
@@ -468,10 +468,10 @@ export function createReaderController({
       meta.className = 'reader-att-meta';
       const nameEl = document.createElement('span');
       nameEl.className = 'reader-att-name';
-      nameEl.textContent = `遠端對話框已有 ${remoteCount} 個附件`;
+      nameEl.textContent = `远程对话框已有 ${remoteCount} 个附件`;
       const stEl = document.createElement('span');
       stEl.className = 'reader-att-status';
-      stEl.textContent = state?.composerUploading ? '⏳ 遠端上傳中…' : '✅ 已附加，可連同文字或直接發送';
+      stEl.textContent = state?.composerUploading ? '⏳ 远程上传中…' : '✅ 已附加，可连同文字或直接发送';
       meta.append(nameEl, stEl);
       chip.appendChild(meta);
       attachmentsEl.appendChild(chip);
@@ -512,7 +512,7 @@ export function createReaderController({
       closeBtn.type = 'button';
       closeBtn.className = 'reader-att-close';
       closeBtn.textContent = '✕';
-      closeBtn.title = '移除此貼圖狀態條';
+      closeBtn.title = '移除此贴图状态条';
       closeBtn.addEventListener('click', () => {
         if (c.thumbUrl) {
           try { URL.revokeObjectURL(c.thumbUrl); } catch {}
@@ -548,9 +548,9 @@ export function createReaderController({
     return Number(state?.composerAttachments || 0) > 0;
   }
 
-  function setComposerBusy(busy, label = '發送 ↵') {
+  function setComposerBusy(busy, label = '发送 ↵') {
     btnSend.disabled = Boolean(busy);
-    btnSend.textContent = busy ? label : '發送 ↵';
+    btnSend.textContent = busy ? label : '发送 ↵';
   }
 
   function isNearBottom() {
@@ -573,13 +573,13 @@ export function createReaderController({
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'reader-code-copy';
-      copyBtn.textContent = '複製';
+      copyBtn.textContent = '复制';
       copyBtn.addEventListener('click', async () => {
         try {
           await navigator.clipboard.writeText(code?.textContent || pre.textContent || '');
-          onShowToast?.('已複製程式碼');
+          onShowToast?.('已复制代码');
         } catch {
-          onShowToast?.('複製失敗，請手動選取');
+          onShowToast?.('复制失败，请手动选中');
         }
       });
       bar.append(label, copyBtn);
@@ -588,7 +588,7 @@ export function createReaderController({
 
     for (const ph of container.querySelectorAll('span.p2p-img-ph')) {
       const imgId = ph.getAttribute('data-img-id') || '';
-      const alt = ph.getAttribute('data-alt') || '圖片';
+      const alt = ph.getAttribute('data-alt') || '图片';
       const w = ph.getAttribute('data-w') || '0';
       const h = ph.getAttribute('data-h') || '0';
       const wrap = document.createElement('div');
@@ -605,10 +605,10 @@ export function createReaderController({
         btn.type = 'button';
         btn.className = 'reader-img-btn';
         const dim = Number(w) > 0 && Number(h) > 0 ? ` (${w}×${h})` : '';
-        btn.textContent = `🖼️ 載入圖片：${alt}${dim}`;
+        btn.textContent = `🖼️ 加载图片：${alt}${dim}`;
         btn.addEventListener('click', () => {
           btn.disabled = true;
-          btn.textContent = '正在透過 Mac 2 壓縮抓取圖片…';
+          btn.textContent = '正在从远程压缩抓取图片…';
           pendingImageEls.set(imgId, wrap);
           onFetchImage?.(imgId);
         });
@@ -642,7 +642,7 @@ export function createReaderController({
       const det = document.createElement('details');
       det.className = 'reader-thoughts';
       const sum = document.createElement('summary');
-      sum.textContent = '思考過程（點擊展開）';
+      sum.textContent = '思考过程（点击展开）';
       const thBody = document.createElement('div');
       thBody.className = 'reader-thoughts-body';
       thBody.appendChild(sanitizeHtmlToFragment(t.thoughtsHtml, document, DOMParser));
@@ -685,7 +685,7 @@ export function createReaderController({
           }
         }
         if (!hitCache) {
-          onShowToast?.('正在切換歷史對話…');
+          onShowToast?.('正在切换历史对话…');
         }
         onSelectConv?.(c.href);
         if (window.innerWidth < 860) {
@@ -703,7 +703,7 @@ export function createReaderController({
     const prevUrl = state?.url || '';
     state = nextState;
 
-    siteBadge.textContent = SITE_LABELS[state.site] || '📖 極速閱讀';
+    siteBadge.textContent = SITE_LABELS[state.site] || '📖 极速阅读';
     modelBadge.textContent = state.modelLabel || '';
     modelBadge.classList.toggle('hidden', !state.modelLabel);
 
@@ -720,13 +720,13 @@ export function createReaderController({
       const empty = document.createElement('div');
       empty.className = 'reader-empty';
       empty.innerHTML = `
-        <h3>此頁面較適合「完整畫面」操作</h3>
-        <p>目前頁面沒有偵測到足夠的對話或長文結構（可能是登入框、控制台或互動畫布）。</p>
+        <h3>此页面较适合「完整画面」操作</h3>
+        <p>当前页面没有侦测到足够的对话或长文结构（可能是登录框、控制台或互动画布）。</p>
       `;
       const swBtn = document.createElement('button');
       swBtn.type = 'button';
       swBtn.className = 'cta-btn primary';
-      swBtn.textContent = '🖼️ 切回完整畫面模式';
+      swBtn.textContent = '🖼️ 切回完整画面模式';
       swBtn.addEventListener('click', () => onSwitchToScreen?.());
       empty.appendChild(swBtn);
       contentEl.appendChild(empty);
@@ -738,8 +738,8 @@ export function createReaderController({
       const welcome = document.createElement('div');
       welcome.className = 'reader-empty';
       welcome.innerHTML = `
-        <h3>${SITE_LABELS[state.site] || 'AI 對話'} · ⚡ 極速閱讀已就緒</h3>
-        <p>目前為新對話空白頁。直接在下方原生輸入框打字或貼上問題，全程 0ms 本地響應、省流 99%。</p>
+        <h3>${SITE_LABELS[state.site] || 'AI 对话'} · ⚡ 极速阅读已就绪</h3>
+        <p>当前为新对话空白页。直接在下方原生输入框打字或粘贴问题，全程 0ms 本地响应、省流 99%。</p>
       `;
       contentEl.appendChild(welcome);
       return;
@@ -798,7 +798,7 @@ export function createReaderController({
         }
       }
       if (changed) {
-        onShowToast?.('圖片已成功上傳至遠端對話框');
+        onShowToast?.('图片已成功上传至远程对话框');
       }
     }
 
@@ -833,7 +833,7 @@ export function createReaderController({
         const btn = wrap.querySelector('.reader-img-btn');
         if (btn) {
           btn.disabled = false;
-          btn.textContent = `🖼️ 重試載入圖片（${error || '失敗'}）`;
+          btn.textContent = `🖼️ 重试加载图片（${error || '失败'}）`;
         }
       }
       return;
@@ -844,12 +844,12 @@ export function createReaderController({
       const img = document.createElement('img');
       img.src = dataUrl;
       img.className = 'reader-loaded-img';
-      img.alt = '遠端圖片';
+      img.alt = '远程图片';
       wrap.appendChild(img);
       if (bytes) {
         const cap = document.createElement('div');
         cap.className = 'reader-img-meta';
-        cap.textContent = `已由 Mac 2 壓縮傳回（${formatSize(bytes)} WebP）`;
+        cap.textContent = `已由远程压缩传回（${formatSize(bytes)} WebP）`;
         wrap.appendChild(cap);
       }
     }
@@ -866,20 +866,20 @@ export function createReaderController({
     pendingSend = { sendId, text, allowEmpty, timer };
     inputEl.value = '';
     inputEl.style.height = 'auto';
-    setComposerBusy(true, '發送中…');
+    setComposerBusy(true, '发送中…');
     onSendText?.({ sendId, text, allowEmpty });
   }
 
   function submitCurrentInput() {
     if (pendingSend) {
-      onShowToast?.('上一則訊息仍在等待遠端確認，請稍候…');
+      onShowToast?.('上一则消息仍在等待远程确认，请稍候…');
       return;
     }
     const text = inputEl.value.trim();
     if (isAnyImageUploading()) {
       queuedSend = true;
-      setComposerBusy(true, '等待圖片上傳…');
-      onShowToast?.('圖片仍在傳送／上傳，完成後將自動發送…');
+      setComposerBusy(true, '等待图片上传…');
+      onShowToast?.('图片仍在发送／上传，完成后将自动发送…');
       return;
     }
     const allowEmpty = !text && hasReadyAttachment();
@@ -893,25 +893,25 @@ export function createReaderController({
       if (status === 'uploading') {
         if (chip) {
           chip.phase = 'uploading';
-          chip.statusText = '⏳ 遠端上傳中…';
+          chip.statusText = '⏳ 远程上传中…';
         }
-        onShowToast?.('圖片已送達，正在等待遠端完成上傳…');
+        onShowToast?.('图片已送达，正在等待远程完成上传…');
       } else {
         if (chip) {
           chip.phase = 'ready';
           chip.statusText = '✅ 已附加';
         }
         dialogOverrideText = '';
-        onShowToast?.(count > 1 ? `已附加 ${count} 張圖片至遠端對話框` : '圖片已成功附加至遠端對話框');
+        onShowToast?.(count > 1 ? `已附加 ${count} 张图片至远程对话框` : '图片已成功附加至远程对话框');
       }
     } else if (status === 'dialog_required') {
       if (chip) {
         chip.phase = 'warn';
-        chip.statusText = '⚠️ 需遠端確認';
+        chip.statusText = '⚠️ 需远程确认';
       }
-      dialogOverrideText = dialogText || '遠端網頁彈出圖片上傳隱私確認視窗';
+      dialogOverrideText = dialogText || '远程网页弹出图片上传隐私确认窗口';
       renderDialogBanner();
-      onShowToast?.('遠端彈出隱私／權限確認框，請切到完整畫面點擊允許', 3800);
+      onShowToast?.('远程弹出隐私／权限确认框，请切到完整画面点击允许', 3800);
       if (queuedSend) {
         queuedSend = false;
         setComposerBusy(false);
@@ -919,10 +919,10 @@ export function createReaderController({
     } else {
       if (chip) {
         chip.phase = 'error';
-        chip.statusText = '❌ 附加失敗';
+        chip.statusText = '❌ 附加失败';
       }
       const errDetail = reason && reason !== 'no_preview_detected' ? `（${reason}）` : '';
-      onShowToast?.(`遠端未接收圖片${errDetail}，請切到完整畫面貼上或重試`, 3600);
+      onShowToast?.(`远程未接收图片${errDetail}，请切到完整画面粘贴或重试`, 3600);
       if (queuedSend) {
         queuedSend = false;
         setComposerBusy(false);
@@ -975,13 +975,13 @@ export function createReaderController({
     inputEl.focus();
 
     if (reason === 'dialog_open') {
-      dialogOverrideText = dialogText || '遠端網頁彈出確認視窗';
+      dialogOverrideText = dialogText || '远程网页弹出确认窗口';
       renderDialogBanner();
-      onShowToast?.('⚠️ 遠端有確認彈窗未處理，文字已為您保留，請切到完整畫面確認', 4200);
+      onShowToast?.('⚠️ 远程有确认弹窗未处理，文字已为您保留，请切到完整画面确认', 4200);
     } else if (reason === 'still_uploading') {
-      onShowToast?.('⏳ 遠端圖片仍在處理中，文字已為您保留，請稍候重按發送', 3600);
+      onShowToast?.('⏳ 远程图片仍在处理中，文字已为您保留，请稍候重按发送', 3600);
     } else {
-      onShowToast?.('❌ 遠端未確認送出，已為您保留輸入文字，請重試或切到完整畫面', 3800);
+      onShowToast?.('❌ 远程未确认发送，已为您保留输入文字，请重试或切到完整画面', 3800);
     }
   }
 
@@ -997,20 +997,20 @@ export function createReaderController({
   btnCopyMd.addEventListener('click', async () => {
     const md = conversationToMarkdown(state);
     if (!md) {
-      onShowToast?.('目前沒有可複製的內容');
+      onShowToast?.('当前没有可复制的内容');
       return;
     }
     try {
       await navigator.clipboard.writeText(md);
-      onShowToast?.(`已複製 Markdown（${md.length} 字）`);
+      onShowToast?.(`已复制 Markdown（${md.length} 字）`);
     } catch {
-      onShowToast?.('複製失敗，請確認剪貼簿權限');
+      onShowToast?.('复制失败，请确认剪贴板权限');
     }
   });
 
   btnSync.addEventListener('click', () => {
     onSync?.();
-    onShowToast?.('正在重新同步頁面內容…');
+    onShowToast?.('正在重新同步页面内容…');
   });
 
   btnToScreen.addEventListener('click', () => {
@@ -1061,10 +1061,10 @@ export function createReaderController({
         } catch {}
         const chip = {
           pasteId,
-          name: file.name || '剪貼簿截圖',
+          name: file.name || '剪贴板截图',
           thumbUrl,
           phase: 'preparing',
-          statusText: '壓縮傳送中…',
+          statusText: '压缩发送中…',
         };
         attChips.push(chip);
         renderAttachments();
@@ -1073,7 +1073,7 @@ export function createReaderController({
           const cur = attChips.find((x) => x.pasteId === pasteId);
           if (cur) {
             cur.phase = 'sending';
-            cur.statusText = '等待遠端確認…';
+            cur.statusText = '等待远程确认…';
             renderAttachments();
           }
           onPasteImage?.({ pasteId, ...payload });
@@ -1118,7 +1118,7 @@ export function createReaderController({
       clearAttachments();
       imageCache.clear();
       pendingImageEls.clear();
-      contentEl.innerHTML = '<div class="reader-empty"><p>正在從遠端頁面抽取語義內容…</p></div>';
+      contentEl.innerHTML = '<div class="reader-empty"><p>正在从远程页面抽取语义内容…</p></div>';
     },
   };
 }
