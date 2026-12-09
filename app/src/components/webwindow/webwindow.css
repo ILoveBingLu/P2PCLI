@@ -1,0 +1,458 @@
+/* 远程网页窗口（index.html?window=web）。颜色、圆角都用主题变量，跟着软件的外观走 */
+
+.webwin {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--background);
+  color: var(--foreground);
+  overflow: hidden;
+}
+
+/* 工具栏就是标题栏：高度和主窗口、远程画面窗口一样 44px，空白处能拖动窗口、双击最大化 */
+.webwin-titlebar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  flex: none;
+  padding: 0 8px 0 12px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* macOS 给左边的红绿灯留位置，Windows 给右边的原生按钮留位置（46 × 3 再多 2px） */
+.webwin-titlebar.titlebar-macos { padding-left: 90px; }
+.webwin-titlebar.titlebar-windows { padding-right: 148px; }
+.webwin-titlebar.titlebar-windows::after,
+.webwin-titlebar.titlebar-macos::after { content: none; }
+.webwin-titlebar svg { width: 16px; height: 16px; flex-shrink: 0; }
+
+/* Tauri 按事件目标判断拖动：标题里的字和图标要让给拖动区 */
+.webwin-titlebar-title * { pointer-events: none; }
+.webwin-titlebar-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 14rem;
+  font-size: 13px;
+  font-weight: 600;
+}
+.webwin-titlebar-title > svg { color: var(--muted); }
+.webwin-titlebar-spacer { flex: 1; min-width: 8px; align-self: stretch; }
+
+.webwin-status-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--warning);
+}
+.webwin-status-dot.is-ready { background: var(--success); }
+.webwin-status-dot.is-error { background: var(--danger); }
+.webwin-status-dot.is-connecting { animation: webwin-pulse 1.2s ease-in-out infinite; }
+@keyframes webwin-pulse { 50% { opacity: 0.35; } }
+
+/* 标签页、更多菜单的按钮：和远程画面窗口标题栏里的菜单按钮一个样子 */
+.webwin-tab-trigger,
+.webwin-icon-trigger {
+  display: flex;
+  flex-shrink: 1;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  min-width: 0;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--default);
+}
+.webwin-tab-trigger { max-width: 18rem; }
+.webwin-icon-trigger { flex-shrink: 0; width: 28px; justify-content: center; padding: 0; background: transparent; }
+.webwin-tab-trigger:hover,
+.webwin-tab-trigger[aria-expanded="true"],
+.webwin-icon-trigger:hover,
+.webwin-icon-trigger[aria-expanded="true"] { color: var(--foreground); }
+.webwin-icon-trigger:hover,
+.webwin-icon-trigger[aria-expanded="true"] { background: var(--default); }
+.webwin-titlebar .webwin-tab-trigger svg { width: 14px; height: 14px; }
+
+.webwin-menu { min-width: 16rem; max-width: min(28rem, calc(100vw - 24px)); }
+.webwin-menu-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  color: var(--muted);
+}
+.webwin-menu-icon > svg { width: 14px; height: 14px; }
+
+.webwin-stats {
+  flex-shrink: 0;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.webwin-stats:hover { color: var(--foreground); }
+.webwin-titlebar [role="group"] svg { width: 14px; height: 14px; }
+
+/* 窗口宽度不够时先藏流量，再藏标签页 */
+@media (max-width: 860px) { .webwin-stats { display: none; } }
+@media (max-width: 680px) { .webwin-tab-trigger { display: none; } }
+
+/* 设置弹层 */
+.webwin-settings { display: flex; flex-direction: column; gap: 12px; }
+.webwin-setting-row { display: flex; flex-direction: column; gap: 6px; }
+.webwin-settings-switches {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.webwin-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
+/* ---------- 画面 ---------- */
+
+.webwin-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--background);
+}
+.webwin-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  outline: none;
+}
+/* 输入法代理：看不见，但候选框会贴着它出现，所以跟着点击位置挪 */
+.webwin-ime {
+  position: fixed;
+  left: 50%;
+  top: 80%;
+  width: 220px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  resize: none;
+  opacity: 0;
+  color: transparent;
+  background: transparent;
+  caret-color: transparent;
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* 没连上时盖在画面上的说明 */
+.webwin-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--background) 92%, transparent);
+  overflow: auto;
+}
+.webwin-overlay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: min(30rem, 100%);
+  padding: 28px 24px 20px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  text-align: center;
+  box-shadow: var(--overlay-shadow, 0 12px 40px rgb(0 0 0 / 0.18));
+}
+.webwin-overlay-card h1 { font-size: 16px; font-weight: 600; }
+.webwin-overlay-card p { font-size: 13px; line-height: 1.6; color: var(--muted); white-space: pre-wrap; }
+.webwin-overlay-icon { width: 32px; height: 32px; color: var(--muted); }
+.webwin-overlay-icon.is-warn { color: var(--warning); }
+.webwin-overlay-icon.is-error { color: var(--danger); }
+.webwin-overlay-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px; }
+.webwin-help { align-self: stretch; margin-top: 8px; text-align: left; }
+.webwin-help-trigger {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+.webwin-help-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-left: 18px;
+  list-style: decimal;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+/* ---------- 阅读模式 ---------- */
+
+.webwin-reader {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--background);
+}
+.webwin-reader-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  flex: none;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+.webwin-reader-site {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.webwin-reader-site > svg { width: 15px; height: 15px; color: var(--accent); flex-shrink: 0; }
+
+.webwin-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 8px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--warning-soft);
+  color: var(--foreground);
+}
+.webwin-banner > svg { width: 15px; height: 15px; flex-shrink: 0; color: var(--warning); }
+
+.webwin-reader-main { display: flex; flex: 1; min-height: 0; }
+.webwin-reader-sidebar {
+  display: flex;
+  flex-direction: column;
+  width: 15rem;
+  flex: none;
+  border-right: 1px solid var(--border);
+  background: var(--sidebar);
+  overflow: hidden;
+}
+.webwin-reader-sidebar-title {
+  padding: 10px 12px 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.webwin-conv-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 8px; }
+
+.webwin-reader-scroll { flex: 1; min-width: 0; overflow-y: auto; }
+.webwin-reader-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 52rem;
+  margin: 0 auto;
+  padding: 20px 20px 28px;
+}
+.webwin-reader-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin: 12vh auto 0;
+  max-width: 28rem;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.webwin-reader-empty > svg { width: 28px; height: 28px; }
+.webwin-reader-empty h3 { font-size: 15px; font-weight: 600; color: var(--foreground); }
+
+.webwin-turn {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 14px;
+  line-height: 1.7;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.webwin-turn.is-user {
+  align-self: flex-end;
+  max-width: min(85%, 40rem);
+  background: var(--surface-secondary);
+}
+.webwin-turn.is-article { background: transparent; border-color: transparent; padding: 0; }
+.webwin-turn-role { margin-bottom: 6px; font-size: 11px; font-weight: 600; color: var(--muted); }
+
+.webwin-thoughts {
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface-secondary);
+  font-size: 13px;
+  color: var(--muted);
+}
+.webwin-thoughts summary { cursor: pointer; font-size: 12px; }
+.webwin-thoughts .webwin-turn-body { margin-top: 6px; }
+
+.webwin-turn-body { overflow-wrap: anywhere; }
+.webwin-turn-body > :first-child { margin-top: 0; }
+.webwin-turn-body > :last-child { margin-bottom: 0; }
+.webwin-turn-body p,
+.webwin-turn-body ul,
+.webwin-turn-body ol { margin: 8px 0; }
+.webwin-turn-body ul { list-style: disc; padding-left: 22px; }
+.webwin-turn-body ol { list-style: decimal; padding-left: 22px; }
+.webwin-turn-body h1,
+.webwin-turn-body h2,
+.webwin-turn-body h3,
+.webwin-turn-body h4 { margin: 16px 0 8px; font-weight: 600; line-height: 1.4; }
+.webwin-turn-body h1 { font-size: 1.35em; }
+.webwin-turn-body h2 { font-size: 1.2em; }
+.webwin-turn-body h3 { font-size: 1.08em; }
+.webwin-turn-body a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.webwin-turn-body hr { margin: 14px 0; border: 0; border-top: 1px solid var(--border); }
+.webwin-turn-body table {
+  display: block;
+  width: 100%;
+  margin: 12px 0;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.webwin-turn-body th,
+.webwin-turn-body td { padding: 6px 10px; border: 1px solid var(--border); text-align: left; }
+.webwin-turn-body th { background: var(--surface-secondary); font-weight: 600; }
+.webwin-turn-body blockquote {
+  margin: 10px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-secondary);
+  color: var(--muted);
+}
+.webwin-turn-body pre {
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-secondary);
+  overflow: hidden;
+}
+.webwin-turn-body pre code {
+  display: block;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre;
+}
+.webwin-turn-body code:not(pre code) {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+.webwin-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 4px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+.webwin-code-copy {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.webwin-code-copy:hover { color: var(--foreground); background: var(--default); }
+
+.webwin-reader-img-box { margin: 10px 0; }
+.webwin-reader-img-btn {
+  padding: 8px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.webwin-reader-img-btn:hover:not(:disabled) { color: var(--foreground); border-color: var(--accent); }
+.webwin-reader-img-btn:disabled { opacity: 0.6; cursor: progress; }
+.webwin-reader-img { max-width: 100%; border-radius: 8px; border: 1px solid var(--border); }
+.webwin-reader-img-meta { margin-top: 4px; font-size: 11px; color: var(--muted); }
+
+/* 粘贴的图片：一排小卡片 */
+.webwin-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: none;
+  padding: 8px 12px 0;
+  border-top: 1px solid var(--border);
+}
+.webwin-att-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 18rem;
+  padding: 4px 4px 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 12px;
+}
+.webwin-att-chip > svg { width: 16px; height: 16px; color: var(--muted); flex-shrink: 0; }
+.webwin-att-chip.is-ready { border-color: color-mix(in srgb, var(--success) 50%, var(--border)); }
+.webwin-att-chip.is-warn { border-color: color-mix(in srgb, var(--warning) 60%, var(--border)); }
+.webwin-att-chip.is-error { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); }
+.webwin-att-thumb { width: 32px; height: 32px; flex-shrink: 0; border-radius: 6px; object-fit: cover; }
+.webwin-att-meta { display: flex; flex-direction: column; min-width: 0; }
+.webwin-att-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.webwin-att-status { color: var(--muted); font-size: 11px; }
+
+.webwin-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex: none;
+  padding: 10px 12px 12px;
+}
+.webwin-attachments + .webwin-composer { border-top: 0; }
+.webwin-composer:not(.webwin-attachments + .webwin-composer) { border-top: 1px solid var(--border); }
+.webwin-composer-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  max-height: 180px;
+  resize: none;
+}
+
+/* 切换完整画面、阅读模式时藏起另一个（要压过上面的 display） */
+.webwin-hidden { display: none !important; }

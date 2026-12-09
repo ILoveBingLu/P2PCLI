@@ -221,7 +221,7 @@ function syncModePillVisibility() {
     !toolbar.classList.contains('is-visible');
   modePill.classList.toggle('hidden', !show);
   modePill.classList.toggle('is-reader', false);
-  modePill.textContent = '⚡ 切到極速閱讀';
+  modePill.textContent = '⚡ 切到极速阅读';
 }
 
 function setStatus(state, title, desc, showWakeBtn = false) {
@@ -236,7 +236,7 @@ function setStatus(state, title, desc, showWakeBtn = false) {
     statusDot.classList.add('is-error');
   }
   if (state !== 'needCdp') btnUseManaged.classList.add('hidden');
-  overlayTitle.textContent = title || '連線中…';
+  overlayTitle.textContent = title || '连接中…';
   overlayDesc.textContent = desc || '';
   btnWakeCdp.classList.toggle('hidden', !showWakeBtn);
   overlay.classList.remove('hidden');
@@ -325,7 +325,7 @@ const readerCtrl = createReaderController({
   },
   onOpenRemoteUrl: (url) => {
     sendWs({ type: 'openUrl', url, newTab: true });
-    showToast('已於遠端瀏覽器新分頁打開連結');
+    showToast('已于远程浏览器新标签页打开连结');
   },
   onPasteImage: ({ pasteId, mimeType, fileName, dataBase64 }) => {
     if (!sendWs({ type: 'pasteImage', pasteId, mimeType, fileName, dataBase64 })) {
@@ -365,7 +365,7 @@ function toggleViewMode(forcedMode = null) {
   }
   applyViewModeUi(next);
   sendWs({ type: 'setMode', viewMode: next });
-  showToast(next === 'reader' ? '已切至 ⚡ 極速閱讀模式（0ms 滾動與打字）' : '已切至 🖼️ 完整畫面模式');
+  showToast(next === 'reader' ? '已切至 ⚡ 极速阅读模式（0ms 滚动与打字）' : '已切至 🖼️ 完整画面模式');
 }
 
 function formatShortUrlPath(urlStr) {
@@ -387,7 +387,7 @@ function updateTargetsDropdown(targets, activeId) {
 
   const titleCounts = new Map();
   for (const t of visible) {
-    const base = (t.title || t.url || '分頁').slice(0, 32);
+    const base = (t.title || t.url || '标签页').slice(0, 32);
     titleCounts.set(base, (titleCounts.get(base) || 0) + 1);
   }
   const seenCounts = new Map();
@@ -397,7 +397,7 @@ function updateTargetsDropdown(targets, activeId) {
     const opt = document.createElement('option');
     opt.value = t.id;
     const prefix = t.isGemini ? '✦ ' : '';
-    const base = (t.title || t.url || '分頁').slice(0, 32);
+    const base = (t.title || t.url || '标签页').slice(0, 32);
     const total = titleCounts.get(base) || 1;
     let label = `${prefix}${base}`;
     if (total > 1) {
@@ -576,8 +576,8 @@ function startCdpPolling() {
       if (data?.cdpShare?.running && data?.cdpShare?.upstreamConnected) {
         stopCdpPolling();
         btnWakeCdp.disabled = false;
-        btnWakeCdp.textContent = '⚡ 一鍵喚起遠端 CDP 連線';
-        showToast('遠端瀏覽器已就緒，正在載入畫面…');
+        btnWakeCdp.textContent = '⚡ 一键唤起远程 CDP 连接';
+        showToast('远程浏览器已就绪，正在加载画面…');
         sendWs({ type: 'reconnect', ...viewportConfig(true) });
       } else if (data?.relayTrigger?.message) {
         overlayDesc.textContent = data.relayTrigger.message;
@@ -588,24 +588,24 @@ function startCdpPolling() {
 
 async function triggerWakeCdp() {
   btnWakeCdp.disabled = true;
-  btnWakeCdp.textContent = '正在喚起中繼…';
+  btnWakeCdp.textContent = '正在唤起中继…';
   try {
     const res = await fetch('/api/cdp/start', { method: 'POST' });
     const data = await res.json();
     if (data?.started) {
       btnWakeCdp.disabled = false;
-      btnWakeCdp.textContent = '⚡ 一鍵喚起遠端 CDP 連線';
+      btnWakeCdp.textContent = '⚡ 一键唤起远程 CDP 连接';
       stopCdpPolling();
       sendWs({ type: 'reconnect', ...viewportConfig(true) });
       return;
     }
-    overlayTitle.textContent = '等待遠端瀏覽器授權或就緒';
-    overlayDesc.textContent = data?.message || '請查看遠端瀏覽器彈窗並點擊「允許 / Allow」…';
+    overlayTitle.textContent = '等待远程浏览器授权或就绪';
+    overlayDesc.textContent = data?.message || '请查看远程浏览器弹窗并点击「允许 / Allow」…';
     startCdpPolling();
   } catch (err) {
     btnWakeCdp.disabled = false;
-    btnWakeCdp.textContent = '⚡ 一鍵喚起遠端 CDP 連線';
-    overlayDesc.textContent = err?.message || '呼叫喚起介面失敗';
+    btnWakeCdp.textContent = '⚡ 一键唤起远程 CDP 连接';
+    overlayDesc.textContent = err?.message || '呼叫唤起介面失败';
   }
 }
 
@@ -667,7 +667,7 @@ function connectWsClient() {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${proto}//${window.location.host}/ws`;
   if (!(activeViewMode === 'reader' && readerCtrl.hasContent())) {
-    setStatus('connecting', '正在連線至 P2PCLI 網頁橋接服務…', '正在建立低延遲視窗通道，請稍候。', false);
+    setStatus('connecting', '正在连接至 P2PCLI 网页桥接服务…', '正在建立低延迟窗口通道，请稍候。', false);
   }
 
   const socket = new WebSocket(url);
@@ -735,11 +735,11 @@ function connectWsClient() {
       case 'pasteImageResult': {
         if (pendingScreenPastes.delete(msg.pasteId)) {
           if (msg.ok) {
-            showToast('截圖已貼上到遠端網頁');
+            showToast('截图已粘贴到远程网页');
           } else if (msg.status === 'dialog_required') {
-            showToast('遠端網頁彈出確認視窗，請在畫面中點擊允許', 3600);
+            showToast('远程网页弹出确认窗口，请在画面中点击允许', 3600);
           } else {
-            showToast(msg.reason ? `遠端貼圖未成功（${msg.reason}）` : '遠端貼圖未成功，請點擊輸入框後重試', 3200);
+            showToast(msg.reason ? `远程贴图未成功（${msg.reason}）` : '远程贴图未成功，请点击输入框后重试', 3200);
           }
         } else {
           readerCtrl.handlePasteImageResult(msg);
@@ -755,14 +755,14 @@ function connectWsClient() {
         const msgText =
           msg?.message ||
           msg?.relayTrigger?.message ||
-          '遠端電腦上未找到可用的瀏覽器（需要 Chrome 或 Edge）。';
-        // 對方日常 Chrome 已開啟遠端偵錯：等對方點「允許」，同時給改用獨立瀏覽器的退路
+          '远程电脑上未找到可用的浏览器（需要 Chrome 或 Edge）。';
+        // 对方日常 Chrome 已开启远程调试：等对方点「允许」，同时给改用独立浏览器的退路
         const waitingDaily = msg?.status?.backend === 'chrome-daily';
         if (waitingDaily) {
-          setStatus('needCdp', '等待對方在 Chrome 上點「允許」', msgText, false);
+          setStatus('needCdp', '等待对方在 Chrome 上点「允许」', msgText, false);
           startCdpPolling();
         } else {
-          setStatus('needCdp', '需要啟動或授權遠端瀏覽器 CDP 連線', msgText, canWake);
+          setStatus('needCdp', '需要启动或授权远程浏览器 CDP 连接', msgText, canWake);
         }
         btnUseManaged.classList.toggle('hidden', !waitingDaily);
         break;
@@ -780,7 +780,7 @@ function connectWsClient() {
           savePrefs(prefs);
           targetSelect.value = msg.activeTargetId;
         }
-        showToast(msg.message || '切換分頁失敗', 3400);
+        showToast(msg.message || '切换标签页失败', 3400);
         break;
       }
       case 'pageMeta': {
@@ -797,15 +797,15 @@ function connectWsClient() {
         if (typeof msg.text === 'string' && msg.text.length > 0) {
           try {
             await navigator.clipboard.writeText(msg.text);
-            showToast(`已同步到本機剪貼簿（${msg.text.length} 字）`, 1800);
+            showToast(`已同步到本机剪贴板（${msg.text.length} 字）`, 1800);
           } catch {
-            showToast('已選取內容（請在網頁右鍵或再按一次 Ctrl+C 同步）', 2200);
+            showToast('已选中内容（请在网页右键或再按一次 Ctrl+C 同步）', 2200);
           }
         }
         break;
       }
       case 'targetClosed': {
-        showToast('遠端分頁已關閉，正在重新連接…');
+        showToast('远程标签页已关闭，正在重新连接…');
         prefs.preferredTargetId = null;
         savePrefs(prefs);
         invalidateScrollCache();
@@ -820,7 +820,7 @@ function connectWsClient() {
         break;
       }
       case 'error': {
-        showToast(msg.message || '遠端操作發生錯誤', 2600);
+        showToast(msg.message || '远程操作发生错误', 2600);
         break;
       }
       default:
@@ -836,10 +836,10 @@ function connectWsClient() {
       statusDot.classList.add('is-error');
       readerCtrl.setConnectionBanner(
         true,
-        `🔄 網路波動自動重連中（${(reconnectDelayMs / 1000).toFixed(1)}s），已載入內容仍可繼續閱讀與複製`,
+        `🔄 网络波动自动重连中（${(reconnectDelayMs / 1000).toFixed(1)}s），已加载内容仍可继续阅读与复制`,
       );
     } else {
-      setStatus('connecting', '連線已中斷，正在自動重連…', `將在 ${(reconnectDelayMs / 1000).toFixed(1)} 秒後重試。`, false);
+      setStatus('connecting', '连接已中断，正在自动重连…', `将在 ${(reconnectDelayMs / 1000).toFixed(1)} 秒后重试。`, false);
     }
     reconnectTimer = setTimeout(() => {
       reconnectDelayMs = Math.min(8000, Math.round(reconnectDelayMs * 1.5));
@@ -1081,10 +1081,10 @@ imeSink.addEventListener('paste', (e) => {
                   dataBase64: dataUrl.slice(idx + 1),
                 })
               ) {
-                showToast('正在傳送截圖至遠端…');
+                showToast('正在发送截图至远程…');
               } else {
                 pendingScreenPastes.delete(pasteId);
-                showToast('連線尚未就緒，無法貼上截圖');
+                showToast('连接尚未就绪，无法粘贴截图');
               }
             }
           };
@@ -1255,9 +1255,9 @@ btnModeScreen.addEventListener('click', () => {
 });
 modePill.addEventListener('click', () => toggleViewMode());
 perfBadge.addEventListener('click', () => {
-  const rtt = perfStats.rttMs != null ? `${perfStats.rttMs} ms` : '測速中';
+  const rtt = perfStats.rttMs != null ? `${perfStats.rttMs} ms` : '测速中';
   showToast(
-    `延遲 ${rtt} · 極速流量 ${formatKB(perfStats.readerWireBytes)} (原文本 ${formatKB(perfStats.readerRawBytes)}) · 畫面流量 ${formatKB(perfStats.screenBytes)} (${perfStats.frames} 幀)`,
+    `延迟 ${rtt} · 极速流量 ${formatKB(perfStats.readerWireBytes)} (原文本 ${formatKB(perfStats.readerRawBytes)}) · 画面流量 ${formatKB(perfStats.screenBytes)} (${perfStats.frames} 帧)`,
     3600,
   );
   sendPingNow();
@@ -1312,13 +1312,13 @@ function closeUrlPopover() {
 function submitUrl(url, newTab) {
   const cleaned = String(url || '').trim();
   if (!cleaned) {
-    showToast('請先輸入網址');
+    showToast('请先输入网址');
     urlInput.focus();
     return;
   }
   invalidateScrollCache();
   sendWs({ type: 'openUrl', url: cleaned, newTab: Boolean(newTab) });
-  showToast(newTab ? `正在遠端新開視窗前往 ${cleaned}…` : `正在前往 ${cleaned}…`);
+  showToast(newTab ? `正在远程新开窗口前往 ${cleaned}…` : `正在前往 ${cleaned}…`);
   closeUrlPopover();
 }
 
@@ -1362,7 +1362,7 @@ document.querySelectorAll('.url-chip[data-url]').forEach((chip) => {
 
 btnNewChat.addEventListener('click', () => {
   sendWs({ type: 'newChat' });
-  showToast('正在遠端開啟新 Gemini 視窗…');
+  showToast('正在远程开启新 Gemini 窗口…');
   ensureImeFocus();
 });
 
@@ -1455,7 +1455,7 @@ btnPopCloseTab.addEventListener('click', () => {
 
 btnPopCdp.addEventListener('click', () => {
   settingsPopover.classList.add('hidden');
-  setStatus('needCdp', '正在喚起遠端瀏覽器 CDP 連線…', '若遠端彈出授權確認框請點擊「允許」。', true);
+  setStatus('needCdp', '正在唤起远程浏览器 CDP 连接…', '若远程弹出授权确认框请点击「允许」。', true);
   void triggerWakeCdp();
 });
 
@@ -1463,9 +1463,9 @@ btnPopWake.addEventListener('click', async () => {
   try {
     const res = await fetch('/api/window/wake', { method: 'POST' });
     const data = await res.json();
-    showToast(data?.message || '已觸發喚醒遠端視窗');
+    showToast(data?.message || '已触发唤醒远程窗口');
   } catch {
-    showToast('喚醒請求失敗');
+    showToast('唤醒请求失败');
   }
 });
 
@@ -1480,7 +1480,7 @@ btnRetry.addEventListener('click', () => {
 btnUseManaged.addEventListener('click', async () => {
   btnUseManaged.disabled = true;
   stopCdpPolling();
-  overlayTitle.textContent = '正在啟動獨立瀏覽器…';
+  overlayTitle.textContent = '正在启动独立浏览器…';
   try {
     const res = await fetch('/api/cdp/use-managed', { method: 'POST' });
     const data = await res.json();
@@ -1488,10 +1488,10 @@ btnUseManaged.addEventListener('click', async () => {
       btnUseManaged.classList.add('hidden');
       sendWs({ type: 'reconnect', ...viewportConfig(true) });
     } else {
-      overlayDesc.textContent = data?.message || '啟動獨立瀏覽器失敗';
+      overlayDesc.textContent = data?.message || '启动独立浏览器失败';
     }
   } catch (err) {
-    overlayDesc.textContent = err?.message || '啟動獨立瀏覽器失敗';
+    overlayDesc.textContent = err?.message || '启动独立浏览器失败';
   } finally {
     btnUseManaged.disabled = false;
   }

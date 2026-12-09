@@ -572,7 +572,7 @@ test("buildDeltaOrSnapshot, applyReaderUpdate, conversationToMarkdown, and Scrol
 
   const md = conversationToMarkdown(merged);
   assert.ok(md.includes("# Test"));
-  assert.ok(md.includes("## 使用者提問"));
+  assert.ok(md.includes("## 用户提问"));
   assert.ok(md.includes("Hello World"));
 
   // ScrollbackLruCache eviction & ownership

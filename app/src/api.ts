@@ -310,8 +310,6 @@ export interface WebWindowStatus {
 }
 export interface WebWindowStatusView {
   supported_by_remote: boolean;
-  app_window_available: boolean;
-  app_window_browser: string | null;
   status: WebWindowStatus | null;
   local_port: number | null;
   url: string | null;
@@ -321,7 +319,20 @@ export interface WebWindowStartParams {
   initial_url?: string | null;
   cdp_port?: number | null;
   open_mode: WebWindowOpenMode;
+  /** 窗口标题里显示的设备名 */
+  device_name?: string | null;
 }
+/** 远程网页窗口启动时取：自己是哪台设备的、本机转发端口 */
+export interface WebWindowBoot {
+  endpoint_id: string;
+  device_name: string;
+  local_port: number;
+}
+/** 后端代连对方服务送回来的消息 */
+export type WebWindowSocketEvent =
+  | { kind: "text"; text: string }
+  | { kind: "binary"; data: ArrayBuffer }
+  | { kind: "closed" };
 export interface WebWindowStartedView {
   url: string;
   local_port: number;
@@ -1727,6 +1738,24 @@ export const api = {
   webWindowStatus: (connId: number) => invoke<WebWindowStatusView>("web_window_status", { connId }),
   webWindowStart: (params: WebWindowStartParams) => invoke<WebWindowStartedView>("web_window_start", { params }),
   webWindowStop: (connId: number) => invoke<void>("web_window_stop", { connId }),
+  webWindowBoot: () => invoke<WebWindowBoot>("web_window_boot"),
+  /** 经后端连对方服务的 WebSocket（/ws 或 /ws-ctrl?clientId=…）。每条消息第一个字节：0 文字，1 二进制，2 断开 */
+  webWindowWsOpen: (path: string, onEvent: (ev: WebWindowSocketEvent) => void) => {
+    const events = new Channel<ArrayBuffer>();
+    const decoder = new TextDecoder();
+    events.onmessage = (raw) => {
+      const buf = new Uint8Array(raw);
+      if (buf[0] === 0) onEvent({ kind: "text", text: decoder.decode(buf.subarray(1)) });
+      else if (buf[0] === 1) onEvent({ kind: "binary", data: raw.slice(1) });
+      else onEvent({ kind: "closed" });
+    };
+    return invoke<number>("web_window_ws_open", { path, events });
+  },
+  webWindowWsSend: (id: number, text: string) => invoke<void>("web_window_ws_send", { id, text }),
+  webWindowWsClose: (id: number) => invoke<void>("web_window_ws_close", { id }),
+  /** 代发对方服务的 HTTP 接口，返回对方的 JSON */
+  webWindowHttp: <T = Record<string, unknown>>(method: "GET" | "POST", path: string) =>
+    invoke<T>("web_window_http", { method, path }),
   reverseInfo: (connId: number) => invoke<{ supported: boolean; proxy: string | null }>("reverse_info", { connId }),
   reverseForward: (connId: number, target: string, proxy: ProxyKind | null, remotePort?: number) =>
     invoke<ReverseView>("reverse_forward", { connId, target, proxy, remotePort: remotePort ?? null }),
