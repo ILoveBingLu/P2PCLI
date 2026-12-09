@@ -127,6 +127,25 @@ pub fn parse_pair_link(text: String) -> Option<String> {
     ffi::parse_pair_link(text).map(|p| to_json(&p))
 }
 
+/// 是不是中继口令（p2pcli://relay?...，一段话里能找到就算）
+#[napi]
+pub fn is_relay_link(text: String) -> bool {
+    ffi::is_relay_link(text)
+}
+
+/// 解析中继口令，返回 MobileRelay 的 JSON；不是中继口令时抛错
+#[napi]
+pub fn parse_relay_link_text(text: String) -> Result<String> {
+    ffi::parse_relay_link_text(text).map(|r| to_json(&r)).map_err(err)
+}
+
+/// 把一个中继（MobileRelay 的 JSON）做成分享口令
+#[napi]
+pub fn relay_share_link(relay: String) -> Result<String> {
+    let r: ffi::MobileRelay = serde_json::from_str(&relay).map_err(bad_input)?;
+    ffi::relay_share_link(r).map_err(err)
+}
+
 #[napi]
 pub struct P2p {
     inner: Arc<ffi::P2p>,
@@ -261,6 +280,37 @@ impl P2p {
     pub async fn save_settings(&self, settings: String) -> Result<()> {
         let s: ffi::MobileSettings = serde_json::from_str(&settings).map_err(bad_input)?;
         self.inner.save_settings(s).await.map_err(err)
+    }
+
+    /// 中继页：MobileRelayPool 的 JSON（自己的列表、连过的设备共享来的、官方中继开没开）
+    #[napi]
+    pub fn relay_pool(&self) -> String {
+        to_json(&self.inner.relay_pool())
+    }
+
+    /// 保存自己的中继列表并马上生效；entries 是 MobileRelay 数组的 JSON
+    #[napi]
+    pub async fn save_relay_pool(&self, include_official: bool, entries: String) -> Result<()> {
+        let list: Vec<ffi::MobileRelay> = serde_json::from_str(&entries).map_err(bad_input)?;
+        self.inner.save_relay_pool(include_official, list).await.map_err(err)
+    }
+
+    /// 导入一个中继口令（扫码、粘贴），返回导入的 MobileRelay 的 JSON
+    #[napi]
+    pub async fn import_relay_link(&self, text: String) -> Result<String> {
+        self.inner.import_relay_link(text).await.map(|r| to_json(&r)).map_err(err)
+    }
+
+    /// 测一遍中继：MobileRelayProbe 数组的 JSON
+    #[napi]
+    pub async fn probe_relays(&self) -> String {
+        to_json(&self.inner.probe_relays().await)
+    }
+
+    /// 不用某个共享来的中继了
+    #[napi]
+    pub async fn remove_shared_relay(&self, url: String) -> bool {
+        self.inner.remove_shared_relay(url).await
     }
 
     #[napi]

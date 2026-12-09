@@ -4,8 +4,11 @@
 //! 码率和发帧节奏也还按观看方的帧确认来调（[`crate::screen`] 里的 RateControl）。
 //! 两边都用 str0m（纯 Rust），收到的帧交给各平台原来的解码器，界面不用改。
 //!
-//! 打洞：每个网卡地址绑一个 UDP 口当本机候选，IPv4 再向公共 STUN 问一下出口地址当反射候选；
-//! 不搭 TURN 中继。打不通、或者中途断了，视频自动回到 QUIC 那条路上，和没有 WebRTC 时一样。
+//! 打洞：每个网卡地址绑一个 UDP 口当本机候选，IPv4 再向公共 STUN 问一下出口地址当反射候选。
+//! 打不通时走「隧道」：把这条 iroh 连接本身当 TURN 用——WebRTC 的包装进 QUIC 数据报（不可靠、不重传），
+//! 跟着 iroh 选的路走（直连或者经中继转发），不用另搭 TURN、不多开端口，中继的口令鉴权也照旧。
+//! 隧道候选是「中继」类型，优先级最低：能直连时 ICE 选直连那对。WebRTC 怎么都建不起来、或者中途断了，
+//! 视频自动回到 QUIC 流上，和没有 WebRTC 时一样。
 //!
 //! 信令（SDP、候选）借画面那条 QUIC 流传；观看方握完手回一个 Ready，被连方这才换路。
 //!
@@ -30,6 +33,8 @@ use str0m::media::{Direction, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::{Extension, ExtensionSerializer, ExtensionValues};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use bytes::Bytes;
+use iroh::endpoint::Connection;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, info, trace, warn};
@@ -166,6 +171,8 @@ pub(crate) struct RtcState {
     rtt_us: AtomicU64,
     min_rtt_us: AtomicU64,
     bwe_bps: AtomicU64,
+    /// 视频这会儿经隧道走（iroh 连接，直连或中继），不是 UDP 直连
+    via_tunnel: AtomicBool,
 }
 
 impl RtcState {
@@ -177,6 +184,10 @@ impl RtcState {
     }
     pub fn kill(&self) {
         self.dead.store(true, Ordering::Release);
+    }
+    /// 视频经隧道走（直连打不通，WebRTC 经 iroh 连接、多半是经中继转发）
+    pub fn via_tunnel(&self) -> bool {
+        self.via_tunnel.load(Ordering::Relaxed)
     }
     pub fn take_keyframe_request(&self) -> bool {
         self.keyframe_wanted.swap(false, Ordering::AcqRel)
@@ -221,29 +232,46 @@ impl Drop for RtcLink {
 
 impl RtcLink {
     /// 被连方：等观看方的 offer。信令从 `sig_out` 发出去
-    pub async fn host(sig_out: mpsc::UnboundedSender<RtcSignal>, start_bitrate: u32) -> Result<Self> {
-        Self::start(Role::Host { start_bitrate }, sig_out, None).await
+    /// `tunnel` 是画面所在的那条 iroh 连接：打不通直连时 WebRTC 经它走（见模块说明）
+    pub async fn host(sig_out: mpsc::UnboundedSender<RtcSignal>, start_bitrate: u32, tunnel: Option<Connection>) -> Result<Self> {
+        Self::start(Role::Host { start_bitrate }, sig_out, None, tunnel, true).await
     }
 
     /// 观看方：发 offer，收到的帧从 `frames` 出来
-    pub async fn viewer(sig_out: mpsc::UnboundedSender<RtcSignal>, frames: mpsc::Sender<RtcFrame>) -> Result<Self> {
-        Self::start(Role::Viewer, sig_out, Some(frames)).await
+    pub async fn viewer(sig_out: mpsc::UnboundedSender<RtcSignal>, frames: mpsc::Sender<RtcFrame>, tunnel: Option<Connection>) -> Result<Self> {
+        Self::start(Role::Viewer, sig_out, Some(frames), tunnel, true).await
+    }
+
+    /// 测试用：不绑网卡，只走隧道（模拟两边都在 NAT 后面、只能经中继的情况）
+    #[cfg(test)]
+    async fn tunnel_only(role: Role, sig_out: mpsc::UnboundedSender<RtcSignal>, frames: Option<mpsc::Sender<RtcFrame>>, tunnel: Connection) -> Result<Self> {
+        Self::start(role, sig_out, frames, Some(tunnel), false).await
     }
 
     /// 绑口、列网卡要一会儿（mac 上列网卡上百毫秒），放到后台做，不耽误开画面；
     /// 这期间来的信令排着队，准备好了再处理。开不起来就标成用不了，视频照走 QUIC
-    async fn start(role: Role, sig_out: mpsc::UnboundedSender<RtcSignal>, frames: Option<mpsc::Sender<RtcFrame>>) -> Result<Self> {
+    async fn start(
+        role: Role,
+        sig_out: mpsc::UnboundedSender<RtcSignal>,
+        frames: Option<mpsc::Sender<RtcFrame>>,
+        tunnel: Option<Connection>,
+        udp: bool,
+    ) -> Result<Self> {
         let state = Arc::new(RtcState::default());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let task_state = state.clone();
         let task = tokio::spawn(async move {
-            let sockets = bind_sockets().await;
+            let mut sockets: Vec<Sock> = if udp { bind_sockets().await.into_iter().map(Sock::Udp).collect() } else { Vec::new() };
+            let tunnel = tunnel.and_then(Tunnel::open);
+            if let Some(t) = &tunnel {
+                sockets.push(Sock::Tunnel(t.clone()));
+            }
             if sockets.is_empty() {
                 info!("没有可用的网卡地址，画面不走 WebRTC");
                 task_state.kill();
                 return;
             }
-            match Driver::new(role, sockets, sig_out, frames, task_state.clone()) {
+            match Driver::new(role, sockets, tunnel, sig_out, frames, task_state.clone()) {
                 Ok(driver) => driver.run(cmd_rx).await,
                 Err(e) => {
                     warn!("开不了 WebRTC，画面只走 QUIC：{e:#}");
@@ -286,7 +314,10 @@ struct Packet {
 struct Driver {
     rtc: Rtc,
     role: Role,
-    sockets: Vec<Arc<UdpSocket>>,
+    sockets: Vec<Sock>,
+    /// 只问 STUN 用的真网卡口（隧道不问）
+    udp: Vec<Arc<UdpSocket>>,
+    tunnel: Option<Arc<Tunnel>>,
     locals: Vec<SocketAddr>,
     sig_out: mpsc::UnboundedSender<RtcSignal>,
     frames: Option<mpsc::Sender<RtcFrame>>,
@@ -319,7 +350,8 @@ const RECONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 impl Driver {
     fn new(
         role: Role,
-        sockets: Vec<Arc<UdpSocket>>,
+        sockets: Vec<Sock>,
+        tunnel: Option<Arc<Tunnel>>,
         sig_out: mpsc::UnboundedSender<RtcSignal>,
         frames: Option<mpsc::Sender<RtcFrame>>,
         state: Arc<RtcState>,
@@ -342,11 +374,24 @@ impl Driver {
         {
             cfg = cfg.enable_bwe(Some(Bitrate::bps(start_bitrate.max(300_000) as u64)));
         }
+        // 走隧道时每个包要装得进一个 QUIC 数据报（经中继时一般 1150 左右），包按这个切
+        if let Some(t) = &tunnel {
+            cfg = cfg.set_mtu(t.mtu..=usize::MAX);
+        }
         let mut rtc = cfg.build(now);
-        let locals: Vec<SocketAddr> = sockets.iter().filter_map(|s| s.local_addr().ok()).collect();
+        let locals: Vec<SocketAddr> = sockets.iter().map(Sock::local_addr).collect();
+        let udp: Vec<Arc<UdpSocket>> = sockets.iter().filter_map(|s| match s {
+            Sock::Udp(u) => Some(u.clone()),
+            Sock::Tunnel(_) => None,
+        }).collect();
         let mut cands = Vec::new();
-        for addr in &locals {
-            match Candidate::host(*addr, "udp") {
+        for (sock, addr) in sockets.iter().zip(&locals) {
+            let cand = match sock {
+                Sock::Udp(_) => Candidate::host(*addr, "udp"),
+                // 隧道当成 TURN 分配的「中继」候选：优先级最低，直连通了 ICE 就不选它
+                Sock::Tunnel(_) => Candidate::relayed(*addr, *addr, "udp"),
+            };
+            match cand {
                 Ok(c) => {
                     if let Some(c) = rtc.add_local_candidate(c) {
                         debug!(%addr, "WebRTC 本机候选");
@@ -360,6 +405,8 @@ impl Driver {
             rtc,
             role,
             sockets,
+            udp,
+            tunnel,
             locals,
             sig_out,
             frames,
@@ -398,7 +445,23 @@ impl Driver {
         let (pkt_tx, mut pkt_rx) = mpsc::channel::<Packet>(1024);
         let mut readers = Vec::new();
         for (i, s) in self.sockets.iter().enumerate() {
-            let (s, tx) = (s.clone(), pkt_tx.clone());
+            let s = match s {
+                Sock::Udp(u) => u.clone(),
+                Sock::Tunnel(t) => {
+                    // 隧道收到的包从连接的数据报里分出来
+                    let Some(mut rx) = t.take_receiver() else { continue };
+                    let tx = pkt_tx.clone();
+                    readers.push(tokio::spawn(async move {
+                        while let Some((from, data)) = rx.recv().await {
+                            if tx.send(Packet { sock: i, from, data: data.to_vec() }).await.is_err() {
+                                return;
+                            }
+                        }
+                    }));
+                    continue;
+                }
+            };
+            let tx = pkt_tx.clone();
             readers.push(tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
                 loop {
@@ -418,7 +481,7 @@ impl Driver {
             }));
         }
         drop(pkt_tx);
-        self.stun.start(&self.sockets).await;
+        self.stun.start(&self.udp).await;
         let mut stun_tick = tokio::time::interval(Duration::from_millis(500));
         let mut last_forced = Instant::now();
         self.kick();
@@ -464,12 +527,13 @@ impl Driver {
                         break;
                     }
                 }
-                _ = stun_tick.tick(), if self.stun.active() => self.stun.retry(&self.sockets),
+                _ = stun_tick.tick(), if self.stun.active() => self.stun.retry(&self.udp),
             }
         }
         self.state.kill();
         self.state.connected.store(false, Ordering::Release);
         self.rtc.disconnect();
+        drop(self.tunnel.take());
         for r in readers {
             r.abort();
         }
@@ -504,6 +568,10 @@ impl Driver {
                         debug!(source = %t.source, "WebRTC 要从不认识的本机地址发包，跳过");
                         continue;
                     };
+                    // 接通以后的媒体包从哪条路出去，就是视频走的路（打洞检查包小，不算）
+                    if self.ever_connected && t.contents.len() > 300 {
+                        self.state.via_tunnel.store(matches!(self.sockets.get(i), Some(Sock::Tunnel(_))), Ordering::Relaxed);
+                    }
                     self.pacer.push(i, t.destination, t.contents.to_vec());
                 }
                 Output::Event(e) => self.handle_event(e),
@@ -702,7 +770,8 @@ impl Driver {
 
     fn handle_packet(&mut self, p: Packet) {
         let Some(&local) = self.locals.get(p.sock) else { return };
-        if let Some(mapped) = self.stun.on_packet(&p.data) {
+        let from_tunnel = matches!(self.sockets.get(p.sock), Some(Sock::Tunnel(_)));
+        if !from_tunnel && let Some(mapped) = self.stun.on_packet(&p.data) {
             match Candidate::server_reflexive(mapped, local, "udp") {
                 Ok(c) => {
                     if let Some(c) = self.rtc.add_local_candidate(c) {
@@ -806,7 +875,7 @@ impl Pacer {
     }
 
     /// 能发的发掉；还有没发完的，返回什么时候再来
-    fn flush(&mut self, sockets: &[Arc<UdpSocket>]) -> Option<Instant> {
+    fn flush(&mut self, sockets: &[Sock]) -> Option<Instant> {
         let now = Instant::now();
         self.measure_input(now);
         let rate = self.effective_rate();
@@ -837,6 +906,174 @@ impl Pacer {
             }
         }
         None
+    }
+}
+
+// ---------------------------------------------------------------- 发包的口：真网卡或隧道
+
+enum Sock {
+    Udp(Arc<UdpSocket>),
+    Tunnel(Arc<Tunnel>),
+}
+
+impl Sock {
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            // 绑定成功的口一定有地址
+            Sock::Udp(u) => u.local_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0))),
+            Sock::Tunnel(t) => t.local,
+        }
+    }
+
+    fn try_send_to(&self, data: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+        match self {
+            Sock::Udp(u) => u.try_send_to(data, to),
+            Sock::Tunnel(t) => t.send(to, data),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 隧道：WebRTC 经 iroh 连接的数据报走
+
+/// 隧道数据报开头：标记 + 收包方隧道地址（6 字节）+ 发包方隧道地址（6 字节）
+const TUNNEL_MAGIC: [u8; 2] = *b"W1";
+const TUNNEL_HEADER: usize = 2 + 6 + 6;
+/// 隧道地址取在 198.18.0.0/15（网络测试保留段，公网上不路由）：老版本收到这种候选也只是白试一下
+const TUNNEL_NET: [u8; 2] = [198, 18];
+
+/// 一端的隧道：本机隧道地址和收包队列。同一条连接上可能有好几路画面（多屏各开一个窗口），按地址分
+pub(crate) struct Tunnel {
+    conn: Connection,
+    hub: Arc<TunnelHub>,
+    local: SocketAddr,
+    /// str0m 一个包最大多少（装进数据报后不超过连接允许的大小）
+    mtu: usize,
+    rx: std::sync::Mutex<Option<mpsc::Receiver<(SocketAddr, Bytes)>>>,
+}
+
+impl Tunnel {
+    /// 对方不收数据报（老版本关了、或者连接不支持）就不开
+    fn open(conn: Connection) -> Option<Arc<Tunnel>> {
+        let max = conn.max_datagram_size()?;
+        let mtu = max.checked_sub(TUNNEL_HEADER + 16)?.min(str0m::DATAGRAM_MTU_TARGET);
+        if mtu < str0m::DATAGRAM_MTU_TARGET_MIN {
+            debug!(max, "连接的数据报太小，画面不走隧道");
+            return None;
+        }
+        let hub = TunnelHub::for_conn(&conn);
+        let (tx, rx) = mpsc::channel(4096);
+        let local = loop {
+            let r: [u8; 4] = rand::random();
+            let addr = SocketAddr::from(([TUNNEL_NET[0], TUNNEL_NET[1] | (r[0] & 1), r[1], r[2].max(1)], 1024 + (u16::from(r[3]) << 6)));
+            if hub.register(addr, tx.clone()) {
+                break addr;
+            }
+        };
+        debug!(%local, mtu, "WebRTC 隧道候选");
+        Some(Arc::new(Tunnel { conn, hub, local, mtu, rx: std::sync::Mutex::new(Some(rx)) }))
+    }
+
+    fn take_receiver(&self) -> Option<mpsc::Receiver<(SocketAddr, Bytes)>> {
+        self.rx.lock().unwrap().take()
+    }
+
+    fn send(&self, to: SocketAddr, data: &[u8]) -> std::io::Result<usize> {
+        let (Some(to_b), Some(from_b)) = (addr_bytes(to), addr_bytes(self.local)) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "隧道只认 IPv4 隧道地址"));
+        };
+        let mut buf = Vec::with_capacity(TUNNEL_HEADER + data.len());
+        buf.extend_from_slice(&TUNNEL_MAGIC);
+        buf.extend_from_slice(&to_b);
+        buf.extend_from_slice(&from_b);
+        buf.extend_from_slice(data);
+        // 数据报不重传：丢了靠 WebRTC 自己的重传（NACK）补，和走 UDP 一样
+        self.conn
+            .send_datagram(Bytes::from(buf))
+            .map(|_| data.len())
+            .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.hub.unregister(self.local);
+    }
+}
+
+fn addr_bytes(addr: SocketAddr) -> Option<[u8; 6]> {
+    let SocketAddr::V4(v4) = addr else { return None };
+    let ip = v4.ip().octets();
+    let port = v4.port().to_be_bytes();
+    Some([ip[0], ip[1], ip[2], ip[3], port[0], port[1]])
+}
+
+fn bytes_addr(b: &[u8]) -> SocketAddr {
+    SocketAddr::from(([b[0], b[1], b[2], b[3]], u16::from_be_bytes([b[4], b[5]])))
+}
+
+/// 一条连接一个：读这条连接的数据报，按收包方隧道地址分给各路画面
+struct TunnelHub {
+    stable_id: usize,
+    routes: std::sync::Mutex<HashMap<SocketAddr, mpsc::Sender<(SocketAddr, Bytes)>>>,
+    reader: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+static TUNNEL_HUBS: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, std::sync::Weak<TunnelHub>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl TunnelHub {
+    fn for_conn(conn: &Connection) -> Arc<TunnelHub> {
+        let id = conn.stable_id();
+        let mut hubs = TUNNEL_HUBS.lock().unwrap();
+        if let Some(hub) = hubs.get(&id).and_then(std::sync::Weak::upgrade) {
+            return hub;
+        }
+        let hub = Arc::new(TunnelHub { stable_id: id, routes: Default::default(), reader: Default::default() });
+        let weak = Arc::downgrade(&hub);
+        let conn = conn.clone();
+        let task = tokio::spawn(async move {
+            while let Ok(dgram) = conn.read_datagram().await {
+                if dgram.len() < TUNNEL_HEADER || dgram[..2] != TUNNEL_MAGIC {
+                    continue;
+                }
+                let Some(hub) = weak.upgrade() else { return };
+                let to = bytes_addr(&dgram[2..8]);
+                let from = bytes_addr(&dgram[8..14]);
+                let route = hub.routes.lock().unwrap().get(&to).cloned();
+                if let Some(tx) = route {
+                    // 收的那头忙不过来就丢（和 UDP 一样，靠重传补）
+                    let _ = tx.try_send((from, dgram.slice(TUNNEL_HEADER..)));
+                }
+            }
+        });
+        *hub.reader.lock().unwrap() = Some(task);
+        hubs.retain(|_, w| w.strong_count() > 0);
+        hubs.insert(id, Arc::downgrade(&hub));
+        hub
+    }
+
+    fn register(&self, addr: SocketAddr, tx: mpsc::Sender<(SocketAddr, Bytes)>) -> bool {
+        let mut routes = self.routes.lock().unwrap();
+        if routes.contains_key(&addr) {
+            return false;
+        }
+        routes.insert(addr, tx);
+        true
+    }
+
+    fn unregister(&self, addr: SocketAddr) {
+        self.routes.lock().unwrap().remove(&addr);
+    }
+}
+
+impl Drop for TunnelHub {
+    fn drop(&mut self) {
+        if let Some(task) = self.reader.lock().unwrap().take() {
+            task.abort();
+        }
+        if let Ok(mut hubs) = TUNNEL_HUBS.lock() {
+            hubs.retain(|id, w| *id != self.stable_id || w.strong_count() > 0);
+        }
     }
 }
 
@@ -1129,8 +1366,8 @@ mod tests {
         let (hs_tx, mut hs_rx) = mpsc::unbounded_channel();
         let (vs_tx, mut vs_rx) = mpsc::unbounded_channel();
         let (f_tx, mut f_rx) = mpsc::channel(FRAME_QUEUE);
-        let host = Arc::new(RtcLink::host(hs_tx, 8_000_000).await.unwrap());
-        let viewer = Arc::new(RtcLink::viewer(vs_tx, f_tx).await.unwrap());
+        let host = Arc::new(RtcLink::host(hs_tx, 8_000_000, None).await.unwrap());
+        let viewer = Arc::new(RtcLink::viewer(vs_tx, f_tx, None).await.unwrap());
         let (h, v) = (host.clone(), viewer.clone());
         tokio::spawn(async move {
             loop {
@@ -1183,12 +1420,71 @@ mod tests {
     }
 
     /// 搭一对接通的 WebRTC（信令在进程里转）
+    /// 两个本机 iroh 端点连起来，画面的 WebRTC 不绑网卡、只走连接的数据报（隧道），帧要逐字节到
+    #[tokio::test]
+    async fn frames_arrive_over_tunnel_only() {
+        use iroh::Endpoint;
+        const ALPN: &[u8] = b"p2pcli/test-tunnel";
+        let ep = || async {
+            Endpoint::builder(iroh::endpoint::presets::N0)
+                .alpns(vec![ALPN.to_vec()])
+                .clear_address_lookup()
+                .relay_mode(iroh::RelayMode::Disabled)
+                .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap()
+                .bind().await.unwrap()
+        };
+        let (server, client) = (ep().await, ep().await);
+        let mut addr = iroh::EndpointAddr::new(server.id());
+        for a in server.bound_sockets() {
+            addr = addr.with_ip_addr(a);
+        }
+        let accept = {
+            let server = server.clone();
+            tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() })
+        };
+        let viewer_conn = client.connect(addr, ALPN).await.unwrap();
+        let host_conn = accept.await.unwrap();
+
+        let (hs_tx, mut hs_rx) = mpsc::unbounded_channel();
+        let (vs_tx, mut vs_rx) = mpsc::unbounded_channel();
+        let (f_tx, mut f_rx) = mpsc::channel(FRAME_QUEUE);
+        let host = Arc::new(RtcLink::tunnel_only(Role::Host { start_bitrate: 8_000_000 }, hs_tx, None, host_conn).await.unwrap());
+        let viewer = Arc::new(RtcLink::tunnel_only(Role::Viewer, vs_tx, Some(f_tx), viewer_conn).await.unwrap());
+        let (h, v) = (host.clone(), viewer.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(sig) = hs_rx.recv() => v.signal(sig),
+                    Some(sig) = vs_rx.recv() => h.signal(sig),
+                    else => break,
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(host.state.connected() && viewer.state.connected()) {
+            assert!(Instant::now() < deadline, "10 秒内隧道要接通");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for i in 0..40u64 {
+            let key = i % 10 == 0;
+            let data = if key { frame(&[nal(&[0x26, 0x01], 200_000)]) } else { frame(&[nal(&[0x02, 0x01], 3_000 + i as usize * 500)]) };
+            let tag = FrameTag { seq: i + 1, ts_us: i * 16_667, key, cfg_gen: 1, len: 0 };
+            host.send_frame(tag, VideoCodec::H265, &data);
+            let got = tokio::time::timeout(Duration::from_secs(5), f_rx.recv()).await.expect("5 秒内要收到").unwrap();
+            assert_eq!(got.tag.seq, i + 1);
+            assert_eq!(crate::screen::annexb_to_lengths_any(&got.data), data, "第 {i} 帧内容不一样");
+        }
+        drop((host, viewer));
+        client.close().await;
+        server.close().await;
+    }
+
     async fn connected_pair(start_bitrate: u32) -> (Arc<RtcLink>, Arc<RtcLink>, mpsc::Receiver<RtcFrame>) {
         let (hs_tx, mut hs_rx) = mpsc::unbounded_channel();
         let (vs_tx, mut vs_rx) = mpsc::unbounded_channel();
         let (f_tx, f_rx) = mpsc::channel(FRAME_QUEUE);
-        let host = Arc::new(RtcLink::host(hs_tx, start_bitrate).await.unwrap());
-        let viewer = Arc::new(RtcLink::viewer(vs_tx, f_tx).await.unwrap());
+        let host = Arc::new(RtcLink::host(hs_tx, start_bitrate, None).await.unwrap());
+        let viewer = Arc::new(RtcLink::viewer(vs_tx, f_tx, None).await.unwrap());
         let (h, v) = (host.clone(), viewer.clone());
         tokio::spawn(async move {
             loop {

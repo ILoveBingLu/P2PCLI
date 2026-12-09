@@ -122,6 +122,8 @@ pub struct Node {
     connecting: tokio::sync::Mutex<()>,
     /// 当前自动直绑的物理网卡与 IP（开启 `bind_physical_nic` 时记录）
     bound_physical: Option<crate::net_env::PhysicalNicBinding>,
+    /// 连接过的设备共享给本机的中继（不在用户自己的列表里，见 [`crate::relay_share`]）
+    pub shared_relays: Arc<crate::relay_share::SharedRelayStore>,
     /// 当 `proxy` 为 SOCKS5 时，供 `iroh` / `iroh-relay` / `reqwest` 使用的本机回环 HTTP 桥接。
     http_proxy_bridge: Option<Arc<crate::proxy::LocalHttpProxyBridge>>,
     /// 传给仅支持 HTTP 代理的组件（`iroh`、`iroh-relay`、`updater`）的代理 URL。
@@ -157,6 +159,19 @@ fn effective_pool_checked(cfg: &NodeConfig) -> Result<RelayPoolConfig> {
 
 fn effective_pool(cfg: &NodeConfig) -> RelayPoolConfig {
     effective_pool_checked(cfg).unwrap_or_default()
+}
+
+/// 网络真正用的中继：用户自己的列表 + 别的设备共享来的（地址重复的以用户自己的为准）
+fn with_shared(pool: &RelayPoolConfig, shared: &[crate::relay::RelayEntry]) -> RelayPoolConfig {
+    let mut out = pool.clone();
+    for e in shared {
+        let key = crate::relay::canonical_relay_key(&e.url);
+        if key.is_some() && out.entries.iter().any(|x| crate::relay::canonical_relay_key(&x.url) == key) {
+            continue;
+        }
+        out.entries.push(e.clone());
+    }
+    out
 }
 
 impl Node {
@@ -242,7 +257,7 @@ impl Node {
     }
 
     pub fn activate(self: &Arc<Self>) {
-        let pool = self.relay_pool();
+        let pool = self.network_pool();
         self.host.set_info(self.me.clone());
         self.host.set_node(Arc::downgrade(self));
         self.host.set_relay_policy(ScreenRelayPolicy::from_pool(&pool));
@@ -258,6 +273,11 @@ impl Node {
         self.host.terminals.set_agent_commands(self.config.agent_commands.clone());
         if let Some(rdv) = &self.rdv { rdv.activate(); }
         if !self.config.offline { self.prober.start(); }
+        // 自己的中继变了（或者第一次开）：推给连过的设备
+        if !self.config.offline {
+            let node = self.clone();
+            tokio::spawn(async move { node.share_relays_if_changed().await });
+        }
         crate::collaboration::delivery::start(self);
     }
 
@@ -268,6 +288,125 @@ impl Node {
 
     pub fn relay_pool(&self) -> RelayPoolConfig {
         effective_pool(&self.config)
+    }
+
+    /// 用户自己的中继 + 别的设备共享来的：网络、画面放行、选路都按这份
+    pub fn network_pool(&self) -> RelayPoolConfig {
+        with_shared(&self.relay_pool(), &self.shared_relays.entries())
+    }
+
+    /// 本机共享给连过的设备的中继
+    pub fn my_relay_cards(&self) -> Vec<crate::relay::RelayEntry> {
+        crate::relay_share::shareable_cards(&self.relay_pool())
+    }
+
+    pub fn shared_relays(&self) -> Vec<crate::relay_share::SharedRelay> {
+        self.shared_relays.list()
+    }
+
+    /// 选路偏好、画面放行跟着网络用的中继走
+    fn refresh_relay_views(&self) {
+        let pool = self.network_pool();
+        self.host.set_relay_policy(ScreenRelayPolicy::from_pool(&pool));
+        *self.relay_prefs.write().unwrap() = RelayPreferences::from_pool(&pool);
+    }
+
+    /// 收下连过的设备共享来的中继：存起来，马上加进网络（不重建，现有连接不断）。
+    /// 带自签证书指纹的要重建网络才认，存着，下次重建（改设置、重开软件）生效
+    pub async fn adopt_shared_relays(&self, from: &str, from_name: &str, cards: Vec<crate::relay::RelayEntry>) {
+        let own = self.relay_pool();
+        let out = self.shared_relays.merge(from, from_name, cards, &own, now_secs());
+        if out.added.is_empty() && out.removed.is_empty() {
+            return;
+        }
+        for e in &out.removed {
+            if let Ok(url) = e.url.trim().parse::<iroh::RelayUrl>() {
+                self.endpoint.remove_relay(&url).await;
+            }
+        }
+        for e in &out.added {
+            if e.tls_fingerprint.is_some() {
+                continue;
+            }
+            let Ok(url) = e.url.trim().parse::<iroh::RelayUrl>() else { continue };
+            let quic = match e.quic_port {
+                Some(0) => None,
+                Some(p) => Some(iroh_relay::RelayQuicConfig::new(p)),
+                None => Some(iroh_relay::RelayQuicConfig::default()),
+            };
+            let mut rc = iroh::RelayConfig::new(url.clone(), quic);
+            if let Some(token) = e.token.as_deref().filter(|t| !t.is_empty()) {
+                rc = rc.with_auth_token(token.to_string());
+            }
+            self.endpoint.insert_relay(url, Arc::new(rc)).await;
+        }
+        self.refresh_relay_views();
+        info!(from = %from_name, added = out.added.len(), removed = out.removed.len(), "收到连过的设备共享的中继");
+    }
+
+    /// 用户在界面上拿掉一个共享来的中继
+    pub async fn remove_shared_relay(&self, url: &str) -> bool {
+        let Some(removed) = self.shared_relays.remove(url) else { return false };
+        if let Ok(url) = removed.entry.url.trim().parse::<iroh::RelayUrl>() {
+            self.endpoint.remove_relay(&url).await;
+        }
+        self.refresh_relay_views();
+        true
+    }
+
+    /// 和一台连过的设备交换中继（发本机的，收它的）。连接历史里有设备码的先问牵线服务器拿地址，
+    /// 没有就按公钥找（iroh 记着的地址、地址发现）
+    pub async fn exchange_relays(&self, peer: EndpointId) {
+        let mut addr = EndpointAddr::new(peer);
+        let code = self.recent.list().into_iter().find(|d| d.endpoint_id == peer.to_string()).map(|d| d.code);
+        if let (Some(rdv), Some(code)) = (&self.rdv, code.filter(|c| !c.is_empty()))
+            && let Ok(Ok(RdvResponse::Found { endpoint_id, addr: Some(found), .. })) =
+                tokio::time::timeout(Duration::from_secs(8), rdv.lookup_expected(&code, Some(peer))).await
+            && endpoint_id == peer
+            && found.id == peer
+        {
+            addr = found;
+        }
+        self.exchange_relays_addr(addr).await;
+    }
+
+    /// 按给定地址和对方交换中继
+    pub async fn exchange_relays_addr(&self, addr: EndpointAddr) {
+        let peer = addr.id;
+        let conn = match tokio::time::timeout(Duration::from_secs(12), self.endpoint.connect(addr, ALPN_PRESENCE)).await {
+            Ok(Ok(c)) => c,
+            _ => return debug!(peer = %peer.fmt_short(), "交换中继：连不上对方"),
+        };
+        match crate::presence::exchange_relays(&conn, self.my_relay_cards()).await {
+            Ok(Some(cards)) => {
+                let id = peer.to_string();
+                let name = self.host.known_device_name(&id);
+                self.adopt_shared_relays(&id, &name, cards).await;
+            }
+            Ok(None) => debug!(peer = %peer.fmt_short(), "对方不交换中继（老版本或不认本机）"),
+            Err(e) => debug!(peer = %peer.fmt_short(), "交换中继失败：{e:#}"),
+        }
+        conn.close(0u32.into(), b"done");
+    }
+
+    /// 自己的中继改了：推给所有连过的设备（同时最多 4 台，连不上的跳过）
+    pub async fn share_relays_now(self: &Arc<Self>) {
+        use futures_util::StreamExt as _;
+        let peers = self.host.known_device_ids();
+        futures_util::stream::iter(peers)
+            .for_each_concurrent(4, |peer| {
+                let node = self.clone();
+                async move { node.exchange_relays(peer).await }
+            })
+            .await;
+    }
+
+    /// 自己的那份和上次推出去的不一样才推（开机时用，免得每次开机都挨个连一遍）
+    pub async fn share_relays_if_changed(self: &Arc<Self>) {
+        let sig = crate::relay_share::cards_signature(&self.my_relay_cards());
+        if self.shared_relays.take_broadcast_change(&sig) {
+            self.share_relays_now().await;
+        }
     }
 
     pub async fn probe_relays(&self, override_pool: Option<&RelayPoolConfig>) -> Vec<RelayProbeResult> {
@@ -331,7 +470,9 @@ impl Node {
             Some(p) => (None, Some(p.clone())),
             None => (None, None),
         };
-        let pool = effective_pool_checked(&cfg)?;
+        let shared_relays = Arc::new(crate::relay_share::SharedRelayStore::open(&cfg.data_dir));
+        // 建网络用的中继带上别的设备共享来的；transport_changed 只比用户自己的列表，共享来的增减不触发重建
+        let pool = with_shared(&effective_pool_checked(&cfg)?, &shared_relays.entries());
         let relay_prefs = existing_relay_prefs.unwrap_or_else(|| Arc::new(std::sync::RwLock::new(RelayPreferences::from_pool(&pool))));
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(key)
@@ -573,6 +714,7 @@ impl Node {
             punches,
             relay_prefs,
             hop,
+            shared_relays,
             remotes: Default::default(),
             connecting: Default::default(),
             bound_physical,
@@ -1145,6 +1287,12 @@ impl Node {
     fn remember_connected(&self, id: EndpointId, remote: &RemoteHost) {
         if let Err(e) = self.host.connected.add(&id, &remote.info.name, &remote.info.platform) {
             warn!("记连过的设备失败：{e:#}");
+        }
+        // 连上了顺带交换一次中继：对方以后换成要口令的自建中继，本机也能经它找到对方
+        if !remote.is_local()
+            && let Some(node) = self.host.node()
+        {
+            tokio::spawn(async move { node.exchange_relays(id).await });
         }
     }
 

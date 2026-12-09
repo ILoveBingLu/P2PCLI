@@ -8,10 +8,11 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import p2pcli from 'libp2pcli.so';
 import { P2p, Terminal } from 'libp2pcli.so';
 import {
-  AppEvent, Connected, DeviceView, DirListingView, FileRequestView, InstalledAgentView, MobileConfig, MobileSettings,
-  Overview, PairInfo, parseError, SessionView, SettingsView, TransferView
+  AppEvent, Connected, DeviceView, DirListingView, FileRequestView, InstalledAgentView, MobileConfig, MobileRelay,
+  MobileRelayPool, MobileRelayProbe, MobileSettings, Overview, PairInfo, parseError, SessionView, SettingsView, TransferView
 } from './Model';
 import { t, tr } from './I18n';
+import { relayHost, relayKey } from './Format';
 import { RemoteScreenModel } from './RemoteScreen';
 
 /** 一台设备的会话列表；list 为空是还没读到 */
@@ -230,6 +231,14 @@ export class Core {
   @Trace fileRequest: FileRequestView | null = null;
   @Trace settings: SettingsView | null = null;
   @Trace savingSettings: boolean = false;
+  /** 中继：自己的列表、共享来的、官方保底开没开（设置页的摘要和中继页用） */
+  @Trace relayPool: MobileRelayPool | null = null;
+  /** 最近一次测中继的结果 */
+  @Trace relayProbes: MobileRelayProbe[] = [];
+  @Trace probingRelays: boolean = false;
+  /** 正在保存或导入中继（会换一套网络，连接会断） */
+  @Trace savingRelays: boolean = false;
+  private probeSeq: number = 0;
   /** 正在看的远程画面（全屏盖在最上面） */
   @Trace screen: RemoteScreenModel | null = null;
   private termSeq: number = 1;
@@ -730,6 +739,7 @@ export class Core {
     if (this.p2p !== undefined) {
       this.settings = JSON.parse(this.p2p.settings()) as SettingsView;
     }
+    this.loadRelayPool();
     this.stack.clear(false);
     this.stack.pushPathByName('settings', null);
   }
@@ -750,6 +760,124 @@ export class Core {
     }).catch((e: Error): string | null => tr(parseError(e).detail)).finally(() => {
       this.savingSettings = false;
     });
+  }
+
+  // ---- 中继 ----
+
+  loadRelayPool(): void {
+    const p = this.p2p;
+    if (p === undefined) {
+      return;
+    }
+    try {
+      this.relayPool = JSON.parse(p.relayPool()) as MobileRelayPool;
+    } catch (e) {
+      const err = e as Error;
+      hilog.error(0x0001, 'p2pcli', 'relay pool: %{public}s', err.message);
+    }
+  }
+
+  openRelays(): void {
+    this.loadRelayPool();
+    this.stack.pushPathByName('relays', null);
+  }
+
+  /** 测一遍自己的和共享来的中继。又测了一遍的话只认最后一次的结果 */
+  probeRelays(): void {
+    const p = this.p2p;
+    if (p === undefined) {
+      return;
+    }
+    const seq = ++this.probeSeq;
+    this.probingRelays = true;
+    p.probeRelays().then((text: string) => {
+      if (seq === this.probeSeq) {
+        this.relayProbes = JSON.parse(text) as MobileRelayProbe[];
+      }
+    }).catch(() => {
+    }).finally(() => {
+      if (seq === this.probeSeq) {
+        this.probingRelays = false;
+      }
+    });
+  }
+
+  /** 某个中继的测速结果；还没测过是 undefined */
+  relayProbe(url: string): MobileRelayProbe | undefined {
+    const key = relayKey(url);
+    return this.relayProbes.find((x: MobileRelayProbe) => x.url === url) ??
+      this.relayProbes.find((x: MobileRelayProbe) => relayKey(x.url) === key);
+  }
+
+  /** 保存自己的中继列表并马上生效：界面先变过去，失败了再变回来 */
+  saveRelayPool(includeOfficial: boolean, entries: MobileRelay[]): void {
+    const p = this.p2p;
+    const prev = this.relayPool;
+    if (p === undefined || prev === null || this.savingRelays) {
+      return;
+    }
+    const next: MobileRelayPool = {
+      include_official: includeOfficial,
+      entries: entries,
+      shared: prev.shared,
+      official_count: prev.official_count
+    };
+    this.relayPool = next;
+    this.savingRelays = true;
+    p.saveRelayPool(includeOfficial, JSON.stringify(entries)).then(() => {
+      this.loadRelayPool();
+      this.refreshOverview();
+      this.probeRelays();
+    }).catch((e: Error) => {
+      this.relayPool = prev;
+      this.notify(t('保存失败：{{error}}', ['error', tr(parseError(e).detail)]));
+    }).finally(() => {
+      this.savingRelays = false;
+    });
+  }
+
+  /** 导入中继口令（扫码、粘贴）；导入成功返回真 */
+  importRelayLink(text: string): Promise<boolean> {
+    const p = this.p2p;
+    if (p === undefined || this.savingRelays) {
+      return Promise.resolve(false);
+    }
+    this.savingRelays = true;
+    return p.importRelayLink(text).then((json: string): boolean => {
+      const r = JSON.parse(json) as MobileRelay;
+      this.notify(t('已导入中继 {{name}}', ['name', r.name.length > 0 ? r.name : relayHost(r.url)]));
+      this.loadRelayPool();
+      this.refreshOverview();
+      this.probeRelays();
+      return true;
+    }).catch((e: Error): boolean => {
+      this.notify(t('导入失败：{{error}}', ['error', tr(parseError(e).detail)]));
+      return false;
+    }).finally(() => {
+      this.savingRelays = false;
+    });
+  }
+
+  /** 不用某个共享来的中继了 */
+  removeSharedRelay(url: string): void {
+    const p = this.p2p;
+    if (p === undefined) {
+      return;
+    }
+    p.removeSharedRelay(url).then(() => {
+      this.loadRelayPool();
+      this.probeRelays();
+    });
+  }
+
+  /** 中继的分享口令；做不出来时提示原因，返回空 */
+  relayShareLink(r: MobileRelay): string | null {
+    try {
+      return p2pcli.relayShareLink(JSON.stringify(r));
+    } catch (e) {
+      this.notify(tr(parseError(e as Error).detail));
+      return null;
+    }
   }
 }
 

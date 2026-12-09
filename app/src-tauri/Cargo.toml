@@ -44,6 +44,8 @@ rqrr = "0.9"
 # 远程网页窗口：后端代连对方服务的 WebSocket（和 p2pcli-core 同一版本）
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# 一键部署自建中继：软件里直接用密码或密钥 SSH 登录服务器（纯 Rust，加密用 ring，不依赖本机 OpenSSH）
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa", "key-rsa", "hash-sha1"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-window-controls = "=0.2.1"

@@ -750,7 +750,7 @@ export type ScreenHostMsg =
   | { t: "paused"; reason: "relay" | "connecting" }
   | { t: "resumed" }
   | { t: "switched"; display: string }
-  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number; scale_percent?: number; webrtc?: boolean }
+  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number; scale_percent?: number; webrtc?: boolean; webrtc_relay?: boolean }
   | { t: "cursor"; x: number; y: number; visible: boolean }
   | { t: "cursor_shape"; shape: ScreenCursorShape }
   /** 被连方的锁定键状态变化 */
@@ -924,26 +924,37 @@ export interface RelayProbeResult {
   error: string | null;
 }
 
-export interface SshDeployRequest {
+/** 连接过的设备共享给本机的中继 */
+export interface SharedRelay {
+  entry: RelayEntry;
+  /** 共享它的设备公钥 */
+  from: string;
+  from_name: string;
+  added_at: number;
+}
+/** 一键部署自建中继：服务器登录信息 + 可选域名，其余自动 */
+export interface EasyDeployRequest {
   host: string;
   port?: number | null;
   user?: string | null;
-  identity_file?: string | null;
-  mode?: "auto" | "sslip" | "nip" | "domain" | "self-signed";
+  auth: { kind: "password"; password: string } | { kind: "key"; path?: string | null; passphrase?: string | null };
   domain?: string | null;
-  acme_email?: string | null;
-  https_port?: number | null;
-  quic_port?: number | null;
-  relay_name?: string | null;
-  max_conns?: number | null;
+  name?: string | null;
   max_screen_mbps?: number | null;
+  with_rendezvous?: boolean;
   mirror?: string | null;
 }
-
-export interface SshDeployResult {
-  share_link: string | null;
-  entry: RelayEntry | null;
-  log: string;
+export type EasyDeployStep = "connect" | "check" | "install" | "verify";
+export type EasyDeployEvent =
+  | { kind: "step"; step: EasyDeployStep; state: "running" | "done" | "failed" }
+  | { kind: "log"; line: string };
+export interface EasyDeployResult {
+  share_link: string;
+  entry: RelayEntry;
+  /** 从这台电脑连上了 */
+  verified: boolean;
+  /** 装好了但没连通时的说明（多半是安全组没放行） */
+  warning: string | null;
 }
 
 export interface RelayOfferCard {
@@ -1974,7 +1985,15 @@ export const api = {
   relayBuildLink: (entry: RelayEntry) => invoke<string>("relay_build_link", { entry }),
   relayPickQrImage: () => invoke<string | null>("relay_pick_qr_image"),
   relayDecodeQrBytes: (bytes: number[]) => invoke<string>("relay_decode_qr_bytes", { bytes }),
-  relaySshDeploy: (req: SshDeployRequest) => invoke<SshDeployResult>("relay_ssh_deploy", { req }),
+  /** 连接过的设备共享给本机的中继；可以拿掉 */
+  relaySharedList: () => invoke<SharedRelay[]>("relay_shared_list"),
+  relaySharedRemove: (url: string) => invoke<boolean>("relay_shared_remove", { url }),
+  /** 一键部署自建中继：软件里 SSH 登录服务器，装好、测通，进度从 onEvent 实时送回 */
+  relayEasyDeploy: (req: EasyDeployRequest, onEvent: (ev: EasyDeployEvent) => void) => {
+    const events = new Channel<EasyDeployEvent>();
+    events.onmessage = onEvent;
+    return invoke<EasyDeployResult>("relay_easy_deploy", { req, events });
+  },
   friendRelayStatus: () => invoke<FriendRelayStatus>("friend_relay_status"),
   friendRelaySetEnabled: (enabled: boolean) => invoke<FriendRelayStatus>("friend_relay_set_enabled", { enabled }),
   friendRelayUpdateConfig: (config: FriendRelayConfig) => invoke<FriendRelayStatus>("friend_relay_update_config", { config }),

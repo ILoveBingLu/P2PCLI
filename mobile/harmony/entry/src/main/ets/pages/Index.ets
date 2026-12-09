@@ -11,6 +11,7 @@ import { AgentStateLabel, Chip, PlatformTile, sectionHeader, SessionTile } from 
 import { DevicePage } from './DevicePage';
 import { TerminalPage } from './TerminalPage';
 import { SettingsPage } from './SettingsPage';
+import { RelayPage } from './RelayPage';
 import { RemoteScreenPage } from './RemoteScreenPage';
 import { barGlass, sheetBackground } from '../common/Glass';
 
@@ -66,6 +67,8 @@ struct Index {
       TerminalPage({ termKey: param as number })
     } else if (name === 'settings') {
       SettingsPage()
+    } else if (name === 'relays') {
+      RelayPage()
     }
   }
 
@@ -96,6 +99,11 @@ struct Index {
     this.core.prompt = null;
     const options: scanBarcode.ScanOptions = { scanTypes: [scanCore.ScanType.QR_CODE], enableMultiMode: false, enableAlbum: true };
     scanBarcode.startScanForResult(ctx, options).then((r: scanBarcode.ScanResult) => {
+      // 扫到的是中继口令：直接导入，不当成连接二维码
+      if (p2pcli.isRelayLink(r.originalValue)) {
+        this.core.importRelayLink(r.originalValue);
+        return;
+      }
       const text = p2pcli.parsePairLink(r.originalValue);
       if (text === null) {
         this.core.notify(t('这不是 P2PCLI 的连接二维码'));

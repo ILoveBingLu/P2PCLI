@@ -1002,6 +1002,9 @@ pub enum HostMsg {
         /// 这一秒视频走的是 WebRTC（假是走 QUIC）
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         webrtc: bool,
+        /// WebRTC 经隧道走（直连打不通，经 iroh 连接、多半是中继转发）。老版本不带
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        webrtc_relay: bool,
     },
     /// 指针挪了：相对当前屏幕的 0~1
     Cursor { x: f64, y: f64, visible: bool },
@@ -2394,7 +2397,7 @@ where
     // 视频走 WebRTC：观看方支持、本机没关掉才开；开不起来就只走 QUIC
     let (rtc_sig_tx, mut rtc_sig_rx) = mpsc::unbounded_channel::<crate::screen_rtc::RtcSignal>();
     let rtc: Option<Arc<crate::screen_rtc::RtcLink>> = if open.webrtc && crate::screen_rtc::enabled() {
-        match crate::screen_rtc::RtcLink::host(rtc_sig_tx, rate.bitrate).await {
+        match crate::screen_rtc::RtcLink::host(rtc_sig_tx, rate.bitrate, Some(conn.clone())).await {
             Ok(link) => Some(Arc::new(link)),
             Err(e) => {
                 warn!("开不了 WebRTC，画面只走 QUIC：{e:#}");
@@ -3518,6 +3521,7 @@ where
                         encode_us,
                         scale_percent: adaptive_scale.tier().percent(),
                         webrtc: rtc_route,
+                        webrtc_relay: rtc_route && rtc.as_ref().is_some_and(|l| l.state.via_tunnel()),
                     };
                     let _ = out_tx.try_send(json(&Wire::Host { msg }));
                 }
@@ -3659,10 +3663,15 @@ impl<R: AsyncRead + Unpin> ScreenOutput<R> {
 impl<R: AsyncRead + Unpin + Send + 'static> ScreenOutput<R> {
     /// 被连方要用 WebRTC 发视频：开本机这头，视频从 WebRTC 和 QUIC 两条路上收，按帧序号合成一路。
     /// 开不起来就只收 QUIC（被连方等不到 offer，过一会儿自己放弃 WebRTC）
-    pub async fn with_rtc<S: AsyncWrite + Unpin + Send + 'static>(recv: R, input: &ScreenInput<S>) -> Self {
+    /// `tunnel` 是画面所在的 iroh 连接：直连打不通时 WebRTC 经它走（直连或中继都行）
+    pub async fn with_rtc<S: AsyncWrite + Unpin + Send + 'static>(
+        recv: R,
+        input: &ScreenInput<S>,
+        tunnel: Option<iroh::endpoint::Connection>,
+    ) -> Self {
         let (frames_tx, frames_rx) = mpsc::channel(crate::screen_rtc::FRAME_QUEUE);
         let (sig_tx, mut sig_rx) = mpsc::unbounded_channel::<crate::screen_rtc::RtcSignal>();
-        let link = match crate::screen_rtc::RtcLink::viewer(sig_tx, frames_tx).await {
+        let link = match crate::screen_rtc::RtcLink::viewer(sig_tx, frames_tx, tunnel).await {
             Ok(l) => l,
             Err(e) => {
                 warn!("开不了 WebRTC，画面只走 QUIC：{e:#}");
@@ -4612,7 +4621,7 @@ mod tests {
         let legacy_started: ScreenStarted = serde_json::from_str(r#"{"displays":[],"display":"1","control":true}"#).unwrap();
         assert!(!legacy_started.adaptive_quality);
 
-        let full_stats = HostMsg::Stats { bitrate: 1_000_000, fps: 60, target_fps: 60, encoder: None, encode_us: 0, scale_percent: 100, webrtc: false };
+        let full_stats = HostMsg::Stats { bitrate: 1_000_000, fps: 60, target_fps: 60, encoder: None, encode_us: 0, scale_percent: 100, webrtc: false, webrtc_relay: false };
         let s = serde_json::to_string(&full_stats).unwrap();
         assert!(!s.contains("scale_percent"));
         let decoded: HostMsg = serde_json::from_str(r#"{"t":"stats","bitrate":1000000,"fps":60}"#).unwrap();

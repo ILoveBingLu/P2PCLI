@@ -5,6 +5,12 @@
 export const start: (config: string, onEvent: (event: string) => void) => Promise<P2p>;
 /** 扫出来的不是 P2PCLI 的二维码时返回 null；是的话返回 PairInfo 的 JSON */
 export const parsePairLink: (text: string) => string | null;
+/** 是不是中继口令（p2pcli://relay?...，一段话里能找到就算） */
+export const isRelayLink: (text: string) => boolean;
+/** 解析中继口令，返回 MobileRelay 的 JSON；不是中继口令时抛错 */
+export const parseRelayLinkText: (text: string) => string;
+/** 把一个中继（MobileRelay 的 JSON）做成分享口令 */
+export const relayShareLink: (relay: string) => string;
 
 export class P2p {
   overview(): string;
@@ -28,6 +34,16 @@ export class P2p {
   refreshDevices(): void;
   settings(): string;
   saveSettings(settings: string): Promise<void>;
+  /** 中继页：MobileRelayPool 的 JSON */
+  relayPool(): string;
+  /** 保存自己的中继列表并马上生效；entries 是 MobileRelay 数组的 JSON */
+  saveRelayPool(includeOfficial: boolean, entries: string): Promise<void>;
+  /** 导入一个中继口令（扫码、粘贴），返回导入的 MobileRelay 的 JSON */
+  importRelayLink(text: string): Promise<string>;
+  /** 测一遍中继：MobileRelayProbe 数组的 JSON */
+  probeRelays(): Promise<string>;
+  /** 不用某个共享来的中继了 */
+  removeSharedRelay(url: string): Promise<boolean>;
   shutdown(): void;
   /** 对方能不能远程控制（新版本的 macOS、Windows） */
   supportsScreen(connId: number): boolean;

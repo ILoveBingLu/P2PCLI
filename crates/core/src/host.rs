@@ -460,6 +460,10 @@ impl Host {
         *self.node.write().unwrap() = node;
     }
 
+    pub(crate) fn node(&self) -> Option<Arc<crate::node::Node>> {
+        self.node.read().unwrap().upgrade()
+    }
+
     pub async fn bind_collab_terminal(
         &self,
         owner: String,
@@ -682,6 +686,30 @@ impl Host {
         }
     }
 
+    /// 连接过的设备叫什么（受信任、配对过、本机连过的记录里找）
+    pub fn known_device_name(&self, endpoint_id: &str) -> String {
+        [&self.trust, &self.paired, &self.connected]
+            .into_iter()
+            .find_map(|store| store.get(endpoint_id))
+            .map(|d| d.name)
+            .unwrap_or_default()
+    }
+
+    /// 连接过的设备（受信任、配对过、本机连过的）的公钥
+    pub fn known_device_ids(&self) -> Vec<EndpointId> {
+        let mut ids: Vec<EndpointId> = Vec::new();
+        for store in [&self.trust, &self.paired, &self.connected] {
+            for (id, _) in store.list() {
+                if let Ok(id) = id.parse::<EndpointId>()
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
     pub fn is_hop_peer_trusted(&self, ep: &EndpointId) -> bool {
         self.trust.contains(ep) || self.paired.contains(ep) || self.connected.contains(ep)
     }
@@ -786,6 +814,19 @@ impl Host {
                         PresenceResp::Done
                     }
                     PresenceReq::RelayWithdraw { .. } => PresenceResp::NotPaired,
+                    // 连接过的设备之间交换中继：收下对方的，回本机的
+                    PresenceReq::RelayShare { cards } if host.is_hop_peer_trusted(&remote) => {
+                        let node = host.node.read().unwrap().upgrade();
+                        match node {
+                            Some(node) => {
+                                let name = host.known_device_name(&owner);
+                                node.adopt_shared_relays(&owner, &name, cards).await;
+                                PresenceResp::RelayShare { cards: node.my_relay_cards() }
+                            }
+                            None => PresenceResp::NotPaired,
+                        }
+                    }
+                    PresenceReq::RelayShare { .. } => PresenceResp::NotPaired,
                 };
                 if write_json(&mut send, &resp).await.is_ok() {
                     let _ = send.finish();

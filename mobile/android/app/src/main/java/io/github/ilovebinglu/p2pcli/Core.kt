@@ -26,6 +26,9 @@ import uniffi.p2pcli_mobile.DirListingView
 import uniffi.p2pcli_mobile.InstalledAgentView
 import uniffi.p2pcli_mobile.FileRequestView
 import uniffi.p2pcli_mobile.MobileConfig
+import uniffi.p2pcli_mobile.MobileRelay
+import uniffi.p2pcli_mobile.MobileRelayPool
+import uniffi.p2pcli_mobile.MobileRelayProbe
 import uniffi.p2pcli_mobile.MobileSettings
 import uniffi.p2pcli_mobile.SettingsView
 import uniffi.p2pcli_mobile.Overview
@@ -43,6 +46,8 @@ sealed interface Screen {
     data class Device(val endpointId: String) : Screen
     data class Term(val key: Int) : Screen
     data object Settings : Screen
+    /** 中继页：从设置页点进来 */
+    data object Relays : Screen
     /** 扫码页：全屏盖在最上面，宽屏时也一样 */
     data object Scan : Screen
 }
@@ -100,6 +105,16 @@ class Core(private val app: Application) : AppListener {
     /** 设置页显示的；打开设置页时读 */
     val settings = MutableStateFlow<SettingsView?>(null)
     val savingSettings = MutableStateFlow(false)
+    /** 中继页显示的：自己的、共享来的、官方保底开没开；打开设置页、中继页时读 */
+    val relayPool = MutableStateFlow<MobileRelayPool?>(null)
+    /** 测速结果：按 relayKey(地址) 存 */
+    val relayProbes = MutableStateFlow<Map<String, MobileRelayProbe>>(emptyMap())
+    val probingRelays = MutableStateFlow(false)
+    /** 正在存中继、导入中继（会换一套网络，要几秒） */
+    val savingRelays = MutableStateFlow(false)
+    val relayError = MutableStateFlow<String?>(null)
+    /** 扫码页是从中继页打开的：标题、提示换成导入中继的 */
+    val scanRelay = MutableStateFlow(false)
     /** 给人看的一句提示 */
     val notices = MutableSharedFlow<String>(extraBufferCapacity = 8)
 
@@ -234,6 +249,14 @@ class Core(private val app: Application) : AppListener {
     fun openScan() {
         if (connecting.value != null) return
         prompt.value = null
+        scanRelay.value = false
+        push(Screen.Scan)
+    }
+
+    /** 中继页里点“扫码导入” */
+    fun openRelayScan() {
+        if (top == Screen.Scan) return
+        scanRelay.value = true
         push(Screen.Scan)
     }
 
@@ -512,6 +535,7 @@ class Core(private val app: Application) : AppListener {
 
     fun openSettings() {
         settings.value = p2p?.settings()
+        relayPool.value = p2p?.relayPool()
         push(Screen.Settings)
     }
 
@@ -532,6 +556,98 @@ class Core(private val app: Application) : AppListener {
             } finally {
                 savingSettings.value = false
             }
+        }
+    }
+
+    // ---- 中继 ----
+
+    fun openRelays() {
+        relayPool.value = p2p?.relayPool()
+        relayError.value = null
+        push(Screen.Relays)
+        probeRelays()
+    }
+
+    private var probeAgain = false
+
+    /** 测一遍自己的和共享来的中继；正在测时等这一轮测完再测一遍（换了网络后的结果才准） */
+    fun probeRelays() {
+        val p = p2p ?: return
+        if (probingRelays.value) {
+            probeAgain = true
+            return
+        }
+        probingRelays.value = true
+        scope.launch {
+            try {
+                relayProbes.value = p.probeRelays().associateBy { relayKey(it.url) }
+            } catch (_: Exception) {
+            } finally {
+                probingRelays.value = false
+            }
+            if (probeAgain) {
+                probeAgain = false
+                probeRelays()
+            }
+        }
+    }
+
+    /** 存自己的中继列表，马上生效（换一套网络，开着的终端会断）。界面先改过去，存不上再改回来 */
+    fun saveRelays(includeOfficial: Boolean, entries: List<MobileRelay>) {
+        val p = p2p ?: return
+        if (savingRelays.value) return
+        savingRelays.value = true
+        relayError.value = null
+        relayPool.update { it?.copy(includeOfficial = includeOfficial, entries = entries) }
+        scope.launch {
+            try {
+                p.saveRelayPool(includeOfficial, entries)
+            } catch (e: Exception) {
+                relayError.value = errorText(e)
+            } finally {
+                relayPool.value = p.relayPool()
+                savingRelays.value = false
+            }
+            refreshOverview()
+            probeRelays()
+        }
+    }
+
+    /** 导入中继口令（扫码、粘贴）；结果弹一句提示，onDone 告诉调用的成没成 */
+    fun importRelay(text: String, onDone: (Boolean) -> Unit = {}) {
+        val p = p2p ?: return onDone(false)
+        if (savingRelays.value) {
+            notices.tryEmit(t("正在保存中继，等一下再试"))
+            return onDone(false)
+        }
+        savingRelays.value = true
+        relayError.value = null
+        scope.launch {
+            var ok = false
+            try {
+                val r = p.importRelayLink(text)
+                notices.tryEmit(t("已导入中继 {{name}}", "name" to r.name.ifBlank { relayHost(r.url) }))
+                ok = true
+            } catch (e: Exception) {
+                notices.tryEmit(t("导入失败：{{error}}", "error" to errorText(e)))
+            } finally {
+                relayPool.value = p.relayPool()
+                savingRelays.value = false
+            }
+            onDone(ok)
+            if (ok) {
+                refreshOverview()
+                probeRelays()
+            }
+        }
+    }
+
+    /** 不用某个共享来的中继了 */
+    fun removeSharedRelay(url: String) {
+        val p = p2p ?: return
+        scope.launch {
+            if (!p.removeSharedRelay(url)) notices.tryEmit(t("没删掉，稍后再试"))
+            relayPool.value = p.relayPool()
         }
     }
 
@@ -569,3 +685,13 @@ class Core(private val app: Application) : AppListener {
         null
     }
 }
+
+/** 中继地址里的主机名（带端口），列表里显示用 */
+fun relayHost(url: String): String {
+    val u = Uri.parse(url.trim())
+    val host = u.host?.takeIf { it.isNotEmpty() } ?: return url
+    return if (u.port > 0) "$host:${u.port}" else host
+}
+
+/** 对得上测速结果的键：地址去掉首尾空白、末尾斜杠，不分大小写 */
+fun relayKey(url: String): String = url.trim().trimEnd('/').lowercase()

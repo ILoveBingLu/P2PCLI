@@ -62,6 +62,9 @@ pub enum PresenceReq {
     RelayOffer { offer: RelayOfferCard },
     /// 不再借出这个中继了（关了分享、换了地址）：对方把从本机借来的这个中继拿掉
     RelayWithdraw { url: String },
+    /// 连接过的设备之间交换自己的中继（地址 + 口令，见 [`crate::relay_share`]）。对方收下这份，回它自己的那份。
+    /// 旧版本不认，直接关流
+    RelayShare { cards: Vec<crate::relay::RelayEntry> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -97,6 +100,8 @@ pub enum PresenceResp {
     },
     /// 照办了（拿掉借来的中继之类不用回内容的请求）
     Done,
+    /// 回 [`PresenceReq::RelayShare`]：本机的中继
+    RelayShare { cards: Vec<crate::relay::RelayEntry> },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -272,6 +277,14 @@ pub struct OfferReply {
 }
 
 /// 把中继名片推给对方；None 是对方版本太旧，不认自动借出
+/// 和对方交换中继：发本机的，收对方的。对方是老版本或者不认本机（没连过）时是 None
+pub async fn exchange_relays(conn: &Connection, cards: Vec<crate::relay::RelayEntry>) -> Result<Option<Vec<crate::relay::RelayEntry>>> {
+    Ok(match ask_presence(conn, &PresenceReq::RelayShare { cards }, REQUEST_TIMEOUT).await? {
+        Some(PresenceResp::RelayShare { cards }) => Some(cards),
+        _ => None,
+    })
+}
+
 pub async fn push_relay_offer(conn: &Connection, offer: RelayOfferCard) -> Result<Option<OfferReply>> {
     Ok(match ask_presence(conn, &PresenceReq::RelayOffer { offer }, RELAY_CHECK_TIMEOUT).await? {
         None => None,
