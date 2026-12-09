@@ -46,7 +46,7 @@ pub(crate) enum PrivacyAllow {
 pub(crate) struct PrivacySettings {
     #[serde(default)]
     pub allow: PrivacyAllow,
-    /// 背景："black"、"preset0" ~ "preset2"（内置渐变）、"image"（自己选的图片，存在数据目录里）
+    /// 背景："black"、"preset0" ~ "preset9"（内置主题）、"image"（自己选的图片，存在数据目录里）
     #[serde(default)]
     pub background: String,
     /// 不显示时钟；默认显示
@@ -55,7 +55,7 @@ pub(crate) struct PrivacySettings {
     /// 自己写的那行字；空就用默认的（写着谁在操作）
     #[serde(default)]
     pub message: String,
-    /// 增强模式：本机屏幕整个变黑（只有 macOS 支持）
+    /// 关闭本机显示：本机屏幕整个变黑（macOS、Windows 支持）
     #[serde(default)]
     pub blackout: bool,
 }

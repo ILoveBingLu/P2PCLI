@@ -1,10 +1,11 @@
 //! 把隐私屏的内置主题拼成一张总览图，眼看一下好不好看：
-//! cargo run -p p2pcli-screen --example privacy_themes -- 输出.png
+//! cargo run --release -p p2pcli-screen --example privacy_themes -- 输出.png [每格宽]
 use p2pcli_core::screen::{PRIVACY_PRESETS, PrivacyBackground};
 
 fn main() -> anyhow::Result<()> {
     let out = std::env::args().nth(1).unwrap_or_else(|| "privacy-themes.png".into());
-    let (w, h, cols) = (480u32, 270u32, 5u32);
+    let w: u32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(480);
+    let (h, cols) = (w * 9 / 16, 5u32);
     let rows = (PRIVACY_PRESETS as u32).div_ceil(cols);
     let mut sheet = image::RgbaImage::new(w * cols, h * rows);
     for index in 0..PRIVACY_PRESETS {

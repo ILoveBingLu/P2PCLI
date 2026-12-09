@@ -1,8 +1,13 @@
 //! 单独读鼠标指针：GetCursorInfo 读位置和当前指针，GetIconInfo 取图案。
 //! 观看方拿图案当本机的系统指针，手一动指针就动，不用等画面传过来。
+//!
+//! 隐私屏盖着时本机屏幕上不该看到指针：[`HiddenCursors`] 把系统的标准指针都换成透明的，
+//! 换之前先记下每个指针原来的图案，读指针时照原来的报给观看方，那边照常看到。
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use p2pcli_core::screen::{CursorInfo, CursorShape};
@@ -10,12 +15,16 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HDC,
     HGDIOBJ, ReleaseDC,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSOR_SHOWING, CURSORINFO, CreateCursor, GetCursorInfo, GetIconInfo, HICON, ICONINFO, LoadCursorW, SPI_SETCURSORS, SYSTEM_CURSOR_ID,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetSystemCursor, SystemParametersInfoW,
+};
+use windows::core::PCWSTR;
 
 #[derive(Default)]
 pub struct CursorReader {
-    /// 上次的指针句柄和它的图案：句柄没变就不重画
-    shape: Mutex<Option<(isize, Option<Arc<CursorShape>>)>>,
+    /// 上次的指针句柄、那时换没换成透明的（[`HIDDEN_GEN`]）和它的图案：都没变就不重画
+    shape: Mutex<Option<(isize, u64, Option<Arc<CursorShape>>)>>,
 }
 
 impl CursorReader {
@@ -30,16 +39,108 @@ impl CursorReader {
         let visible = showing && (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y);
         let shape = if showing {
             let handle = ci.hCursor.0 as isize;
+            let generation = HIDDEN_GEN.load(Ordering::SeqCst);
             let mut cache = self.shape.lock().unwrap();
-            if cache.as_ref().is_none_or(|(h, _)| *h != handle) {
-                *cache = Some((handle, shape_of(HICON(ci.hCursor.0)).map(Arc::new)));
+            if cache.as_ref().is_none_or(|(h, g, _)| *h != handle || *g != generation) {
+                // 换成透明的那些，报原来的样子
+                let original = HIDDEN.lock().unwrap().as_ref().and_then(|m| m.get(&handle).cloned());
+                let shape = original.or_else(|| shape_of(HICON(ci.hCursor.0)).map(Arc::new));
+                *cache = Some((handle, generation, shape));
             }
-            cache.as_ref().and_then(|(_, s)| s.clone())
+            cache.as_ref().and_then(|(_, _, s)| s.clone())
         } else {
             None
         };
         Some(CursorInfo { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0), visible, shape })
     }
+}
+
+/// 换成透明的系统指针：句柄 → 原来的图案。没换时是空
+static HIDDEN: Mutex<Option<HashMap<isize, Arc<CursorShape>>>> = Mutex::new(None);
+/// 每换一次、换回来一次加一，读指针的缓存跟着作废
+static HIDDEN_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 要换的系统指针：箭头、文本、忙、十字、竖箭头、四种调大小、移动、禁止、手、后台忙、帮助、图钉、人
+const SYSTEM_CURSORS: [u32; 16] = [32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651, 32671, 32672];
+
+/// 换过指针留下的记号：程序崩了没换回来，下次启动看到它就换回来
+fn marker() -> Option<std::path::PathBuf> {
+    p2pcli_core::control::data_dir().map(|d| d.join("privacy-cursor-hidden"))
+}
+
+/// 照用户设置重新载入系统指针（换回原样）
+fn reload_system_cursors() {
+    if let Err(e) = unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) } {
+        tracing::warn!("系统指针换不回来：{e}");
+    }
+}
+
+/// 上次隐私屏没撤干净（程序崩了）：把系统指针换回来
+pub(crate) fn restore_left_hidden() {
+    if let Some(m) = marker().filter(|m| m.exists()) {
+        tracing::info!("上次隐私屏换掉的指针没换回来，现在换回来");
+        reload_system_cursors();
+        let _ = std::fs::remove_file(m);
+    }
+}
+
+/// 本机看不到指针：系统的标准指针都换成透明的。丢掉就换回来。
+/// 程序自己画的指针（不是系统标准的那些）换不掉
+pub(crate) struct HiddenCursors;
+
+impl HiddenCursors {
+    pub(crate) fn start() -> Self {
+        if let Some(m) = marker() {
+            let _ = std::fs::write(m, b"");
+        }
+        let mut originals = HashMap::new();
+        // 32×32 的透明指针：AND 掩码全 1（保留底下的像素）、XOR 掩码全 0（不改）
+        let (and, xor) = ([0xFFu8; 128], [0u8; 128]);
+        for id in SYSTEM_CURSORS {
+            let name = PCWSTR(id as usize as *const u16);
+            let Ok(shared) = (unsafe { LoadCursorW(None, name) }) else { continue };
+            let Some(shape) = shape_of(HICON(shared.0)).map(Arc::new) else { continue };
+            originals.insert(shared.0 as isize, shape.clone());
+            match unsafe { CreateCursor(None, 0, 0, 32, 32, and.as_ptr() as *const _, xor.as_ptr() as *const _) } {
+                // 换上以后系统会把 blank 销毁
+                Ok(blank) => match unsafe { SetSystemCursor(blank, SYSTEM_CURSOR_ID(id)) } {
+                    // 一般换的是同一个句柄里的图案；万一句柄变了，新句柄也记上原来的样子
+                    Ok(()) => {
+                        if let Ok(now) = unsafe { LoadCursorW(None, name) } {
+                            originals.insert(now.0 as isize, shape);
+                        }
+                    }
+                    Err(e) => tracing::debug!(id, "系统指针换不了：{e}"),
+                },
+                Err(e) => tracing::warn!("建不了透明指针：{e}"),
+            }
+        }
+        *HIDDEN.lock().unwrap() = Some(originals);
+        HIDDEN_GEN.fetch_add(1, Ordering::SeqCst);
+        tracing::info!("本机指针藏起来了");
+        HiddenCursors
+    }
+}
+
+impl Drop for HiddenCursors {
+    fn drop(&mut self) {
+        reload_system_cursors();
+        *HIDDEN.lock().unwrap() = None;
+        HIDDEN_GEN.fetch_add(1, Ordering::SeqCst);
+        if let Some(m) = marker() {
+            let _ = std::fs::remove_file(m);
+        }
+        tracing::info!("本机指针换回来了");
+    }
+}
+
+/// 验证用：本机屏幕上现在的箭头指针是不是透明的
+pub(crate) fn arrow_is_blank() -> bool {
+    let Ok(arrow) = (unsafe { LoadCursorW(None, PCWSTR(32512usize as *const u16)) }) else { return false };
+    shape_of(HICON(arrow.0)).is_some_and(|s| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(&s.rgba).is_ok_and(|rgba| rgba.chunks_exact(4).all(|p| p[3] == 0))
+    })
 }
 
 /// 位图读成从上到下的 32 位 BGRA

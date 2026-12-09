@@ -3,6 +3,10 @@
 //! 远程画面里看到的是底下的桌面；窗口点不到，远程注入的点击落在底下的程序上。
 //! 低级键鼠钩子拦住本机的键盘鼠标，只放行远程注入的（dwExtraInfo 是 [`INPUT_TAG`]）。
 //! Ctrl+Alt+Del、Win+L 钩子拦不住，本机的人照样能锁屏。
+//! 指针画在所有窗口上面，窗口盖不住它：盖着的时候把系统指针换成透明的（见 [`super::cursor::HiddenCursors`]）。
+//!
+//! 增强模式（关掉本机显示）：用放大镜的全屏颜色效果把整块屏幕乘成黑色。这一步是系统送到显示器前最后做的，
+//! 抓屏抓的是做之前的画面，远程照样看得到桌面；程序退出（包括崩溃）时系统自动撤掉效果。
 //!
 //! 窗口和钩子都在一个自己的线程上，带消息循环；丢掉时给它发 WM_QUIT，不等。
 //! WDA_EXCLUDEFROMCAPTURE 要 Windows 10 2004 以上，老系统设不上就报错、不盖。
@@ -22,6 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Magnification::{MAGCOLOREFFECT, MagGetFullscreenColorEffect, MagInitialize, MagSetFullscreenColorEffect, MagUninitialize};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -35,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, w};
 
+use super::cursor::HiddenCursors;
 use crate::privacy::{INPUT_TAG, background, clock_text, date_text};
 
 const CLASS: PCWSTR = w!("P2PCLIPrivacyCover");
@@ -91,6 +97,8 @@ fn run(style: PrivacyStyle, block_input: bool, ready: mpsc::Sender<Result<u32>>)
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let mut windows: Vec<HWND> = Vec::new();
     let mut hooks: Vec<HHOOK> = Vec::new();
+    let mut cursors: Option<HiddenCursors> = None;
+    let mut blackout: Option<Blackout> = None;
     let setup = (|| -> Result<()> {
         let instance = unsafe { GetModuleHandleW(None) }?;
         let class = WNDCLASSW {
@@ -154,6 +162,14 @@ fn run(style: PrivacyStyle, block_input: bool, ready: mpsc::Sender<Result<u32>>)
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             unsafe { SetTimer(Some(hwnd), TIMER, 1000, None) };
         }
+        // 窗口盖好了再藏指针、关显示：效果被系统撤掉的一瞬间，看到的还是隐私屏
+        cursors = Some(HiddenCursors::start());
+        if style.blackout {
+            match Blackout::start() {
+                Ok(b) => blackout = Some(b),
+                Err(e) => warn!("关不了本机显示，只盖窗口：{e:#}"),
+            }
+        }
         if block_input {
             hooks.push(unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(instance.into()), 0) }.map_err(|e| anyhow!("拦不住本机的键盘：{e}"))?);
             hooks.push(unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(instance.into()), 0) }.map_err(|e| anyhow!("拦不住本机的鼠标：{e}"))?);
@@ -171,10 +187,12 @@ fn run(style: PrivacyStyle, block_input: bool, ready: mpsc::Sender<Result<u32>>)
             }
         }
     }
-    // 先放开键鼠，再撤窗口
+    // 先放开键鼠、指针和屏幕亮回来，再撤窗口
     for hook in hooks {
         let _ = unsafe { UnhookWindowsHookEx(hook) };
     }
+    drop(cursors);
+    drop(blackout);
     for hwnd in windows {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
@@ -314,6 +332,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 // 别的置顶窗口可能盖上来，每秒提一次
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                // 系统的颜色滤镜（Win+Ctrl+C）、放大镜可能把黑屏效果换掉，每秒再设一次
+                Blackout::reassert();
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
@@ -326,5 +346,91 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+// ---------------------------------------------------------------- 关掉本机显示
+
+/// 全屏颜色效果正开着（计时器里再设一次要看它）
+static BLACKOUT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 颜色矩阵（5×5，行是输入的 RGBA 和常数，列是输出）：黑是全零，只留常数那格；原样是对角线全 1
+fn effect(black: bool) -> MAGCOLOREFFECT {
+    let mut transform = [0f32; 25];
+    for i in 0..5 {
+        if !black || i == 4 {
+            transform[i * 6] = 1.0;
+        }
+    }
+    MAGCOLOREFFECT { transform }
+}
+
+/// 开着关掉本机显示留下的记号：万一系统没撤掉效果，下次启动看到它就撤
+fn blackout_marker() -> Option<std::path::PathBuf> {
+    p2pcli_core::control::data_dir().map(|d| d.join("privacy-blackout"))
+}
+
+/// 本机屏幕整个变黑（指针、通知、锁屏前的一切都看不见）。丢掉就恢复
+struct Blackout;
+
+impl Blackout {
+    fn start() -> Result<Self> {
+        if !unsafe { MagInitialize() }.as_bool() {
+            return Err(anyhow!("放大镜功能用不了：{}", windows::core::Error::from_thread()));
+        }
+        if let Some(m) = blackout_marker() {
+            let _ = std::fs::write(m, b"");
+        }
+        if !unsafe { MagSetFullscreenColorEffect(&effect(true)) }.as_bool() {
+            let e = windows::core::Error::from_thread();
+            Self::restore();
+            return Err(anyhow!("屏幕变不了黑：{e}"));
+        }
+        BLACKOUT_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+        info!("本机屏幕变黑了");
+        Ok(Blackout)
+    }
+
+    fn reassert() {
+        if BLACKOUT_ON.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = unsafe { MagSetFullscreenColorEffect(&effect(true)) };
+        }
+    }
+
+    fn restore() {
+        unsafe {
+            let _ = MagSetFullscreenColorEffect(&effect(false));
+            let _ = MagUninitialize();
+        }
+        if let Some(m) = blackout_marker() {
+            let _ = std::fs::remove_file(m);
+        }
+    }
+}
+
+impl Drop for Blackout {
+    fn drop(&mut self) {
+        BLACKOUT_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+        Self::restore();
+        info!("本机屏幕恢复了");
+    }
+}
+
+/// 验证用：系统现在的全屏颜色效果是不是把屏幕乘成黑的（这个程序没开放大镜功能时读不到，算不是）
+pub(crate) fn screens_black() -> bool {
+    let mut now = MAGCOLOREFFECT::default();
+    BLACKOUT_ON.load(std::sync::atomic::Ordering::SeqCst)
+        && unsafe { MagGetFullscreenColorEffect(&mut now) }.as_bool()
+        && now.transform.iter().take(24).all(|v| *v == 0.0)
+}
+
+/// 上次隐私屏没撤干净（程序崩了）：指针换回来，黑屏效果撤掉
+pub(crate) fn restore_left_over() {
+    super::cursor::restore_left_hidden();
+    if blackout_marker().is_some_and(|m| m.exists()) {
+        info!("上次关掉的本机显示没恢复，现在恢复");
+        if unsafe { MagInitialize() }.as_bool() {
+            Blackout::restore();
+        }
     }
 }

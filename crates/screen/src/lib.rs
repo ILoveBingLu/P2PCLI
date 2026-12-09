@@ -47,6 +47,20 @@ pub fn mac_screens_black() -> bool {
     mac::blackout::all_black()
 }
 
+/// 验证用：远程画面的抓屏（Windows.Graphics.Capture）眼里这块屏幕的平均亮度
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn win_capture_brightness(display: &str) -> anyhow::Result<f64> {
+    win::capture::wgc_mean_brightness(display)
+}
+
+/// 验证用：（本机屏幕整个变黑了，本机看到的箭头指针是透明的）
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn win_privacy_state() -> (bool, bool) {
+    (win::privacy::screens_black(), win::cursor::arrow_is_blank())
+}
+
 /// 隐私屏背景的小样（PNG 的 data URL），设置页里给人挑
 #[cfg(any(target_os = "macos", windows))]
 pub fn privacy_thumbnail(background: &p2pcli_core::screen::PrivacyBackground, width: u32, height: u32) -> anyhow::Result<String> {
