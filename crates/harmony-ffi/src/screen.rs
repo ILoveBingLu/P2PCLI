@@ -318,8 +318,8 @@ impl ffi::ScreenListener for Events {
     fn on_switched(&self, display: String) {
         (self.emit)(json!({ "type": "switched", "display": display }));
     }
-    fn on_stats(&self, bitrate: u32, fps: u32) {
-        (self.emit)(json!({ "type": "stats", "bitrate": bitrate, "fps": fps }));
+    fn on_stats(&self, bitrate: u32, fps: u32, webrtc: bool) {
+        (self.emit)(json!({ "type": "stats", "bitrate": bitrate, "fps": fps, "webrtc": webrtc }));
     }
     fn on_closed(&self, reason: Option<String>) {
         (self.emit)(json!({ "type": "closed", "reason": reason }));

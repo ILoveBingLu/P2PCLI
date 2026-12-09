@@ -303,7 +303,7 @@ private struct ControlPanel: View {
                     }
                 }
                 if let s = screen.stats {
-                    Text("\(s.fps) fps · \(String(format: "%.1f", Double(s.bitrate) / 1_000_000)) Mbps")
+                    Text("\(s.fps) fps · \(String(format: "%.1f", Double(s.bitrate) / 1_000_000)) Mbps · \(s.webrtc ? "WebRTC" : "QUIC")")
                         .font(.footnote.monospacedDigit()).foregroundStyle(Hero.muted)
                 }
             }

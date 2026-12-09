@@ -266,6 +266,9 @@ export class WebCodecsScreenRenderer {
   private callbacks: WebCodecsRendererCallbacks;
   private decoder: VideoDecoder | null = null;
   private canvas: HTMLCanvasElement | null = null;
+  private ctx2d: CanvasRenderingContext2D | null = null;
+  private ctx2dCanvas: HTMLCanvasElement | null = null;
+  private ctx2dColorSpace: PredefinedColorSpace | null = null;
   private waitingForKey = true;
   private chroma444 = false;
   private formatSeen = false;
@@ -295,13 +298,18 @@ export class WebCodecsScreenRenderer {
   }
 
   setCanvas(canvas: HTMLCanvasElement | null): void {
-    this.canvas = canvas;
+    if (this.canvas !== canvas) {
+      this.canvas = canvas;
+      this.ctx2d = null;
+      this.ctx2dCanvas = null;
+      this.ctx2dColorSpace = null;
+    }
   }
 
   configure(cfg: ScreenVideoConfig, canvas?: HTMLCanvasElement | null): Promise<void> {
     if (this.destroyed) return Promise.resolve();
     if (canvas !== undefined) {
-      this.canvas = canvas;
+      this.setCanvas(canvas);
     }
     this.configPending += 1;
     const epoch = this.configEpoch;
@@ -504,10 +512,20 @@ export class WebCodecsScreenRenderer {
           canvas.width = width;
           canvas.height = height;
         }
-        const ctx = canvas.getContext("2d", {
-          colorSpace: isWideGamutDisplay() ? "display-p3" : "srgb",
-        });
-        ctx?.drawImage(frame, 0, 0);
+        // 只有码流本身标明 Display P3 且本机是广色域屏时才开 display-p3 画布；
+        // 普通 sRGB 码流直接走 srgb 画布，避免在广色域屏上每帧多做一次 8 位 sRGB→P3 量化，同时缓存上下文避免每帧调 matchMedia/getContext
+        const wantColorSpace: PredefinedColorSpace =
+          this.expectP3 && isWideGamutDisplay() ? "display-p3" : "srgb";
+        if (
+          this.ctx2d == null ||
+          this.ctx2dCanvas !== canvas ||
+          this.ctx2dColorSpace !== wantColorSpace
+        ) {
+          this.ctx2d = canvas.getContext("2d", { colorSpace: wantColorSpace });
+          this.ctx2dCanvas = canvas;
+          this.ctx2dColorSpace = wantColorSpace;
+        }
+        this.ctx2d?.drawImage(frame, 0, 0);
       }
       const info: DecodedFrameInfo = {
         width,
@@ -561,6 +579,9 @@ export class WebCodecsScreenRenderer {
         // 忽略脱离文档时的画布清理异常
       }
       this.canvas = null;
+      this.ctx2d = null;
+      this.ctx2dCanvas = null;
+      this.ctx2dColorSpace = null;
     }
   }
 }

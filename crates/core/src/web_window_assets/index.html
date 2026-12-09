@@ -232,11 +232,14 @@
         <div id="overlay-actions" class="overlay-actions">
           <button id="btn-wake-cdp" class="cta-btn primary" type="button">⚡ 一鍵喚起遠端 CDP 連線</button>
           <button id="btn-retry" class="cta-btn" type="button">🔄 重新連線</button>
+          <button id="btn-use-managed" class="cta-btn hidden" type="button">改用獨立瀏覽器</button>
         </div>
         <details class="overlay-help">
           <summary>遠端瀏覽器 CDP 連線說明</summary>
           <ol>
-            <li>P2PCLI 會自動探測遠端本機的 <code>cdp-share (9333)</code> 或瀏覽器遠端偵錯 <code>9222</code>。</li>
+            <li><strong>獨立瀏覽器（預設）</strong>：遠端電腦裝有 Chrome 或 Edge 即可，P2PCLI 會自動啟動一個獨立設定檔的瀏覽器視窗，無需任何設定（登入狀態與日常瀏覽器分開）。</li>
+            <li><strong>沿用對方日常 Chrome 的登入狀態</strong>：在對方 Chrome（144 或更新）開啟 <code>chrome://inspect/#remote-debugging</code>，勾選允許遠端偵錯；之後每次連線在對方電腦上點一次 <strong>允許 / Allow</strong>。Mac 上若讀不到，請在「系統設定 → 隱私權與安全性 → 檔案與檔案夾」允許 P2PCLI 取用 Google Chrome。</li>
+            <li>若遠端已有 <code>cdp-share (9333)</code> 或瀏覽器遠端偵錯 <code>9222</code>，會優先使用。</li>
             <li>若遠端裝有 <code>cdp-relay</code>，可點擊上方按鈕喚起並於遠端 Chrome 點一次 <strong>允許 / Allow</strong>。</li>
             <li>若於一般電腦使用 Chrome/Edge，請確認啟動參數含 <code>--remote-debugging-port=9222</code>（或已開啟 <code>chrome://inspect/#remote-debugging</code>）。</li>
           </ol>

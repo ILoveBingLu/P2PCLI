@@ -61,7 +61,8 @@ class RemoteScreen(
         data class Closed(val reason: String?) : Phase
     }
 
-    data class Stats(val bitrate: UInt, val fps: UInt)
+    /** webrtc：视频这一秒走的是 WebRTC（假是走 QUIC） */
+    data class Stats(val bitrate: UInt, val fps: UInt, val webrtc: Boolean)
 
     var phase by mutableStateOf<Phase>(Phase.Opening)
         private set
@@ -411,7 +412,7 @@ class RemoteScreen(
         override fun onPaused(relay: Boolean) = ui { onPaused(relay) }
         override fun onResumed() = ui { onResumed() }
         override fun onSwitched(display: String) = ui { this.display = display }
-        override fun onStats(bitrate: UInt, fps: UInt) = ui { stats = Stats(bitrate, fps) }
+        override fun onStats(bitrate: UInt, fps: UInt, webrtc: Boolean) = ui { stats = Stats(bitrate, fps, webrtc) }
         override fun onClosed(reason: String?) = ui { onClosed(reason) }
     }
 

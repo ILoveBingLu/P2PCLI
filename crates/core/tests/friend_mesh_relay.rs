@@ -1297,3 +1297,47 @@ fn avcc_nal(head: u8, len: usize) -> Vec<u8> {
     out.resize(len + 4, head);
     out
 }
+
+/// 「复制给好友」的口令：没配对过的设备拿着它能连上；再点一次复制还是同一张口令，地址用给的那个
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn share_link_works_for_unpaired_friend_and_is_reused() {
+    let dir = TempDirGuard::new("share-link");
+    let owner = Node::start(base_offline_cfg(&dir.0), TestDelegate::permissive()).await.unwrap();
+    let status = owner
+        .friend_relay()
+        .start(FriendRelayConfig {
+            enabled: true,
+            https_port: 0,
+            quic_port: None,
+            loopback_only: true,
+            auto_portmap: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let url = status.primary_url.clone().unwrap();
+    let fp = status.tls_fingerprint.clone().unwrap();
+    let mgr = owner.friend_relay();
+
+    let (link, expires_at) = mgr.share_link(&url).unwrap();
+    let entry = p2pcli_core::relay::parse_relay_link(&link).unwrap();
+    assert_eq!(entry.url.trim_end_matches('/'), url.trim_end_matches('/'));
+    assert_eq!(entry.tls_fingerprint.as_deref(), Some(fp.as_str()));
+    let token = entry.token.clone().expect("口令里要带 token");
+
+    // 再点一次复制：还是同一张口令，到期时间也不变
+    let (again, again_expires) = mgr.share_link(&url).unwrap();
+    assert_eq!(p2pcli_core::relay::parse_relay_link(&again).unwrap().token.as_deref(), Some(token.as_str()));
+    assert_eq!(again_expires, expires_at);
+
+    // 没配对过的设备：拿着口令能连上，不拿被拒
+    let stranger = SecretKey::generate();
+    assert!(raw_relay_connect(&url, stranger.clone(), &fp, None).await.is_err());
+    raw_relay_connect(&url, stranger, &fp, Some(&token)).await.expect("拿着复制的口令应该连得上");
+
+    // 列在手动口令里，收回以后再复制会签一张新的
+    let rec = mgr.status(None).tokens.into_iter().find(|t| t.token == token).expect("复制的口令要列出来，能收回");
+    assert!(mgr.revoke_token(&rec.id).unwrap());
+    let (fresh, _) = mgr.share_link(&url).unwrap();
+    assert_ne!(p2pcli_core::relay::parse_relay_link(&fresh).unwrap().token, Some(token));
+}

@@ -124,7 +124,7 @@ impl ScreenListener for Viewer {
     fn on_paused(&self, _relay: bool) {}
     fn on_resumed(&self) {}
     fn on_switched(&self, _display: String) {}
-    fn on_stats(&self, _bitrate: u32, _fps: u32) {}
+    fn on_stats(&self, _bitrate: u32, _fps: u32, _webrtc: bool) {}
     fn on_closed(&self, reason: Option<String>) {
         *self.closed.lock().unwrap() = Some(reason);
         self.changed.notify_all();

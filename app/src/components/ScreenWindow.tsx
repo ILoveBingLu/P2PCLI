@@ -1042,7 +1042,7 @@ function ScreenSessionPane({
   const privacyWant = useRef(false);
   const [privacyBusy, setPrivacyBusy] = useState(false);
   const [displayBusy, setDisplayBusy] = useState(false);
-  const [stats, setStats] = useState<{ fps: number; bitrate: number; target?: number; encoder?: ScreenEncoderInfo; encodeMs?: number; scalePercent?: number } | null>(null);
+  const [stats, setStats] = useState<{ fps: number; bitrate: number; target?: number; encoder?: ScreenEncoderInfo; encodeMs?: number; scalePercent?: number; webrtc?: boolean } | null>(null);
   const [quality, setQuality] = useState<ScreenQuality>("balanced");
   const qualityRef = useRef(quality);
   qualityRef.current = quality;
@@ -1604,7 +1604,7 @@ function ScreenSessionPane({
         if (ev.msg.t === "paused") setPaused(ev.msg.reason);
         else if (ev.msg.t === "resumed") setPaused(null);
         else if (ev.msg.t === "switched") setDisplay(ev.msg.display);
-        else if (ev.msg.t === "stats") setStats({ fps: ev.msg.fps, bitrate: ev.msg.bitrate, target: ev.msg.target_fps, encoder: ev.msg.encoder, encodeMs: ev.msg.encode_us ? ev.msg.encode_us / 1000 : undefined, scalePercent: ev.msg.scale_percent });
+        else if (ev.msg.t === "stats") setStats({ fps: ev.msg.fps, bitrate: ev.msg.bitrate, target: ev.msg.target_fps, encoder: ev.msg.encoder, encodeMs: ev.msg.encode_us ? ev.msg.encode_us / 1000 : undefined, scalePercent: ev.msg.scale_percent, webrtc: ev.msg.webrtc });
         else if (ev.msg.t === "cursor") setRemoteCursor({ x: ev.msg.x, y: ev.msg.y, visible: ev.msg.visible });
         else if (ev.msg.t === "cursor_shape") setLook(buildCursorLook(ev.msg.shape));
         else if (ev.msg.t === "lock_keys") setRemoteLocks(ev.msg.state);
@@ -1926,6 +1926,10 @@ function ScreenSessionPane({
         }
         return;
       }
+    }
+    if (down && e.button === 2) {
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
     }
     if (!controlRef.current) return;
     if (lockedRef.current) {
@@ -2948,6 +2952,8 @@ function ScreenSessionPane({
                 {stats?.target ? <Row label={t("帧率上限")} value={t("{{fps}} 帧/秒", { fps: stats.target })} hint={t("按两边屏幕的刷新率定，取小的那个；流畅档固定 30")} /> : null}
                 <Row label={t("传输速率")} value={recv && !paused ? formatBitrateMbps(recv.mbps * 1e6) : "—"} hint={t("画面每秒实际传过来的数据量")} />
                 <Row label={t("码率上限")} value={stats && !paused ? `${(stats.bitrate / 1e6).toFixed(1)} Mbps` : "—"} hint={t("对方编码器最多用到的码率，网络差时会自动往下降；画面变化少时实际用不到这么多")} />
+                <Row label={t("视频通道")} value={stats && !paused ? (stats.webrtc ? "WebRTC" : "QUIC") : "—"}
+                  hint={t("画面视频这会儿走哪条路。两边都是新版本时先试 WebRTC，打不通、断开或对方是老版本时走 QUIC")} />
                 <Row label={t("编码")} value={decode ? `${videoCodecDisplayName(decode.codec)} · ${decode.codec}` : "—"} mono />
                 <Row label={t("色彩")} value={!decode ? "—" : !decode.chroma444 ? "4:2:0" : is420PixelFormat(decode.format ?? null) ? t("4:2:0（本机解码器把 4:4:4 降成了 4:2:0）") : "4:4:4"}
                   hint={t("4:4:4 是每个像素都有自己的颜色，彩色小字、细线清楚；4:2:0 是四个像素共用一份颜色。两边显卡都支持 H.265 的 4:4:4 时才有，不支持就是 4:2:0")} />
@@ -3146,6 +3152,8 @@ function ScreenSessionPane({
       )}
       <div ref={stageRef} className="screen-stage"
         onPointerDown={(e) => { if (e.target === stageRef.current) focusRemoteInput(); }}
+        onMouseDown={(e) => { if (e.button === 2) { e.preventDefault(); window.getSelection()?.removeAllRanges(); } }}
+        onContextMenu={(e) => { e.preventDefault(); window.getSelection()?.removeAllRanges(); }}
         onTouchStart={onStageTouchStart}
         onTouchMove={onStageTouchMove}
         onTouchEnd={onStageTouchEnd}>
@@ -3181,11 +3189,12 @@ function ScreenSessionPane({
           style={pip && pipViewOnly ? { ...canvasStyle, cursor: "default" } : canvasStyle}
           data-control={live && control && canControl && !(pip && pipViewOnly) ? "" : undefined}
           onPointerMove={onPointerMove}
+          onMouseDown={(e) => { if (e.button === 2) { e.preventDefault(); window.getSelection()?.removeAllRanges(); } }}
           onPointerDown={(e) => onPointerButton(e, true)}
           onPointerUp={(e) => onPointerButton(e, false)}
           onDoubleClick={() => { if (pip && pipViewOnly) onExitPip(); }}
           onPointerLeave={() => { insideRef.current = false; edgeCursorRef.current = null; applyCursor(); }}
-          onContextMenu={(e) => e.preventDefault()} />
+          onContextMenu={(e) => { e.preventDefault(); window.getSelection()?.removeAllRanges(); }} />
         {live && (!(control && canControl) || locked) && look && remoteCursor?.visible && frameSize.width > 0 && (() => {
           const pt = remoteToStage(remoteCursor.x, remoteCursor.y, contentRect);
           return <img className="screen-remote-cursor" src={look.url} alt="" width={look.width} height={look.height} style={{ left: pt.left - look.hotX, top: pt.top - look.hotY }} />;

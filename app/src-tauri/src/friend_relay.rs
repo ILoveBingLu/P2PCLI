@@ -669,6 +669,43 @@ pub(crate) fn friend_relay_recheck() -> Result<(), String> {
     Err(crate::MOBILE_UNSUPPORTED.into())
 }
 
+/// 「复制给好友」的分享口令
+#[cfg(desktop)]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ShareLinkResult {
+    link: String,
+    expires_at: u64,
+    /// 外面的好友实测连通过；假是还没人帮忙测过（没有能测的设备在线），好友导入时会自己测
+    verified: bool,
+}
+
+/// 拿一条复制给好友的分享口令：外面测通了用测通的地址；还没人能帮忙测时先用第一个公网地址；
+/// 测过连不进来、或者根本没有公网地址时不给（给了好友也连不上）
+#[cfg(desktop)]
+#[tauri::command]
+pub(crate) fn friend_relay_share_link(state: State<'_, AppState>) -> Result<ShareLinkResult, String> {
+    use p2pcli_core::friend_relay::ReachState;
+    let node = state.node();
+    let mgr = node.friend_relay();
+    let (url, verified) = match mgr.auto_share().reach {
+        ReachState::Reachable { url, .. } => (url, true),
+        ReachState::Unreachable { hint, .. } => return Err(format!("外面连不进本机，复制给好友也用不了：{hint}")),
+        ReachState::Checking | ReachState::Idle => return Err("正在测外面能不能连进来，稍等几秒再复制".into()),
+        ReachState::NoWitness { .. } => match mgr.share_candidates().into_iter().next() {
+            Some(url) => (url, false),
+            None => return Err(mgr.unreachable_hint()),
+        },
+    };
+    let (link, expires_at) = mgr.share_link(&url).map_err(|e| format!("{e:#}"))?;
+    Ok(ShareLinkResult { link, expires_at, verified })
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub(crate) fn friend_relay_share_link() -> Result<(), String> {
+    Err(crate::MOBILE_UNSUPPORTED.into())
+}
+
 /// 设备在本机这边叫什么：受信任、配对过的名单，或者连接历史里的名字
 #[cfg(desktop)]
 fn device_name(node: &p2pcli_core::node::Node, id: &str) -> String {

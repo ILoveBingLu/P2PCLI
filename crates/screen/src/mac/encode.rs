@@ -43,6 +43,16 @@ use tracing::{info, warn};
 const CODEC_H264: u32 = 0x6176_6331;
 /// 'hvc1'
 const CODEC_HEVC: u32 = 0x6876_6331;
+/// 高分辨率 HEVC 像素阈值（高于 1080p / 1920×1242 的 2.5K/Retina/4K/5K 画面）：
+/// 在 Apple Silicon（尤其是 M1 系列）上，给高像素 HEVC 启用 EnableLowLatencyRateControl 会让 VideoToolbox
+/// 编码吞吐被压死在约 48 fps（单帧延迟 ~40 ms）；关闭该开关同时保留 RealTime=true、AllowFrameReordering=false、
+/// PrioritizeEncodingSpeedOverQuality=true 与 DataRateLimits 后，M1 Max 在 3456×2234 下可跑满 60 fps（延迟 ~15 ms），
+/// 而 1080p 及以下仍保留低延迟码控以兼顾弱网低码率场景
+const HIGH_RES_HEVC_PIXELS: usize = 2_500_000;
+
+fn should_skip_low_latency(codec: VideoCodec, width: usize, height: usize) -> bool {
+    codec == VideoCodec::H265 && width.saturating_mul(height) > HIGH_RES_HEVC_PIXELS
+}
 
 /// 一帧的编码结果（编好、编码器丢了这帧、出错）交给它，正好一次，多半在 VideoToolbox 自己的线程上
 pub type Reply = Box<dyn FnOnce(Result<Option<EncodedFrame>>) + Send>;
@@ -118,8 +128,16 @@ impl Encoder {
         let mut last = 0;
         // H.265 只用硬件编码器（前两种）：软件编 H.265 太慢，不如退回 H.264
         let tries = if hevc || hw_only { &specs[..2] } else { &specs[..] };
-        // 测试里比较用：P2PCLI_TEST_VT=nolowlat 不开低延迟码率控制
-        let skip = usize::from(cfg!(test) && std::env::var("P2PCLI_TEST_VT").is_ok_and(|v| v.contains("nolowlat")));
+        // 测试里比较用：P2PCLI_TEST_VT=nolowlat 强制不开，P2PCLI_TEST_VT=force_lowlat 强制开；
+        // 默认高分辨率 HEVC（>250 万像素）跳过 EnableLowLatencyRateControl 以解锁 60 fps 硬件吞吐
+        let test_vt = if cfg!(test) { std::env::var("P2PCLI_TEST_VT").ok() } else { None };
+        let skip = if test_vt.as_deref().is_some_and(|v| v.contains("nolowlat")) {
+            1
+        } else if test_vt.as_deref().is_some_and(|v| v.contains("force_lowlat")) {
+            0
+        } else {
+            usize::from(should_skip_low_latency(codec, width, height))
+        };
         for (n, spec) in tries.iter().enumerate().skip(skip) {
             let keys: Vec<&CFString> = spec.iter().map(|(k, _)| *k).collect();
             let values: Vec<&CFBoolean> = spec.iter().map(|(_, v)| *v).collect();
@@ -142,7 +160,7 @@ impl Encoder {
             if status == 0
                 && let Some(p) = NonNull::new(out)
             {
-                if n > 0 {
+                if n > skip {
                     warn!(step = n, "硬件编码器不支持低延迟模式，退一步用");
                 }
                 created = Some((unsafe { CFRetained::from_raw(p) }, n == 0, n));
@@ -486,5 +504,20 @@ mod tests {
         assert_eq!(st_br, 0, "AverageBitRate 应支持热更新");
         assert!(dyn_kbps > fixed_kbps * 1.15 || dyn_kbps >= 1100.0, "动态 20fps 未提升有效码率利用率：fixed={fixed_kbps:.0}, dyn={dyn_kbps:.0}");
         assert!(avg_ms < 12.0, "编码耗时过高：{avg_ms:.2} ms/帧");
+    }
+
+    #[test]
+    fn high_res_hevc_skips_low_latency_rate_control() {
+        // 1080p 与 16 寸均衡档（1920×1242）保留低延迟码控
+        assert!(!should_skip_low_latency(VideoCodec::H265, 1920, 1080));
+        assert!(!should_skip_low_latency(VideoCodec::H265, 1920, 1242));
+        // 2.5K / Retina 清晰档 / 4K / 5K HEVC 关闭低延迟码控以释放 60 fps 吞吐
+        assert!(should_skip_low_latency(VideoCodec::H265, 2560, 1440));
+        assert!(should_skip_low_latency(VideoCodec::H265, 3456, 2234));
+        assert!(should_skip_low_latency(VideoCodec::H265, 3840, 2160));
+        assert!(should_skip_low_latency(VideoCodec::H265, 5120, 2880));
+        // H.264 保持原有行为
+        assert!(!should_skip_low_latency(VideoCodec::H264, 3456, 2234));
+        assert!(!should_skip_low_latency(VideoCodec::H264, 1920, 1080));
     }
 }

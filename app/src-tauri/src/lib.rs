@@ -2914,7 +2914,7 @@ fn lock_portable(dir: &Path) -> bool {
 fn init_logging(dir: &Path) {
     let file = logging::LogWriter::open(dir).ok();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "p2pcli_core=info,p2pcli_app_lib=info".into());
+        .unwrap_or_else(|_| "p2pcli_core=info,p2pcli_app_lib=info,p2pcli_screen=info".into());
     let builder = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false);
     match file {
         Some(f) => {
@@ -3517,6 +3517,7 @@ pub fn run() {
             friend_relay::relay_auto_adopt,
             friend_relay::set_relay_auto_adopt,
             friend_relay::friend_relay_recheck,
+            friend_relay::friend_relay_share_link,
             friend_relay::respond_hop_request,
             friend_relay::friend_hop_stop_session,
             friend_relay::friend_hop_register_standby,
