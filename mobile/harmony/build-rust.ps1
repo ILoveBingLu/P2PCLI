@@ -47,6 +47,10 @@ $env:CMAKE = Join-Path $cmakeBin "cmake.exe"
 $env:CMAKE_GENERATOR = "Ninja"
 $env:PATH = "$cmakeBin;$env:PATH"
 $ohosToolchain = (Join-Path $sdk "native\build\cmake\ohos.toolchain.cmake").Replace("\", "/")
+# 以前没这么设时留下的 aws-lc 构建目录记着 Visual Studio 生成器，CMake 不肯换：清掉
+Get-ChildItem -Path (Join-Path $work "target\*\release\build\aws-lc-sys-*\out\build\CMakeCache.txt") -ErrorAction SilentlyContinue |
+    Where-Object { Select-String -Path $_.FullName -Pattern "Visual Studio" -Quiet } |
+    ForEach-Object { Remove-Item -Recurse -Force $_.Directory.Parent.Parent.FullName }
 
 $targets = @()
 if ($Target -ne "device") { $targets += , @("x86_64-unknown-linux-ohos", "x86_64-linux-ohos", "x86_64") }
