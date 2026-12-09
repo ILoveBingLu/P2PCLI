@@ -9,6 +9,8 @@ mod links;
 mod permissions;
 mod forwards;
 mod relay;
+#[cfg(desktop)]
+mod relay_deploy;
 mod rescue;
 mod screen;
 mod ssh;
@@ -3510,7 +3512,10 @@ pub fn run() {
             relay::relay_build_link,
             relay::relay_pick_qr_image,
             relay::relay_decode_qr_bytes,
-            relay::relay_ssh_deploy,
+            #[cfg(desktop)]
+            relay_deploy::relay_easy_deploy,
+            #[cfg(mobile)]
+            relay::relay_easy_deploy,
             friend_relay::friend_relay_status,
             friend_relay::friend_relay_set_enabled,
             friend_relay::friend_relay_update_config,
