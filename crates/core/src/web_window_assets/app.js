@@ -13,6 +13,7 @@ const DEFAULT_PREFS = {
   pinToolbar: false,
   geminiOnly: false,
   autoReaderForAi: true,
+  autoLoadReaderImages: true,
   stillCrisp: true,
   weakNetThrottle: true,
   optimisticScroll: true,
@@ -95,6 +96,7 @@ const chkUrlNewtab = document.getElementById('chk-url-newtab');
 const settingsPopover = document.getElementById('settings-popover');
 const btnCloseSettings = document.getElementById('btn-close-settings');
 const chkAutoReader = document.getElementById('chk-auto-reader');
+const chkAutoLoadImages = document.getElementById('chk-auto-load-images');
 const chkStillCrisp = document.getElementById('chk-still-crisp');
 const chkWeakThrottle = document.getElementById('chk-weak-throttle');
 const chkOptimisticScroll = document.getElementById('chk-optimistic-scroll');
@@ -272,6 +274,9 @@ function syncPrefsUi() {
     btn.classList.toggle('is-active', active);
   });
   chkAutoReader.checked = Boolean(prefs.autoReaderForAi);
+  if (chkAutoLoadImages) {
+    chkAutoLoadImages.checked = Boolean(prefs.autoLoadReaderImages);
+  }
   chkStillCrisp.checked = Boolean(prefs.stillCrisp);
   chkWeakThrottle.checked = Boolean(prefs.weakNetThrottle);
   chkOptimisticScroll.checked = Boolean(prefs.optimisticScroll);
@@ -302,6 +307,7 @@ function sendCtrlWs(obj) {
 
 const readerCtrl = createReaderController({
   rootEl: readerRoot,
+  autoLoadImages: prefs.autoLoadReaderImages,
   onSendText: ({ sendId, text, allowEmpty }) => {
     if (!sendWs({ type: 'readerSend', sendId, text, allowEmpty: Boolean(allowEmpty) })) {
       readerCtrl.handleSendAck({ sendId, ok: false, reason: 'ws_disconnected' });
@@ -319,9 +325,13 @@ const readerCtrl = createReaderController({
   onSwitchToScreen: () => {
     toggleViewMode('screen');
   },
-  onFetchImage: (imgId) => {
+  onFetchImage: (imgId, opts = {}) => {
     const reqId = `req-${imgReqSeq++}`;
-    sendWs({ type: 'readerFetchImage', reqId, imgId });
+    const payload = { type: 'readerFetchImage', reqId, imgId };
+    if (typeof opts?.maxWidth === 'number') {
+      payload.maxWidth = opts.maxWidth;
+    }
+    sendWs(payload);
   },
   onOpenRemoteUrl: (url) => {
     sendWs({ type: 'openUrl', url, newTab: true });
@@ -1402,6 +1412,12 @@ chkAutoReader.addEventListener('change', () => {
   prefs.autoReaderForAi = chkAutoReader.checked;
   savePrefs(prefs);
   sendWs({ type: 'setConfig', autoReaderForAi: prefs.autoReaderForAi });
+});
+
+chkAutoLoadImages?.addEventListener('change', () => {
+  prefs.autoLoadReaderImages = chkAutoLoadImages.checked;
+  savePrefs(prefs);
+  readerCtrl.setAutoLoadImages(prefs.autoLoadReaderImages);
 });
 
 chkStillCrisp.addEventListener('change', () => {

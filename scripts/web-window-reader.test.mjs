@@ -5,6 +5,7 @@ import vm from "node:vm";
 import {
   applyReaderUpdate,
   conversationToMarkdown,
+  createReaderController,
   sanitizeHtmlToFragment,
   sanitizeHtmlToString,
   ScrollbackLruCache,
@@ -77,6 +78,12 @@ class MiniElement {
     this._attrs = new Map();
     this.disabled = false;
     this.isContentEditable = false;
+    this.style = {};
+    this._listeners = new Map();
+    this.scrollTop = 0;
+    this.scrollHeight = 100;
+    this.clientHeight = 100;
+    this.value = "";
   }
   get parentElement() {
     return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
@@ -94,6 +101,24 @@ class MiniElement {
     if (k === "contenteditable" && String(val) === "true") this.isContentEditable = true;
     if (k === "disabled") this.disabled = true;
   }
+  get src() {
+    return this.getAttribute("src") || "";
+  }
+  set src(v) {
+    this.setAttribute("src", v);
+  }
+  get alt() {
+    return this.getAttribute("alt") || "";
+  }
+  set alt(v) {
+    this.setAttribute("alt", v);
+  }
+  get title() {
+    return this.getAttribute("title") || "";
+  }
+  set title(v) {
+    this.setAttribute("title", v);
+  }
   removeAttribute(name) {
     this._attrs.delete(String(name).toLowerCase());
   }
@@ -104,9 +129,47 @@ class MiniElement {
     this.setAttribute("class", v);
   }
   get classList() {
-    return {
-      contains: (c) => this.className.split(/\s+/).includes(c),
+    const getList = () => this.className.split(/\s+/).filter(Boolean);
+    const setList = (arr) => {
+      const unique = [...new Set(arr.filter(Boolean))];
+      if (unique.length > 0) this.setAttribute("class", unique.join(" "));
+      else this.removeAttribute("class");
     };
+    return {
+      contains: (c) => getList().includes(c),
+      add: (...cls) => setList([...getList(), ...cls]),
+      remove: (...cls) => setList(getList().filter((x) => !cls.includes(x))),
+      toggle: (c, force) => {
+        const has = getList().includes(c);
+        const want = force === undefined ? !has : Boolean(force);
+        if (want && !has) setList([...getList(), c]);
+        if (!want && has) setList(getList().filter((x) => x !== c));
+        return want;
+      },
+    };
+  }
+  get dataset() {
+    const el = this;
+    const toAttr = (prop) => "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+    return new Proxy({}, {
+      get(_t, prop) {
+        return el.getAttribute(toAttr(prop)) ?? undefined;
+      },
+      set(_t, prop, val) {
+        el.setAttribute(toAttr(prop), String(val));
+        return true;
+      },
+    });
+  }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (typeof n === "string") this.appendChild(new MiniText(n, this.ownerDocument));
+      else if (n) this.appendChild(n);
+    }
   }
   appendChild(node) {
     if (node.nodeType === 11) {
@@ -168,8 +231,17 @@ class MiniElement {
   }
   get innerHTML() {
     return this.childNodes
-      .map((c) => (c.nodeType === 3 ? escapeHtml(c.textContent) : c.outerHTML))
+      .map((c) => (c.nodeType === 3 ? escapeHtml(c.textContent) : c.nodeType === 8 ? "" : c.outerHTML))
       .join("");
+  }
+  set innerHTML(v) {
+    this.childNodes = [];
+    if (v && String(v).trim()) {
+      const parsed = parseMiniHtml(String(v));
+      for (const ch of [...parsed.body.childNodes]) {
+        this.appendChild(ch);
+      }
+    }
   }
   get outerHTML() {
     const tag = this.tagName.toLowerCase();
@@ -302,6 +374,7 @@ class MiniDocument {
   querySelector(sel) {
     return this.documentElement.querySelector(sel);
   }
+  addEventListener() {}
 }
 
 function parseMiniHtml(html, title = "") {
@@ -707,12 +780,302 @@ test("findSendButton ignores sidebar submit buttons and disabled buttons, matchi
   assert.equal(probe.findSendButton("gemini", docOnlySidebarAndVoice), null);
 });
 
-test("index.html renders unambiguous 2-segment mode switcher, dialog banner, and attachment strip", () => {
+test("index.html renders unambiguous 2-segment mode switcher, dialog banner, attachment strip, image auto-load toggle, and lightbox", () => {
   const html = readFileSync(new URL("../crates/core/src/web_window_assets/index.html", import.meta.url), "utf8");
   assert.ok(html.includes('id="mode-switch"'));
   assert.ok(html.includes('id="btn-mode-reader"'));
   assert.ok(html.includes('id="btn-mode-screen"'));
   assert.ok(html.includes('id="reader-dialog-banner"'));
   assert.ok(html.includes('id="reader-attachments"'));
+  assert.ok(html.includes('id="chk-auto-load-images"'));
+  assert.ok(html.includes('id="reader-lightbox"'));
   assert.ok(!html.includes('id="btn-mode-toggle"'));
+});
+
+test("Gemini generated-image wrapped inside button.image-button is preserved with controls and comments stripped", () => {
+  const doc = parseMiniHtml(`
+    <main>
+      <user-query>
+        <div class="query-text"><p class="query-text-line">为我生成一张极尽幻想与炫酷的图片</p></div>
+      </user-query>
+      <model-response>
+        <message-content>
+          <div class="markdown markdown-main-panel">
+            <response-element>
+              <generated-image>
+                <div class="loader"></div>
+                <single-image class="generated-image large">
+                  <div class="image-container">
+                    <div class="overlay-container">
+                      <button class="image-button">
+                        <img class="image loaded" alt="，AI 生成" src="blob:https://gemini.google.com/6778bb59" data-mock-w="708" data-mock-h="398" />
+                      </button>
+                      <div class="generated-image-controls">
+                        <edit-button><button aria-label="编辑图片"><span>修改</span></button></edit-button>
+                        <download-generated-image-button><button aria-label="下载"><span>下载</span></button></download-generated-image-button>
+                      </div>
+                    </div>
+                  </div>
+                </single-image>
+              </generated-image>
+            </response-element>
+          </div>
+        </message-content>
+      </model-response>
+    </main>
+  `, "幻想炫酷图像 - Google Gemini");
+
+  const imgEl = doc.querySelector("model-response img");
+  imgEl.complete = true;
+  imgEl.naturalWidth = 2720;
+  imgEl.naturalHeight = 1530;
+
+  // Inject an Angular-style comment node (nodeType=8) to verify comment stripping
+  const mdPanel = doc.querySelector(".markdown-main-panel");
+  const fakeComment = {
+    nodeType: 8,
+    textContent: "",
+    cloneNode() {
+      return { ...this, parentNode: null };
+    },
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    },
+  };
+  mdPanel.appendChild(fakeComment);
+
+  const snap = probe.extractPageSnapshot(doc, {
+    hostname: "gemini.google.com",
+    pathname: "/app/720ceb4de515a312",
+    href: "https://gemini.google.com/app/720ceb4de515a312",
+  });
+
+  assert.equal(snap.turns.length, 2);
+  const aiTurn = snap.turns[1];
+  assert.equal(aiTurn.role, "assistant");
+  assert.ok(aiTurn.html.includes('class="p2p-img-ph"'));
+  assert.ok(aiTurn.html.includes('data-img-kind="generated"'));
+  assert.ok(aiTurn.html.includes('data-img-state="ready"'));
+  assert.ok(aiTurn.html.includes('data-alt="AI 生成"'));
+  assert.ok(aiTurn.html.includes('data-w="2720"'));
+  assert.ok(aiTurn.html.includes('data-h="1530"'));
+  assert.ok(!aiTurn.html.includes("<button"));
+  assert.ok(!aiTurn.html.includes("<img"));
+  assert.ok(!aiTurn.html.includes("修改"));
+  assert.ok(!aiTurn.html.includes("下载"));
+
+  const hostDoc = new MiniDocument();
+  const frag = sanitizeHtmlToFragment(aiTurn.html, hostDoc, MiniDOMParser);
+  const wrap = hostDoc.createElement("div");
+  wrap.appendChild(frag);
+  assert.ok(wrap.innerHTML.includes('class="p2p-img-ph"'));
+  assert.ok(wrap.innerHTML.includes('data-img-kind="generated"'));
+  assert.ok(wrap.innerHTML.includes('data-img-state="ready"'));
+});
+
+test("Gemini user-uploaded image wrapped in button.preview-image-button is preserved", () => {
+  const doc = parseMiniHtml(`
+    <user-query>
+      <div class="file-preview-container">
+        <button class="preview-image-button large-preview-image">
+          <img src="blob:https://gemini.google.com/9ad5fff0" alt="所上传图片的预览图" data-mock-w="400" data-mock-h="270" />
+        </button>
+      </div>
+      <div class="query-text"><p class="query-text-line">对这张图片作一个点评吧</p></div>
+    </user-query>
+  `);
+  const imgEl = doc.querySelector("user-query img");
+  imgEl.complete = true;
+  imgEl.naturalWidth = 1522;
+  imgEl.naturalHeight = 1033;
+
+  const snap = probe.extractPageSnapshot(doc, {
+    hostname: "gemini.google.com",
+    pathname: "/app/2c244460db0bf0ee",
+    href: "https://gemini.google.com/app/2c244460db0bf0ee",
+  });
+
+  assert.equal(snap.turns.length, 1);
+  assert.ok(snap.turns[0].html.includes('class="p2p-img-ph"'));
+  assert.ok(snap.turns[0].html.includes('data-w="1522"'));
+  assert.ok(snap.turns[0].html.includes('data-h="1033"'));
+  assert.ok(!snap.turns[0].html.includes("<button"));
+});
+
+test("Gemini in-progress image generation emits loading placeholder before img is ready", () => {
+  // Case 1: <generated-image> exists with loader before <img> mounts
+  const docLoading = parseMiniHtml(`
+    <model-response>
+      <message-content>
+        <div class="markdown markdown-main-panel">
+          <generated-image><div class="loader"></div></generated-image>
+        </div>
+      </message-content>
+    </model-response>
+  `);
+  const snap1 = probe.extractPageSnapshot(docLoading, {
+    hostname: "gemini.google.com",
+    pathname: "/app/pending1",
+    href: "https://gemini.google.com/app/pending1",
+  });
+  assert.ok(snap1.turns[0].html.includes('class="p2p-img-loading"'));
+  assert.ok(snap1.turns[0].html.includes("AI 圖片生成中"));
+
+  // Case 2: <img> mounted with src, but complete=false and naturalWidth=0
+  const docDecoding = parseMiniHtml(`
+    <model-response>
+      <message-content>
+        <div class="markdown markdown-main-panel">
+          <generated-image><button><img src="blob:https://gemini.google.com/pending" alt="，AI 生成" /></button></generated-image>
+        </div>
+      </message-content>
+    </model-response>
+  `);
+  const decodingImg = docDecoding.querySelector("img");
+  decodingImg.complete = false;
+  decodingImg.naturalWidth = 0;
+  decodingImg.naturalHeight = 0;
+  const snap2 = probe.extractPageSnapshot(docDecoding, {
+    hostname: "gemini.google.com",
+    pathname: "/app/pending2",
+    href: "https://gemini.google.com/app/pending2",
+  });
+  assert.ok(snap2.turns[0].html.includes('class="p2p-img-ph"'));
+  assert.ok(snap2.turns[0].html.includes('data-img-state="loading"'));
+  assert.ok(snap2.turns[0].html.includes('data-img-kind="generated"'));
+});
+
+test("ChatGPT sibling image outside .markdown wrapped in button is preserved", () => {
+  const doc = parseMiniHtml(`
+    <div data-message-author-role="assistant">
+      <div class="markdown"><p>Here is the generated artwork:</p></div>
+      <div class="image-gen-container">
+        <button type="button" aria-label="Open image">
+          <img src="https://files.oaiusercontent.com/gen-1.png" alt="Cyberpunk city" data-mock-w="1024" data-mock-h="1024" />
+        </button>
+      </div>
+    </div>
+  `);
+  const imgEl = doc.querySelector("img");
+  imgEl.complete = true;
+  imgEl.naturalWidth = 1024;
+  imgEl.naturalHeight = 1024;
+
+  const snap = probe.extractPageSnapshot(doc, {
+    hostname: "chatgpt.com",
+    pathname: "/c/test-img",
+    href: "https://chatgpt.com/c/test-img",
+  });
+  assert.equal(snap.turns.length, 1);
+  assert.ok(snap.turns[0].html.includes("Here is the generated artwork:"));
+  assert.ok(snap.turns[0].html.includes('class="p2p-img-ph"'));
+  assert.ok(snap.turns[0].html.includes("Cyberpunk city"));
+  assert.ok(!snap.turns[0].html.includes("<button"));
+});
+
+test("createReaderController auto-loads chat images and survives delta replacement during fetch", () => {
+  const indexHtml = readFileSync(new URL("../crates/core/src/web_window_assets/index.html", import.meta.url), "utf8");
+  const doc = parseMiniHtml(indexHtml);
+  const rootEl = doc.querySelector("#reader-root");
+
+  const prevDoc = globalThis.document;
+  const prevParser = globalThis.DOMParser;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevWin = globalThis.window;
+  const prevIo = globalThis.IntersectionObserver;
+
+  const fetched = [];
+  globalThis.document = doc;
+  globalThis.DOMParser = MiniDOMParser;
+  globalThis.requestAnimationFrame = (cb) => cb();
+  globalThis.window = { innerWidth: 1440 };
+  globalThis.IntersectionObserver = undefined;
+
+  try {
+    const ctrl = createReaderController({
+      rootEl,
+      autoLoadImages: true,
+      onFetchImage: (imgId, opts) => {
+        fetched.push({ imgId, opts });
+      },
+    });
+
+    ctrl.handleMessage({
+      kind: "snapshot",
+      site: "gemini",
+      isChatSite: true,
+      readable: true,
+      title: "幻想炫酷图像",
+      url: "https://gemini.google.com/app/test-imggen",
+      modelLabel: "Pro",
+      isGenerating: true,
+      hasInput: true,
+      turns: [
+        { index: 0, id: "u-1", role: "user", html: "<p>画一张图</p>", textLen: 4, thoughtsHtml: "" },
+        {
+          index: 1,
+          id: "m-2",
+          role: "assistant",
+          html: '<span class="p2p-img-ph" data-img-id="img-ep1-1" data-alt="AI 生成" data-w="2720" data-h="1530" data-img-state="ready" data-img-kind="generated"></span>',
+          textLen: 0,
+          thoughtsHtml: "",
+        },
+      ],
+      conversations: [],
+    });
+
+    assert.equal(fetched.length, 1);
+    assert.equal(fetched[0].imgId, "img-ep1-1");
+
+    // Simulate a delta replacing the last turn card BEFORE image result arrives
+    ctrl.handleMessage({
+      kind: "delta",
+      site: "gemini",
+      url: "https://gemini.google.com/app/test-imggen",
+      title: "幻想炫酷图像",
+      modelLabel: "Pro",
+      isGenerating: false,
+      hasInput: true,
+      turnCount: 2,
+      lastTurn: {
+        index: 1,
+        id: "m-2",
+        role: "assistant",
+        html: '<span class="p2p-img-ph" data-img-id="img-ep1-1" data-alt="AI 生成" data-w="2720" data-h="1530" data-img-state="ready" data-img-kind="generated"></span><p>已完成</p>',
+        textLen: 3,
+        thoughtsHtml: "",
+      },
+    });
+
+    // Still only 1 fetch (deduplicated while in-flight)
+    assert.equal(fetched.length, 1);
+
+    // Deliver the fetched image; must update the newly replaced DOM box
+    ctrl.handleImageResult({
+      imgId: "img-ep1-1",
+      dataUrl: "data:image/webp;base64,UklGRh4AAABXRUJQVlA4",
+      bytes: 12345,
+      width: 1024,
+      height: 576,
+      naturalWidth: 2720,
+      naturalHeight: 1530,
+      isFullRes: false,
+    });
+
+    const renderedImgs = rootEl.querySelectorAll(".reader-loaded-img");
+    assert.equal(renderedImgs.length, 1);
+    assert.equal(renderedImgs[0].getAttribute("src"), "data:image/webp;base64,UklGRh4AAABXRUJQVlA4");
+    const footerText = rootEl.querySelector(".reader-img-meta")?.textContent || "";
+    assert.ok(footerText.includes("12.1 KB WebP"));
+    assert.ok(footerText.includes("2720×1530"));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.DOMParser = prevParser;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.window = prevWin;
+    globalThis.IntersectionObserver = prevIo;
+  }
 });

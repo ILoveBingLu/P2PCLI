@@ -12,6 +12,7 @@
   const THROTTLE_MS = 180;
   const URL_CHECK_MS = 900;
 
+  const probeEpoch = Math.random().toString(36).slice(2, 8);
   let nextImgSeq = 1;
   const liveImgToId = new WeakMap();
   const idToLiveImg = new Map();
@@ -141,8 +142,15 @@
   function getImgId(liveImg) {
     let id = liveImgToId.get(liveImg);
     if (!id) {
-      id = `img-${nextImgSeq++}`;
+      id = `img-${probeEpoch}-${nextImgSeq++}`;
       liveImgToId.set(liveImg, id);
+    }
+    if (idToLiveImg.size > 200) {
+      for (const [k, el] of idToLiveImg) {
+        if (!el?.isConnected) {
+          idToLiveImg.delete(k);
+        }
+      }
     }
     idToLiveImg.set(id, liveImg);
     return id;
@@ -150,6 +158,64 @@
 
   function safeAttrText(val, maxLen = 160) {
     return String(val || '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+  }
+
+  function cleanImgAlt(rawAlt, isGenerated = false) {
+    const cleaned = safeAttrText(rawAlt, 120).replace(/^[\s，,、:：;；\-–—]+/, '').trim();
+    if (cleaned) return cleaned;
+    return isGenerated ? 'AI 生成圖片' : '圖片';
+  }
+
+  function isGeneratedImageEl(liveImg) {
+    return Boolean(
+      liveImg?.closest?.('generated-image, single-image, [class*="generated-image"], [class*="imagegen"]'),
+    );
+  }
+
+  function createImgPlaceholder(lImg, doc) {
+    if (!lImg) return null;
+    const isGenerated = isGeneratedImageEl(lImg);
+    if (!isGenerated && isTinyIconImg(lImg)) return null;
+
+    const hasNativeImgProps = typeof lImg.complete === 'boolean' || typeof lImg.naturalWidth === 'number';
+    const nw = Number(lImg.naturalWidth || 0);
+    const nh = Number(lImg.naturalHeight || 0);
+    const src = String(lImg.getAttribute?.('src') || lImg.currentSrc || '').trim();
+    const isReady = hasNativeImgProps ? Boolean(lImg.complete && nw > 0 && nh > 0) : Boolean(src);
+
+    if (!isReady) {
+      if (!src) {
+        if (isGenerated) {
+          const loadingPh = doc.createElement('span');
+          loadingPh.className = 'p2p-img-loading';
+          loadingPh.setAttribute('data-alt', 'AI 圖片生成中…');
+          return loadingPh;
+        }
+        return null;
+      }
+      const imgId = getImgId(lImg);
+      const ph = doc.createElement('span');
+      ph.className = 'p2p-img-ph';
+      ph.setAttribute('data-img-id', imgId);
+      ph.setAttribute('data-alt', cleanImgAlt(lImg.getAttribute?.('alt'), isGenerated));
+      ph.setAttribute('data-w', '0');
+      ph.setAttribute('data-h', '0');
+      ph.setAttribute('data-img-state', 'loading');
+      if (isGenerated) ph.setAttribute('data-img-kind', 'generated');
+      return ph;
+    }
+
+    const imgId = getImgId(lImg);
+    const rect = typeof lImg.getBoundingClientRect === 'function' ? lImg.getBoundingClientRect() : { width: 0, height: 0 };
+    const ph = doc.createElement('span');
+    ph.className = 'p2p-img-ph';
+    ph.setAttribute('data-img-id', imgId);
+    ph.setAttribute('data-alt', cleanImgAlt(lImg.getAttribute?.('alt'), isGenerated));
+    ph.setAttribute('data-w', String(Math.round(nw || rect.width || 0)));
+    ph.setAttribute('data-h', String(Math.round(nh || rect.height || 0)));
+    ph.setAttribute('data-img-state', 'ready');
+    if (isGenerated) ph.setAttribute('data-img-kind', 'generated');
+    return ph;
   }
 
   function isTinyIconImg(liveImg) {
@@ -226,6 +292,18 @@
     }
   }
 
+  function removeComments(node) {
+    if (!node?.childNodes) return;
+    for (const ch of [...node.childNodes]) {
+      if (ch.nodeType === 8) {
+        if (typeof ch.remove === 'function') ch.remove();
+        else node.removeChild?.(ch);
+      } else if (ch.nodeType === 1) {
+        removeComments(ch);
+      }
+    }
+  }
+
   function stripNoiseAndSanitizeAttributes(rootClone) {
     const removeSelectors = [
       'script',
@@ -241,7 +319,7 @@
       'canvas',
       'svg:not(math svg)',
       'mat-icon',
-      'button',
+      '.generated-image-controls',
       '.cdk-visually-hidden',
       '.katex-html',
       '.response-footer',
@@ -261,11 +339,25 @@
       }
     }
 
+    for (const btn of [...rootClone.querySelectorAll('button')]) {
+      const preserved = [...btn.querySelectorAll('.p2p-img-ph, .p2p-img-loading')];
+      if (preserved.length > 0 && btn.parentNode) {
+        for (const ph of preserved) {
+          btn.parentNode.insertBefore(ph, btn);
+        }
+      }
+      btn.remove();
+    }
+
+    removeComments(rootClone);
+
     const ALLOWED_ATTRS = new Set([
       'href',
       'colspan',
       'rowspan',
       'data-img-id',
+      'data-img-kind',
+      'data-img-state',
       'data-alt',
       'data-w',
       'data-h',
@@ -293,6 +385,7 @@
             .filter(
               (c) =>
                 c === 'p2p-img-ph' ||
+                c === 'p2p-img-loading' ||
                 c === 'p2p-math-block' ||
                 c === 'p2p-math-inline' ||
                 c === 'p2p-math-fallback' ||
@@ -326,19 +419,21 @@
     for (let i = 0; i < cloneImgs.length; i++) {
       const cImg = cloneImgs[i];
       const lImg = liveImgs[i];
-      if (!lImg || isTinyIconImg(lImg)) {
+      const ph = createImgPlaceholder(lImg, d);
+      if (!ph) {
         cImg.remove();
         continue;
       }
-      const imgId = getImgId(lImg);
-      const rect = typeof lImg.getBoundingClientRect === 'function' ? lImg.getBoundingClientRect() : { width: 0, height: 0 };
-      const ph = d.createElement('span');
-      ph.className = 'p2p-img-ph';
-      ph.setAttribute('data-img-id', imgId);
-      ph.setAttribute('data-alt', safeAttrText(lImg.getAttribute('alt') || '圖片', 120));
-      ph.setAttribute('data-w', String(Math.round(lImg.naturalWidth || rect.width || 0)));
-      ph.setAttribute('data-h', String(Math.round(lImg.naturalHeight || rect.height || 0)));
       cImg.replaceWith(ph);
+    }
+
+    for (const gi of clone.querySelectorAll('generated-image')) {
+      if (!gi.querySelector('.p2p-img-ph, .p2p-img-loading')) {
+        const loadingPh = d.createElement('span');
+        loadingPh.className = 'p2p-img-loading';
+        loadingPh.setAttribute('data-alt', 'AI 圖片生成中…');
+        gi.appendChild(loadingPh);
+      }
     }
 
     if (Array.isArray(options.extraRemoveSelectors)) {
@@ -353,6 +448,37 @@
     normalizeCodeBlocks(clone, d);
     stripNoiseAndSanitizeAttributes(clone);
     return clone.innerHTML || '';
+  }
+
+  function collectSiblingImagesHtml(containerEl, primaryEl, doc, excludeSel = '') {
+    if (!containerEl || !primaryEl || primaryEl === containerEl) return '';
+    const d = doc || containerEl.ownerDocument;
+    const fragWrap = d.createElement('div');
+    const seenGenEls = new Set();
+
+    for (const lImg of containerEl.querySelectorAll('img')) {
+      if (primaryEl.contains?.(lImg)) continue;
+      if (excludeSel && lImg.closest?.(excludeSel)) continue;
+      const ph = createImgPlaceholder(lImg, d);
+      if (ph) {
+        const genHost = lImg.closest?.('generated-image');
+        if (genHost) seenGenEls.add(genHost);
+        fragWrap.appendChild(ph);
+      }
+    }
+
+    for (const gi of containerEl.querySelectorAll('generated-image')) {
+      if (seenGenEls.has(gi)) continue;
+      if (primaryEl.contains?.(gi)) continue;
+      if (excludeSel && gi.closest?.(excludeSel)) continue;
+      if (gi.querySelector('img')) continue;
+      const loadingPh = d.createElement('span');
+      loadingPh.className = 'p2p-img-loading';
+      loadingPh.setAttribute('data-alt', 'AI 圖片生成中…');
+      fragWrap.appendChild(loadingPh);
+    }
+
+    return fragWrap.childNodes.length > 0 ? fragWrap.outerHTML : '';
   }
 
   function collectSideLinks(doc, selector, activeHrefMatch) {
@@ -420,7 +546,14 @@
           el.querySelector('message-content .markdown') ||
           el.querySelector('message-content') ||
           el;
-        const html = cloneAndCleanElement(mdEl, doc);
+        const mainHtml = cloneAndCleanElement(mdEl, doc);
+        const siblingImgHtml = collectSiblingImagesHtml(
+          el,
+          mdEl,
+          doc,
+          'model-thoughts, .response-footer, message-actions, sources-list, .generated-image-controls',
+        );
+        const html = `${mainHtml}${siblingImgHtml}`;
         const text = (mdEl.innerText || mdEl.textContent || '').trim();
         turns.push({
           index: idx++,
@@ -477,7 +610,14 @@
       }
       if (roleAttr !== 'user' && roleAttr !== 'assistant') continue;
       const contentEl = target.querySelector('.markdown, .whitespace-pre-wrap') || target;
-      const html = cloneAndCleanElement(contentEl, doc);
+      const mainHtml = cloneAndCleanElement(contentEl, doc);
+      const siblingImgHtml = collectSiblingImagesHtml(
+        target,
+        contentEl,
+        doc,
+        'nav, aside, [data-testid*="action"], [data-testid*="copy"]',
+      );
+      const html = roleAttr === 'user' ? `${siblingImgHtml}${mainHtml}` : `${mainHtml}${siblingImgHtml}`;
       const text = (contentEl.innerText || contentEl.textContent || '').trim();
       turns.push({
         index: idx++,
@@ -870,6 +1010,7 @@
 
   let lastSnapshot = null;
   let observer = null;
+  let imgLoadHandler = null;
   let throttleTimer = null;
   let urlTimer = null;
   let lastUrl = '';
@@ -905,8 +1046,23 @@
       });
       const root = document.body || document.documentElement;
       if (root) {
-        observer.observe(root, { childList: true, subtree: true, characterData: true });
+        observer.observe(root, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['src', 'srcset', 'aria-busy'],
+        });
       }
+    }
+
+    if (typeof document.addEventListener === 'function') {
+      imgLoadHandler = (ev) => {
+        if (ev?.target?.tagName === 'IMG') {
+          schedulePush();
+        }
+      };
+      document.addEventListener('load', imgLoadHandler, true);
     }
 
     urlTimer = setInterval(() => {
@@ -1245,24 +1401,41 @@
     return JSON.stringify({ ok: false });
   };
 
-  globalScope.__p2pcliReaderPrepareImage = (imgId) => {
+  globalScope.__p2pcliReaderPrepareImage = (imgId, maxWidth = 1024) => {
     const liveImg = idToLiveImg.get(imgId);
     if (!liveImg || !liveImg.isConnected) {
       return JSON.stringify({ error: '圖片元素已不在目前頁面中，請先同步或刷新' });
     }
+    if (typeof liveImg.complete === 'boolean' && (!liveImg.complete || (liveImg.naturalWidth === 0 && liveImg.naturalHeight === 0))) {
+      return JSON.stringify({ error: '圖片仍在載入中，請稍候重試', retryable: true });
+    }
+    const parsedMaxWidth = Number(maxWidth);
+    const isFullReq = parsedMaxWidth === 0;
+    const targetMaxDim = isFullReq
+      ? 2400
+      : Math.max(256, Math.min(2400, Number.isFinite(parsedMaxWidth) && parsedMaxWidth > 0 ? parsedMaxWidth : 1024));
+    const quality = isFullReq ? 0.9 : 0.82;
     try {
       const nw = liveImg.naturalWidth || liveImg.width || 0;
       const nh = liveImg.naturalHeight || liveImg.height || 0;
       if (nw > 0 && nh > 0) {
-        const scale = Math.min(1, 960 / nw);
+        const maxDim = Math.max(nw, nh);
+        const scale = maxDim > targetMaxDim ? targetMaxDim / maxDim : 1;
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(nw * scale));
         canvas.height = Math.max(1, Math.round(nh * scale));
         const ctx = canvas.getContext('2d');
         ctx.drawImage(liveImg, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/webp', 0.8);
+        const dataUrl = canvas.toDataURL('image/webp', quality);
         if (dataUrl && dataUrl.startsWith('data:image/')) {
-          return JSON.stringify({ dataUrl });
+          return JSON.stringify({
+            dataUrl,
+            naturalWidth: nw,
+            naturalHeight: nh,
+            width: canvas.width,
+            height: canvas.height,
+            isFullRes: isFullReq || (canvas.width >= nw && canvas.height >= nh),
+          });
         }
       }
     } catch {
@@ -1283,10 +1456,16 @@
     if (!rect || rect.width < 2 || rect.height < 2) {
       return JSON.stringify({ error: '目標圖片尺寸過小或不可見' });
     }
-    const clipX = Math.max(0, Math.floor(rect.left + window.scrollX));
-    const clipY = Math.max(0, Math.floor(rect.top + window.scrollY));
-    const clipW = Math.max(2, Math.min(1920, Math.ceil(rect.width)));
-    const clipH = Math.max(2, Math.min(1920, Math.ceil(rect.height)));
+    const vw = Math.max(2, window.innerWidth || 1920);
+    const vh = Math.max(2, window.innerHeight || 1080);
+    const left = Math.max(0, Math.min(vw - 2, Math.floor(rect.left)));
+    const top = Math.max(0, Math.min(vh - 2, Math.floor(rect.top)));
+    const right = Math.max(left + 2, Math.min(vw, Math.ceil(rect.right)));
+    const bottom = Math.max(top + 2, Math.min(vh, Math.ceil(rect.bottom)));
+    const clipX = Math.max(0, left + Math.round(window.scrollX || 0));
+    const clipY = Math.max(0, top + Math.round(window.scrollY || 0));
+    const clipW = Math.max(2, Math.min(vw, right - left));
+    const clipH = Math.max(2, Math.min(vh, bottom - top));
     if (scroller && !scroller.dataset.p2pScrollMark) {
       scroller.dataset.p2pScrollMark = '1';
     }
@@ -1319,6 +1498,12 @@
       } catch {}
       observer = null;
     }
+    if (imgLoadHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      try {
+        document.removeEventListener('load', imgLoadHandler, true);
+      } catch {}
+      imgLoadHandler = null;
+    }
     if (throttleTimer) {
       clearTimeout(throttleTimer);
       throttleTimer = null;
@@ -1341,6 +1526,8 @@
     detectComposerAttachmentState,
     findSendButton,
     countUserTurns,
+    cleanImgAlt,
+    createImgPlaceholder,
   };
 
   if (typeof module !== 'undefined' && module && module.exports) {

@@ -20,7 +20,7 @@ const DROP_SUBTREE_TAGS = new Set([
 
 const SAFE_ATTRS = new Set([
   'colspan', 'rowspan',
-  'data-img-id', 'data-alt', 'data-w', 'data-h', 'data-lang',
+  'data-img-id', 'data-img-kind', 'data-img-state', 'data-alt', 'data-w', 'data-h', 'data-lang',
   'mathvariant', 'display', 'xmlns', 'stretchy', 'fence', 'separator',
   'accent', 'lspace', 'rspace',
 ]);
@@ -40,6 +40,7 @@ function sanitizeClasses(rawClass) {
     .filter(
       (c) =>
         c === 'p2p-img-ph' ||
+        c === 'p2p-img-loading' ||
         c === 'p2p-math-block' ||
         c === 'p2p-math-inline' ||
         c === 'p2p-math-fallback' ||
@@ -222,6 +223,7 @@ function htmlToMarkdownText(html) {
   s = s.replace(/<br\s*\/?>/gi, '\n');
   s = s.replace(/<\/(p|div|blockquote|tr|table|ul|ol)>/gi, '\n\n');
   s = s.replace(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi, (_m, inner) => `| ${stripTags(inner).replace(/\s+/g, ' ').trim()} `);
+  s = s.replace(/<span[^>]*class="p2p-img-loading"[^>]*>[\s\S]*?<\/span>/gi, '[圖片生成中…]');
   s = s.replace(/<span[^>]*class="p2p-img-ph"[^>]*data-alt="([^"]*)"[^>]*>[\s\S]*?<\/span>/gi, (_m, alt) => `[圖片: ${decodeEntities(alt || '圖片')}]`);
   return decodeEntities(stripTags(s))
     .replace(/\n{3,}/g, '\n\n')
@@ -398,6 +400,7 @@ async function compressPastedImage(file) {
 
 export function createReaderController({
   rootEl,
+  autoLoadImages = true,
   onSendText,
   onStopGen,
   onSelectConv,
@@ -427,6 +430,13 @@ export function createReaderController({
   const inputEl = rootEl.querySelector('#reader-input');
   const btnSend = rootEl.querySelector('#reader-send');
   const btnStop = rootEl.querySelector('#reader-stop');
+  const lightboxEl = rootEl.querySelector('#reader-lightbox');
+  const lightboxImg = rootEl.querySelector('#reader-lightbox-img');
+  const lightboxMeta = rootEl.querySelector('#reader-lightbox-meta');
+  const btnLightboxHires = rootEl.querySelector('#btn-lightbox-hires');
+  const btnLightboxCopy = rootEl.querySelector('#btn-lightbox-copy');
+  const btnLightboxDownload = rootEl.querySelector('#btn-lightbox-download');
+  const btnLightboxClose = rootEl.querySelector('#btn-lightbox-close');
 
   let state = null;
   let sidebarOpen = false;
@@ -437,9 +447,36 @@ export function createReaderController({
   let attChips = [];
   let queuedSend = false;
   let pendingSend = null;
+  let autoLoadEnabled = Boolean(autoLoadImages);
+  let activeFetchCount = 0;
+  let activeLightboxImgId = null;
+  const MAX_CONCURRENT_IMG_FETCH = 1;
   const imageCache = new Map();
-  const pendingImageEls = new Map();
+  const loadingImages = new Set();
+  const failedImages = new Map();
+  const retryCounts = new Map();
+  const autoLoadQueue = [];
   const handledPasteEvents = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+  const imgObserver =
+    typeof IntersectionObserver === 'function'
+      ? new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (!entry.target?.isConnected) {
+                imgObserver.unobserve(entry.target);
+                continue;
+              }
+              if (entry.isIntersecting) {
+                imgObserver.unobserve(entry.target);
+                const id = entry.target.dataset?.imgId;
+                if (id) enqueueImageFetch(id);
+              }
+            }
+          },
+          { root: scrollEl, rootMargin: '320px 0px' },
+        )
+      : null;
 
   function renderDialogBanner() {
     if (!dialogBannerEl || !dialogTextEl) return;
@@ -562,6 +599,244 @@ export function createReaderController({
     return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
   }
 
+  function updateImageBoxesById(imgId) {
+    for (const box of contentEl.querySelectorAll('.reader-img-box')) {
+      if (box.dataset?.imgId === imgId) {
+        populateImageBox(box);
+      }
+    }
+  }
+
+  function pumpImageQueue() {
+    while (activeFetchCount < MAX_CONCURRENT_IMG_FETCH && autoLoadQueue.length > 0) {
+      const item = autoLoadQueue.shift();
+      if (!item || !item.imgId) continue;
+      if (!item.force && (imageCache.has(item.imgId) || loadingImages.has(item.imgId))) continue;
+      if (item.force && loadingImages.has(item.imgId)) continue;
+      loadingImages.add(item.imgId);
+      failedImages.delete(item.imgId);
+      activeFetchCount += 1;
+      updateImageBoxesById(item.imgId);
+      onFetchImage?.(item.imgId, item.opts || {});
+    }
+  }
+
+  function enqueueImageFetch(imgId, opts = {}) {
+    if (!imgId) return;
+    const force = Boolean(opts.force);
+    if (!force && (imageCache.has(imgId) || loadingImages.has(imgId))) return;
+    if (force && loadingImages.has(imgId)) return;
+    if (!force && autoLoadQueue.some((q) => q.imgId === imgId)) return;
+    if (force) {
+      const idx = autoLoadQueue.findIndex((q) => q.imgId === imgId);
+      if (idx >= 0) autoLoadQueue.splice(idx, 1);
+      autoLoadQueue.unshift({ imgId, opts, force: true });
+    } else {
+      autoLoadQueue.push({ imgId, opts, force: false });
+    }
+    pumpImageQueue();
+  }
+
+  async function copyImageToClipboard(dataUrl) {
+    if (!dataUrl || typeof navigator?.clipboard?.write !== 'function' || typeof ClipboardItem !== 'function') {
+      onShowToast?.('目前環境不支援直接複製圖片，請點擊下載');
+      return;
+    }
+    try {
+      const img = new Image();
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = dataUrl;
+      });
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth || img.width || 1;
+      c.height = img.naturalHeight || img.height || 1;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const pngBlob = await new Promise((res) => c.toBlob(res, 'image/png'));
+      if (!pngBlob) throw new Error('toBlob_failed');
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      onShowToast?.('已複製圖片至剪貼簿');
+    } catch {
+      onShowToast?.('複製圖片失敗，請點擊下載或切到完整畫面');
+    }
+  }
+
+  function downloadImageDataUrl(dataUrl, alt = 'gemini-image') {
+    if (!dataUrl) return;
+    const safeStem = String(alt || 'image')
+      .replace(/[^\w\u4e00-\u9fff-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32) || 'image';
+    const ext = dataUrl.startsWith('data:image/png') ? 'png' : dataUrl.startsWith('data:image/jpeg') ? 'jpg' : 'webp';
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = `${safeStem}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    onShowToast?.('已開始下載圖片');
+  }
+
+  function closeLightbox() {
+    activeLightboxImgId = null;
+    if (lightboxEl) lightboxEl.classList.add('hidden');
+    if (lightboxImg) lightboxImg.src = '';
+  }
+
+  function refreshLightbox(imgId) {
+    if (!lightboxEl || !lightboxImg) return;
+    const cached = imageCache.get(imgId);
+    if (!cached) return;
+    activeLightboxImgId = imgId;
+    lightboxImg.src = cached.dataUrl;
+    lightboxImg.alt = cached.alt || '遠端圖片';
+    const origDim = cached.naturalWidth && cached.naturalHeight
+      ? `${cached.naturalWidth}×${cached.naturalHeight}`
+      : cached.width && cached.height
+        ? `${cached.width}×${cached.height}`
+        : '';
+    const parts = [];
+    if (cached.bytes) parts.push(`${formatSize(cached.bytes)} WebP`);
+    if (origDim) parts.push(origDim);
+    if (lightboxMeta) {
+      lightboxMeta.textContent = parts.length > 0 ? `${cached.alt || '遠端圖片'} · ${parts.join(' · ')}` : cached.alt || '遠端圖片';
+    }
+    const origW = Number(cached.naturalWidth || cached.width || 0);
+    if (btnLightboxHires) {
+      btnLightboxHires.classList.toggle('hidden', Boolean(cached.isFullRes) || origW <= 1100);
+    }
+    lightboxEl.classList.remove('hidden');
+  }
+
+  function openLightbox(imgId) {
+    if (!lightboxEl) return;
+    refreshLightbox(imgId);
+  }
+
+  function makeLoadingCard(text, w = 0, h = 0) {
+    const box = document.createElement('div');
+    box.className = 'reader-img-loading';
+    if (w > 0 && h > 0) {
+      box.style.aspectRatio = `${w} / ${h}`;
+    }
+    const spin = document.createElement('span');
+    spin.className = 'reader-img-spinner';
+    const label = document.createElement('span');
+    label.textContent = text;
+    box.append(spin, label);
+    return box;
+  }
+
+  function populateImageBox(wrap) {
+    if (!wrap) return;
+    const imgId = wrap.dataset.imgId || '';
+    const alt = wrap.dataset.alt || '圖片';
+    const w = Number(wrap.dataset.w || 0);
+    const h = Number(wrap.dataset.h || 0);
+    const imgState = wrap.dataset.imgState || 'ready';
+    const imgKind = wrap.dataset.imgKind || '';
+    const cached = imageCache.get(imgId);
+    wrap.innerHTML = '';
+
+    if (cached) {
+      const img = document.createElement('img');
+      img.src = cached.dataUrl;
+      img.alt = alt;
+      img.className = 'reader-loaded-img';
+      img.title = '點擊放大檢視';
+      img.addEventListener('click', () => openLightbox(imgId));
+      wrap.appendChild(img);
+
+      const footer = document.createElement('div');
+      footer.className = 'reader-img-footer';
+
+      const cap = document.createElement('span');
+      cap.className = 'reader-img-meta';
+      const origW = Number(cached.naturalWidth || w || 0);
+      const origH = Number(cached.naturalHeight || h || 0);
+      const dim = origW > 0 && origH > 0 ? ` · ${origW}×${origH}` : '';
+      cap.textContent = cached.bytes
+        ? `遠端壓縮傳回（${formatSize(cached.bytes)} WebP${dim}）`
+        : `遠端圖片${dim}`;
+      footer.appendChild(cap);
+
+      const actions = document.createElement('div');
+      actions.className = 'reader-img-actions';
+
+      const zoomBtn = document.createElement('button');
+      zoomBtn.type = 'button';
+      zoomBtn.className = 'reader-img-action-btn';
+      zoomBtn.textContent = '🔍 放大';
+      zoomBtn.addEventListener('click', () => openLightbox(imgId));
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'reader-img-action-btn';
+      copyBtn.textContent = '📋 複製';
+      copyBtn.addEventListener('click', () => void copyImageToClipboard(cached.dataUrl));
+
+      const dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.className = 'reader-img-action-btn';
+      dlBtn.textContent = '💾 下載';
+      dlBtn.addEventListener('click', () => downloadImageDataUrl(cached.dataUrl, alt));
+
+      actions.append(zoomBtn, copyBtn, dlBtn);
+
+      if (!cached.isFullRes && origW > 1100) {
+        const hiresBtn = document.createElement('button');
+        hiresBtn.type = 'button';
+        hiresBtn.className = 'reader-img-action-btn';
+        hiresBtn.textContent = '✨ 高清';
+        hiresBtn.title = '以更高解析度重新抓取';
+        hiresBtn.addEventListener('click', () => {
+          enqueueImageFetch(imgId, { force: true, maxWidth: 0 });
+        });
+        actions.appendChild(hiresBtn);
+      }
+
+      footer.appendChild(actions);
+      wrap.appendChild(footer);
+      return;
+    }
+
+    if (imgState === 'loading') {
+      wrap.appendChild(makeLoadingCard(imgKind === 'generated' ? '⏳ AI 圖片生成／載入中…' : '⏳ 遠端圖片載入中…', w, h));
+      return;
+    }
+
+    if (loadingImages.has(imgId)) {
+      const dim = w > 0 && h > 0 ? ` (${w}×${h})` : '';
+      wrap.appendChild(makeLoadingCard(`⏳ 正在載入圖片：${alt}${dim}…`, w, h));
+      return;
+    }
+
+    const err = failedImages.get(imgId);
+    const shouldAutoLoad = Boolean(state?.isChatSite && autoLoadEnabled && !err);
+    if (shouldAutoLoad) {
+      const dim = w > 0 && h > 0 ? ` (${w}×${h})` : '';
+      wrap.appendChild(makeLoadingCard(`⏳ 準備載入圖片：${alt}${dim}…`, w, h));
+      if (imgObserver) {
+        imgObserver.observe(wrap);
+      } else {
+        enqueueImageFetch(imgId);
+      }
+      return;
+    }
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'reader-img-btn';
+    const dim = w > 0 && h > 0 ? ` (${w}×${h})` : '';
+    btn.textContent = err ? `🖼️ 重試載入圖片（${err}）` : `🖼️ 載入圖片：${alt}${dim}`;
+    btn.addEventListener('click', () => {
+      enqueueImageFetch(imgId, { force: true });
+    });
+    wrap.appendChild(btn);
+  }
+
   function enhanceRenderedDom(container) {
     for (const pre of container.querySelectorAll('pre')) {
       const code = pre.querySelector('code');
@@ -586,34 +861,21 @@ export function createReaderController({
       pre.insertBefore(bar, pre.firstChild);
     }
 
+    for (const loadingPh of container.querySelectorAll('span.p2p-img-loading')) {
+      const alt = loadingPh.getAttribute('data-alt') || 'AI 圖片生成中…';
+      loadingPh.replaceWith(makeLoadingCard(`⏳ ${alt}`));
+    }
+
     for (const ph of container.querySelectorAll('span.p2p-img-ph')) {
-      const imgId = ph.getAttribute('data-img-id') || '';
-      const alt = ph.getAttribute('data-alt') || '圖片';
-      const w = ph.getAttribute('data-w') || '0';
-      const h = ph.getAttribute('data-h') || '0';
       const wrap = document.createElement('div');
       wrap.className = 'reader-img-box';
-      const cached = imageCache.get(imgId);
-      if (cached) {
-        const img = document.createElement('img');
-        img.src = cached;
-        img.alt = alt;
-        img.className = 'reader-loaded-img';
-        wrap.appendChild(img);
-      } else {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'reader-img-btn';
-        const dim = Number(w) > 0 && Number(h) > 0 ? ` (${w}×${h})` : '';
-        btn.textContent = `🖼️ 載入圖片：${alt}${dim}`;
-        btn.addEventListener('click', () => {
-          btn.disabled = true;
-          btn.textContent = '正在透過 Mac 2 壓縮抓取圖片…';
-          pendingImageEls.set(imgId, wrap);
-          onFetchImage?.(imgId);
-        });
-        wrap.appendChild(btn);
-      }
+      wrap.dataset.imgId = ph.getAttribute('data-img-id') || '';
+      wrap.dataset.alt = ph.getAttribute('data-alt') || '圖片';
+      wrap.dataset.w = ph.getAttribute('data-w') || '0';
+      wrap.dataset.h = ph.getAttribute('data-h') || '0';
+      wrap.dataset.imgState = ph.getAttribute('data-img-state') || 'ready';
+      wrap.dataset.imgKind = ph.getAttribute('data-img-kind') || '';
+      populateImageBox(wrap);
       ph.replaceWith(wrap);
     }
 
@@ -628,7 +890,7 @@ export function createReaderController({
     }
   }
 
-  function renderTurnNode(t) {
+  function renderTurnNode(t, isLastTurn = false) {
     const card = document.createElement('article');
     card.className = `reader-turn is-${t.role || 'assistant'}`;
     card.dataset.turnId = t.id || String(t.index || 0);
@@ -655,6 +917,15 @@ export function createReaderController({
     body.className = 'reader-turn-body';
     body.appendChild(sanitizeHtmlToFragment(t.html, document, DOMParser));
     enhanceRenderedDom(body);
+    if (
+      t.role === 'assistant' &&
+      isLastTurn &&
+      state?.isGenerating &&
+      !(body.textContent || '').trim() &&
+      !body.querySelector('.reader-img-box, .reader-img-loading, pre, table, math')
+    ) {
+      body.appendChild(makeLoadingCard('⏳ AI 正在思考或生成內容…'));
+    }
     card.appendChild(body);
     return card;
   }
@@ -745,6 +1016,18 @@ export function createReaderController({
       return;
     }
 
+    if (prevUrl && prevUrl !== state.url) {
+      autoLoadQueue.length = 0;
+      loadingImages.clear();
+      failedImages.clear();
+      retryCounts.clear();
+      activeFetchCount = 0;
+      closeLightbox();
+      while (imageCache.size > 60) {
+        imageCache.delete(imageCache.keys().next().value);
+      }
+    }
+
     // Incremental update of last turn only on delta for the same URL
     const existingCards = contentEl.querySelectorAll('.reader-turn');
     if (
@@ -756,7 +1039,7 @@ export function createReaderController({
     ) {
       const lastIdx = state.turns.length - 1;
       const prevDetailsOpen = existingCards[lastIdx].querySelector('.reader-thoughts')?.open ?? false;
-      const newCard = renderTurnNode(state.turns[lastIdx]);
+      const newCard = renderTurnNode(state.turns[lastIdx], true);
       const newDetails = newCard.querySelector('.reader-thoughts');
       if (newDetails && prevDetailsOpen) {
         newDetails.open = true;
@@ -765,8 +1048,8 @@ export function createReaderController({
     } else {
       contentEl.innerHTML = '';
       const frag = document.createDocumentFragment();
-      for (const t of state.turns) {
-        frag.appendChild(renderTurnNode(t));
+      for (let i = 0; i < state.turns.length; i++) {
+        frag.appendChild(renderTurnNode(state.turns[i], i === state.turns.length - 1));
       }
       contentEl.appendChild(frag);
     }
@@ -825,34 +1108,61 @@ export function createReaderController({
     }
   }
 
-  function handleImageResult({ imgId, dataUrl, error, bytes }) {
-    const wrap = pendingImageEls.get(imgId);
-    pendingImageEls.delete(imgId);
+  function handleImageResult({
+    imgId,
+    dataUrl,
+    error,
+    bytes,
+    width,
+    height,
+    naturalWidth,
+    naturalHeight,
+    isFullRes,
+    retryable,
+  }) {
+    if (loadingImages.delete(imgId)) {
+      activeFetchCount = Math.max(0, activeFetchCount - 1);
+    }
+    const wasBottom = isNearBottom();
     if (error || !dataUrl) {
-      if (wrap) {
-        const btn = wrap.querySelector('.reader-img-btn');
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = `🖼️ 重試載入圖片（${error || '失敗'}）`;
-        }
+      const count = retryCounts.get(imgId) || 0;
+      if (retryable && count < 3) {
+        retryCounts.set(imgId, count + 1);
+        setTimeout(() => {
+          enqueueImageFetch(imgId, { force: true });
+        }, 450);
+      } else {
+        failedImages.set(imgId, error || '失敗');
+        updateImageBoxesById(imgId);
       }
+      pumpImageQueue();
       return;
     }
-    imageCache.set(imgId, dataUrl);
-    if (wrap) {
-      wrap.innerHTML = '';
-      const img = document.createElement('img');
-      img.src = dataUrl;
-      img.className = 'reader-loaded-img';
-      img.alt = '遠端圖片';
-      wrap.appendChild(img);
-      if (bytes) {
-        const cap = document.createElement('div');
-        cap.className = 'reader-img-meta';
-        cap.textContent = `已由 Mac 2 壓縮傳回（${formatSize(bytes)} WebP）`;
-        wrap.appendChild(cap);
-      }
+
+    const firstMatch = [...contentEl.querySelectorAll('.reader-img-box')].find((b) => b.dataset?.imgId === imgId);
+    const prevEntry = imageCache.get(imgId);
+    imageCache.set(imgId, {
+      dataUrl,
+      bytes: bytes || 0,
+      width: width || prevEntry?.width || 0,
+      height: height || prevEntry?.height || 0,
+      naturalWidth: naturalWidth || Number(firstMatch?.dataset?.w || 0) || prevEntry?.naturalWidth || 0,
+      naturalHeight: naturalHeight || Number(firstMatch?.dataset?.h || 0) || prevEntry?.naturalHeight || 0,
+      isFullRes: Boolean(isFullRes),
+      alt: firstMatch?.dataset?.alt || prevEntry?.alt || '遠端圖片',
+    });
+    failedImages.delete(imgId);
+    retryCounts.delete(imgId);
+    updateImageBoxesById(imgId);
+    if (activeLightboxImgId === imgId) {
+      refreshLightbox(imgId);
     }
+    if (wasBottom) {
+      requestAnimationFrame(() => {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      });
+    }
+    pumpImageQueue();
   }
 
   function dispatchVerifiedSend(text, allowEmpty) {
@@ -1085,9 +1395,34 @@ export function createReaderController({
     }
   }
 
-  rootEl.addEventListener('paste', handleImagePasteEvent);
+  btnLightboxClose?.addEventListener('click', closeLightbox);
+  lightboxEl?.addEventListener('click', (e) => {
+    if (e.target === lightboxEl) closeLightbox();
+  });
+  btnLightboxHires?.addEventListener('click', () => {
+    if (activeLightboxImgId) {
+      onShowToast?.('正在抓取更高解析度圖片…');
+      enqueueImageFetch(activeLightboxImgId, { force: true, maxWidth: 0 });
+    }
+  });
+  btnLightboxCopy?.addEventListener('click', () => {
+    const cached = activeLightboxImgId ? imageCache.get(activeLightboxImgId) : null;
+    if (cached?.dataUrl) void copyImageToClipboard(cached.dataUrl);
+  });
+  btnLightboxDownload?.addEventListener('click', () => {
+    const cached = activeLightboxImgId ? imageCache.get(activeLightboxImgId) : null;
+    if (cached?.dataUrl) downloadImageDataUrl(cached.dataUrl, cached.alt);
+  });
+  rootEl.ownerDocument?.addEventListener?.('keydown', (e) => {
+    if (e.key === 'Escape' && lightboxEl && !lightboxEl.classList.contains('hidden')) {
+      e.preventDefault();
+      closeLightbox();
+    }
+  });
+
+  rootEl.addEventListener?.('paste', handleImagePasteEvent);
   if (rootEl.ownerDocument && rootEl.ownerDocument !== rootEl) {
-    rootEl.ownerDocument.addEventListener('paste', handleImagePasteEvent);
+    rootEl.ownerDocument.addEventListener?.('paste', handleImagePasteEvent);
   }
 
   return {
@@ -1095,6 +1430,16 @@ export function createReaderController({
     handleImageResult,
     handlePasteImageResult,
     handleSendAck,
+    setAutoLoadImages(enabled) {
+      autoLoadEnabled = Boolean(enabled);
+      if (autoLoadEnabled) {
+        for (const box of contentEl.querySelectorAll('.reader-img-box')) {
+          if (!imageCache.has(box.dataset?.imgId)) {
+            populateImageBox(box);
+          }
+        }
+      }
+    },
     setConnectionBanner(offline, text) {
       bannerEl.classList.toggle('hidden', !offline);
       if (text) bannerEl.textContent = text;
@@ -1116,8 +1461,13 @@ export function createReaderController({
       setComposerBusy(false);
       renderDialogBanner();
       clearAttachments();
+      autoLoadQueue.length = 0;
+      loadingImages.clear();
+      failedImages.clear();
+      retryCounts.clear();
+      activeFetchCount = 0;
+      closeLightbox();
       imageCache.clear();
-      pendingImageEls.clear();
       contentEl.innerHTML = '<div class="reader-empty"><p>正在從遠端頁面抽取語義內容…</p></div>';
     },
   };

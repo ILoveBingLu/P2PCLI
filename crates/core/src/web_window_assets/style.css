@@ -581,13 +581,143 @@ html, body {
   max-height: 460px;
   border-radius: 10px;
   border: 1px solid var(--border);
+  background: rgba(8, 10, 15, 0.85);
   display: block;
+  cursor: zoom-in;
+  object-fit: contain;
+}
+
+.reader-img-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 84px;
+  max-height: 320px;
+  max-width: 520px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px dashed rgba(91, 140, 255, 0.36);
+  background: rgba(91, 140, 255, 0.08);
+  color: #cdd8ff;
+  font-size: 13px;
+}
+
+.reader-img-spinner {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid rgba(147, 197, 253, 0.3);
+  border-top-color: #93c5fd;
+  animation: p2p-img-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes p2p-img-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.reader-img-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
 }
 
 .reader-img-meta {
   font-size: 11px;
   color: var(--muted);
-  margin-top: 4px;
+}
+
+.reader-img-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.reader-img-action-btn {
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.reader-img-action-btn:hover {
+  background: rgba(91, 140, 255, 0.24);
+  border-color: rgba(91, 140, 255, 0.55);
+}
+
+.reader-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(6, 8, 14, 0.88);
+  backdrop-filter: blur(8px);
+}
+
+.reader-lightbox-card {
+  width: min(94vw, 1280px);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: rgba(18, 22, 32, 0.98);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+}
+
+.reader-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.reader-lightbox-meta {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reader-lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.reader-lightbox-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  overflow: auto;
+}
+
+.reader-lightbox-img {
+  max-width: 100%;
+  max-height: calc(92vh - 82px);
+  border-radius: 10px;
+  object-fit: contain;
 }
 
 .p2p-math-block {

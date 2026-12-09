@@ -59,6 +59,23 @@
         <button id="reader-stop" class="pop-btn danger hidden" type="button" title="停止遠端 AI 生成">⏹ 停止</button>
         <button id="reader-send" class="cta-btn primary reader-send-btn" type="button" title="發送至遠端網頁">發送 ↵</button>
       </footer>
+
+      <div id="reader-lightbox" class="reader-lightbox hidden" role="dialog" aria-label="圖片放大檢視">
+        <div class="reader-lightbox-card">
+          <div class="reader-lightbox-bar">
+            <span id="reader-lightbox-meta" class="reader-lightbox-meta">遠端圖片</span>
+            <div class="reader-lightbox-actions">
+              <button id="btn-lightbox-hires" class="tb-btn hidden" type="button" title="以更高解析度重新抓取">✨ 高清原圖</button>
+              <button id="btn-lightbox-copy" class="tb-btn" type="button" title="複製圖片至剪貼簿">📋 複製圖片</button>
+              <button id="btn-lightbox-download" class="tb-btn" type="button" title="下載圖片到本機">💾 下載</button>
+              <button id="btn-lightbox-close" class="pop-close" type="button" aria-label="關閉">✕</button>
+            </div>
+          </div>
+          <div class="reader-lightbox-stage">
+            <img id="reader-lightbox-img" class="reader-lightbox-img" alt="遠端圖片放大預覽">
+          </div>
+        </div>
+      </div>
     </section>
 
     <textarea
@@ -155,6 +172,14 @@
           <div class="setting-desc">開啟 Gemini/ChatGPT/Claude/Grok 自動進 0ms 閱讀</div>
         </div>
         <input id="chk-auto-reader" type="checkbox">
+      </label>
+
+      <label class="switch-row">
+        <div>
+          <div class="setting-label">極速模式自動載入對話圖片</div>
+          <div class="setting-desc">AI 生圖與上傳配圖自動以 WebP 壓縮顯示（文章頁仍按需點擊）</div>
+        </div>
+        <input id="chk-auto-load-images" type="checkbox">
       </label>
 
       <label class="switch-row">

@@ -2390,7 +2390,7 @@ mod host_impl {
         ReaderStopGen,
         ReaderSelectConv(String),
         ReaderNewChat,
-        ReaderFetchImage { req_id: String, img_id: String },
+        ReaderFetchImage { req_id: String, img_id: String, max_width: Option<u32> },
         FrameAck,
         Stop,
     }
@@ -3465,19 +3465,23 @@ mod host_impl {
                             ).await;
                             reader_resync_due = Some(Instant::now() + Duration::from_millis(500));
                         }
-                        SessionCmd::ReaderFetchImage { req_id, img_id } => {
+                        SessionCmd::ReaderFetchImage { req_id, img_id, max_width } => {
                             let safe_id = serde_json::to_string(&img_id).unwrap_or_else(|_| "\"\"".into());
+                            let expr = match max_width {
+                                Some(mw) => format!("window.__p2pcliReaderPrepareImage ? window.__p2pcliReaderPrepareImage({safe_id}, {mw}) : '{{\"error\":\"probe_missing\"}}'"),
+                                None => format!("window.__p2pcliReaderPrepareImage ? window.__p2pcliReaderPrepareImage({safe_id}) : '{{\"error\":\"probe_missing\"}}'"),
+                            };
                             let _ = dispatch_cdp(
                                 &mut sink,
                                 &mut next_id,
                                 &mut pending,
                                 "Runtime.evaluate",
                                 serde_json::json!({
-                                    "expression": format!("window.__p2pcliReaderPrepareImage ? window.__p2pcliReaderPrepareImage({safe_id}) : '{{\"error\":\"probe_missing\"}}'"),
+                                    "expression": expr,
                                     "returnByValue": true
                                 }),
                                 PendingAction::ReaderPrepareImage { req_id, img_id },
-                                4000,
+                                6000,
                             ).await;
                         }
                     }
@@ -3769,39 +3773,62 @@ mod host_impl {
                                             reader_resync_due = Some(Instant::now() + Duration::from_millis(350));
                                         }
                                         PendingAction::ReaderPrepareImage { req_id, img_id } => {
-                                            let raw_json = result.and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(|x| x.as_str()).unwrap_or("{}");
-                                            let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
-                                            if let Some(err) = parsed.get("error").and_then(|x| x.as_str()) {
+                                            let has_exc = result.and_then(|r| r.get("exceptionDetails")).is_some();
+                                            if is_err || has_exc {
                                                 let _ = client_tx.send(Message::Text(
-                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": err }).to_string().into(),
+                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": err_msg }).to_string().into(),
                                                 ));
-                                            } else if let Some(data_url) = parsed.get("dataUrl").and_then(|x| x.as_str()) {
-                                                let _ = client_tx.send(Message::Text(
-                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "dataUrl": data_url, "bytes": data_url.len() }).to_string().into(),
-                                                ));
-                                            } else if parsed.get("needClip").and_then(|x| x.as_bool()) == Some(true)
-                                                && let Some(clip) = parsed.get("clip").cloned()
-                                            {
-                                                let prev_top = parsed.get("prevScrollTop").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                                                let is_win = parsed.get("isWindowScroll").and_then(|x| x.as_bool()).unwrap_or(false);
-                                                let _ = dispatch_cdp(
-                                                    &mut sink,
-                                                    &mut next_id,
-                                                    &mut pending,
-                                                    "Page.captureScreenshot",
-                                                    serde_json::json!({ "format": "webp", "quality": 78, "clip": clip }),
-                                                    PendingAction::ReaderCaptureImage {
-                                                        req_id,
-                                                        img_id,
-                                                        prev_scroll_top: prev_top,
-                                                        is_window_scroll: is_win,
-                                                    },
-                                                    5000,
-                                                ).await;
                                             } else {
-                                                let _ = client_tx.send(Message::Text(
-                                                    serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": "无法读取图片" }).to_string().into(),
-                                                ));
+                                                let raw_json = result.and_then(|r| r.get("result")).and_then(|r| r.get("value")).and_then(|x| x.as_str()).unwrap_or("{}");
+                                                let parsed: serde_json::Value = serde_json::from_str(raw_json).unwrap_or_default();
+                                                if let Some(err) = parsed.get("error").and_then(|x| x.as_str()) {
+                                                    let mut out = serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": err });
+                                                    if let Some(retryable) = parsed.get("retryable").and_then(|x| x.as_bool()) {
+                                                        out["retryable"] = serde_json::json!(retryable);
+                                                    }
+                                                    let _ = client_tx.send(Message::Text(out.to_string().into()));
+                                                } else if let Some(data_url) = parsed.get("dataUrl").and_then(|x| x.as_str()) {
+                                                    let approx_bytes = data_url
+                                                        .split_once(',')
+                                                        .map(|(_, b64)| b64.len() * 3 / 4)
+                                                        .unwrap_or(data_url.len());
+                                                    let mut out = serde_json::json!({
+                                                        "type": "readerImage",
+                                                        "reqId": req_id,
+                                                        "imgId": img_id,
+                                                        "dataUrl": data_url,
+                                                        "bytes": approx_bytes,
+                                                    });
+                                                    for field in ["width", "height", "naturalWidth", "naturalHeight", "isFullRes"] {
+                                                        if let Some(val) = parsed.get(field) && !val.is_null() {
+                                                            out[field] = val.clone();
+                                                        }
+                                                    }
+                                                    let _ = client_tx.send(Message::Text(out.to_string().into()));
+                                                } else if parsed.get("needClip").and_then(|x| x.as_bool()) == Some(true)
+                                                    && let Some(clip) = parsed.get("clip").cloned()
+                                                {
+                                                    let prev_top = parsed.get("prevScrollTop").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                                    let is_win = parsed.get("isWindowScroll").and_then(|x| x.as_bool()).unwrap_or(false);
+                                                    let _ = dispatch_cdp(
+                                                        &mut sink,
+                                                        &mut next_id,
+                                                        &mut pending,
+                                                        "Page.captureScreenshot",
+                                                        serde_json::json!({ "format": "webp", "quality": 78, "clip": clip }),
+                                                        PendingAction::ReaderCaptureImage {
+                                                            req_id,
+                                                            img_id,
+                                                            prev_scroll_top: prev_top,
+                                                            is_window_scroll: is_win,
+                                                        },
+                                                        5000,
+                                                    ).await;
+                                                } else {
+                                                    let _ = client_tx.send(Message::Text(
+                                                        serde_json::json!({ "type": "readerImage", "reqId": req_id, "imgId": img_id, "error": "无法读取图片" }).to_string().into(),
+                                                    ));
+                                                }
                                             }
                                         }
                                         PendingAction::ReaderCaptureImage { req_id, img_id, prev_scroll_top, is_window_scroll } => {
@@ -4614,9 +4641,14 @@ mod host_impl {
                     && let Some(img_id) = msg.get("imgId").and_then(|x| x.as_str())
                 {
                     let req_id = msg.get("reqId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let max_width = msg
+                        .get("maxWidth")
+                        .and_then(|x| x.as_u64())
+                        .map(|n| n.min(4096) as u32);
                     let _ = sess.cmd_tx.send(SessionCmd::ReaderFetchImage {
                         req_id,
                         img_id: img_id.to_string(),
+                        max_width,
                     });
                 }
             }
