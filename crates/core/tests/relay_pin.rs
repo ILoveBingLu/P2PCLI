@@ -76,6 +76,10 @@ async fn peer_reachable_on_pinned_relay_that_is_not_home() {
     let mut prefs = RelayPreferences::default();
     prefs.device_preferred.insert(server.id(), p2pcli_core::relay::canonical_relay_key(other.as_str()).unwrap());
     let picky = endpoint_with(&map, Some(prefs)).await;
+    // 先只经主中继连一次：之后对这台的首包只走已选中的主中继，第一条线一定是主中继
+    let warm = EndpointAddr::from_parts(server.id(), [TransportAddr::Relay(home(&server))]);
+    let first = tokio::time::timeout(Duration::from_secs(10), picky.connect(warm, ALPN)).await.unwrap().unwrap();
+    assert_eq!(p2pcli_core::path::current(&first).remote.as_deref(), Some(home(&server).as_str()));
     let addr = EndpointAddr::from_parts(
         server.id(),
         [TransportAddr::Relay(home(&server)), TransportAddr::Relay(other.clone())],
@@ -90,6 +94,7 @@ async fn peer_reachable_on_pinned_relay_that_is_not_home() {
     assert_eq!(now.kind, PathKind::Relay);
     assert_eq!(now.remote.as_deref(), Some(other.as_str()), "要换到优先的中继上");
     conn.close(0u32.into(), b"done");
+    first.close(0u32.into(), b"done");
     picky.close().await;
 
     iroh::set_pinned_relays([]);
