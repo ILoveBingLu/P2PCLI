@@ -197,13 +197,14 @@ fn sanitize(card: RelayEntry) -> Option<RelayEntry> {
     Some(entry)
 }
 
-/// 本机能共享出去的中继：用户自己加的、开着的自建中继。好友借来的（按设备指定走它的）不往外转
+/// 本机能共享出去的中继：用户自己加的、开着的自建中继。好友借来的不往外转：
+/// 借来的口令是好友中继签给本机的（`frt1.` 开头）。用户把自己的中继指定给某台设备优先走，照样共享，
+/// 不然那台设备拿不到口令、不在这个中继上，指定了也走不上
 pub fn shareable_cards(pool: &RelayPoolConfig) -> Vec<RelayEntry> {
-    let pinned: Vec<&String> = pool.device_preferred.values().collect();
     pool.entries
         .iter()
         .filter(|e| e.enabled && !is_official_relay(&e.url))
-        .filter(|e| !pinned.iter().any(|p| **p == e.id || canonical_relay_key(p) == canonical_relay_key(&e.url)))
+        .filter(|e| !e.token.as_deref().is_some_and(|t| t.trim().starts_with(crate::relay::FRIEND_RELAY_TOKEN_PREFIX)))
         .take(MAX_CARDS_PER_DEVICE)
         .map(|e| RelayEntry { id: String::new(), ..e.clone() })
         .collect()
@@ -284,9 +285,15 @@ mod tests {
 
     #[test]
     fn friend_borrowed_relays_are_not_reshared() {
-        let mut pool = RelayPoolConfig { entries: vec![entry("https://mine.example.com", "x"), entry("https://friend.example.com", "f")], ..Default::default() };
+        let mut pool = RelayPoolConfig {
+            entries: vec![entry("https://mine.example.com", "rly_x"), entry("https://friend.example.com", "frt1.abc.sig")],
+            ..Default::default()
+        };
+        // 自己的中继指定给某台设备优先走：照样共享（那台设备要拿到口令才能在上面等着）
+        let mine_id = pool.entries[0].id.clone();
         let friend_id = pool.entries[1].id.clone();
-        pool.device_preferred.insert("peer".into(), friend_id);
+        pool.device_preferred.insert("peer".into(), mine_id);
+        pool.device_preferred.insert("peer2".into(), friend_id);
         let cards = shareable_cards(&pool);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].url, "https://mine.example.com");

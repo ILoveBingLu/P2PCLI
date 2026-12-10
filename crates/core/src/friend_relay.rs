@@ -49,7 +49,7 @@ const STATE_FILE: &str = "friend_relay_state.json";
 const CERT_FILE: &str = "friend_relay_cert.pem";
 const KEY_FILE: &str = "friend_relay_key.pem";
 const CERT_HOSTS_FILE: &str = "friend_relay_cert_hosts";
-const TOKEN_PREFIX: &str = "frt1.";
+const TOKEN_PREFIX: &str = crate::relay::FRIEND_RELAY_TOKEN_PREFIX;
 
 fn default_true() -> bool {
     true

@@ -161,6 +161,25 @@ fn effective_pool(cfg: &NodeConfig) -> RelayPoolConfig {
     effective_pool_checked(cfg).unwrap_or_default()
 }
 
+/// 常连的自建中继最多几个（每个一条长连接）
+const MAX_PINNED_RELAYS: usize = 4;
+
+/// 中继池里启用的自建中继（不含官方的），用户自己的在前
+fn custom_relay_urls(pool: &RelayPoolConfig) -> Vec<iroh::RelayUrl> {
+    pool.entries
+        .iter()
+        .filter(|e| e.enabled && !crate::relay::is_official_relay(&e.url))
+        .filter_map(|e| e.url.trim().parse::<iroh::RelayUrl>().ok())
+        .take(MAX_PINNED_RELAYS)
+        .collect()
+}
+
+/// iroh 只常连一个主中继（按延迟挑，往往是官方的），自建中继要常连着，
+/// 连过的设备才能在上面找到本机，远程画面才走得上自建中继
+fn pin_custom_relays(pool: &RelayPoolConfig) {
+    iroh::set_pinned_relays(custom_relay_urls(pool));
+}
+
 /// 网络真正用的中继：用户自己的列表 + 别的设备共享来的（地址重复的以用户自己的为准）
 fn with_shared(pool: &RelayPoolConfig, shared: &[crate::relay::RelayEntry]) -> RelayPoolConfig {
     let mut out = pool.clone();
@@ -269,6 +288,7 @@ impl Node {
                 .set_hop_sessions_provider(Arc::new(move || hop.sessions()));
         }
         *self.relay_prefs.write().unwrap() = RelayPreferences::from_pool(&pool);
+        pin_custom_relays(&pool);
         // 配置写盘成功后才 activate；复用 Host 时也能立即应用，无需重连或重启。
         self.host.terminals.set_agent_commands(self.config.agent_commands.clone());
         if let Some(rdv) = &self.rdv { rdv.activate(); }
@@ -309,6 +329,7 @@ impl Node {
         let pool = self.network_pool();
         self.host.set_relay_policy(ScreenRelayPolicy::from_pool(&pool));
         *self.relay_prefs.write().unwrap() = RelayPreferences::from_pool(&pool);
+        pin_custom_relays(&pool);
     }
 
     /// 收下连过的设备共享来的中继：存起来，马上加进网络（不重建，现有连接不断）。
@@ -419,12 +440,19 @@ impl Node {
         probe_pool_with_http_proxy(&pool, Some(&self.endpoint), proxy.as_ref(), self.http_proxy.as_ref()).await
     }
 
+    /// 拨号地址补上中继：指定给这台设备的优先中继，再加自己和共享来的自建中继。
+    /// 自建中继两边都常连着（见 pin_custom_relays），对方在上面就多一条线，选路优先走它
     fn apply_device_preferred_relay(&self, mut addr: EndpointAddr) -> EndpointAddr {
-        let pool = self.relay_pool();
+        let pool = self.network_pool();
         if let Some(pref_url) = pool.preferred_relay_url_for(&addr.id.to_string())
             && !addr.relay_urls().any(|u| u == &pref_url)
         {
             addr = addr.with_relay_url(pref_url);
+        }
+        for url in custom_relay_urls(&pool) {
+            if !addr.relay_urls().any(|u| u == &url) {
+                addr = addr.with_relay_url(url);
+            }
         }
         addr
     }

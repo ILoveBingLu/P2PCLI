@@ -1349,7 +1349,7 @@ async fn legacy_reconnection_cannot_bypass_capabilities_with_cached_delivery() {
     let expected_operation = operation.clone();
     let peer_endpoint = server.clone();
     let peer = tokio::spawn(async move {
-        let modern = peer_endpoint.accept().await.unwrap().await.unwrap();
+        let modern = accept_term(&peer_endpoint).await;
         let (mut control_send, mut control_recv) = modern.accept_bi().await.unwrap();
         assert!(matches!(
             read_msg(&mut control_recv).await.unwrap(),
@@ -1380,7 +1380,7 @@ async fn legacy_reconnection_cannot_bypass_capabilities_with_cached_delivery() {
         .await
         .unwrap();
         send.finish().unwrap();
-        let legacy = peer_endpoint.accept().await.unwrap().await.unwrap();
+        let legacy = accept_term(&peer_endpoint).await;
         let (mut legacy_send, mut legacy_recv) = legacy.accept_bi().await.unwrap();
         assert!(matches!(
             read_msg(&mut legacy_recv).await.unwrap(),
@@ -1463,4 +1463,14 @@ async fn legacy_reconnection_cannot_bypass_capabilities_with_cached_delivery() {
     guest.shutdown().await;
     server.close().await;
     drop((controls, modern, legacy, guest, server, dir));
+}
+
+/// 脚本里的对端只认终端协议：连上后本机顺带发起的中继交换（另一个协议）握手会失败，跳过它
+async fn accept_term(ep: &iroh::Endpoint) -> iroh::endpoint::Connection {
+    loop {
+        let incoming = ep.accept().await.unwrap();
+        if let Ok(conn) = incoming.await {
+            return conn;
+        }
+    }
 }
