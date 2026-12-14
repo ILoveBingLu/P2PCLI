@@ -167,6 +167,26 @@ pub enum Request {
         target: String,
         session_id: String,
     },
+    /// 查询所有可选子模块注册表与运行状态
+    ModuleList,
+    /// 启用或停用指定可选子模块（停用时可选清除本机模块数据）
+    ModuleSetEnabled {
+        id: crate::modules::ModuleId,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        risk_acknowledged: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        purge: bool,
+    },
+    /// 停用并清除指定可选子模块的本机配置与缓存目录
+    ModulePurge {
+        id: crate::modules::ModuleId,
+    },
+    /// 查询单个或全部可选子模块运行状态
+    ModuleStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<crate::modules::ModuleId>,
+    },
     /// 列出对方（或本机）已安装的 CLI AI
     Agents {
         target: String,
@@ -278,6 +298,12 @@ pub enum Reply {
     Sessions { sessions: Vec<crate::host::SessionSummary> },
     Ports { ports: Vec<crate::ports::ListeningPort> },
     Terminals { sessions: Vec<crate::proto::TerminalSession> },
+    Modules {
+        modules: Vec<crate::modules::ModuleView>,
+    },
+    Module {
+        module: crate::modules::ModuleView,
+    },
     Agents { agents: Vec<crate::launchers::InstalledAgent> },
     Diagnose { diagnosis: serde_json::Value },
     RelayProbe { results: Vec<crate::relay::RelayProbeResult> },
@@ -731,6 +757,59 @@ async fn handle_with_ctx<S: AsyncRead + AsyncWrite + Unpin>(stream: S, ctx: Serv
                 .map(|()| Reply::Ack { message: format!("已结束终端会话 {session_id}") });
             send(&mut w, &reply_or_error(reply)).await?;
         }
+        Request::ModuleList => {
+            send(
+                &mut w,
+                &Reply::Modules {
+                    modules: node.host.modules.list_modules(),
+                },
+            )
+            .await?;
+        }
+        Request::ModuleSetEnabled {
+            id,
+            enabled,
+            risk_acknowledged,
+            purge,
+        } => {
+            let reply = if !enabled && purge {
+                node.host.modules.purge_module_data(id)
+            } else {
+                node.host
+                    .modules
+                    .set_module_enabled_with_ack(id, enabled, risk_acknowledged)
+            }
+            .map(|module| Reply::Module { module });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::ModulePurge { id } => {
+            let reply = node
+                .host
+                .modules
+                .purge_module_data(id)
+                .map(|module| Reply::Module { module });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::ModuleStatus { id } => match id {
+            Some(id) => {
+                send(
+                    &mut w,
+                    &Reply::Module {
+                        module: node.host.modules.get_module(id),
+                    },
+                )
+                .await?;
+            }
+            None => {
+                send(
+                    &mut w,
+                    &Reply::Modules {
+                        modules: node.host.modules.list_modules(),
+                    },
+                )
+                .await?;
+            }
+        },
         Request::Agents { target, refresh } => {
             let Some(remote) = connect_remote_or_local(&node, &target, &mut w).await? else { return Ok(()) };
             let reply = remote.installed_agents(refresh).await.map(|agents| Reply::Agents { agents });

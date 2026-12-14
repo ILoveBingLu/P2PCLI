@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowDownUp, ImagePlus, Bot, Check, Download, FolderOpen, Globe2, Info, Monitor, Network, LoaderCircle, LockKeyhole, Palette, RefreshCw, ShieldCheck, SlidersHorizontal, SquareTerminal, Trash2, Waypoints } from "lucide-react";
+import { ArrowDownUp, ImagePlus, Bot, Check, Download, FolderOpen, Globe2, Info, Monitor, Network, LoaderCircle, LockKeyhole, Palette, Puzzle, RefreshCw, ShieldCheck, SlidersHorizontal, SquareTerminal, Trash2, Waypoints } from "lucide-react";
 import { Tabs, Checkbox, Description, Radio, RadioGroup, Switch } from "@heroui/react";
-import { api, platformLabel, type CliStatus, type InstalledAgent, type Overview, type ProxyMode, type RelayPoolConfig, type SettingsView, type SystemPermission } from "../api";
+import { api, platformLabel, type CliStatus, type InstalledAgent, type ModuleId, type Overview, type ProxyMode, type RelayPoolConfig, type SettingsView, type SystemPermission } from "../api";
 import { AboutPanel } from "./AboutPanel";
 import { AiHintSettings } from "./AiHintSettings";
 import { FriendRelaySection } from "./FriendRelaySection";
+import { OptionalModulesSection } from "./OptionalModulesSection";
+import { useOptionalModules, type OptionalModulesState } from "./useOptionalModules";
 import { RelayPoolSection } from "./RelayPoolSection";
 import { ScreenSettings } from "./ScreenSettings";
 import { RendezvousDualSection } from "./RendezvousDualSection";
@@ -246,13 +248,14 @@ function settingsSections() {
     { id: "screen", label: t("远程控制"), icon: Monitor, group: t("功能") },
     { id: "files", label: t("文件传输"), icon: ArrowDownUp, group: t("功能") },
     { id: "ai", label: t("AI 与命令行"), icon: Bot, group: t("功能") },
+    { id: "modules", label: t("可选子模块"), icon: Puzzle, group: t("功能") },
     { id: "permissions", label: t("系统权限"), icon: LockKeyhole, group: t("系统") },
     { id: "about", label: t("关于"), icon: Info, group: t("系统") },
   ];
 }
 
 /** 手机上留下的设置分类：手机只当连接的一方，没有本机的 AI、命令行工具和系统权限，也不能被别人连 */
-const MOBILE_SECTIONS = ["general", "appearance", "network", "relay", "files", "about"];
+const MOBILE_SECTIONS = ["general", "appearance", "network", "relay", "files", "modules", "about"];
 
 /** 一次保存要带上的全部可改项（后端一次收齐）；改哪项就拿哪项的新值覆盖当前值 */
 type Draft = {
@@ -272,19 +275,33 @@ const blurOnEnter = (e: KeyboardEvent<HTMLInputElement>) => {
   if (e.key === "Enter") e.currentTarget.blur();
 };
 
+function OptionalModulesStandalone({ onOpenModule }: { onOpenModule?: (id: ModuleId) => void }) {
+  const state = useOptionalModules();
+  return <OptionalModulesSection state={state} onOpenModule={onOpenModule} />;
+}
+
 export function SettingsPage({
   ov,
   onChanged,
   updater,
   onOpenDiag,
+  initialTab,
+  optionalModules,
+  onOpenModule,
 }: {
   ov: Overview;
   onChanged: () => void;
   updater: ReturnType<typeof useUpdater>;
   onOpenDiag?: () => void;
+  initialTab?: string | null;
+  optionalModules?: OptionalModulesState;
+  onOpenModule?: (id: ModuleId) => void;
 }) {
   // 开发预览可以用 ?tab=network 直接打开某一页
-  const [tab, setTab] = useState(() => (import.meta.env.DEV && new URLSearchParams(location.search).get("tab")) || "general");
+  const [tab, setTab] = useState(() => initialTab || (import.meta.env.DEV && new URLSearchParams(location.search).get("tab")) || "general");
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [serverChoice, setServerChoice] = useState(CUSTOM_SERVER);
   const [customServer, setCustomServer] = useState("");
@@ -1125,6 +1142,13 @@ export function SettingsPage({
                     )}
                   </SettingsGroup>
                 </div>
+              </Tabs.Panel>
+              <Tabs.Panel id="modules">
+                {optionalModules ? (
+                  <OptionalModulesSection state={optionalModules} onOpenModule={onOpenModule} />
+                ) : (
+                  <OptionalModulesStandalone onOpenModule={onOpenModule} />
+                )}
               </Tabs.Panel>
               <Tabs.Panel id="permissions">
                 {permissionsLoading ? (

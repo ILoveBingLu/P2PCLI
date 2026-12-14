@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Accordion } from "@heroui/react";
-import { AppWindow, ArrowRightLeft, ArrowUpRight, Cable, ClipboardCopy, Code2, Copy, FileUp, FolderUp, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Radar, RefreshCw, Share2, Square, Star, Trash2 } from "lucide-react";
-import { api, pathLabel, type Connected, type DeviceStatus, type ForwardView, type NearbyDevice, type Overview, type PathInfo, type ReverseView, type TerminalSession, type TerminalSessionSnapshot } from "../api";
+import { AppWindow, ArrowRightLeft, ArrowUpRight, Cable, ClipboardCopy, Code2, Copy, FileUp, FolderUp, Gauge, Globe, History, House, LoaderCircle, Monitor, Pencil, Plus, Puzzle, Radar, RefreshCw, Share2, ShieldCheck, Square, Star, Trash2 } from "lucide-react";
+import { api, pathLabel, type Connected, type DeviceStatus, type ForwardView, type ModuleId, type ModuleView, type NearbyDevice, type Overview, type PathInfo, type ReverseView, type TerminalSession, type TerminalSessionSnapshot } from "../api";
 import { lendProxy } from "../lib/lending";
 import { isMobile } from "@/lib/platform";
 import { HopConnectDialog } from "./HopConnectDialog";
@@ -23,7 +23,8 @@ import { useContextMenu, type MenuAction } from "./ContextMenu";
 import { canBeControlled, openRemoteControl, type SessionTarget } from "./RemoteSessions";
 import { CollaborationAnchor, CollaborationSidebarStatus } from "./CollaborationPorts";
 import { dedupeNearby, disambiguateLabels } from "@/lib/deviceList";
-import { t } from "@/i18n";
+import { enabledOptionalModules } from "@/lib/optionalModules";
+import { t, tr } from "@/i18n";
 
 const EXPANDED_DEVICES_KEY = "p2pcli.sidebar.expanded-devices";
 /** 本机那一行第一次出现时默认展开，之后听用户的 */
@@ -32,7 +33,7 @@ const LOCAL_SEEDED_KEY = "p2pcli.sidebar.local-seeded";
 /** 侧边栏挂上时填好：别处（首页设备卡片）右键一台设备，弹出和侧边栏里一样的菜单 */
 export const deviceMenuBridge: { open?: (e: MouseEvent, endpointId: string) => void } = {};
 
-export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, clipSyncEndpoints = [], onToggleClipSync, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
+export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, optionalModules = [], activeModuleId = null, onSelectModule, forwards, reverses, clipSyncEndpoints = [], onToggleClipSync, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear }: {
   ov: Overview | null;
   liveSessions: Record<number, TerminalSessionSnapshot>;
   busy: boolean;
@@ -44,6 +45,9 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   paths: Record<number, PathInfo>;
   activeKey: number | null;
   sessionTarget: SessionTarget | null;
+  optionalModules?: ModuleView[];
+  activeModuleId?: ModuleId | null;
+  onSelectModule?: (id: ModuleId) => void;
   /** 端口转发、反向转发（借网）：设备的右键菜单里也能开、能停 */
   forwards: ForwardView[];
   reverses: ReverseView[];
@@ -85,7 +89,8 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
       // If storage is unavailable, expansion still works for this session.
     }
   }, [expanded]);
-  const [expandedSections, setExpandedSections] = useState<Set<string>>(new Set(["local", "nearby", "history"]));
+  const [expandedSections, setExpandedSections] = useState<Set<string>>(new Set(["local", "nearby", "history", "modules"]));
+  const enabledModules = enabledOptionalModules(optionalModules, isMobile);
   // 本机自己：常驻的一条连接，会话和终端都和远程设备一样用
   const local = ov?.local ?? null;
   const localId = local?.info.endpoint_id ?? null;
@@ -114,6 +119,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
       setExpandedSections((keys) => new Set([...keys, activeDevice === localId ? "local" : "history"]));
     }
   }, [activeDevice, localId]);
+  useEffect(() => {
+    if (activeModuleId) {
+      setExpandedSections((keys) => new Set([...keys, "modules"]));
+    }
+  }, [activeModuleId]);
   // The store preserves device order; duplicate codes use the most recently used entry.
   const selfId = ov?.endpoint_id ?? localId;
   const seen = new Set<string>(selfId ? [selfId] : []);
@@ -595,6 +605,49 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
           ) : <p className="recent-placeholder">{t("暂无连接历史")}</p>}
           </Accordion.Panel>
         </Accordion.Item>
+        {enabledModules.length > 0 && (
+          <Accordion.Item id="modules" className="recent-section">
+            <Accordion.Heading level={2} id="modules-title">
+              <Accordion.Trigger className="min-w-0 gap-2 rounded-lg px-2 py-2 text-[13px] text-left">
+                <Puzzle className="size-3.5 text-muted-foreground" />
+                <span className="flex-1">{t("可选子模块")}</span>
+                <Badge variant="secondary">{enabledModules.length}</Badge>
+                <Accordion.Indicator className="size-3.5" />
+              </Accordion.Trigger>
+            </Accordion.Heading>
+            <Accordion.Panel>
+              <div className="flex flex-col">
+                {enabledModules.map((mod) => {
+                  const active = activeModuleId === mod.id;
+                  return (
+                    <Button
+                      key={mod.id}
+                      variant={active ? "secondary" : "ghost"}
+                      className="h-auto w-full min-w-0 justify-start gap-2 rounded-lg px-2 py-2 text-xs font-normal"
+                      aria-current={active ? "page" : undefined}
+                      onPress={() => onSelectModule?.(mod.id)}
+                    >
+                      {mod.id === "external_sync" ? (
+                        <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      ) : mod.id === "agent_quota" ? (
+                        <Gauge className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      ) : (
+                        <Puzzle className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      )}
+                      <span className="min-w-0 flex-1 truncate text-left">{tr(mod.name)}</span>
+                      {mod.state === "running" && (
+                        <span className="status-dot" data-kind="local" aria-hidden="true" />
+                      )}
+                      {mod.state === "failed" && (
+                        <span className="status-dot" data-kind="off" aria-hidden="true" />
+                      )}
+                    </Button>
+                  );
+                })}
+              </div>
+            </Accordion.Panel>
+          </Accordion.Item>
+        )}
         </Accordion>
       </div>
       {/* 固定在侧边栏底部，不跟着列表滚：去 GitHub 点个 Star */}

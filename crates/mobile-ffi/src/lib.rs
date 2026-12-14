@@ -7,6 +7,7 @@
 //! 带 async 的方法在 Kotlin 里是 suspend 函数、在 Swift 里是 async 函数；它们在 Rust 自己的线程池上跑，
 //! 不占界面线程。回调（[`AppListener`]、[`TerminalListener`]）也从 Rust 的线程调过来，界面要自己切回主线程。
 
+mod modules;
 mod pair;
 mod relays;
 mod screen;
@@ -28,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 pub use pair::{PairInfo, parse_pair_link};
+pub use modules::*;
 pub use relays::{MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSharedRelay, is_relay_link, parse_relay_link_text, relay_share_link};
 pub use screen::*;
 pub use settings::{MobileSettings, ServerPreset, SettingsView};

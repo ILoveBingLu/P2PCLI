@@ -19,6 +19,7 @@ mod daemon;
 mod fs;
 mod manage;
 mod mcp;
+mod module;
 mod net;
 mod runtime;
 mod shell;
@@ -250,6 +251,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: manage::ConfigCmd,
     },
+    /// 管理外挂式可选子模块（启用、停用、查看状态与清除数据）
+    Module {
+        #[command(subcommand)]
+        cmd: module::ModuleCmd,
+    },
     /// 为本机检测到的命令行 AI（Claude Code / Codex / Gemini CLI / Antigravity / Qwen）管理 p2pcli 技能说明
     Skill {
         #[command(subcommand)]
@@ -339,6 +345,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Diag => net::diag(&dir, cli.json).await?,
         Cmd::Relay { cmd } => net::relay(&dir, cmd, cli.json).await?,
         Cmd::Config { cmd } => manage::config(&dir, cmd, cli.json).await?,
+        Cmd::Module { cmd } => module::run(&dir, cmd, cli.json).await?,
         Cmd::Skill { cmd } => manage::skill_cmd(cmd, cli.json)?,
         Cmd::Ssh { cmd } => manage::ssh(&dir, cmd, cli.json).await?,
         Cmd::Fs(cmd) => return fs::run(cmd, &dir, cli.json).await,

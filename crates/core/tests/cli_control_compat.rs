@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use p2pcli_core::control::{ConnectedInfo, ControlMode, LocalInfo, PasswordAction, Reply, Request, ServerMeta};
 use p2pcli_core::headless::{load_relay_pool, read_config_object, save_relay_pool, set_config_key, unset_config_key};
+use p2pcli_core::modules::{ModuleId, ModuleRuntimeState, builtin_descriptors};
 use p2pcli_core::path::{PathInfo, PathKind};
 use p2pcli_core::relay::parse_relay_entry_str;
 use serde_json::json;
@@ -212,4 +213,74 @@ fn cli_config_and_relay_writes_preserve_gui_keys() {
     assert!(after.get("relay_pool").is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn optional_module_control_messages_roundtrip_and_keep_defaults() {
+    let list_req = Request::ModuleList;
+    let list_json = serde_json::to_string(&list_req).unwrap();
+    assert!(list_json.contains(r#""cmd":"module_list""#));
+    assert!(matches!(
+        serde_json::from_str::<Request>(&list_json).unwrap(),
+        Request::ModuleList
+    ));
+
+    let raw_toggle = r#"{"cmd":"module_set_enabled","id":"external_sync","enabled":true}"#;
+    match serde_json::from_str::<Request>(raw_toggle).unwrap() {
+        Request::ModuleSetEnabled {
+            id,
+            enabled,
+            risk_acknowledged,
+            purge,
+        } => {
+            assert_eq!(id, ModuleId::ExternalSync);
+            assert!(enabled);
+            assert_eq!(risk_acknowledged, None);
+            assert!(!purge);
+        }
+        other => panic!("unexpected parsed request: {other:?}"),
+    }
+
+    let purge_req = Request::ModulePurge {
+        id: ModuleId::AgentQuota,
+    };
+    let purge_json = serde_json::to_string(&purge_req).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<Request>(&purge_json).unwrap(),
+        Request::ModulePurge {
+            id: ModuleId::AgentQuota
+        }
+    ));
+
+    let status_req = Request::ModuleStatus { id: None };
+    let status_json = serde_json::to_string(&status_req).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<Request>(&status_json).unwrap(),
+        Request::ModuleStatus { id: None }
+    ));
+
+    let descriptors = builtin_descriptors();
+    assert!(descriptors.iter().all(|d| !d.default_enabled));
+
+    let view = p2pcli_core::modules::ModuleView {
+        descriptor: descriptors[0].clone(),
+        enabled: false,
+        risk_acknowledged: false,
+        state: ModuleRuntimeState::Stopped,
+        active_tasks: 0,
+        started_at: None,
+        updated_at: None,
+        last_error: None,
+        data_exists: false,
+        data_bytes: 0,
+        host_running: true,
+    };
+    let reply_json = serde_json::to_string(&Reply::Modules {
+        modules: vec![view.clone()],
+    })
+    .unwrap();
+    match serde_json::from_str::<Reply>(&reply_json).unwrap() {
+        Reply::Modules { modules } => assert_eq!(modules, vec![view]),
+        other => panic!("unexpected parsed reply: {other:?}"),
+    }
 }

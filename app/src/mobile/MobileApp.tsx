@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowDown, ArrowUp, ChevronLeft, LoaderCircle } from "lucide-react";
-import { api, type FileRequest, type HostEvent, type NearbyDevice, type Overview, type PathInfo, type RecentDevice, type TermStatus, type TerminalSessionSnapshot, type Transfer } from "../api";
+import { api, type FileRequest, type HostEvent, type ModuleView, type NearbyDevice, type Overview, type PathInfo, type RecentDevice, type TermStatus, type TerminalSessionSnapshot, type Transfer } from "../api";
 import type { TerminalHandle } from "../TerminalView";
 import { toast, Toaster } from "@/components/ui/toast";
 import { Button } from "@/components/ui/button";
@@ -9,7 +9,10 @@ import { FileApproveDialog } from "../components/AppDialogs";
 import { RemarksProvider } from "../components/Remarks";
 import { SettingsPage } from "../components/SettingsPage";
 import { useConnection } from "../components/useConnection";
+import { useOptionalModules } from "../components/useOptionalModules";
 import { useUpdater } from "../components/useUpdater";
+import { resolveActiveModuleId } from "../lib/optionalModules";
+import { ModuleHostPanel } from "../modules/ModuleHostPanel";
 import { sessionTitles } from "../components/sessionText";
 import { pollConnections } from "../lib/pollConnections";
 import { ConnectSheet } from "./ConnectSheet";
@@ -56,6 +59,52 @@ export default function MobileApp() {
   const topRef = useRef(nav.top);
   topRef.current = nav.top;
   const updater = useUpdater();
+  const optionalModules = useOptionalModules();
+  const [settingsTab, setSettingsTab] = useState<string | null>(null);
+  const navBackRef = useRef(nav.back);
+  navBackRef.current = nav.back;
+
+  const currentScreen = nav.top;
+  const activeMobileModule =
+    currentScreen.name === "module"
+      ? optionalModules.modules.find(
+          (m) => m.id === currentScreen.moduleId && m.enabled && m.platforms.mobile,
+        ) ?? null
+      : null;
+
+  useEffect(() => {
+    if (
+      currentScreen.name === "module" &&
+      !optionalModules.loading &&
+      !resolveActiveModuleId(currentScreen.moduleId, optionalModules.modules, true)
+    ) {
+      navBackRef.current();
+    }
+  }, [currentScreen, optionalModules.loading, optionalModules.modules]);
+
+  const handleDisableMobileModule = useCallback(
+    async (mod: ModuleView) => {
+      try {
+        await optionalModules.setEnabled(mod.id, false);
+        toast.success(t("已停用「{{name}}」", { name: tr(mod.name) }));
+      } catch (e) {
+        toast.error(String(e));
+      }
+    },
+    [optionalModules],
+  );
+
+  const handlePurgeMobileModule = useCallback(
+    async (mod: ModuleView) => {
+      try {
+        await optionalModules.purgeData(mod.id);
+        toast.success(t("已停用并清除「{{name}}」的本机数据", { name: tr(mod.name) }));
+      } catch (e) {
+        toast.error(String(e));
+      }
+    },
+    [optionalModules],
+  );
 
   const refresh = useCallback(() => {
     api.overview().then(setOv).catch(() => {});
@@ -358,13 +407,15 @@ export default function MobileApp() {
             connecting={connection.busy ? connecting : null}
             scanning={scanning}
             transfers={transfersNode}
+            optionalModules={optionalModules.modules}
             onDevice={openDevice}
             onNearby={openNearby}
             onTerminal={goTerminal}
+            onOpenModule={(moduleId) => nav.push({ name: "module", moduleId })}
             onConnectNew={() => showConnect(true)}
             onScan={openScan}
             onScanNearby={() => void scanNearby()}
-            onSettings={() => nav.push({ name: "settings" })}
+            onSettings={() => { setSettingsTab(null); nav.push({ name: "settings" }); }}
           />
         )}
         {top.name === "device" && (() => {
@@ -393,6 +444,21 @@ export default function MobileApp() {
             />
           );
         })()}
+        {top.name === "module" && activeMobileModule && (
+          <div className="m-screen">
+            <ModuleHostPanel
+              module={activeMobileModule}
+              busy={optionalModules.busyId === activeMobileModule.id}
+              onBack={nav.back}
+              onDisable={() => void handleDisableMobileModule(activeMobileModule)}
+              onPurge={() => void handlePurgeMobileModule(activeMobileModule)}
+              onOpenSettings={() => {
+                setSettingsTab("modules");
+                nav.push({ name: "settings" });
+              }}
+            />
+          </div>
+        )}
         {top.name === "settings" && ov && (
           <div className="m-screen">
             <header className="m-nav">
@@ -402,7 +468,14 @@ export default function MobileApp() {
               <div className="m-nav-title"><span className="m-nav-name">{t("设置")}</span></div>
             </header>
             <div className="m-settings">
-              <SettingsPage ov={ov} onChanged={refresh} updater={updater} />
+              <SettingsPage
+                ov={ov}
+                onChanged={refresh}
+                updater={updater}
+                initialTab={settingsTab}
+                optionalModules={optionalModules}
+                onOpenModule={(moduleId) => nav.push({ name: "module", moduleId })}
+              />
             </div>
           </div>
         )}

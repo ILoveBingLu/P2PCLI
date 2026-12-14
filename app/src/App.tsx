@@ -33,6 +33,7 @@ import {
   shellQuote,
   type FileRequest,
   type HopRequest,
+  type ModuleId,
   type RelayEntry,
   type RelayOfferRequest,
   type RescueApprovalRequest,
@@ -87,6 +88,9 @@ import {
 import { RemoteSessions, type SessionTarget } from "./components/RemoteSessions";
 import { ScreenPermissionGuide } from "./components/ScreenPermissions";
 import { SettingsPage } from "./components/SettingsPage";
+import { useOptionalModules } from "./components/useOptionalModules";
+import { ModuleHostPanel } from "./modules/ModuleHostPanel";
+import { resolveActiveModuleId } from "./lib/optionalModules";
 import { Welcome } from "./components/Welcome";
 import { DeviceCards, homeDevices } from "./components/DeviceCards";
 import { beginTabDrag } from "./lib/tabDrag";
@@ -237,6 +241,18 @@ export default function App() {
   }, []);
   const termHandles = useRef(new Map<number, TerminalHandle>());
   const [sessionTarget, setSessionTarget] = useState<SessionTarget | null>(null);
+  const [activeModuleId, setActiveModuleId] = useState<ModuleId | null>(null);
+  const [settingsTab, setSettingsTab] = useState<string | null>(null);
+  const optionalModules = useOptionalModules();
+  const resolvedModuleId = resolveActiveModuleId(activeModuleId, optionalModules.modules, false);
+  const activeModule = resolvedModuleId
+    ? optionalModules.modules.find((mod) => mod.id === resolvedModuleId) ?? null
+    : null;
+  useEffect(() => {
+    if (activeModuleId && resolvedModuleId === null) {
+      setActiveModuleId(null);
+    }
+  }, [activeModuleId, resolvedModuleId]);
   // ?view=settings 直接打开设置（开发预览截图用，和 view=collab 一样）
   const [showSettings, setShowSettings] = useState(() => new URLSearchParams(location.search).get("view") === "settings");
   const [showCollaboration, setShowCollaboration] = useState(() => {
@@ -496,11 +512,11 @@ export default function App() {
   // 远程会话里的 AI 等你确认、干完活时提醒；正看着的那个会话不打扰
   useAgentAlerts(
     ov,
-    (endpointId, sessionId) => !showSettings && !sessionTarget &&
+    (endpointId, sessionId) => !showSettings && !sessionTarget && !activeModule &&
       activeTab?.info.endpoint_id === endpointId && activeTab.sessionId === sessionId,
     (endpointId, sessionId) => {
       const tab = tabs.find((tab) => tab.info.endpoint_id === endpointId && tab.sessionId === sessionId && tab.state !== "closed");
-      return tab ? () => { setShowSettings(false); setShowCollaboration(false); setSessionTarget(null); setActiveKey(tab.key); } : null;
+      return tab ? () => { setShowSettings(false); setShowCollaboration(false); setSessionTarget(null); setActiveModuleId(null); setActiveKey(tab.key); } : null;
     },
   );
   /** 标签、底部栏和侧边栏使用同一份实时快照，不再各自猜测当前状态。 */
@@ -509,7 +525,7 @@ export default function App() {
     if (!tab.sessionId || tab.state === "closed" || !snapshot?.sessions || snapshot.error) return null;
     return snapshot.sessions.find((s) => s.id === tab.sessionId)?.agent ?? null;
   };
-  const activeAgent = activeTab?.state === "open" && !showSettings && !sessionTarget ? tabAgent(activeTab) : null;
+  const activeAgent = activeTab?.state === "open" && !showSettings && !sessionTarget && !activeModule ? tabAgent(activeTab) : null;
   const hideComposer = (hidden: boolean) => {
     setComposerHidden(hidden);
     try { localStorage.setItem("p2pcli.composer.hidden", hidden ? "1" : "0"); } catch { /* 记不住也能用 */ }
@@ -646,10 +662,11 @@ export default function App() {
     if (existing) {
       if (!keepConnection && existing.connId !== connId && !tabs.some((tab) => tab.connId === connId))
         void api.disconnect(connId).catch((e) => toast.error(String(e)));
-      setActiveKey(existing.key); setSessionTarget(null); setShowSettings(false); return existing.key;
+      setActiveKey(existing.key); setSessionTarget(null); setActiveModuleId(null); setShowSettings(false); return existing.key;
     }
     // A restored session gets a fresh view; remove the stale disconnected view of that same session.
     setSessionTarget(null);
+    setActiveModuleId(null);
     setShowSettings(false);
     const key = tabSeq.current++;
     setTabs((ts) => [
@@ -778,6 +795,7 @@ export default function App() {
       }
     }
     setShowSettings(false);
+    setActiveModuleId(null);
     refresh();
     toast.success(t("已连接 {{name}}", { name: info.name }));
   };
@@ -1244,6 +1262,7 @@ export default function App() {
     if (sessionTarget && sessionTarget.connId !== target.connId && !tabs.some((tab) => tab.connId === sessionTarget.connId))
       void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
     setSessionTarget(target);
+    setActiveModuleId(null);
     setShowSettings(false);
   };
   // ---- 分屏 ----
@@ -1390,10 +1409,10 @@ export default function App() {
         localDeviceOpen={showLocalDevice}
         onLocalDeviceOpenChange={setShowLocalDevice}
         onDiag={() => setShowDiag(true)}
-        onSettings={() => { setShowCollaboration(false); setShowSettings(true); }}
+        onSettings={() => { setShowCollaboration(false); setSettingsTab(null); setShowSettings(true); }}
         settingsEnabled={!!ov}
         sidebarOpen={sidebar.open}
-        onBack={showSettings ? () => setShowSettings(false) : undefined}
+        onBack={showSettings ? () => { setShowSettings(false); setSettingsTab(null); } : undefined}
         onToggleSidebar={sidebar.toggle}
         connectionAction={
           <>
@@ -1438,6 +1457,14 @@ export default function App() {
         paths={paths}
         activeKey={activeKey}
         sessionTarget={sessionTarget}
+        optionalModules={optionalModules.modules}
+        activeModuleId={resolvedModuleId}
+        onSelectModule={(id) => {
+          setActiveModuleId(id);
+          setSessionTarget(null);
+          setShowSettings(false);
+          setShowCollaboration(false);
+        }}
         forwards={forwards}
         reverses={reverses}
         clipSyncEndpoints={clipSyncEndpoints}
@@ -1448,7 +1475,7 @@ export default function App() {
         onSelectTab={(key) => {
           if (sessionTarget && !tabs.some((tab) => tab.connId === sessionTarget.connId))
             void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
-          setActiveKey(key); setSessionTarget(null); setShowSettings(false);
+          setActiveKey(key); setSessionTarget(null); setActiveModuleId(null); setShowSettings(false);
         }}
         onConnect={connectByCode}
         onConnectLan={connectLan}
@@ -1470,9 +1497,49 @@ export default function App() {
           </div>
         )}
         {showSettings && ov && (
-          <SettingsPage ov={ov} onChanged={refresh} updater={updater} onOpenDiag={() => setShowDiag(true)} />
+          <SettingsPage
+            ov={ov}
+            onChanged={refresh}
+            updater={updater}
+            onOpenDiag={() => setShowDiag(true)}
+            initialTab={settingsTab}
+            optionalModules={optionalModules}
+            onOpenModule={(id) => {
+              setActiveModuleId(id);
+              setSessionTarget(null);
+              setShowSettings(false);
+              setShowCollaboration(false);
+            }}
+          />
         )}
         {!showSettings && <CollaborationDrawer />}
+        {!showSettings && !sessionTarget && activeModule && (
+          <ModuleHostPanel
+            module={activeModule}
+            busy={optionalModules.busyId === activeModule.id}
+            onBack={() => setActiveModuleId(null)}
+            onDisable={() => {
+              void optionalModules.setEnabled(activeModule.id, false)
+                .then(() => {
+                  setActiveModuleId(null);
+                  toast.success(t("已停用「{{name}}」", { name: tr(activeModule.name) }));
+                })
+                .catch((e) => toast.error(String(e)));
+            }}
+            onPurge={() => {
+              void optionalModules.purgeData(activeModule.id)
+                .then(() => {
+                  setActiveModuleId(null);
+                  toast.success(t("已停用并清除「{{name}}」的本机数据", { name: tr(activeModule.name) }));
+                })
+                .catch((e) => toast.error(String(e)));
+            }}
+            onOpenSettings={() => {
+              setSettingsTab("modules");
+              setShowSettings(true);
+            }}
+          />
+        )}
         {!showSettings && sessionTarget && (
           <RemoteSessions
             key={sessionTarget.connId}
@@ -1493,7 +1560,7 @@ export default function App() {
             onEnded={(id) => sessionEnded(sessionTarget.info.endpoint_id, id)}
           />
         )}
-        <div className="workspace-content" hidden={showSettings || !!sessionTarget}>
+        <div className="workspace-content" hidden={showSettings || !!sessionTarget || !!activeModule}>
           <Tabs
             selectedKey={activeKey === null ? "home" : split ? "panes" : String(activeKey)}
             onSelectionChange={(key) => {
@@ -1681,8 +1748,8 @@ export default function App() {
                     connId={tab.connId}
                     sessionId={tab.sessionId}
                     tmuxWheel={tab.info.platform !== "windows"}
-                    active={!showSettings && !sessionTarget && tab.key === activeKey}
-                    visible={!showSettings && !sessionTarget && shown}
+                    active={!showSettings && !sessionTarget && !activeModule && tab.key === activeKey}
+                    visible={!showSettings && !sessionTarget && !activeModule && shown}
                     onReady={(termId, sessionId) => {
                       const waiting = pendingTabReady.current.get(tab.key);
                       if (waiting) {
@@ -1708,8 +1775,8 @@ export default function App() {
                   />
                   {tab.state === "open" && tab.sessionId && (
                     <AgentLauncher key={`${tab.connId}:${tab.sessionId}`} connId={tab.connId} sessionId={tab.sessionId}
-                      active={!showSettings && !sessionTarget && tab.key === activeKey}
-                      visible={!showSettings && !sessionTarget && tab.key === activeKey && !!promptReady[tab.key]
+                      active={!showSettings && !sessionTarget && !activeModule && tab.key === activeKey}
+                      visible={!showSettings && !sessionTarget && !activeModule && tab.key === activeKey && !!promptReady[tab.key]
                         && !liveSessions[tab.connId]?.error && !tabAgent(tab)
                         && liveSessions[tab.connId]?.sessions?.find((s) => s.id === tab.sessionId)?.details?.shell_ready === true}
                       canLaunch={() => termHandles.current.get(tab.key)?.canLaunch() ?? false}
@@ -1769,7 +1836,7 @@ export default function App() {
                 );
               })}
               {/* 右侧悬浮：代码编辑器（单独的窗口）、端口转发。不占标签栏，也不挡终端的字 */}
-              {activeTab && activeTab.state === "open" && !showSettings && !sessionTarget && (
+              {activeTab && activeTab.state === "open" && !showSettings && !sessionTarget && !activeModule && (
                 <div className="terminal-dock dark terminal-scope" role="toolbar" aria-label={t("设备工具")}>
                   <Button variant="ghost" size="icon-sm" className="terminal-dock-button" aria-label={t("代码编辑器")}
                     title={t("在单独的窗口里打开代码编辑器，直接编辑这台设备上的文件")} onClick={() => openEditor(activeTab)}>

@@ -1859,6 +1859,51 @@ mockIPC(
           message: null,
           offer: { url: "https://127.0.0.1:9443", name: "预览好友中继", token: "frt1.preview", allow_screen: true },
         };
+      case "modules_list":
+        return [
+          {
+            id: "external_sync",
+            name: "外置加密同步与二次验证",
+            summary:
+              "通过您自备的纯凭证存储（R2/S3、GitHub 私有仓库、WebDAV 或同步目录）与单锚点 P2P 通道加密同步设备名单、备注与自建中继；官方零托管，新设备入网需经自托管二次验证。",
+            risk_notice:
+              "启用后将允许本机在您主动配置外置存储或单锚点同步后读写本地模块目录并发起加密网络同步。所有数据在本地完成端到端加密，P2PCLI 官方不保存任何账号，且绝不同步本机私钥或第三方登录凭证。",
+            default_enabled: false,
+            platforms: { desktop: true, mobile: true },
+            capabilities: { background_tasks: true, network_access: true, local_file_read: true },
+            enabled: false,
+            risk_acknowledged: false,
+            state: "stopped",
+            active_tasks: 0,
+            started_at: null,
+            updated_at: null,
+            last_error: null,
+            data_exists: false,
+            data_bytes: 0,
+            host_running: true,
+          },
+          {
+            id: "agent_quota",
+            name: "跨机 Agent 配额总览",
+            summary:
+              "在一个看板里查看本机与可连通受信设备上各家命令行 AI（Claude Code、Codex、Antigravity 等）的 5 小时限额与周限快照。",
+            risk_notice:
+              "启用后可在本机与已启用此模块的受信设备之间按需同步脱敏配额摘要。默认仅被动读取本机静态文件、不发外网请求；主动 CLI 探针需后续逐项授权并受 15 分钟冷却与 403/429 熔断保护，严禁读取或传输 OAuth 令牌。",
+            default_enabled: false,
+            platforms: { desktop: true, mobile: true },
+            capabilities: { background_tasks: false, network_access: true, local_file_read: true },
+            enabled: false,
+            risk_acknowledged: false,
+            state: "stopped",
+            active_tasks: 0,
+            started_at: null,
+            updated_at: null,
+            last_error: null,
+            data_exists: false,
+            data_bytes: 0,
+            host_running: true,
+          },
+        ];
       case "respond_relay_offer":
       case "respond_hop_request":
       case "friend_hop_register_standby":

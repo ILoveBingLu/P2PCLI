@@ -361,6 +361,8 @@ pub struct Host {
     /// 好友本机共享中继引擎（严格白名单 + 防 PCDN 限速与配额熔断）
     #[cfg(feature = "host")]
     pub friend_relay: Arc<crate::friend_relay::FriendRelayManager>,
+    /// 外挂式可选子模块宿主（默认全部关闭，未启用零执行）
+    pub modules: Arc<crate::modules::ModuleHost>,
 }
 
 impl Host {
@@ -378,6 +380,7 @@ impl Host {
         let trust = Arc::new(TrustStore::open(data_dir));
         let paired = Arc::new(TrustStore::open_file(data_dir, "paired.json"));
         let connected = Arc::new(TrustStore::open_file(data_dir, "connected.json"));
+        let modules = Arc::new(crate::modules::ModuleHost::open(data_dir));
         #[cfg(feature = "host")]
         let friend_relay = {
             let local_ep: EndpointId = local_key
@@ -422,6 +425,7 @@ impl Host {
             web_window: crate::web_window::WebWindowManager::new(data_dir),
             #[cfg(feature = "host")]
             friend_relay,
+            modules,
         }
     }
 
@@ -845,6 +849,23 @@ impl Host {
                         }
                     }
                     PresenceReq::RelayShare { .. } => PresenceResp::NotPaired,
+                    // 可选子模块探针：仅当对方已配对/受信且本机已启用该模块时回应；未启用直接关流不泄漏
+                    PresenceReq::ModuleProbe { module_id, payload }
+                        if host.trust.contains(&remote) || host.paired.contains(&remote) =>
+                    {
+                        let Ok(id) = module_id.parse::<crate::modules::ModuleId>() else {
+                            return;
+                        };
+                        let Some(resp_payload) = host.modules.handle_probe(id, &owner, payload) else {
+                            return;
+                        };
+                        PresenceResp::ModuleProbe {
+                            module_id,
+                            available: true,
+                            payload: resp_payload,
+                        }
+                    }
+                    PresenceReq::ModuleProbe { .. } => PresenceResp::NotPaired,
                 };
                 if write_json(&mut send, &resp).await.is_ok() {
                     let _ = send.finish();

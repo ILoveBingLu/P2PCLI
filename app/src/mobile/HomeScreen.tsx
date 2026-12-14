@@ -1,14 +1,15 @@
 import type { ReactNode } from "react";
-import { ChevronRight, LoaderCircle, Plus, RefreshCw, ScanLine, Settings, TerminalSquare, TriangleAlert } from "lucide-react";
+import { ChevronRight, LoaderCircle, Plus, Puzzle, RefreshCw, ScanLine, Settings, TerminalSquare, TriangleAlert } from "lucide-react";
 import logo from "@/assets/logo.svg";
-import type { AgentInfo, NearbyDevice, Overview, PathInfo, RecentDevice, TerminalSessionSnapshot } from "../api";
+import type { AgentInfo, ModuleId, ModuleView, NearbyDevice, Overview, PathInfo, RecentDevice, TerminalSessionSnapshot } from "../api";
 import { Button } from "@/components/ui/button";
 import { PlatformIcon } from "../components/PlatformIcon";
 import { AgentIcon, AgentStateLabel } from "../components/Agent";
 import { useRemarks } from "../components/Remarks";
 import { dedupeNearby, disambiguateLabels } from "@/lib/deviceList";
+import { enabledOptionalModules } from "@/lib/optionalModules";
 import { presence, waitingCount, type Conn, type Term } from "./model";
-import { t } from "@/i18n";
+import { t, tr } from "@/i18n";
 
 export interface TermRow {
   term: Term;
@@ -17,7 +18,7 @@ export interface TermRow {
   agent: AgentInfo | null;
 }
 
-export function HomeScreen({ ov, conns, terms, liveSessions, paths, connecting, scanning, transfers, onDevice, onNearby, onTerminal, onConnectNew, onScan, onScanNearby, onSettings }: {
+export function HomeScreen({ ov, conns, terms, liveSessions, paths, connecting, scanning, transfers, optionalModules, onDevice, onNearby, onTerminal, onOpenModule, onConnectNew, onScan, onScanNearby, onSettings }: {
   ov: Overview | null;
   conns: Record<string, Conn>;
   terms: TermRow[];
@@ -28,9 +29,11 @@ export function HomeScreen({ ov, conns, terms, liveSessions, paths, connecting, 
   scanning: boolean;
   /** 正在收发的文件 */
   transfers: ReactNode;
+  optionalModules?: readonly ModuleView[];
   onDevice: (device: RecentDevice) => void;
   onNearby: (device: NearbyDevice) => void;
   onTerminal: (key: number) => void;
+  onOpenModule?: (id: ModuleId) => void;
   onConnectNew: () => void;
   onScan: () => void;
   onScanNearby: () => void;
@@ -198,6 +201,34 @@ export function HomeScreen({ ov, conns, terms, liveSessions, paths, connecting, 
             </section>
           </>
         )}
+        {(() => {
+          const enabledModules = enabledOptionalModules(optionalModules ?? [], true);
+          if (enabledModules.length === 0) return null;
+          return (
+            <section className="m-section" aria-labelledby="m-modules">
+              <h2 id="m-modules" className="m-section-title">{t("可选子模块")}</h2>
+              <div className="m-group">
+                {enabledModules.map((mod) => (
+                  <button
+                    key={mod.id}
+                    type="button"
+                    className="m-row"
+                    onClick={() => onOpenModule?.(mod.id)}
+                  >
+                    <span className="m-row-icon">
+                      <Puzzle aria-hidden="true" />
+                    </span>
+                    <span className="m-row-text">
+                      <span className="m-row-title">{tr(mod.name)}</span>
+                      <span className="m-row-sub">{tr(mod.summary)}</span>
+                    </span>
+                    <ChevronRight className="m-row-chevron" aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            </section>
+          );
+        })()}
       </div>
       {!empty && (
         <div className="m-bottom-bar">

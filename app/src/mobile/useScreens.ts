@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ModuleId } from "../api";
 
 export type Screen =
   | { name: "home" }
   | { name: "device"; endpointId: string }
   | { name: "terminal"; key: number }
+  | { name: "module"; moduleId: ModuleId }
   | { name: "settings" };
 
 /**

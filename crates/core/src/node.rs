@@ -299,6 +299,12 @@ impl Node {
             tokio::spawn(async move { node.share_relays_if_changed().await });
         }
         crate::collaboration::delivery::start(self);
+        self.host.modules.start_enabled();
+    }
+
+    /// 可选子模块宿主入口
+    pub fn modules(&self) -> &Arc<crate::modules::ModuleHost> {
+        &self.host.modules
     }
 
     #[cfg(feature = "host")]
@@ -1467,6 +1473,7 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        self.host.modules.shutdown().await;
         self.stop_rendezvous().await;
         #[cfg(feature = "host")]
         self.host.friend_relay.stop().await;

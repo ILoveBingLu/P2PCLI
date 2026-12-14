@@ -25,6 +25,7 @@ pub mod http_proxy;
 pub mod identity;
 pub mod lan;
 pub mod lsp;
+pub mod modules;
 pub mod natpredict;
 pub mod net_env;
 pub mod node;

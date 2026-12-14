@@ -343,6 +343,37 @@ export interface WebWindowStartedView {
 }
 export type LspEventView = { kind: "message"; message: string } | { kind: "closed"; reason: string | null };
 
+export type ModuleId = "external_sync" | "agent_quota";
+export interface ModulePlatforms {
+  desktop: boolean;
+  mobile: boolean;
+}
+export interface ModuleCapabilities {
+  background_tasks: boolean;
+  network_access: boolean;
+  local_file_read: boolean;
+}
+export type ModuleRuntimeState = "stopped" | "running" | "failed";
+export interface ModuleView {
+  id: ModuleId;
+  name: string;
+  summary: string;
+  risk_notice?: string | null;
+  default_enabled: boolean;
+  platforms: ModulePlatforms;
+  capabilities: ModuleCapabilities;
+  enabled: boolean;
+  risk_acknowledged: boolean;
+  state: ModuleRuntimeState;
+  active_tasks: number;
+  started_at: number | null;
+  updated_at: number | null;
+  last_error: string | null;
+  data_exists: boolean;
+  data_bytes: number;
+  host_running: boolean;
+}
+
 export interface OpenedTerminal { term_id: number; session_id: string }
 
 export interface Connected {
@@ -2030,6 +2061,15 @@ export const api = {
   rescueKickViewer: (viewerId: number) =>
     invoke<boolean>("rescue_kick_viewer", { viewerId }),
   rescueRevoke: () => invoke<RescueStatusView>("rescue_revoke"),
+  modulesList: () => invoke<ModuleView[]>("modules_list"),
+  modulesGet: (id: ModuleId) => invoke<ModuleView>("modules_get", { id }),
+  modulesSetEnabled: (id: ModuleId, enabled: boolean, riskAcknowledged?: boolean | null) =>
+    invoke<ModuleView>("modules_set_enabled", {
+      id,
+      enabled,
+      riskAcknowledged: riskAcknowledged ?? null,
+    }),
+  modulesPurgeData: (id: ModuleId) => invoke<ModuleView>("modules_purge_data", { id }),
   restart: () => invoke("restart"),
 };
 
