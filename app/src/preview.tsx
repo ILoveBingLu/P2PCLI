@@ -1,7 +1,17 @@
 // 开发用：浏览器里假数据渲染界面，看排版。不进正式包。
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { Overview, SettingsView, SystemPermission, TerminalSession, Transfer } from "./api";
+import type {
+  AgentQuotaConfig,
+  ModuleId,
+  ModuleView,
+  Overview,
+  QuotaOverview,
+  SettingsView,
+  SystemPermission,
+  TerminalSession,
+  Transfer,
+} from "./api";
 import type {
   CollaborationArtifact, CollaborationMember, CollaborationProject, CollaborationReply,
   CollaborationSession, CollaborationTask, CollaborationAction, CollaborationDelivery, CollaborationRequest, CollaborationEvent, SessionRef,
@@ -877,6 +887,234 @@ const sample = [
 
 let previewScanCancel: (() => void) | null = null;
 let previewScanCount = 0;
+
+const previewQuotaModuleEnabled = s === "agent-quota" || s === "agent-quota-403";
+const previewModulesState: ModuleView[] = [
+  {
+    id: "external_sync",
+    name: "外置加密同步与二次验证",
+    summary:
+      "通过您自备的纯凭证存储（R2/S3、GitHub 私有仓库、WebDAV 或同步目录）与单锚点 P2P 通道加密同步设备名单、备注与自建中继；官方零托管，新设备入网需经自托管二次验证。",
+    risk_notice:
+      "启用后将允许本机在您主动配置外置存储或单锚点同步后读写本地模块目录并发起加密网络同步。所有数据在本地完成端到端加密，P2PCLI 官方不保存任何账号，且绝不同步本机私钥或第三方登录凭证。",
+    default_enabled: false,
+    platforms: { desktop: true, mobile: true },
+    capabilities: { background_tasks: true, network_access: true, local_file_read: true },
+    enabled: false,
+    risk_acknowledged: false,
+    state: "stopped",
+    active_tasks: 0,
+    started_at: null,
+    updated_at: null,
+    last_error: null,
+    data_exists: false,
+    data_bytes: 0,
+    host_running: true,
+  },
+  {
+    id: "agent_quota",
+    name: "跨机 Agent 配额总览",
+    summary:
+      "在一个看板里查看本机与可连通受信设备上各家命令行 AI（Claude Code、Codex、Antigravity 等）的 5 小时限额与周限快照。",
+    risk_notice:
+      "启用后可在本机与已启用此模块的受信设备之间按需同步脱敏配额摘要。默认仅被动读取本机静态文件、不发外网请求；主动 CLI 探针需后续逐项授权并受 15 分钟冷却与 403/429 熔断保护，严禁读取或传输 OAuth 令牌。",
+    default_enabled: false,
+    platforms: { desktop: true, mobile: true },
+    capabilities: { background_tasks: false, network_access: true, local_file_read: true },
+    enabled: previewQuotaModuleEnabled,
+    risk_acknowledged: previewQuotaModuleEnabled,
+    state: previewQuotaModuleEnabled ? "running" : "stopped",
+    active_tasks: 0,
+    started_at: previewQuotaModuleEnabled ? Math.floor(Date.now() / 1000) : null,
+    updated_at: previewQuotaModuleEnabled ? Math.floor(Date.now() / 1000) : null,
+    last_error: null,
+    data_exists: false,
+    data_bytes: 0,
+    host_running: true,
+  },
+];
+
+let previewQuotaConfig: AgentQuotaConfig = {
+  tier1_providers: { antigravity: { enabled: true } },
+  auto_refresh_enabled: false,
+  auto_refresh_interval_secs: 900,
+  min_cooldown_secs: 900,
+};
+
+let previewBreakerTripped = s === "agent-quota-403";
+
+function buildPreviewQuotaOverview(): QuotaOverview {
+  const now = Math.floor(Date.now() / 1000);
+  const quotaMod = previewModulesState.find((m) => m.id === "agent_quota");
+  const enabled = quotaMod?.enabled ?? false;
+  if (!enabled) {
+    return {
+      module_enabled: false,
+      generated_at: now,
+      config: previewQuotaConfig,
+      snapshots: [],
+      peers: [],
+      refresh_outcome: { attempted: false, skipped_reasons: [] },
+    };
+  }
+  const agyAuthorized = previewQuotaConfig.tier1_providers.antigravity?.enabled ?? false;
+  return {
+    module_enabled: true,
+    generated_at: now,
+    config: previewQuotaConfig,
+    refresh_outcome: {
+      attempted: false,
+      skipped_reasons: previewBreakerTripped ? ["antigravity:breaker_403"] : [],
+    },
+    peers: [
+      {
+        endpoint_id: "x",
+        device_name: "工作室 Mac mini",
+        platform: "macos",
+        state: "ok",
+        snapshot_count: 2,
+        collected_at: now - 45,
+      },
+      {
+        endpoint_id: "y",
+        device_name: "办公室 PC",
+        platform: "windows",
+        state: "old_version_or_unsupported",
+        snapshot_count: 0,
+        collected_at: now - 45,
+      },
+    ],
+    snapshots: [
+      {
+        endpoint_id: ov.endpoint_id,
+        device_name: ov.name,
+        platform: ov.platform,
+        agent_kind: "claude",
+        agent_name: "Claude Code",
+        windows: [
+          { group: null, label: "5 小时", minutes: 300, used_percent: 34.0, resets_at: now + 3 * 3600 + 25 * 60 },
+          { group: null, label: "7 天", minutes: 10080, used_percent: 62.5, resets_at: now + 4 * 86400 },
+        ],
+        source_tier: "passive_file",
+        availability: "ok",
+        collected_at: now - 120,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: null,
+        is_local: true,
+      },
+      {
+        endpoint_id: ov.endpoint_id,
+        device_name: ov.name,
+        platform: ov.platform,
+        agent_kind: "codex",
+        agent_name: "Codex",
+        windows: [
+          { group: null, label: "5 小时", minutes: 300, used_percent: 42.5, resets_at: now + 2 * 3600 + 10 * 60 },
+          { group: null, label: "7 天", minutes: 10080, used_percent: 18.0, resets_at: now + 5 * 86400 },
+        ],
+        source_tier: "passive_file",
+        availability: "ok",
+        collected_at: now - 90,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: null,
+        is_local: true,
+      },
+      {
+        endpoint_id: ov.endpoint_id,
+        device_name: ov.name,
+        platform: ov.platform,
+        agent_kind: "antigravity",
+        agent_name: "Antigravity CLI",
+        windows: agyAuthorized
+          ? [
+              { group: "Gemini Models", label: "5 小时", minutes: 300, used_percent: 5.1, resets_at: now + 4 * 3600 + 17 * 60 },
+              { group: "Gemini Models", label: "7 天", minutes: 10080, used_percent: 12.4, resets_at: now + 5 * 86400 + 8 * 3600 },
+              { group: "Claude and GPT models", label: "5 小时", minutes: 300, used_percent: 0.0, resets_at: null },
+              { group: "Claude and GPT models", label: "7 天", minutes: 10080, used_percent: 0.0, resets_at: null },
+            ]
+          : [],
+        source_tier: "official_cli",
+        availability: previewBreakerTripped
+          ? "breaker_tripped"
+          : agyAuthorized
+            ? "ok"
+            : "not_authorized",
+        collected_at: agyAuthorized ? now - 180 : null,
+        stale: false,
+        breaker_state: previewBreakerTripped
+          ? { kind: "tripped403", tripped_at: now - 300, reason_code: "tos_or_forbidden_403" }
+          : { kind: "normal" },
+        cooldown_until: agyAuthorized && !previewBreakerTripped ? now + 720 : null,
+        tier1_authorized: agyAuthorized,
+        last_error_code: previewBreakerTripped ? "tos_or_forbidden_403" : null,
+        is_local: true,
+      },
+      {
+        endpoint_id: ov.endpoint_id,
+        device_name: ov.name,
+        platform: ov.platform,
+        agent_kind: "gemini",
+        agent_name: "Gemini CLI",
+        windows: [],
+        source_tier: "passive_file",
+        availability: "unsupported_passive",
+        collected_at: null,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: "gemini_no_passive_file",
+        is_local: true,
+      },
+      {
+        endpoint_id: "x",
+        device_name: "工作室 Mac mini",
+        platform: "macos",
+        agent_kind: "claude",
+        agent_name: "Claude Code",
+        windows: [
+          { group: null, label: "5 小时", minutes: 300, used_percent: 82.0, resets_at: now + 90 * 60 },
+          { group: null, label: "7 天", minutes: 10080, used_percent: 45.0, resets_at: now + 3 * 86400 },
+        ],
+        source_tier: "passive_file",
+        availability: "ok",
+        collected_at: now - 7500,
+        stale: true,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: null,
+        is_local: false,
+      },
+      {
+        endpoint_id: "x",
+        device_name: "工作室 Mac mini",
+        platform: "macos",
+        agent_kind: "codex",
+        agent_name: "Codex",
+        windows: [
+          { group: null, label: "5 小时", minutes: 300, used_percent: 15.0, resets_at: now + 4 * 3600 },
+          { group: null, label: "7 天", minutes: 10080, used_percent: 30.0, resets_at: now + 6 * 86400 },
+        ],
+        source_tier: "passive_file",
+        availability: "ok",
+        collected_at: now - 240,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: null,
+        is_local: false,
+      },
+    ],
+  };
+}
 // 扫码时网页是透明的，后面垫一张假的“相机画面”，看得出哪里透明
 if (s.startsWith("scan")) {
   const camera = document.createElement("div");
@@ -1860,50 +2098,68 @@ mockIPC(
           offer: { url: "https://127.0.0.1:9443", name: "预览好友中继", token: "frt1.preview", allow_screen: true },
         };
       case "modules_list":
-        return [
-          {
-            id: "external_sync",
-            name: "外置加密同步与二次验证",
-            summary:
-              "通过您自备的纯凭证存储（R2/S3、GitHub 私有仓库、WebDAV 或同步目录）与单锚点 P2P 通道加密同步设备名单、备注与自建中继；官方零托管，新设备入网需经自托管二次验证。",
-            risk_notice:
-              "启用后将允许本机在您主动配置外置存储或单锚点同步后读写本地模块目录并发起加密网络同步。所有数据在本地完成端到端加密，P2PCLI 官方不保存任何账号，且绝不同步本机私钥或第三方登录凭证。",
-            default_enabled: false,
-            platforms: { desktop: true, mobile: true },
-            capabilities: { background_tasks: true, network_access: true, local_file_read: true },
-            enabled: false,
-            risk_acknowledged: false,
-            state: "stopped",
-            active_tasks: 0,
-            started_at: null,
-            updated_at: null,
-            last_error: null,
-            data_exists: false,
-            data_bytes: 0,
-            host_running: true,
-          },
-          {
-            id: "agent_quota",
-            name: "跨机 Agent 配额总览",
-            summary:
-              "在一个看板里查看本机与可连通受信设备上各家命令行 AI（Claude Code、Codex、Antigravity 等）的 5 小时限额与周限快照。",
-            risk_notice:
-              "启用后可在本机与已启用此模块的受信设备之间按需同步脱敏配额摘要。默认仅被动读取本机静态文件、不发外网请求；主动 CLI 探针需后续逐项授权并受 15 分钟冷却与 403/429 熔断保护，严禁读取或传输 OAuth 令牌。",
-            default_enabled: false,
-            platforms: { desktop: true, mobile: true },
-            capabilities: { background_tasks: false, network_access: true, local_file_read: true },
-            enabled: false,
-            risk_acknowledged: false,
-            state: "stopped",
-            active_tasks: 0,
-            started_at: null,
-            updated_at: null,
-            last_error: null,
-            data_exists: false,
-            data_bytes: 0,
-            host_running: true,
-          },
-        ];
+        return previewModulesState.map((m) => ({ ...m }));
+      case "modules_get":
+        return previewModulesState.find((m) => m.id === (args as { id: ModuleId }).id) ?? previewModulesState[0];
+      case "modules_set_enabled": {
+        const { id, enabled, riskAcknowledged } = args as { id: ModuleId; enabled: boolean; riskAcknowledged?: boolean | null };
+        const mod = previewModulesState.find((m) => m.id === id);
+        if (mod) {
+          mod.enabled = enabled;
+          if (riskAcknowledged != null) mod.risk_acknowledged = riskAcknowledged;
+          mod.state = enabled ? "running" : "stopped";
+          mod.updated_at = Math.floor(Date.now() / 1000);
+        }
+        emit("modules-changed", {});
+        return mod ? { ...mod } : previewModulesState[0];
+      }
+      case "modules_purge_data": {
+        const { id } = args as { id: ModuleId };
+        const mod = previewModulesState.find((m) => m.id === id);
+        if (mod) {
+          mod.enabled = false;
+          mod.risk_acknowledged = false;
+          mod.state = "stopped";
+          mod.data_exists = false;
+          mod.data_bytes = 0;
+        }
+        emit("modules-changed", {});
+        return mod ? { ...mod } : previewModulesState[0];
+      }
+      case "agent_quota_overview":
+        return buildPreviewQuotaOverview();
+      case "agent_quota_set_provider_enabled": {
+        const { provider, enabled } = args as { provider: string; enabled: boolean };
+        previewQuotaConfig = {
+          ...previewQuotaConfig,
+          tier1_providers: { ...previewQuotaConfig.tier1_providers, [provider]: { enabled } },
+        };
+        return previewQuotaConfig;
+      }
+      case "agent_quota_set_auto_refresh": {
+        const { enabled, intervalSecs } = args as { enabled: boolean; intervalSecs?: number | null };
+        previewQuotaConfig = {
+          ...previewQuotaConfig,
+          auto_refresh_enabled: enabled,
+          auto_refresh_interval_secs: Math.max(900, intervalSecs ?? previewQuotaConfig.auto_refresh_interval_secs),
+        };
+        return previewQuotaConfig;
+      }
+      case "agent_quota_reset_breaker":
+        previewBreakerTripped = false;
+        return previewQuotaConfig;
+      case "agent_quota_claude_guide":
+        return {
+          settings_path: "~/.claude/settings.json",
+          output_path: "~/.claude/.statusline-ratelimits.json",
+          summary:
+            "在 Claude Code 的 statusLine 脚本中将它传给状态栏的 rate_limits 与当前时间戳顺手写入本地只读快照文件；P2PCLI 仅被动读取该文件，零网络请求且完全不接触登录凭据。",
+          settings_snippet:
+            '{\n  "statusLine": {\n    "type": "command",\n    "command": "python3 -c \'import json,os,sys,time; d=json.load(sys.stdin); rl=d.get(\\"rate_limits\\"); rl and open(os.path.expanduser(\\"~/.claude/.statusline-ratelimits.json\\"),\\"w\\").write(json.dumps({\\"rate_limits\\":rl,\\"at\\":int(time.time())}))\'"\n  }\n}',
+          unix_command: "python3 -c '...'",
+          windows_command: "powershell -NoProfile -Command ...",
+          collected_example_ts: Math.floor(Date.now() / 1000),
+        };
       case "respond_relay_offer":
       case "respond_hop_request":
       case "friend_hop_register_standby":

@@ -374,6 +374,115 @@ export interface ModuleView {
   host_running: boolean;
 }
 
+export type QuotaSourceTier = "passive_file" | "official_cli";
+export type QuotaAvailability =
+  | "ok"
+  | "no_snapshot"
+  | "expired"
+  | "unsupported_passive"
+  | "not_authorized"
+  | "cli_not_found"
+  | "needs_login"
+  | "breaker_tripped"
+  | "unsupported_platform"
+  | "error";
+
+export type BreakerState =
+  | { kind: "normal" }
+  | {
+      kind: "backoff429";
+      tripped_at: number;
+      retry_after: number;
+      consecutive_hits: number;
+      tier_secs: number;
+      reason_code: string;
+    }
+  | {
+      kind: "tripped403";
+      tripped_at: number;
+      reason_code: string;
+    };
+
+export interface QuotaWindowEntry {
+  group?: string | null;
+  label?: string | null;
+  minutes: number;
+  used_percent: number;
+  resets_at?: number | null;
+}
+
+export interface AgentQuotaSnapshot {
+  endpoint_id: string;
+  device_name: string;
+  platform: string;
+  agent_kind: string;
+  agent_name: string;
+  windows: QuotaWindowEntry[];
+  source_tier: QuotaSourceTier;
+  availability: QuotaAvailability;
+  collected_at?: number | null;
+  stale: boolean;
+  breaker_state: BreakerState;
+  cooldown_until?: number | null;
+  tier1_authorized: boolean;
+  last_error_code?: string | null;
+  is_local: boolean;
+}
+
+export interface Tier1ProviderConfig {
+  enabled: boolean;
+}
+
+export interface AgentQuotaConfig {
+  tier1_providers: Record<string, Tier1ProviderConfig>;
+  auto_refresh_enabled: boolean;
+  auto_refresh_interval_secs: number;
+  min_cooldown_secs: number;
+}
+
+export type RefreshTrigger = "cached_only" | "manual" | "auto_foreground";
+
+export interface RefreshOutcome {
+  attempted: boolean;
+  skipped_reasons: string[];
+}
+
+export type RemotePeerQuotaProbeState =
+  | "ok"
+  | "module_disabled"
+  | "old_version_or_unsupported"
+  | "not_paired"
+  | "offline"
+  | "error";
+
+export interface RemotePeerQuotaStatus {
+  endpoint_id: string;
+  device_name: string;
+  platform: string;
+  state: RemotePeerQuotaProbeState;
+  snapshot_count: number;
+  collected_at: number;
+}
+
+export interface QuotaOverview {
+  module_enabled: boolean;
+  generated_at: number;
+  config: AgentQuotaConfig;
+  snapshots: AgentQuotaSnapshot[];
+  peers: RemotePeerQuotaStatus[];
+  refresh_outcome: RefreshOutcome;
+}
+
+export interface ClaudeStatusLineGuide {
+  settings_path: string;
+  output_path: string;
+  summary: string;
+  settings_snippet: string;
+  unix_command: string;
+  windows_command: string;
+  collected_example_ts: number;
+}
+
 export interface OpenedTerminal { term_id: number; session_id: string }
 
 export interface Connected {
@@ -2070,6 +2179,30 @@ export const api = {
       riskAcknowledged: riskAcknowledged ?? null,
     }),
   modulesPurgeData: (id: ModuleId) => invoke<ModuleView>("modules_purge_data", { id }),
+  agentQuotaOverview: (
+    includeRemote: boolean,
+    refresh: boolean,
+    trigger?: RefreshTrigger | null,
+  ) =>
+    invoke<QuotaOverview>("agent_quota_overview", {
+      includeRemote,
+      refresh,
+      trigger: trigger ?? null,
+    }),
+  agentQuotaSetProviderEnabled: (provider: string, enabled: boolean) =>
+    invoke<AgentQuotaConfig>("agent_quota_set_provider_enabled", {
+      provider,
+      enabled,
+    }),
+  agentQuotaSetAutoRefresh: (enabled: boolean, intervalSecs?: number | null) =>
+    invoke<AgentQuotaConfig>("agent_quota_set_auto_refresh", {
+      enabled,
+      intervalSecs: intervalSecs ?? null,
+    }),
+  agentQuotaResetBreaker: (provider: string) =>
+    invoke<AgentQuotaConfig>("agent_quota_reset_breaker", { provider }),
+  agentQuotaClaudeGuide: () =>
+    invoke<ClaudeStatusLineGuide>("agent_quota_claude_guide"),
   restart: () => invoke("restart"),
 };
 

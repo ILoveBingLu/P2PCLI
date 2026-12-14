@@ -423,8 +423,6 @@ fn spinner_line(line: &str) -> bool {
 const QUOTA_TTL: Duration = Duration::from_secs(10);
 /// 太久以前的额度快照不显示
 const QUOTA_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Codex 的会话日志只看最后这么多字节，额度每轮都会记一次
-const CODEX_TAIL_BYTES: u64 = 512 * 1024;
 
 /// 各种 AI 额度的缓存
 #[derive(Default)]
@@ -490,72 +488,9 @@ fn claude_quota(path: &Path) -> Option<AgentQuota> {
 }
 
 /// 在 sessions/年/月/日/ 里找最新的会话日志，从后往前找最后一次记下的 rate_limits
+/// （已升级为与 `agent_quota::passive` 共用 JSON 事件时间戳判定，规避 Windows NTFS mtime 延迟）。
 fn codex_quota(sessions: &Path) -> Option<AgentQuota> {
-    let file = newest_rollout(sessions)?;
-    let text = tail(&file, CODEX_TAIL_BYTES)?;
-    text.lines().rev().find_map(|line| {
-        if !line.contains("rate_limits") {
-            return None;
-        }
-        let value: serde_json::Value = serde_json::from_str(line).ok()?;
-        let limits = find_key(&value, "rate_limits")?;
-        let windows = ["primary", "secondary"]
-            .into_iter()
-            .filter_map(|key| {
-                let w = limits.get(key)?;
-                Some(QuotaWindow {
-                    minutes: w.get("window_minutes").and_then(|v| v.as_u64()).unwrap_or(0),
-                    used_percent: w.get("used_percent")?.as_f64()?,
-                    resets_at: w.get("resets_at").and_then(|v| v.as_u64()),
-                })
-            })
-            .collect::<Vec<_>>();
-        (!windows.is_empty()).then(|| AgentQuota { windows, at: modified_secs(&file) })
-    })
-}
-
-/// 日志外层的包装以后可能变，直接找 rate_limits 这一段（非空的）
-fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    match value {
-        serde_json::Value::Object(map) => map
-            .get(key)
-            .filter(|v| v.is_object())
-            .or_else(|| map.values().find_map(|v| find_key(v, key))),
-        _ => None,
-    }
-}
-
-/// 年、月、日的目录名都是数字，倒着找到第一个有 .jsonl 的日子，取里面最新改过的
-fn newest_rollout(sessions: &Path) -> Option<PathBuf> {
-    fn dirs(path: &Path) -> Vec<PathBuf> {
-        let mut list: Vec<PathBuf> = std::fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        list.sort();
-        list.reverse();
-        list
-    }
-    for year in dirs(sessions) {
-        for month in dirs(&year) {
-            for day in dirs(&month) {
-                let newest = std::fs::read_dir(&day)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-                    .max_by_key(|p| modified_secs(p));
-                if newest.is_some() {
-                    return newest;
-                }
-            }
-        }
-    }
-    None
+    crate::agent_quota::passive::codex_latest_quota_for_agents(sessions)
 }
 
 /// 文件最后这么多字节；切在半个字符上的地方换成替换符，切断的第一行解析不了会被跳过

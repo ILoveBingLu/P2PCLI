@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use p2pcli_core::agent_quota::{AgentQuotaConfig, QuotaOverview, RefreshTrigger};
 use p2pcli_core::control::{ConnectedInfo, ControlMode, LocalInfo, PasswordAction, Reply, Request, ServerMeta};
 use p2pcli_core::headless::{load_relay_pool, read_config_object, save_relay_pool, set_config_key, unset_config_key};
 use p2pcli_core::modules::{ModuleId, ModuleRuntimeState, builtin_descriptors};
@@ -283,4 +284,81 @@ fn optional_module_control_messages_roundtrip_and_keep_defaults() {
         Reply::Modules { modules } => assert_eq!(modules, vec![view]),
         other => panic!("unexpected parsed reply: {other:?}"),
     }
+}
+
+#[test]
+fn agent_quota_control_messages_roundtrip() {
+    let req = Request::QuotaOverview {
+        include_remote: true,
+        refresh: false,
+        provider: Some("claude".into()),
+        trigger: RefreshTrigger::CachedOnly,
+    };
+    let req_json = serde_json::to_string(&req).unwrap();
+    assert!(req_json.contains(r#""cmd":"quota_overview""#));
+    assert!(matches!(
+        serde_json::from_str::<Request>(&req_json).unwrap(),
+        Request::QuotaOverview {
+            include_remote: true,
+            refresh: false,
+            provider: Some(ref p),
+            trigger: RefreshTrigger::CachedOnly,
+        } if p == "claude"
+    ));
+
+    let legacy_req: Request =
+        serde_json::from_str(r#"{"cmd":"quota_overview","include_remote":true}"#).unwrap();
+    assert!(matches!(
+        legacy_req,
+        Request::QuotaOverview {
+            include_remote: true,
+            refresh: false,
+            provider: None,
+            trigger: RefreshTrigger::CachedOnly,
+        }
+    ));
+
+    let set_prov = Request::QuotaSetProvider {
+        provider: "antigravity".into(),
+        enabled: true,
+    };
+    assert!(matches!(
+        serde_json::from_str::<Request>(&serde_json::to_string(&set_prov).unwrap()).unwrap(),
+        Request::QuotaSetProvider { enabled: true, .. }
+    ));
+
+    let auto_req = Request::QuotaSetAutoRefresh {
+        enabled: true,
+        interval_secs: Some(900),
+    };
+    assert!(matches!(
+        serde_json::from_str::<Request>(&serde_json::to_string(&auto_req).unwrap()).unwrap(),
+        Request::QuotaSetAutoRefresh {
+            enabled: true,
+            interval_secs: Some(900),
+        }
+    ));
+
+    let reset_req = Request::QuotaResetBreaker {
+        provider: "antigravity".into(),
+    };
+    assert!(matches!(
+        serde_json::from_str::<Request>(&serde_json::to_string(&reset_req).unwrap()).unwrap(),
+        Request::QuotaResetBreaker { .. }
+    ));
+
+    let cfg = AgentQuotaConfig::default();
+    let cfg_reply = Reply::QuotaConfig { config: cfg.clone() };
+    assert!(matches!(
+        serde_json::from_str::<Reply>(&serde_json::to_string(&cfg_reply).unwrap()).unwrap(),
+        Reply::QuotaConfig { config } if config == cfg
+    ));
+
+    let ov_reply = Reply::QuotaOverview {
+        overview: QuotaOverview::disabled(cfg),
+    };
+    assert!(matches!(
+        serde_json::from_str::<Reply>(&serde_json::to_string(&ov_reply).unwrap()).unwrap(),
+        Reply::QuotaOverview { overview } if !overview.module_enabled
+    ));
 }

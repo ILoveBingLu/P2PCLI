@@ -21,6 +21,7 @@ mod manage;
 mod mcp;
 mod module;
 mod net;
+mod quota;
 mod runtime;
 mod shell;
 mod worker;
@@ -256,6 +257,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: module::ModuleCmd,
     },
+    /// 查看本机与跨机 Agent 配额总览、管理防封号护栏与熔断器（需启用 agent_quota 模块）
+    Quota {
+        #[command(subcommand)]
+        cmd: quota::QuotaCmd,
+    },
     /// 为本机检测到的命令行 AI（Claude Code / Codex / Gemini CLI / Antigravity / Qwen）管理 p2pcli 技能说明
     Skill {
         #[command(subcommand)]
@@ -346,6 +352,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Relay { cmd } => net::relay(&dir, cmd, cli.json).await?,
         Cmd::Config { cmd } => manage::config(&dir, cmd, cli.json).await?,
         Cmd::Module { cmd } => module::run(&dir, cmd, cli.json).await?,
+        Cmd::Quota { cmd } => quota::run(&dir, cmd, cli.json).await?,
         Cmd::Skill { cmd } => manage::skill_cmd(cmd, cli.json)?,
         Cmd::Ssh { cmd } => manage::ssh(&dir, cmd, cli.json).await?,
         Cmd::Fs(cmd) => return fs::run(cmd, &dir, cli.json).await,

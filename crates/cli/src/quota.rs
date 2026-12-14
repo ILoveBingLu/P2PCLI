@@ -1,0 +1,599 @@
+//! 跨机 Agent 配额总览命令族：`p2pcli quota list/config/allow/disallow/auto-refresh/breaker/guide`。
+//! 运行中的 GUI / 守护进程存在时走控制口；离线查询本机配额或修改护栏配置直接读写本地状态，毫秒级完成且未启用模块零开销。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use clap::{Subcommand, ValueEnum};
+use p2pcli_core::agent_quota::{
+    AgentQuotaConfig, AgentQuotaService, AgentQuotaSnapshot, BreakerState, QuotaAvailability,
+    QuotaOverview, QuotaSourceTier, QuotaWindowEntry, RefreshTrigger, RemotePeerQuotaProbeState,
+    claude_setup_guide, guard::MIN_TIER1_COOLDOWN_SECS,
+};
+use p2pcli_core::control::{self, Reply, Request};
+use p2pcli_core::identity::DeviceInfo;
+use p2pcli_core::modules::{ModuleHost, ModuleId};
+
+use crate::runtime;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GroupBy {
+    Device,
+    Agent,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ToggleState {
+    On,
+    Off,
+}
+
+#[derive(Subcommand)]
+pub enum QuotaCmd {
+    /// 查看本机与可连通受信设备上的 Agent 配额快照（默认读缓存 + 本机静态文件）
+    List {
+        /// 同时按需汇聚所有可连通且已配对设备的配额快照
+        #[arg(long)]
+        all: bool,
+        /// 触发一次受控刷新（Tier-1 官方 CLI 探针仍严格受 >=15 分钟冷却与 403/429 熔断器约束）
+        #[arg(long)]
+        refresh: bool,
+        /// 按 Agent 品牌过滤（如 claude、codex、antigravity、gemini）
+        #[arg(long)]
+        provider: Option<String>,
+        /// 展示分组方式：按机器（device）或按 Agent 品牌（agent）
+        #[arg(long, value_enum, default_value_t = GroupBy::Device)]
+        group_by: GroupBy,
+    },
+    /// 查看当前防封号护栏与 Tier-1 探针授权配置
+    Config,
+    /// 显式授权启用指定 Tier-1 官方 CLI 探针（如 antigravity）
+    Allow {
+        /// 提供方标识（目前支持 antigravity）
+        provider: String,
+    },
+    /// 关闭指定 Tier-1 官方 CLI 探针授权
+    Disallow {
+        /// 提供方标识
+        provider: String,
+    },
+    /// 开关低频前景自动刷新（最低强制间隔 >= 15 分钟，附带随机抖动）
+    AutoRefresh {
+        #[arg(value_enum)]
+        state: ToggleState,
+        /// 自动刷新间隔（分钟，至少 15）
+        #[arg(long)]
+        interval_mins: Option<u64>,
+    },
+    /// 查看或手动解除 403 / 429 熔断器
+    Breaker {
+        #[command(subcommand)]
+        cmd: BreakerCmd,
+    },
+    /// 输出 Claude Code statusLine 只读配额快照配置指引（不触碰任何凭据）
+    Guide {
+        /// 目标工具（claude）
+        #[arg(default_value = "claude")]
+        agent: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BreakerCmd {
+    /// 查看所有 Tier-1 提供方当前熔断器与冷却剩余状态
+    Status,
+    /// 在确认账号状态正常后手动解除指定提供方的 403 / 429 熔断锁定
+    Reset { provider: String },
+}
+
+pub async fn run(dir: &Path, cmd: QuotaCmd, json: bool) -> Result<()> {
+    let use_ipc = control::is_running(dir).await && !runtime::standalone_forced();
+
+    match cmd {
+        QuotaCmd::List {
+            all,
+            refresh,
+            provider,
+            group_by,
+        } => {
+            let overview = fetch_overview(dir, use_ipc, all, refresh, provider).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&overview)?);
+            } else {
+                print_overview(&overview, group_by);
+            }
+        }
+        QuotaCmd::Config => {
+            let cfg = if use_ipc {
+                runtime::ask(
+                    dir,
+                    Request::QuotaOverview {
+                        include_remote: false,
+                        refresh: false,
+                        provider: None,
+                        trigger: RefreshTrigger::CachedOnly,
+                    },
+                    pick_overview,
+                )
+                .await?
+                .config
+            } else {
+                offline_service(dir).config()
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            } else {
+                print_config(&cfg);
+            }
+        }
+        QuotaCmd::Allow { provider } => {
+            let cfg = set_provider(dir, use_ipc, &provider, true).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            } else {
+                println!("已显式授权 Tier-1 官方 CLI 探针：{provider}");
+                println!("护栏说明：默认手动刷新为主、最低强制冷却 15 分钟、遇 403/429 立即熔断且零自动重试。");
+            }
+        }
+        QuotaCmd::Disallow { provider } => {
+            let cfg = set_provider(dir, use_ipc, &provider, false).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            } else {
+                println!("已关闭 Tier-1 官方 CLI 探针授权：{provider}");
+            }
+        }
+        QuotaCmd::AutoRefresh {
+            state,
+            interval_mins,
+        } => {
+            let enabled = matches!(state, ToggleState::On);
+            let interval_secs = interval_mins.map(|m| m.saturating_mul(60));
+            let cfg = if use_ipc {
+                runtime::ask(
+                    dir,
+                    Request::QuotaSetAutoRefresh {
+                        enabled,
+                        interval_secs,
+                    },
+                    pick_config,
+                )
+                .await?
+            } else {
+                offline_service(dir).set_auto_refresh(enabled, interval_secs)?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            } else {
+                println!(
+                    "低频前景自动刷新已{}（当前间隔：{} 分钟，最低强制门槛：{} 分钟 + 0～180s 抖动）",
+                    if cfg.auto_refresh_enabled { "开启" } else { "关闭" },
+                    cfg.effective_interval_secs() / 60,
+                    MIN_TIER1_COOLDOWN_SECS / 60
+                );
+            }
+        }
+        QuotaCmd::Breaker { cmd } => match cmd {
+            BreakerCmd::Status => {
+                let overview = fetch_overview(dir, use_ipc, false, false, None).await?;
+                let tier1: Vec<&AgentQuotaSnapshot> = overview
+                    .snapshots
+                    .iter()
+                    .filter(|s| s.source_tier == QuotaSourceTier::OfficialCli)
+                    .collect();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&tier1)?);
+                } else {
+                    if !overview.module_enabled {
+                        println!("提示：可选子模块 agent_quota 尚未启用；以下为本机持久化护栏状态。");
+                        let st = offline_service(dir)
+                            .local_snapshots(false, RefreshTrigger::CachedOnly, None)
+                            .await?
+                            .0;
+                        print_breaker_rows(&st);
+                    } else {
+                        print_breaker_rows(&overview.snapshots);
+                    }
+                }
+            }
+            BreakerCmd::Reset { provider } => {
+                let cfg = if use_ipc {
+                    runtime::ask(
+                        dir,
+                        Request::QuotaResetBreaker {
+                            provider: provider.clone(),
+                        },
+                        pick_config,
+                    )
+                    .await?
+                } else {
+                    offline_service(dir).reset_breaker(&provider)?
+                };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&cfg)?);
+                } else {
+                    println!("已手动解除 {provider} 熔断状态。如先前曾触发 403/429，请先确认官方客户端状态正常后再手动刷新。");
+                }
+            }
+        },
+        QuotaCmd::Guide { agent } => {
+            let norm = agent.trim().to_ascii_lowercase();
+            if norm != "claude" && norm != "claude-code" && norm != "claude_code" {
+                anyhow::bail!("暂仅提供 claude 的只读 statusLine 配置指引（收到：{agent}）");
+            }
+            let guide = claude_setup_guide();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&guide)?);
+            } else {
+                println!("Claude Code 只读配额快照配置指引");
+                println!("说明：{}", guide.summary);
+                println!("1. 目标配置文件：{}", guide.settings_path);
+                println!("2. 快照输出路径：{}", guide.output_path);
+                println!("\nsettings.json statusLine 片段：\n{}", guide.settings_snippet);
+                println!("\nmacOS / Linux 一键配置命令：\n{}", guide.unix_command);
+                println!("\nWindows PowerShell 一键配置命令：\n{}", guide.windows_command);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn fetch_overview(
+    dir: &Path,
+    use_ipc: bool,
+    include_remote: bool,
+    refresh: bool,
+    provider: Option<String>,
+) -> Result<QuotaOverview> {
+    if use_ipc {
+        return runtime::ask(
+            dir,
+            Request::QuotaOverview {
+                include_remote,
+                refresh,
+                provider,
+                trigger: if refresh {
+                    RefreshTrigger::Manual
+                } else {
+                    RefreshTrigger::CachedOnly
+                },
+            },
+            pick_overview,
+        )
+        .await;
+    }
+
+    let module_enabled = ModuleHost::open(dir).is_enabled(ModuleId::AgentQuota);
+    if !module_enabled {
+        return Ok(QuotaOverview::disabled(offline_service(dir).config()));
+    }
+
+    if include_remote {
+        return runtime::ask(
+            dir,
+            Request::QuotaOverview {
+                include_remote: true,
+                refresh,
+                provider,
+                trigger: if refresh {
+                    RefreshTrigger::Manual
+                } else {
+                    RefreshTrigger::CachedOnly
+                },
+            },
+            pick_overview,
+        )
+        .await;
+    }
+
+    let svc = offline_service(dir);
+    let (snapshots, config, refresh_outcome) = svc
+        .local_snapshots(
+            refresh,
+            if refresh {
+                RefreshTrigger::Manual
+            } else {
+                RefreshTrigger::CachedOnly
+            },
+            provider.as_deref(),
+        )
+        .await?;
+    Ok(QuotaOverview {
+        module_enabled: true,
+        generated_at: now_unix_secs(),
+        config,
+        snapshots,
+        peers: Vec::new(),
+        refresh_outcome,
+    })
+}
+
+async fn set_provider(
+    dir: &Path,
+    use_ipc: bool,
+    provider: &str,
+    enabled: bool,
+) -> Result<AgentQuotaConfig> {
+    if use_ipc {
+        runtime::ask(
+            dir,
+            Request::QuotaSetProvider {
+                provider: provider.to_string(),
+                enabled,
+            },
+            pick_config,
+        )
+        .await
+    } else {
+        offline_service(dir).set_provider_enabled(provider, enabled)
+    }
+}
+
+fn offline_service(dir: &Path) -> std::sync::Arc<AgentQuotaService> {
+    let endpoint_id = if dir.join("identity.key").exists() {
+        p2pcli_core::identity::load_or_create_key(dir)
+            .map(|k| k.public().to_string())
+            .unwrap_or_else(|_| "local".to_string())
+    } else {
+        "local".to_string()
+    };
+    AgentQuotaService::new(dir, endpoint_id, DeviceInfo::local(None))
+}
+
+fn pick_overview(reply: Reply) -> Option<QuotaOverview> {
+    match reply {
+        Reply::QuotaOverview { overview } => Some(overview),
+        _ => None,
+    }
+}
+
+fn pick_config(reply: Reply) -> Option<AgentQuotaConfig> {
+    match reply {
+        Reply::QuotaConfig { config } => Some(config),
+        _ => None,
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn source_tier_label(tier: QuotaSourceTier) -> &'static str {
+    match tier {
+        QuotaSourceTier::PassiveFile => "本机静态文件・零风险",
+        QuotaSourceTier::OfficialCli => "官方 CLI 手动探针",
+    }
+}
+
+fn availability_label(avail: QuotaAvailability) -> &'static str {
+    match avail {
+        QuotaAvailability::Ok => "可用",
+        QuotaAvailability::NoSnapshot => "暂无快照",
+        QuotaAvailability::Expired => "已过重置时间",
+        QuotaAvailability::UnsupportedPassive => "未知 / 不支持被动读取",
+        QuotaAvailability::NotAuthorized => "未授权主动探针（默认关闭）",
+        QuotaAvailability::CliNotFound => "未检测到官方 CLI",
+        QuotaAvailability::NeedsLogin => "官方 CLI 尚未登录",
+        QuotaAvailability::BreakerTripped => "已触发防封号熔断",
+        QuotaAvailability::UnsupportedPlatform => "当前平台不支持 CLI 探针",
+        QuotaAvailability::Error => "读取或探针失败",
+    }
+}
+
+fn format_window(w: &QuotaWindowEntry, now: u64) -> String {
+    let label = w
+        .label
+        .as_deref()
+        .map(str::to_string)
+        .unwrap_or_else(|| match w.minutes {
+            300 => "5 小时".to_string(),
+            10080 => "7 天".to_string(),
+            m if m > 0 && m % 1440 == 0 => format!("{} 天", m / 1440),
+            m if m > 0 && m % 60 == 0 => format!("{} 小时", m / 60),
+            m => format!("{m} 分钟"),
+        });
+    let prefix = w
+        .group
+        .as_deref()
+        .map(|g| format!("[{g}] "))
+        .unwrap_or_default();
+    let reset = w
+        .resets_at
+        .map(|ts| {
+            if ts <= now {
+                "已到重置点".to_string()
+            } else {
+                format!("{} 后重置", format_duration(ts - now))
+            }
+        })
+        .unwrap_or_else(|| "重置时间未写明".to_string());
+    format!("{prefix}{label}: {:.1}% ({reset})", w.used_percent)
+}
+
+fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs} 秒");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins} 分钟");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 24 {
+        return if rem_mins == 0 {
+            format!("{hours} 小时")
+        } else {
+            format!("{hours} 小时 {rem_mins} 分钟")
+        };
+    }
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    format!("{days} 天 {rem_hours} 小时")
+}
+
+fn format_age(collected_at: Option<u64>, now: u64) -> String {
+    match collected_at {
+        Some(ts) => {
+            let diff = now.saturating_sub(ts);
+            if diff < 60 {
+                "刚刚采集".to_string()
+            } else {
+                format!("{}前采集", format_duration(diff))
+            }
+        }
+        None => "尚未采集".to_string(),
+    }
+}
+
+fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
+    if !overview.module_enabled {
+        println!("可选子模块 agent_quota 尚未启用（关闭态下零扫描、零网络请求）。");
+        println!("如需开启：p2pcli module enable agent_quota");
+        return;
+    }
+
+    let now = now_unix_secs();
+    if !overview.refresh_outcome.skipped_reasons.is_empty() {
+        println!(
+            "护栏节流跳过：{}",
+            overview.refresh_outcome.skipped_reasons.join(", ")
+        );
+    }
+
+    let mut groups: BTreeMap<String, Vec<&AgentQuotaSnapshot>> = BTreeMap::new();
+    for snap in &overview.snapshots {
+        let key = match group_by {
+            GroupBy::Device => format!(
+                "{}{} ({})",
+                snap.device_name,
+                if snap.is_local { " [本机]" } else { "" },
+                &snap.endpoint_id[..8.min(snap.endpoint_id.len())]
+            ),
+            GroupBy::Agent => format!("{} ({})", snap.agent_name, snap.agent_kind),
+        };
+        groups.entry(key).or_default().push(snap);
+    }
+
+    for (header, list) in groups {
+        println!("\n=== {header} ===");
+        for s in list {
+            let subject = match group_by {
+                GroupBy::Device => format!("{} ({})", s.agent_name, s.agent_kind),
+                GroupBy::Agent => format!(
+                    "{}{}",
+                    s.device_name,
+                    if s.is_local { " [本机]" } else { "" }
+                ),
+            };
+            let stale_tag = if s.stale { " [快照已过期]" } else { "" };
+            println!(
+                "- {subject} | {} | {}{} | {}",
+                source_tier_label(s.source_tier),
+                availability_label(s.availability),
+                stale_tag,
+                format_age(s.collected_at, now)
+            );
+            for w in &s.windows {
+                println!("    · {}", format_window(w, now));
+            }
+            match &s.breaker_state {
+                BreakerState::Tripped403 { reason_code, .. } => {
+                    println!(
+                        "    ! 403/ToS 已永久熔断（{reason_code}），零自动重试。请检查账号状态后执行 `p2pcli quota breaker reset {}`",
+                        s.agent_kind
+                    );
+                }
+                BreakerState::Backoff429 {
+                    retry_after,
+                    tier_secs,
+                    ..
+                } if *retry_after > now => {
+                    println!(
+                        "    ! 429 限流退避中（档位 {}，{} 后可手动重试）",
+                        format_duration(*tier_secs),
+                        format_duration(*retry_after - now)
+                    );
+                }
+                _ => {}
+            }
+            if let Some(until) = s.cooldown_until.filter(|&u| u > now) {
+                println!("    · 冷却锁定剩余：{}", format_duration(until - now));
+            }
+        }
+    }
+
+    if !overview.peers.is_empty() {
+        println!("\n=== 远端设备探测状态 ===");
+        for p in &overview.peers {
+            let state_text = match p.state {
+                RemotePeerQuotaProbeState::Ok => format!("已返回 {} 条快照", p.snapshot_count),
+                RemotePeerQuotaProbeState::ModuleDisabled => "对方未启用 agent_quota 模块（已静默跳过）".to_string(),
+                RemotePeerQuotaProbeState::OldVersionOrUnsupported => "对方版本较旧或未启用模块（已静默跳过）".to_string(),
+                RemotePeerQuotaProbeState::NotPaired => "未配对（不返回详情）".to_string(),
+                RemotePeerQuotaProbeState::Offline => "离线或不可达".to_string(),
+                RemotePeerQuotaProbeState::Error => "探测出错".to_string(),
+            };
+            println!("- {} ({}) : {state_text}", p.device_name, p.platform);
+        }
+    }
+}
+
+fn print_config(cfg: &AgentQuotaConfig) {
+    println!("Agent 配额护栏配置：");
+    println!(
+        "- 低频前景自动刷新：{}（间隔 {} 分钟，最低强制 {} 分钟 + 0～180s 抖动）",
+        if cfg.auto_refresh_enabled { "已开启" } else { "已关闭（默认手动刷新）" },
+        cfg.effective_interval_secs() / 60,
+        cfg.min_cooldown_secs / 60
+    );
+    for (kind, p) in &cfg.tier1_providers {
+        println!(
+            "- Tier-1 官方 CLI 探针 [{kind}]：{}",
+            if p.enabled { "已显式授权" } else { "未授权（默认关闭）" }
+        );
+    }
+}
+
+fn print_breaker_rows(snapshots: &[AgentQuotaSnapshot]) {
+    let now = now_unix_secs();
+    for s in snapshots
+        .iter()
+        .filter(|s| s.source_tier == QuotaSourceTier::OfficialCli)
+    {
+        let status = match &s.breaker_state {
+            BreakerState::Normal => "正常".to_string(),
+            BreakerState::Tripped403 { reason_code, .. } => {
+                format!("403 永久熔断（{reason_code}，需手动 reset）")
+            }
+            BreakerState::Backoff429 {
+                retry_after,
+                consecutive_hits,
+                tier_secs,
+                ..
+            } => {
+                if *retry_after > now {
+                    format!(
+                        "429 退避中（第 {consecutive_hits} 次，档位 {}，剩余 {}）",
+                        format_duration(*tier_secs),
+                        format_duration(*retry_after - now)
+                    )
+                } else {
+                    "429 退避窗已结束（等待下次手动刷新）".to_string()
+                }
+            }
+        };
+        let cd = s
+            .cooldown_until
+            .filter(|&u| u > now)
+            .map(|u| format!(" · 冷却剩余 {}", format_duration(u - now)))
+            .unwrap_or_default();
+        println!("- {} ({})：{status}{cd}", s.agent_name, s.agent_kind);
+    }
+}

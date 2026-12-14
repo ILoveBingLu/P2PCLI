@@ -1,5 +1,6 @@
 //! 桌面端：把核心库包成界面能调的命令，管弹窗、托盘和窗口。
 
+mod agent_quota;
 mod ai_hint;
 #[cfg(desktop)]
 mod autostart;
@@ -3511,6 +3512,11 @@ pub fn run() {
             modules::modules_get,
             modules::modules_set_enabled,
             modules::modules_purge_data,
+            agent_quota::agent_quota_overview,
+            agent_quota::agent_quota_set_provider_enabled,
+            agent_quota::agent_quota_set_auto_refresh,
+            agent_quota::agent_quota_reset_breaker,
+            agent_quota::agent_quota_claude_guide,
             detect_system_proxy,
             set_autostart,
             win_service_status,

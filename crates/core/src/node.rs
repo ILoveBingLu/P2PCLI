@@ -307,6 +307,326 @@ impl Node {
         &self.host.modules
     }
 
+    /// 跨机 Agent 配额总览（需先启用 `ModuleId::AgentQuota`；关闭态下零扫描、零子进程、零网络探针）。
+    pub async fn quota_overview(
+        &self,
+        include_remote: bool,
+        refresh: bool,
+        trigger: crate::agent_quota::RefreshTrigger,
+        provider_filter: Option<&str>,
+    ) -> Result<crate::agent_quota::QuotaOverview> {
+        let module_enabled = self.host.modules.is_enabled(crate::modules::ModuleId::AgentQuota);
+        let config = self.host.agent_quota.config();
+        if !module_enabled {
+            return Ok(crate::agent_quota::QuotaOverview::disabled(config));
+        }
+
+        let (mut snapshots, config, refresh_outcome) = self
+            .host
+            .agent_quota
+            .local_snapshots(refresh, trigger, provider_filter)
+            .await?;
+
+        let mut peers = Vec::new();
+        if include_remote {
+            let candidates = self.collect_quota_peer_candidates();
+            let filter_norm = provider_filter.map(crate::agent_quota::guard::normalize_provider_name);
+            let results = futures_util::future::join_all(candidates.into_iter().map(
+                |(ep_id, name, platform, code)| async move {
+                    self.fetch_remote_peer_quota(ep_id, name, platform, code, refresh)
+                        .await
+                },
+            ))
+            .await;
+
+            for (status, mut peer_snaps) in results {
+                if let Some(ref f) = filter_norm {
+                    peer_snaps.retain(|s| s.agent_kind == *f);
+                }
+                snapshots.extend(peer_snaps);
+                peers.push(status);
+            }
+        }
+
+        Ok(crate::agent_quota::QuotaOverview {
+            module_enabled: true,
+            generated_at: now_secs(),
+            config,
+            snapshots,
+            peers,
+            refresh_outcome,
+        })
+    }
+
+    /// 在已有 `ALPN_PRESENCE` 连接上发送 `agent_quota` 按需探针；对方未启用或旧版不认时返回 `Ok(None)`。
+    pub async fn query_peer_quota_on_conn(
+        &self,
+        conn: &Connection,
+        refresh_passive: bool,
+    ) -> Result<(
+        crate::presence::ModuleProbeAnswer,
+        Option<crate::agent_quota::AgentQuotaProbeResponse>,
+    )> {
+        let req_payload = serde_json::to_value(crate::agent_quota::AgentQuotaProbeRequest {
+            v: crate::agent_quota::QUOTA_PROBE_PROTOCOL_VERSION,
+            action: "snapshots".to_string(),
+            refresh_passive,
+        })?;
+        match crate::presence::ask_module_probe(
+            conn,
+            crate::modules::ModuleId::AgentQuota,
+            Some(req_payload),
+        )
+        .await?
+        {
+            None => Ok((
+                crate::presence::ModuleProbeAnswer::Disabled,
+                None,
+            )),
+            Some(crate::presence::ModuleProbeAnswer::Available { payload: Some(val) }) => {
+                let parsed: crate::agent_quota::AgentQuotaProbeResponse = serde_json::from_value(val)?;
+                Ok((
+                    crate::presence::ModuleProbeAnswer::Available { payload: None },
+                    Some(parsed),
+                ))
+            }
+            Some(crate::presence::ModuleProbeAnswer::Available { payload: None }) => Ok((
+                crate::presence::ModuleProbeAnswer::Available { payload: None },
+                None,
+            )),
+            Some(other) => Ok((other, None)),
+        }
+    }
+
+    fn collect_quota_peer_candidates(&self) -> Vec<(EndpointId, String, String, String)> {
+        let mut by_id: HashMap<EndpointId, (String, String, String)> = HashMap::new();
+        let self_id = self.id();
+
+        let mut push = |raw_id: &str, name: &str, platform: &str, code: &str| {
+            if self.recent.is_forgotten(raw_id) {
+                return;
+            }
+            let Ok(ep_id) = raw_id.parse::<EndpointId>() else {
+                return;
+            };
+            if ep_id == self_id {
+                return;
+            }
+            if matches!(platform, "android" | "ios" | "harmonyos")
+                && self.prober.connection_for(&ep_id).is_none()
+            {
+                return;
+            }
+            by_id
+                .entry(ep_id)
+                .and_modify(|existing| {
+                    if existing.2.is_empty() && !code.is_empty() {
+                        existing.2 = code.to_string();
+                    }
+                    if existing.0.is_empty() && !name.is_empty() {
+                        existing.0 = name.to_string();
+                    }
+                })
+                .or_insert_with(|| (name.to_string(), platform.to_string(), code.to_string()));
+        };
+
+        for d in self.recent.list() {
+            push(&d.endpoint_id, &d.name, &d.platform, &d.code);
+        }
+        for (id, dev) in self
+            .host
+            .trust
+            .list()
+            .into_iter()
+            .chain(self.host.paired.list())
+            .chain(self.host.connected.list())
+        {
+            push(&id, &dev.name, &dev.platform, "");
+        }
+        for (ep_id, _, _) in self.prober.live_connections() {
+            if ep_id != self_id {
+                by_id.entry(ep_id).or_insert_with(|| (ep_id.fmt_short().to_string(), String::new(), String::new()));
+            }
+        }
+
+        let mut out: Vec<(EndpointId, String, String, String)> = by_id
+            .into_iter()
+            .map(|(id, (name, platform, code))| (id, name, platform, code))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    async fn fetch_remote_peer_quota(
+        &self,
+        ep_id: EndpointId,
+        name: String,
+        platform: String,
+        code: String,
+        refresh_passive: bool,
+    ) -> (
+        crate::agent_quota::RemotePeerQuotaStatus,
+        Vec<crate::agent_quota::AgentQuotaSnapshot>,
+    ) {
+        use crate::agent_quota::{
+            RemotePeerQuotaProbeState, RemotePeerQuotaStatus, sanitize_probe_response,
+        };
+        use crate::presence::ModuleProbeAnswer;
+
+        let ep_str = ep_id.to_string();
+        let conn = match self.prober.ensure_connection(ep_id, &code).await {
+            Ok(c) => c,
+            Err(PresenceState::OldVersion) => {
+                return (
+                    RemotePeerQuotaStatus {
+                        endpoint_id: ep_str,
+                        device_name: name,
+                        platform,
+                        state: RemotePeerQuotaProbeState::OldVersionOrUnsupported,
+                        snapshot_count: 0,
+                        collected_at: now_secs(),
+                    },
+                    Vec::new(),
+                );
+            }
+            Err(_) => {
+                return (
+                    RemotePeerQuotaStatus {
+                        endpoint_id: ep_str,
+                        device_name: name,
+                        platform,
+                        state: RemotePeerQuotaProbeState::Offline,
+                        snapshot_count: 0,
+                        collected_at: now_secs(),
+                    },
+                    Vec::new(),
+                );
+            }
+        };
+
+        let payload = match serde_json::to_value(crate::agent_quota::AgentQuotaProbeRequest {
+            v: crate::agent_quota::QUOTA_PROBE_PROTOCOL_VERSION,
+            action: "snapshots".to_string(),
+            refresh_passive,
+        }) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    RemotePeerQuotaStatus {
+                        endpoint_id: ep_str,
+                        device_name: name,
+                        platform,
+                        state: RemotePeerQuotaProbeState::Error,
+                        snapshot_count: 0,
+                        collected_at: now_secs(),
+                    },
+                    Vec::new(),
+                );
+            }
+        };
+
+        match crate::presence::ask_module_probe(
+            &conn,
+            crate::modules::ModuleId::AgentQuota,
+            Some(payload),
+        )
+        .await
+        {
+            Ok(None) => (
+                RemotePeerQuotaStatus {
+                    endpoint_id: ep_str,
+                    device_name: name,
+                    platform,
+                    state: RemotePeerQuotaProbeState::OldVersionOrUnsupported,
+                    snapshot_count: 0,
+                    collected_at: now_secs(),
+                },
+                Vec::new(),
+            ),
+            Ok(Some(ModuleProbeAnswer::Disabled)) => (
+                RemotePeerQuotaStatus {
+                    endpoint_id: ep_str,
+                    device_name: name,
+                    platform,
+                    state: RemotePeerQuotaProbeState::ModuleDisabled,
+                    snapshot_count: 0,
+                    collected_at: now_secs(),
+                },
+                Vec::new(),
+            ),
+            Ok(Some(ModuleProbeAnswer::NotPaired)) => (
+                RemotePeerQuotaStatus {
+                    endpoint_id: ep_str,
+                    device_name: name,
+                    platform,
+                    state: RemotePeerQuotaProbeState::NotPaired,
+                    snapshot_count: 0,
+                    collected_at: now_secs(),
+                },
+                Vec::new(),
+            ),
+            Ok(Some(ModuleProbeAnswer::Available { payload: Some(val) })) => {
+                match serde_json::from_value::<crate::agent_quota::AgentQuotaProbeResponse>(val) {
+                    Ok(parsed) => {
+                        let generated_at = parsed.generated_at;
+                        let snaps = sanitize_probe_response(parsed, &ep_str, &name, &platform);
+                        let count = snaps.len();
+                        (
+                            RemotePeerQuotaStatus {
+                                endpoint_id: ep_str,
+                                device_name: name,
+                                platform,
+                                state: RemotePeerQuotaProbeState::Ok,
+                                snapshot_count: count,
+                                collected_at: generated_at,
+                            },
+                            snaps,
+                        )
+                    }
+                    Err(e) => {
+                        debug!(id = %ep_id.fmt_short(), "远端配额响应解析失败：{e:#}");
+                        (
+                            RemotePeerQuotaStatus {
+                                endpoint_id: ep_str,
+                                device_name: name,
+                                platform,
+                                state: RemotePeerQuotaProbeState::Error,
+                                snapshot_count: 0,
+                                collected_at: now_secs(),
+                            },
+                            Vec::new(),
+                        )
+                    }
+                }
+            }
+            Ok(Some(ModuleProbeAnswer::Available { payload: None })) => (
+                RemotePeerQuotaStatus {
+                    endpoint_id: ep_str,
+                    device_name: name,
+                    platform,
+                    state: RemotePeerQuotaProbeState::ModuleDisabled,
+                    snapshot_count: 0,
+                    collected_at: now_secs(),
+                },
+                Vec::new(),
+            ),
+            Err(e) => {
+                debug!(id = %ep_id.fmt_short(), "查询远端配额失败：{e:#}");
+                (
+                    RemotePeerQuotaStatus {
+                        endpoint_id: ep_str,
+                        device_name: name,
+                        platform,
+                        state: RemotePeerQuotaProbeState::Error,
+                        snapshot_count: 0,
+                        collected_at: now_secs(),
+                    },
+                    Vec::new(),
+                )
+            }
+        }
+    }
+
     #[cfg(feature = "host")]
     pub fn friend_relay(&self) -> &Arc<crate::friend_relay::FriendRelayManager> {
         &self.host.friend_relay

@@ -685,6 +685,28 @@ impl Prober {
         }
     }
 
+    /// 若已有活跃探测连接则直接返回；否则不建连。
+    pub fn connection_for(&self, id: &EndpointId) -> Option<Connection> {
+        self.conns
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+    }
+
+    /// 缓存一条已建立的 `ALPN_PRESENCE` 连接（供按需探针与测试复用）。
+    pub fn cache_connection(&self, id: EndpointId, conn: Connection) {
+        if conn.close_reason().is_none() {
+            self.conns.lock().unwrap().insert(id, conn);
+        }
+    }
+
+    /// 复用或按需建立到目标设备的 `ALPN_PRESENCE` 探测连接。
+    pub async fn ensure_connection(&self, id: EndpointId, code: &str) -> Result<Connection, PresenceState> {
+        self.connection(id, code).await
+    }
+
     /// 复用还活着的探测连接；没有就先问牵线服务器在不在线、拿地址，再连
     async fn connection(&self, id: EndpointId, code: &str) -> Result<Connection, PresenceState> {
         let alive = self.conns.lock().unwrap().get(&id).filter(|c| c.close_reason().is_none()).cloned();

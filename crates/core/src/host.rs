@@ -363,6 +363,8 @@ pub struct Host {
     pub friend_relay: Arc<crate::friend_relay::FriendRelayManager>,
     /// 外挂式可选子模块宿主（默认全部关闭，未启用零执行）
     pub modules: Arc<crate::modules::ModuleHost>,
+    /// 跨机 Agent 配额总览服务（仅在 `ModuleId::AgentQuota` 启用后工作）
+    pub agent_quota: Arc<crate::agent_quota::AgentQuotaService>,
 }
 
 impl Host {
@@ -381,6 +383,8 @@ impl Host {
         let paired = Arc::new(TrustStore::open_file(data_dir, "paired.json"));
         let connected = Arc::new(TrustStore::open_file(data_dir, "connected.json"));
         let modules = Arc::new(crate::modules::ModuleHost::open(data_dir));
+        let agent_quota = crate::agent_quota::AgentQuotaService::new(data_dir, local_key, me.clone());
+        modules.register_hook(crate::modules::ModuleId::AgentQuota, agent_quota.clone());
         #[cfg(feature = "host")]
         let friend_relay = {
             let local_ep: EndpointId = local_key
@@ -426,6 +430,7 @@ impl Host {
             #[cfg(feature = "host")]
             friend_relay,
             modules,
+            agent_quota,
         }
     }
 
@@ -538,7 +543,10 @@ impl Host {
         self.files.get().and_then(Weak::upgrade).ok_or_else(|| anyhow::anyhow!("文件传输还没准备好"))
     }
 
-    pub fn set_info(&self, me: DeviceInfo) { *self.me.write().unwrap() = me; }
+    pub fn set_info(&self, me: DeviceInfo) {
+        self.agent_quota.set_device_info(me.clone());
+        *self.me.write().unwrap() = me;
+    }
 
     pub fn password(&self) -> String {
         self.password.read().unwrap().clone()

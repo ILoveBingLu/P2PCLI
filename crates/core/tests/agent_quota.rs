@@ -1,0 +1,778 @@
+#![cfg(feature = "host")]
+
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use iroh::{EndpointAddr, TransportAddr};
+use p2pcli_core::agent_quota::guard::{
+    BACKOFF_429_TIERS_SECS, MIN_TIER1_COOLDOWN_SECS, state_file_path,
+};
+use p2pcli_core::agent_quota::passive::{
+    claude_statusline_guide, codex_latest_quota_for_agents, read_claude_quota_from_path,
+    read_codex_quota_from_sessions, read_gemini_passive_quota,
+};
+use p2pcli_core::agent_quota::probe::{CliExecOutput, CliProbeRunner, ProbeParseOutcome, parse_agy_usage_output};
+use p2pcli_core::agent_quota::{
+    AgentQuotaService, BreakerState, QuotaAvailability, QuotaSourceTier, RefreshTrigger,
+    RemotePeerQuotaProbeState,
+};
+use p2pcli_core::host::{BoxFuture, Decision, HostDelegate, HostEvent, IncomingRequest};
+use p2pcli_core::identity::DeviceInfo;
+use p2pcli_core::modules::ModuleId;
+use p2pcli_core::node::{Node, NodeConfig};
+use p2pcli_core::presence::connect as connect_presence;
+use p2pcli_core::store::now_secs;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "p2pcli-agent-quota-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct MockRunner {
+    calls: AtomicUsize,
+    next: Mutex<CliExecOutput>,
+}
+
+impl MockRunner {
+    fn new(initial: CliExecOutput) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            next: Mutex::new(initial),
+        })
+    }
+
+    fn set_output(&self, out: CliExecOutput) {
+        *self.next.lock().unwrap() = out;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+impl CliProbeRunner for MockRunner {
+    fn run_agy_usage(
+        &self,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = CliExecOutput> + Send + '_>> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let out = self.next.lock().unwrap().clone();
+        Box::pin(async move { out })
+    }
+}
+
+fn sample_agy_success_json(reset_5h: &str, reset_weekly: &str) -> CliExecOutput {
+    let body = serde_json::json!({
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.8762611746788025_f64,
+                                "reset_time": reset_weekly
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.9485859274864197_f64,
+                                "reset_time": reset_5h
+                            }
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 1.0
+                            },
+                            {
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1.0
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: Some(0),
+        stdout: body.to_string(),
+        stderr: String::new(),
+    }
+}
+
+fn test_device_info() -> DeviceInfo {
+    DeviceInfo {
+        name: "TestMac".into(),
+        platform: "macos".into(),
+        user: "tester".into(),
+        version: None,
+        os: None,
+    }
+}
+
+#[test]
+fn codex_ntfs_delayed_mtime_prefers_json_event_timestamp_for_selection_and_freshness() {
+    let dir = TempDirGuard::new("ntfs-codex");
+    let day_dir = dir.path().join("sessions/2026/12/14");
+    std::fs::create_dir_all(&day_dir).unwrap();
+
+    let now = 1_797_261_000_u64; // 2026-12-14T15:10:00Z
+    let reset_5h = now + 3600;
+    let reset_7d = now + 86400;
+
+    // 文件 A：mtime 很新（5 秒前），但日志里的 JSON 事件时间其实已经是 1 小时前
+    let file_a = day_dir.join("rollout-a.jsonl");
+    std::fs::write(
+        &file_a,
+        format!(
+            "{{\"timestamp\":\"2026-12-14T14:10:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":11.0,\"window_minutes\":300,\"resets_at\":{reset_5h}}},\"secondary\":{{\"used_percent\":4.0,\"window_minutes\":10080,\"resets_at\":{reset_7d}}}}}}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    // 文件 B：模拟 Windows NTFS LastWriteTime 更新延迟（mtime 停在 2 小时前），但 JSON 事件是 10 秒前
+    let file_b = day_dir.join("rollout-b.jsonl");
+    std::fs::write(
+        &file_b,
+        format!(
+            "{{\"timestamp\":\"2026-12-14T15:09:50Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":67.5,\"window_minutes\":300,\"resets_at\":{reset_5h}}},\"secondary\":{{\"used_percent\":22.0,\"window_minutes\":10080,\"resets_at\":{reset_7d}}}}}}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    // 显式把 file_b 的文件修改时间拨回 2 小时前，把 file_a 拨到 5 秒前
+    let old_mtime = UNIX_EPOCH + Duration::from_secs(now - 7200);
+    let new_mtime = UNIX_EPOCH + Duration::from_secs(now - 5);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file_b)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file_a)
+        .unwrap()
+        .set_modified(new_mtime)
+        .unwrap();
+
+    let read = read_codex_quota_from_sessions(&dir.path().join("sessions"), now);
+    assert_eq!(read.availability, QuotaAvailability::Ok);
+    assert_eq!(read.collected_at, Some(now - 10));
+    assert!(!read.stale, "应按 JSON 内事件时间戳判断新鲜度，不被延迟的 mtime 误判过期");
+    assert_eq!(read.windows[0].used_percent, 67.5);
+    assert_eq!(read.windows[1].used_percent, 22.0);
+
+    let legacy = codex_latest_quota_for_agents(&dir.path().join("sessions")).unwrap();
+    assert_eq!(legacy.windows[0].used_percent, 67.5);
+    assert_eq!(legacy.at, now - 10);
+}
+
+#[test]
+fn claude_passive_reader_parses_windows_marks_stale_and_provides_guide() {
+    let dir = TempDirGuard::new("claude-passive");
+    let now = 1_797_261_000_u64;
+    let file = dir.path().join(".statusline-ratelimits.json");
+
+    std::fs::write(
+        &file,
+        format!(
+            "{{\"rate_limits\":{{\"five_hour\":{{\"used_percentage\":34.2,\"resets_at\":{}}},\"seven_day\":{{\"used_percentage\":71.0,\"resets_at\":{}}}}},\"at\":\"2026-12-14T14:20:00Z\"}}",
+            now + 1800,
+            now + 86400
+        ),
+    )
+    .unwrap();
+
+    let stale_read = read_claude_quota_from_path(&file, now);
+    assert_eq!(stale_read.availability, QuotaAvailability::Ok);
+    assert!(stale_read.stale, "50 分钟前的快照应标记 stale=true");
+    assert_eq!(stale_read.windows.len(), 2);
+    assert_eq!(stale_read.windows[0].used_percent, 34.2);
+
+    let guide = claude_statusline_guide();
+    assert!(guide.output_path.contains(".statusline-ratelimits.json"));
+    assert!(guide.settings_snippet.contains("statusLine"));
+    assert!(!guide.unix_command.contains("oauth"));
+}
+
+#[test]
+fn gemini_passive_returns_unsupported_without_reading_oauth_creds() {
+    let home = TempDirGuard::new("gemini-home");
+    let gemini_dir = home.path().join(".gemini");
+    std::fs::create_dir_all(&gemini_dir).unwrap();
+    // 故意写入模拟凭据文件，确保 Tier-0 绝不读取
+    std::fs::write(
+        gemini_dir.join("oauth_creds.json"),
+        r#"{"access_token":"SHOULD_NEVER_BE_READ","refresh_token":"SECRET_REFRESH"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        gemini_dir.join("google_accounts.json"),
+        r#"{"active":"user@example.com"}"#,
+    )
+    .unwrap();
+
+    let res = read_gemini_passive_quota(home.path(), true, now_secs());
+    assert_eq!(res.availability, QuotaAvailability::UnsupportedPassive);
+    assert!(res.windows.is_empty());
+}
+
+#[test]
+fn tier1_agy_usage_json_parser_handles_real_multi_group_schema() {
+    let now = 1_765_700_000_u64;
+    let out = sample_agy_success_json("2026-12-20T00:00:13Z", "2026-12-21T00:00:13Z");
+    match parse_agy_usage_output(&out, now) {
+        ProbeParseOutcome::Ok { windows, .. } => {
+            assert_eq!(windows.len(), 4);
+            assert_eq!(windows[0].group.as_deref(), Some("Gemini Models"));
+            assert_eq!(windows[0].minutes, 300);
+            assert_eq!(windows[0].used_percent, 5.1);
+            assert_eq!(windows[1].minutes, 10080);
+            assert_eq!(windows[1].used_percent, 12.4);
+            assert_eq!(windows[2].group.as_deref(), Some("Claude and GPT models"));
+            assert_eq!(windows[2].used_percent, 0.0);
+        }
+        other => panic!("unexpected parse result: {other:?}"),
+    }
+
+    // 即便 description 文本里出现 403/429 字样，只要退出码 0 且 status=SUCCESS 就绝不误报熔断
+    let mut tricky = sample_agy_success_json("2026-12-20T00:00:13Z", "2026-12-21T00:00:13Z");
+    tricky.stdout = tricky
+        .stdout
+        .replace("share a weekly limit", "mention 403 and 429 safely");
+    assert!(matches!(
+        parse_agy_usage_output(&tricky, now),
+        ProbeParseOutcome::Ok { .. }
+    ));
+}
+
+#[tokio::test]
+async fn tier1_default_disabled_and_15min_cooldown_enforced_across_instances() {
+    let data = TempDirGuard::new("cooldown");
+    let home = TempDirGuard::new("cooldown-home");
+    let runner = MockRunner::new(sample_agy_success_json(
+        "2030-01-01T00:00:00Z",
+        "2030-01-07T00:00:00Z",
+    ));
+    let svc1 = AgentQuotaService::with_test_deps(
+        data.path(),
+        "ep-local",
+        test_device_info(),
+        runner.clone(),
+        Some(home.path().to_path_buf()),
+    );
+
+    let t0 = 1_765_700_000_u64;
+    // 默认关闭：refresh=true 也绝不调用外部 CLI，且不落盘
+    let (snaps, cfg, outcome) = svc1
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t0, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 0);
+    assert!(!cfg.tier1_providers["antigravity"].enabled);
+    assert!(!cfg.auto_refresh_enabled);
+    assert_eq!(snaps[0].availability, QuotaAvailability::NotAuthorized);
+    assert!(!outcome.attempted);
+    assert!(!state_file_path(data.path()).exists());
+
+    // 显式授权后首次手动刷新 -> 允许调用 1 次
+    svc1.set_provider_enabled("antigravity", true).unwrap();
+    let (snaps1, _, outcome1) = svc1
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t0, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1);
+    assert!(outcome1.attempted);
+    assert_eq!(snaps1[0].availability, QuotaAvailability::Ok);
+    assert_eq!(snaps1[0].cooldown_until, Some(t0 + MIN_TIER1_COOLDOWN_SECS));
+
+    // 5 分钟后再次手动刷新 -> 受 15 分钟冷却拦截
+    let (_, _, outcome_5m) = svc1
+        .local_snapshots_at(
+            true,
+            RefreshTrigger::Manual,
+            Some("antigravity"),
+            t0 + 300,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1);
+    assert!(!outcome_5m.attempted);
+    assert!(
+        outcome_5m
+            .skipped_reasons
+            .iter()
+            .any(|r| r.contains("cooldown"))
+    );
+
+    // 新建另一个服务实例（模拟 CLI / 新进程重开），10 分钟时依然受持久化冷却锁定
+    let svc2 = AgentQuotaService::with_test_deps(
+        data.path(),
+        "ep-local",
+        test_device_info(),
+        runner.clone(),
+        Some(home.path().to_path_buf()),
+    );
+    let _ = svc2
+        .local_snapshots_at(
+            true,
+            RefreshTrigger::Manual,
+            Some("antigravity"),
+            t0 + 600,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1);
+
+    // 满 15 分钟后放行第二次手动刷新
+    let _ = svc2
+        .local_snapshots_at(
+            true,
+            RefreshTrigger::Manual,
+            Some("antigravity"),
+            t0 + MIN_TIER1_COOLDOWN_SECS,
+            30,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 2);
+
+    // 开启低频自动刷新，间隔低于 15 分钟应直接拒绝；开启后在抖动窗未到前也不应触发
+    assert!(svc2.set_auto_refresh(true, Some(600)).is_err());
+    svc2.set_auto_refresh(true, Some(900)).unwrap();
+    let _ = svc2
+        .local_snapshots_at(
+            true,
+            RefreshTrigger::AutoForeground,
+            Some("antigravity"),
+            t0 + MIN_TIER1_COOLDOWN_SECS + 910, // +900 + 30 jitter 还没到
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 2);
+}
+
+#[tokio::test]
+async fn tier1_429_exponential_backoff_1h_6h_24h_and_zero_auto_retry() {
+    let data = TempDirGuard::new("backoff-429");
+    let home = TempDirGuard::new("backoff-home");
+    let runner = MockRunner::new(CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "HTTP 429 Too Many Requests (RESOURCE_EXHAUSTED)".into(),
+    });
+    let svc = AgentQuotaService::with_test_deps(
+        data.path(),
+        "ep-local",
+        test_device_info(),
+        runner.clone(),
+        Some(home.path().to_path_buf()),
+    );
+    svc.set_provider_enabled("antigravity", true).unwrap();
+
+    let t0 = 1_765_700_000_u64;
+    // 第 1 次命中 429：零自动重试（calls=1），进入 1h 退避
+    let (s1, _, _) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t0, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1);
+    assert_eq!(
+        s1[0].breaker_state,
+        BreakerState::Backoff429 {
+            tripped_at: t0,
+            retry_after: t0 + BACKOFF_429_TIERS_SECS[0],
+            consecutive_hits: 1,
+            tier_secs: 3600,
+            reason_code: "rate_limited_429".into(),
+        }
+    );
+
+    // 30 分钟内强制刷新被退避拦截
+    let _ = svc
+        .local_snapshots_at(
+            true,
+            RefreshTrigger::Manual,
+            Some("antigravity"),
+            t0 + 1800,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1);
+
+    // 1 小时后第 2 次命中 429：升级 6h 退避
+    let t1 = t0 + 3600;
+    let (s2, _, _) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t1, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 2);
+    assert_eq!(
+        s2[0].breaker_state,
+        BreakerState::Backoff429 {
+            tripped_at: t1,
+            retry_after: t1 + BACKOFF_429_TIERS_SECS[1],
+            consecutive_hits: 2,
+            tier_secs: 21600,
+            reason_code: "rate_limited_429".into(),
+        }
+    );
+
+    // 6 小时后第 3 次命中 429：升级 24h 退避
+    let t2 = t1 + 21600;
+    let (s3, _, _) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t2, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 3);
+    assert_eq!(
+        s3[0].breaker_state,
+        BreakerState::Backoff429 {
+            tripped_at: t2,
+            retry_after: t2 + BACKOFF_429_TIERS_SECS[2],
+            consecutive_hits: 3,
+            tier_secs: 86400,
+            reason_code: "rate_limited_429".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn tier1_403_tos_violation_permanent_trip_zero_retry_and_manual_reset() {
+    let data = TempDirGuard::new("trip-403");
+    let home = TempDirGuard::new("trip-403-home");
+    let runner = MockRunner::new(CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: Some(1),
+        stdout: r#"{"status":"ERROR","error":{"code":403,"message":"Terms of Service violation"}}"#
+            .into(),
+        stderr: String::new(),
+    });
+    let svc = AgentQuotaService::with_test_deps(
+        data.path(),
+        "ep-local",
+        test_device_info(),
+        runner.clone(),
+        Some(home.path().to_path_buf()),
+    );
+    svc.set_provider_enabled("antigravity", true).unwrap();
+
+    let t0 = 1_765_700_000_u64;
+    let (snaps, _, _) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t0, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1);
+    assert_eq!(snaps[0].availability, QuotaAvailability::BreakerTripped);
+    assert_eq!(
+        snaps[0].breaker_state,
+        BreakerState::Tripped403 {
+            tripped_at: t0,
+            reason_code: "tos_or_forbidden_403".into(),
+        }
+    );
+
+    // 即使 48 小时后仍处于永久熔断状态，零重试
+    let _ = svc
+        .local_snapshots_at(
+            true,
+            RefreshTrigger::Manual,
+            Some("antigravity"),
+            t0 + 48 * 3600,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1);
+
+    // 手动解除熔断后允许重新探针并恢复 Normal
+    runner.set_output(sample_agy_success_json(
+        "2030-01-01T00:00:00Z",
+        "2030-01-07T00:00:00Z",
+    ));
+    let t_reset = t0 + 48 * 3600;
+    svc.reset_breaker_at("antigravity", t_reset).unwrap();
+    let (recovered, _, _) = svc
+        .local_snapshots_at(
+            true,
+            RefreshTrigger::Manual,
+            Some("antigravity"),
+            t_reset,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 2);
+    assert_eq!(recovered[0].availability, QuotaAvailability::Ok);
+    assert_eq!(recovered[0].breaker_state, BreakerState::Normal);
+}
+
+struct TestDelegate;
+impl HostDelegate for TestDelegate {
+    fn approve(&self, _req: IncomingRequest) -> BoxFuture<Decision> {
+        Box::pin(async { Decision::Deny })
+    }
+    fn event(&self, _ev: HostEvent) {}
+}
+
+fn local_addr(node: &Node) -> EndpointAddr {
+    let addrs = node
+        .endpoint
+        .bound_sockets()
+        .into_iter()
+        .filter(|s| s.is_ipv4())
+        .map(|s| TransportAddr::Ip(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), s.port())));
+    EndpointAddr::from_parts(node.id(), addrs)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_machine_presence_probe_aggregates_sanitized_snapshots_and_gates_disabled_peer() {
+    let host_dir = TempDirGuard::new("p2p-host");
+    let ctrl_dir = TempDirGuard::new("p2p-ctrl");
+    let host_home = TempDirGuard::new("p2p-host-home");
+    let ctrl_home = TempDirGuard::new("p2p-ctrl-home");
+
+    let now = now_secs();
+    std::fs::create_dir_all(host_home.path().join(".claude")).unwrap();
+    std::fs::write(
+        host_home.path().join(".claude/.statusline-ratelimits.json"),
+        format!(
+            "{{\"rate_limits\":{{\"five_hour\":{{\"used_percentage\":28.0,\"resets_at\":{}}}}},\"at\":{now}}}",
+            now + 3600
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(host_home.path().join(".codex/sessions/2026/12/14")).unwrap();
+    std::fs::write(
+        host_home
+            .path()
+            .join(".codex/sessions/2026/12/14/rollout-1.jsonl"),
+        format!(
+            "{{\"timestamp\":{now},\"type\":\"event_msg\",\"payload\":{{\"rate_limits\":{{\"primary\":{{\"used_percent\":55.5,\"window_minutes\":300,\"resets_at\":{}}}}}}}}}\n",
+            now + 3600
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(host_home.path().join(".gemini")).unwrap();
+    std::fs::write(
+        host_home.path().join(".gemini/oauth_creds.json"),
+        r#"{"access_token":"SUPER_SECRET_OAUTH_TOKEN","refresh_token":"DO_NOT_LEAK"}"#,
+    )
+    .unwrap();
+
+    let host = Node::start(
+        NodeConfig {
+            data_dir: host_dir.path().to_path_buf(),
+            device_name: Some("RemoteHostBox".into()),
+            offline: true,
+            lan: false,
+            lan_visible: false,
+            bind_ip: Some(Ipv4Addr::LOCALHOST.into()),
+            ..Default::default()
+        },
+        Arc::new(TestDelegate),
+    )
+    .await
+    .unwrap();
+    host.host
+        .agent_quota
+        .set_home_override(Some(host_home.path().to_path_buf()));
+
+    let ctrl = Node::start(
+        NodeConfig {
+            data_dir: ctrl_dir.path().to_path_buf(),
+            device_name: Some("ControllerMac".into()),
+            offline: true,
+            lan: false,
+            lan_visible: false,
+            bind_ip: Some(Ipv4Addr::LOCALHOST.into()),
+            ..Default::default()
+        },
+        Arc::new(TestDelegate),
+    )
+    .await
+    .unwrap();
+    ctrl.host
+        .agent_quota
+        .set_home_override(Some(ctrl_home.path().to_path_buf()));
+
+    // 双向配对并缓存本地 QUIC ALPN_PRESENCE 连接（不打开任何终端会话）
+    host.host
+        .trust
+        .add(&ctrl.id(), "ControllerMac", "macos")
+        .unwrap();
+    ctrl.host
+        .trust
+        .add(&host.id(), "RemoteHostBox", "windows")
+        .unwrap();
+    ctrl.recent
+        .upsert_endpoint(&host.id().to_string(), "RemoteHostBox", "windows")
+        .unwrap();
+    let pconn = connect_presence(&ctrl.endpoint, local_addr(&host))
+        .await
+        .unwrap();
+    ctrl.prober.cache_connection(host.id(), pconn.clone());
+
+    // 主控关闭模块时：绝对零扫描、零远端探针
+    let ov_ctrl_off = ctrl
+        .quota_overview(true, false, RefreshTrigger::CachedOnly, None)
+        .await
+        .unwrap();
+    assert!(!ov_ctrl_off.module_enabled);
+    assert!(ov_ctrl_off.snapshots.is_empty());
+
+    // 开启主控端模块，但被控端仍关闭模块：静默跳过且不报错
+    ctrl.modules()
+        .set_module_enabled_with_ack(ModuleId::AgentQuota, true, Some(true))
+        .unwrap();
+    let ov_host_off = ctrl
+        .quota_overview(true, false, RefreshTrigger::CachedOnly, None)
+        .await
+        .unwrap();
+    assert!(ov_host_off.module_enabled);
+    assert_eq!(ov_host_off.peers.len(), 1);
+    assert_eq!(
+        ov_host_off.peers[0].state,
+        RemotePeerQuotaProbeState::OldVersionOrUnsupported
+    );
+    assert!(ov_host_off.snapshots.iter().all(|s| s.is_local));
+
+    // 开启被控端模块：无需打开终端会话即可聚合脱敏配额快照
+    host.modules()
+        .set_module_enabled_with_ack(ModuleId::AgentQuota, true, Some(true))
+        .unwrap();
+    let ov_both_on = ctrl
+        .quota_overview(true, false, RefreshTrigger::CachedOnly, None)
+        .await
+        .unwrap();
+    assert_eq!(ov_both_on.peers[0].state, RemotePeerQuotaProbeState::Ok);
+
+    let remote_claude = ov_both_on
+        .snapshots
+        .iter()
+        .find(|s| !s.is_local && s.agent_kind == "claude")
+        .expect("missing remote claude snapshot");
+    assert_eq!(remote_claude.device_name, "RemoteHostBox");
+    assert_eq!(remote_claude.source_tier, QuotaSourceTier::PassiveFile);
+    assert_eq!(remote_claude.windows[0].used_percent, 28.0);
+
+    let remote_codex = ov_both_on
+        .snapshots
+        .iter()
+        .find(|s| !s.is_local && s.agent_kind == "codex")
+        .expect("missing remote codex snapshot");
+    assert_eq!(remote_codex.windows[0].used_percent, 55.5);
+
+    // 线协议与 DTO 脱敏审计：严禁出现任何 token / cookie / 凭据字样
+    let (_, raw_resp) = ctrl.query_peer_quota_on_conn(&pconn, true).await.unwrap();
+    let wire_json = serde_json::to_string(&raw_resp.unwrap()).unwrap();
+    for forbidden in [
+        "SUPER_SECRET_OAUTH_TOKEN",
+        "DO_NOT_LEAK",
+        "access_token",
+        "refresh_token",
+        "oauth_creds",
+        "Cookie",
+        "LocalStorage",
+    ] {
+        assert!(
+            !wire_json.contains(forbidden),
+            "wire DTO unexpectedly leaked `{forbidden}`: {wire_json}"
+        );
+    }
+
+    drop(pconn);
+    ctrl.shutdown().await;
+    host.shutdown().await;
+}
+
+#[test]
+fn static_source_audit_no_credential_scraping_or_http_clients() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/agent_quota");
+    for file in ["mod.rs", "passive.rs", "guard.rs", "probe.rs"] {
+        let content = std::fs::read_to_string(root.join(file)).unwrap();
+        let code_only: String = content
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("//")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase();
+
+        for banned in [
+            "reqwest",
+            "oauth_creds",
+            "access_token",
+            "refresh_token",
+            "localstorage",
+            "keychain",
+            "credentialmanager",
+            "cookies.sqlite",
+        ] {
+            assert!(
+                !code_only.contains(banned),
+                "crates/core/src/agent_quota/{file} code lines must not contain banned token/API pattern `{banned}`"
+            );
+        }
+    }
+}

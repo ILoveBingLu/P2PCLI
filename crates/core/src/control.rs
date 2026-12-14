@@ -187,6 +187,32 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<crate::modules::ModuleId>,
     },
+    /// 查询本机与可选跨机 Agent 配额总览（受 `agent_quota` 开关与防封号护栏约束）
+    QuotaOverview {
+        #[serde(default)]
+        include_remote: bool,
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default)]
+        trigger: crate::agent_quota::RefreshTrigger,
+    },
+    /// 授权或取消授权 Tier-1 官方 CLI 配额探针
+    QuotaSetProvider {
+        provider: String,
+        enabled: bool,
+    },
+    /// 配置低频前景自动刷新（严格 >= 15 分钟）
+    QuotaSetAutoRefresh {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_secs: Option<u64>,
+    },
+    /// 手动解除指定 Provider 的 403/429 熔断器
+    QuotaResetBreaker {
+        provider: String,
+    },
     /// 列出对方（或本机）已安装的 CLI AI
     Agents {
         target: String,
@@ -303,6 +329,12 @@ pub enum Reply {
     },
     Module {
         module: crate::modules::ModuleView,
+    },
+    QuotaOverview {
+        overview: crate::agent_quota::QuotaOverview,
+    },
+    QuotaConfig {
+        config: crate::agent_quota::AgentQuotaConfig,
     },
     Agents { agents: Vec<crate::launchers::InstalledAgent> },
     Diagnose { diagnosis: serde_json::Value },
@@ -810,6 +842,45 @@ async fn handle_with_ctx<S: AsyncRead + AsyncWrite + Unpin>(stream: S, ctx: Serv
                 .await?;
             }
         },
+        Request::QuotaOverview {
+            include_remote,
+            refresh,
+            provider,
+            trigger,
+        } => {
+            let reply = node
+                .quota_overview(include_remote, refresh, trigger, provider.as_deref())
+                .await
+                .map(|overview| Reply::QuotaOverview { overview });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::QuotaSetProvider { provider, enabled } => {
+            let reply = node
+                .host
+                .agent_quota
+                .set_provider_enabled(&provider, enabled)
+                .map(|config| Reply::QuotaConfig { config });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::QuotaSetAutoRefresh {
+            enabled,
+            interval_secs,
+        } => {
+            let reply = node
+                .host
+                .agent_quota
+                .set_auto_refresh(enabled, interval_secs)
+                .map(|config| Reply::QuotaConfig { config });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::QuotaResetBreaker { provider } => {
+            let reply = node
+                .host
+                .agent_quota
+                .reset_breaker(&provider)
+                .map(|config| Reply::QuotaConfig { config });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
         Request::Agents { target, refresh } => {
             let Some(remote) = connect_remote_or_local(&node, &target, &mut w).await? else { return Ok(()) };
             let reply = remote.installed_agents(refresh).await.map(|agents| Reply::Agents { agents });
