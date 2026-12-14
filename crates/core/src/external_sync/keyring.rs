@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "macos")]
 use base64::Engine as _;
+#[cfg(target_os = "macos")]
 use base64::engine::general_purpose::STANDARD as B64;
 use ring::hkdf;
 use serde::{Deserialize, Serialize};
