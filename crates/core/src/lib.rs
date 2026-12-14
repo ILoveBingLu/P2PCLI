@@ -15,6 +15,7 @@ pub mod diag;
 pub mod dirs;
 pub mod drop_target;
 pub mod exec;
+pub mod external_sync;
 pub mod files;
 #[cfg(feature = "host")]
 pub mod friend_relay;

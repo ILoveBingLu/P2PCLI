@@ -24,6 +24,11 @@ tracing.workspace = true
 rand.workspace = true
 sha2 = "0.10"
 hex = "0.4"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "std"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+data-encoding = "2"
+zeroize = "1"
+subtle = "2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 ring = "0.17"
 # 远程画面的声音：纯 Rust 的 Opus 编解码，不用编 C 代码，手机上也能直接编
@@ -73,6 +78,9 @@ rcgen = { version = "0.14", optional = true }
 [target.'cfg(unix)'.dependencies]
 # 远程执行的命令超时或被取消时，按进程组结束它和它的子进程
 libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Foundation"] }
 
 [dev-dependencies]
 # 测试里起本地中继（tests/relay_pin.rs）

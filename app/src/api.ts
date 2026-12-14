@@ -483,6 +483,234 @@ export interface ClaudeStatusLineGuide {
   collected_example_ts: number;
 }
 
+export type SyncRole = "anchor" | "peer" | "off";
+export type SyncBackendKind = "s3" | "github" | "web_dav" | "folder";
+export type SecretStoreKind =
+  | "macos_keychain"
+  | "windows_credential_manager"
+  | "linux_secret_service"
+  | "encrypted_cache"
+  | "memory_only";
+
+export type SyncBackendConfig =
+  | {
+      kind: "s3";
+      endpoint: string;
+      bucket: string;
+      region: string;
+      prefix: string;
+      path_style: boolean;
+    }
+  | {
+      kind: "github";
+      repo_url: string;
+      branch: string;
+      prefix: string;
+      api_base_url: string;
+    }
+  | {
+      kind: "web_dav";
+      base_url: string;
+      prefix: string;
+      allow_insecure_lan_http: boolean;
+    }
+  | {
+      kind: "folder";
+      path: string;
+    };
+
+export type SyncBackendSecrets =
+  | { kind: "none" }
+  | {
+      kind: "s3";
+      access_key_id: string;
+      secret_access_key: string;
+      session_token?: string | null;
+    }
+  | {
+      kind: "github";
+      pat?: string | null;
+      deploy_key_path?: string | null;
+    }
+  | {
+      kind: "web_dav";
+      username?: string | null;
+      password?: string | null;
+      bearer_token?: string | null;
+    };
+
+export interface SyncStatusView {
+  module_enabled: boolean;
+  role: SyncRole;
+  vault_initialized: boolean;
+  vault_unlocked: boolean;
+  two_fa_enrolled: boolean;
+  two_fa_pending: boolean;
+  totp_enabled: boolean;
+  vault_id?: string | null;
+  local_endpoint_id?: string | null;
+  local_fingerprint?: string | null;
+  revocation_epoch: number;
+  local_seq: number;
+  known_event_count: number;
+  enrolled_count: number;
+  revoked_count: number;
+  auto_allow_enrolled_peers: boolean;
+  allow_encrypted_cache: boolean;
+  secret_store_kind: SecretStoreKind;
+  backend?: SyncBackendConfig | null;
+  backend_has_secrets: boolean;
+  anchor_endpoint_id?: string | null;
+  allowed_peers_count: number;
+  pending_sas_count: number;
+  last_sync_at?: number | null;
+  last_error?: string | null;
+}
+
+export interface SyncPeerView {
+  endpoint_id: string;
+  name: string;
+  platform: string;
+  trusted: boolean;
+  paired: boolean;
+  online: boolean;
+  allowed_for_p2p: boolean;
+  enrolled: boolean;
+  revoked: boolean;
+  fingerprint: string;
+}
+
+export interface PeerDistributeResult {
+  endpoint_id: string;
+  name: string;
+  ok: boolean;
+  pushed_events: number;
+  pulled_events: number;
+  error?: string | null;
+}
+
+export interface BackendTestReport {
+  backend: SyncBackendKind;
+  target: string;
+  readable: boolean;
+  writable: boolean;
+  object_count: number;
+  warning?: string | null;
+  detail: string;
+}
+
+export interface SyncPushPullReport {
+  action: string;
+  uploaded_events: number;
+  downloaded_events: number;
+  applied_recent: number;
+  applied_remarks: number;
+  applied_trust: number;
+  applied_relays: boolean;
+  rejected_events: string[];
+  revocation_epoch: number;
+}
+
+export interface TwoFaSetupOutput {
+  vault_id: string;
+  totp_secret_b32: string;
+  otpauth_uri: string;
+  recovery_codes: string[];
+}
+
+export interface DeviceEnrollmentCert {
+  cert_id: string;
+  vault_id: string;
+  subject_endpoint_id: string;
+  subject_name: string;
+  subject_fingerprint: string;
+  issuer_endpoint_id: string;
+  issued_at: number;
+  expires_at?: number | null;
+  method: "vault_root" | "p2p_sas" | "totp" | "recovery_code";
+}
+
+export interface SignedRevocation {
+  vault_id: string;
+  revocation_epoch: number;
+  revoked_endpoint_id: string;
+  revoked_by_endpoint_id: string;
+  revoked_at: number;
+  reason?: string | null;
+}
+
+export interface PendingSasRecord {
+  request: {
+    request_id: string;
+    vault_id: string;
+    candidate_endpoint_id: string;
+    candidate_name: string;
+    candidate_platform: string;
+    approver_endpoint_id: string;
+    created_at: number;
+  };
+  sas_code: string;
+  candidate_fingerprint: string;
+  state: "pending" | "approved" | "rejected" | "expired";
+  issued_cert?: DeviceEnrollmentCert | null;
+}
+
+export interface SasRequestCreated {
+  request_id: string;
+  approver_endpoint_id: string;
+  sas_code: string;
+  local_fingerprint: string;
+  expires_at: number;
+}
+
+export type SyncRpcRequest =
+  | { op: "status" }
+  | { op: "init"; passphrase: string; enable_totp?: boolean; fast_kdf?: boolean; remember_unlock_key?: boolean }
+  | { op: "unlock"; passphrase: string; remember_unlock_key?: boolean }
+  | { op: "lock" }
+  | { op: "configure_backend"; config: SyncBackendConfig; secrets: SyncBackendSecrets; allow_encrypted_cache?: boolean }
+  | { op: "test_backend" }
+  | { op: "clear_backend" }
+  | { op: "set_role"; role: SyncRole; anchor_endpoint_id?: string | null }
+  | { op: "peers_list" }
+  | { op: "peer_allow"; target: string; allow: boolean }
+  | { op: "set_auto_allow_enrolled"; enabled: boolean }
+  | { op: "push" }
+  | { op: "pull"; peer_target?: string | null }
+  | { op: "distribute"; target?: string | null }
+  | { op: "setup2fa"; regenerate_recovery?: boolean }
+  | { op: "request_sas"; target: string }
+  | { op: "poll_sas"; target: string; request_id: string }
+  | { op: "list_pending_sas" }
+  | { op: "approve_sas"; request_id_or_device: string; approve: boolean }
+  | { op: "verify2fa"; code: string }
+  | { op: "verify_recovery"; code: string }
+  | { op: "revoke_device"; target: string; reason?: string | null }
+  | { op: "list_details" };
+
+export type SyncRpcResponse =
+  | { res: "status"; status: SyncStatusView }
+  | { res: "initialized"; status: SyncStatusView; two_fa?: TwoFaSetupOutput | null }
+  | { res: "backend_configured"; status: SyncStatusView; secret_store_kind: SecretStoreKind; warning?: string | null }
+  | { res: "backend_tested"; report: BackendTestReport }
+  | { res: "peers"; peers: SyncPeerView[] }
+  | { res: "sync_report"; report: SyncPushPullReport; status: SyncStatusView }
+  | { res: "distributed"; results: PeerDistributeResult[]; status: SyncStatusView }
+  | { res: "two_fa_setup"; setup: TwoFaSetupOutput; status: SyncStatusView }
+  | { res: "sas_requested"; request: SasRequestCreated }
+  | { res: "sas_pending"; pending: PendingSasRecord[] }
+  | { res: "sas_approved"; cert: DeviceEnrollmentCert; status: SyncStatusView }
+  | { res: "sas_poll_result"; state: string; enrolled: boolean; status: SyncStatusView }
+  | { res: "verified"; cert: DeviceEnrollmentCert; status: SyncStatusView }
+  | { res: "revoked"; revocation: SignedRevocation; status: SyncStatusView }
+  | {
+      res: "details";
+      status: SyncStatusView;
+      enrolled_certs: DeviceEnrollmentCert[];
+      revocations: SignedRevocation[];
+      pending_sas: PendingSasRecord[];
+    };
+
 export interface OpenedTerminal { term_id: number; session_id: string }
 
 export interface Connected {
@@ -2203,6 +2431,7 @@ export const api = {
     invoke<AgentQuotaConfig>("agent_quota_reset_breaker", { provider }),
   agentQuotaClaudeGuide: () =>
     invoke<ClaudeStatusLineGuide>("agent_quota_claude_guide"),
+  externalSyncRpc: (request: SyncRpcRequest) => invoke<SyncRpcResponse>("external_sync_rpc", { request }),
   restart: () => invoke("restart"),
 };
 

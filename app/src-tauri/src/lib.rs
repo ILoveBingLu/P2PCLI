@@ -19,6 +19,7 @@ mod ssh;
 mod update;
 mod logging;
 mod modules;
+mod external_sync;
 mod net_fix;
 mod web_ide;
 mod web_window;
@@ -3517,6 +3518,7 @@ pub fn run() {
             agent_quota::agent_quota_set_auto_refresh,
             agent_quota::agent_quota_reset_breaker,
             agent_quota::agent_quota_claude_guide,
+            external_sync::external_sync_rpc,
             detect_system_proxy,
             set_autostart,
             win_service_status,

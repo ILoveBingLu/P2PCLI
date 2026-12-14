@@ -213,6 +213,10 @@ pub enum Request {
     QuotaResetBreaker {
         provider: String,
     },
+    /// 外置加密同步与自托管二次验证指令（AME-1997）
+    SyncCommand {
+        request: crate::external_sync::SyncRpcRequest,
+    },
     /// 列出对方（或本机）已安装的 CLI AI
     Agents {
         target: String,
@@ -335,6 +339,9 @@ pub enum Reply {
     },
     QuotaConfig {
         config: crate::agent_quota::AgentQuotaConfig,
+    },
+    SyncResult {
+        response: crate::external_sync::SyncRpcResponse,
     },
     Agents { agents: Vec<crate::launchers::InstalledAgent> },
     Diagnose { diagnosis: serde_json::Value },
@@ -879,6 +886,14 @@ async fn handle_with_ctx<S: AsyncRead + AsyncWrite + Unpin>(stream: S, ctx: Serv
                 .agent_quota
                 .reset_breaker(&provider)
                 .map(|config| Reply::QuotaConfig { config });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::SyncCommand { request } => {
+            let reply = node
+                .external_sync
+                .handle_rpc(request)
+                .await
+                .map(|response| Reply::SyncResult { response });
             send(&mut w, &reply_or_error(reply)).await?;
         }
         Request::Agents { target, refresh } => {

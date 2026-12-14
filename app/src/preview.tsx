@@ -2164,6 +2164,41 @@ mockIPC(
       case "respond_hop_request":
       case "friend_hop_register_standby":
         return null;
+      case "external_sync_rpc": {
+        const previewStatus = {
+          module_enabled: true,
+          role: "anchor",
+          vault_initialized: false,
+          vault_unlocked: false,
+          two_fa_enrolled: false,
+          two_fa_pending: false,
+          totp_enabled: false,
+          vault_id: null,
+          local_endpoint_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          local_fingerprint: "ABCD:1234:EF56",
+          revocation_epoch: 0,
+          local_seq: 0,
+          known_event_count: 0,
+          enrolled_count: 0,
+          revoked_count: 0,
+          auto_allow_enrolled_peers: false,
+          allow_encrypted_cache: false,
+          secret_store_kind: "macos_keychain",
+          backend: null,
+          backend_has_secrets: false,
+          anchor_endpoint_id: null,
+          allowed_peers_count: 0,
+          pending_sas_count: 0,
+          last_sync_at: null,
+          last_error: null,
+        };
+        const req = (args as { request?: { op?: string } })?.request;
+        if (req?.op === "peers_list") return { res: "peers", peers: [] };
+        if (req?.op === "list_details") {
+          return { res: "details", status: previewStatus, enrolled_certs: [], revocations: [], pending_sas: [] };
+        }
+        return { res: "status", status: previewStatus };
+      }
       default:
         return null;
     }

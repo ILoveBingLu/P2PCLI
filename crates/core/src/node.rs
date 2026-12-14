@@ -128,6 +128,8 @@ pub struct Node {
     http_proxy_bridge: Option<Arc<crate::proxy::LocalHttpProxyBridge>>,
     /// 传给仅支持 HTTP 代理的组件（`iroh`、`iroh-relay`、`updater`）的代理 URL。
     http_proxy: Option<url::Url>,
+    /// 外挂式可选子模块：外置加密同步与自托管二次验证（未启用时零盘面与后台开销）。
+    pub external_sync: Arc<crate::external_sync::ExternalSyncService>,
 }
 
 fn effective_pool_checked(cfg: &NodeConfig) -> Result<RelayPoolConfig> {
@@ -195,7 +197,7 @@ fn with_shared(pool: &RelayPoolConfig, shared: &[crate::relay::RelayEntry]) -> R
 
 impl Node {
     pub async fn start(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>) -> Result<Arc<Self>> {
-        let node = Self::prepare(cfg, delegate, None, None, None, None, None, None, None, None).await?;
+        let node = Self::prepare(cfg, delegate, None, None, None, None, None, None, None, None, None).await?;
         node.activate();
         Ok(node)
     }
@@ -271,6 +273,7 @@ impl Node {
             relay_prefs,
             hop,
             http_proxy_bridge,
+            Some(self.external_sync.clone()),
         )
         .await
     }
@@ -299,6 +302,11 @@ impl Node {
             tokio::spawn(async move { node.share_relays_if_changed().await });
         }
         crate::collaboration::delivery::start(self);
+        self.external_sync.attach_node(Arc::downgrade(self));
+        self.host.modules.register_hook(
+            crate::modules::ModuleId::ExternalSync,
+            self.external_sync.hook(),
+        );
         self.host.modules.start_enabled();
     }
 
@@ -791,7 +799,7 @@ impl Node {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>, existing_relay_prefs: Option<Arc<std::sync::RwLock<RelayPreferences>>>, existing_hop: Option<Arc<crate::hop::HopManager>>, existing_http_proxy_bridge: Option<Arc<crate::proxy::LocalHttpProxyBridge>>) -> Result<Arc<Self>> {
+    async fn prepare(cfg: NodeConfig, delegate: Arc<dyn HostDelegate>, shared_host: Option<Arc<Host>>, existing_endpoint: Option<Endpoint>, existing_lan: Option<Arc<Lan>>, recent: Option<Arc<RecentStore>>, shared_files: Option<Arc<Files>>, existing_relay_prefs: Option<Arc<std::sync::RwLock<RelayPreferences>>>, existing_hop: Option<Arc<crate::hop::HopManager>>, existing_http_proxy_bridge: Option<Arc<crate::proxy::LocalHttpProxyBridge>>, shared_external_sync: Option<Arc<crate::external_sync::ExternalSyncService>>) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("建数据目录失败：{}", cfg.data_dir.display()))?;
         v6::set_trust_overlay_nics(cfg.trust_overlay_nics);
@@ -1069,6 +1077,15 @@ impl Node {
             host.trust.clone(),
             host.paired.clone(),
         );
+        let external_sync = shared_external_sync.unwrap_or_else(|| {
+            crate::external_sync::ExternalSyncService::new(
+                &cfg.data_dir,
+                host.modules.clone(),
+                recent.clone(),
+                host.trust.clone(),
+                host.paired.clone(),
+            )
+        });
 
         Ok(Arc::new(Self {
             endpoint,
@@ -1089,7 +1106,16 @@ impl Node {
             bound_physical,
             http_proxy_bridge,
             http_proxy,
+            external_sync,
         }))
+    }
+
+    /// 建立至指定设备的 `ALPN_PRESENCE` 探测连接（供外置同步等可选子模块复用）。
+    pub(crate) async fn presence_connect(&self, id: EndpointId) -> Result<Connection> {
+        let addr = self.addr_for(id).await;
+        crate::presence::connect(&self.endpoint, addr)
+            .await
+            .map_err(|e| anyhow!("建立 P2P 探测连接失败：{e:?}"))
     }
 
     pub fn id(&self) -> iroh::EndpointId {

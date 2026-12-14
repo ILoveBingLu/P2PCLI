@@ -1,5 +1,6 @@
 //! 手机端（Android / iOS / 鸿蒙）可选子模块状态与启停接口。
 
+use p2pcli_core::external_sync::{SyncRpcRequest, SyncRpcResponse};
 use p2pcli_core::modules::{
     ModuleCapabilities, ModuleId, ModulePlatforms, ModuleRuntimeState, ModuleView as CoreModuleView,
 };
@@ -159,6 +160,19 @@ impl P2p {
             .map_err(P2pError::from_anyhow)?;
         self.listener.on_overview_changed();
         Ok(view.into())
+    }
+
+    /// 外置加密同步与自托管二次验证 JSON RPC 入口（与桌面端与 CLI 完全同源）
+    pub fn external_sync_rpc(&self, request_json: String) -> Result<String, P2pError> {
+        let req: SyncRpcRequest = serde_json::from_str(&request_json)
+            .map_err(|e| P2pError::failed(format!("解析同步请求 JSON 失败：{e}")))?;
+        let resp: SyncRpcResponse = self
+            .rt
+            .block_on(self.node().external_sync.handle_rpc(req))
+            .map_err(P2pError::from_anyhow)?;
+        self.listener.on_overview_changed();
+        serde_json::to_string(&resp)
+            .map_err(|e| P2pError::failed(format!("序列化同步响应 JSON 失败：{e}")))
     }
 }
 

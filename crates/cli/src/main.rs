@@ -24,6 +24,7 @@ mod net;
 mod quota;
 mod runtime;
 mod shell;
+mod sync;
 mod worker;
 
 /// 等对方同意超过这么久才提示，配对过的设备一般马上就收
@@ -262,6 +263,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: quota::QuotaCmd,
     },
+    /// 外置加密同步与自托管二次验证（S3 / GitHub PAT / WebDAV / 本地同步盘 + 单锚点 P2P 分发 + 2FA）
+    Sync(sync::SyncArgs),
     /// 为本机检测到的命令行 AI（Claude Code / Codex / Gemini CLI / Antigravity / Qwen）管理 p2pcli 技能说明
     Skill {
         #[command(subcommand)]
@@ -353,6 +356,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Config { cmd } => manage::config(&dir, cmd, cli.json).await?,
         Cmd::Module { cmd } => module::run(&dir, cmd, cli.json).await?,
         Cmd::Quota { cmd } => quota::run(&dir, cmd, cli.json).await?,
+        Cmd::Sync(args) => sync::run(&dir, args, cli.json).await?,
         Cmd::Skill { cmd } => manage::skill_cmd(cmd, cli.json)?,
         Cmd::Ssh { cmd } => manage::ssh(&dir, cmd, cli.json).await?,
         Cmd::Fs(cmd) => return fs::run(cmd, &dir, cli.json).await,

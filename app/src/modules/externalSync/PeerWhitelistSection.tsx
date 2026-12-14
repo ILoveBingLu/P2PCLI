@@ -1,0 +1,243 @@
+import { useEffect, useState } from "react";
+import { ArrowDownToLine, ArrowUpFromLine, Check, RefreshCw, Send, ShieldCheck, Users } from "lucide-react";
+import { Switch } from "@heroui/react";
+import type { PeerDistributeResult, SyncPeerView, SyncRole, SyncStatusView } from "@/api";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { t } from "@/i18n";
+
+export function PeerWhitelistSection({
+  status,
+  peers,
+  busy,
+  lastDistribute,
+  onSetRole,
+  onSetAutoAllow,
+  onAllowPeer,
+  onPush,
+  onPull,
+  onDistribute,
+  onRefreshPeers,
+}: {
+  status: SyncStatusView;
+  peers: SyncPeerView[];
+  busy: boolean;
+  lastDistribute: PeerDistributeResult[];
+  onSetRole: (role: SyncRole, anchor?: string | null) => Promise<void>;
+  onSetAutoAllow: (enabled: boolean) => Promise<void>;
+  onAllowPeer: (target: string, allow: boolean) => Promise<void>;
+  onPush: () => Promise<void>;
+  onPull: (peerTarget?: string | null) => Promise<void>;
+  onDistribute: (target?: string | null) => Promise<void>;
+  onRefreshPeers: () => Promise<void>;
+}) {
+  const [anchorInput, setAnchorInput] = useState(status.anchor_endpoint_id ?? "");
+
+  useEffect(() => {
+    setAnchorInput(status.anchor_endpoint_id ?? "");
+  }, [status.anchor_endpoint_id]);
+
+  const roleCard = (
+    role: SyncRole,
+    title: string,
+    desc: string,
+  ) => {
+    const active = status.role === role;
+    return (
+      <button
+        type="button"
+        onClick={() => void onSetRole(role, role === "peer" ? anchorInput.trim() || null : null)}
+        className={`flex flex-col gap-1 rounded-lg border p-3 text-left transition-colors ${
+          active
+            ? "border-primary bg-primary/10 text-foreground"
+            : "border-border bg-muted-surface/40 text-muted-foreground hover:bg-muted-surface"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-foreground">{title}</span>
+          {active && <Check className="size-3.5 text-primary" />}
+        </div>
+        <span className="text-xs leading-relaxed">{desc}</span>
+      </button>
+    );
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <Users className="size-4" />
+            {t("单锚点角色与 P2P 机群分发白名单")}
+          </CardTitle>
+          <Button type="button" size="sm" variant="ghost" onPress={() => void onRefreshPeers()}>
+            <RefreshCw data-icon="inline-start" />
+            {t("刷新名单")}
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <div className="grid gap-2.5 sm:grid-cols-3">
+          {roleCard(
+            "anchor",
+            t("Anchor（云端锚点机）"),
+            t("连接外置存储（R2 / PAT / WebDAV / 本地同步盘），并作为在线网关向白名单 Peer 分发密文。"),
+          )}
+          {roleCard(
+            "peer",
+            t("Peer（纯 P2P 成员）"),
+            t("免登 Google 或填云端凭证；仅经 P2P 加密通道与锚点机或互信成员同步 Vault 增量。"),
+          )}
+          {roleCard(
+            "off",
+            t("Off（排除在本机群外）"),
+            t("临时/公用设备仅做单向控制，不收发机群名单、备注与同步增量。"),
+          )}
+        </div>
+
+        {status.role === "peer" && (
+          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-muted-surface/40 p-3">
+            <Field className="min-w-[220px] flex-1">
+              <FieldLabel>{t("【可选】指定主 Anchor 锚点设备（设备名 / 设备码 / 公钥）")}</FieldLabel>
+              <Input
+                value={anchorInput}
+                onChange={(e) => setAnchorInput(e.target.value)}
+                placeholder={t("留空则从白名单内任一在线锚点/成员拉取")}
+              />
+              <FieldDescription>
+                {t("通过下拉设备核准 SAS 后会自动绑定锚点。")}
+              </FieldDescription>
+            </Field>
+            <Button
+              type="button"
+              size="sm"
+              isDisabled={busy}
+              onPress={() => void onSetRole("peer", anchorInput.trim() || null)}
+            >
+              {t("保存锚点绑定")}
+            </Button>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted-surface/40 p-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-medium">{t("新设备通过 2FA 后自动纳入 P2P 分发白名单")}</div>
+            <div className="text-xs text-muted-foreground">
+              {t("关闭时需由您在下方列表中逐台手动点按「允许分发」，适合严格控制公用/测试设备。")}
+            </div>
+          </div>
+          <Switch
+            isSelected={status.auto_allow_enrolled_peers}
+            onChange={(val) => void onSetAutoAllow(val)}
+            aria-label={t("新设备通过 2FA 后自动纳入 P2P 分发白名单")}
+          >
+            <Switch.Control><Switch.Thumb /></Switch.Control>
+          </Switch>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" size="sm" isDisabled={busy} onPress={() => void onPush()}>
+            <ArrowUpFromLine data-icon="inline-start" />
+            {t("加密推送本机增量 (push)")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            isDisabled={busy}
+            onPress={() => void onPull(null)}
+          >
+            <ArrowDownToLine data-icon="inline-start" />
+            {t("拉取并无冲突合并 (pull)")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            isDisabled={busy}
+            onPress={() => void onDistribute(null)}
+          >
+            <Send data-icon="inline-start" />
+            {t("分发至全部白名单设备 (distribute)")}
+          </Button>
+        </div>
+
+        {lastDistribute.length > 0 && (
+          <Alert>
+            <AlertTitle>{t("最近一次 P2P 分发结果")}</AlertTitle>
+            <AlertDescription>
+              <ul className="mt-1 flex flex-col gap-1 text-xs">
+                {lastDistribute.map((r) => (
+                  <li key={r.endpoint_id}>
+                    {r.ok
+                      ? t("✔ {{name}}：推送 {{pushed}} 份，拉回 {{pulled}} 份", {
+                          name: r.name,
+                          pushed: r.pushed_events,
+                          pulled: r.pulled_events,
+                        })
+                      : t("✘ {{name}}：{{err}}", {
+                          name: r.name,
+                          err: r.error ?? t("失败"),
+                        })}
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        <div className="flex flex-col gap-2">
+          {peers.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {t("暂无已配对或受信设备；先通过 P2PCLI 配对连接设备后，可在此精确勾选允许同步的成员。")}
+            </p>
+          ) : (
+            peers.map((p) => (
+              <div
+                key={p.endpoint_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted-surface/30 p-3"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-medium">{p.name}</span>
+                    <Badge variant="outline">{p.platform}</Badge>
+                    {p.online && <Badge variant="success">{t("在线")}</Badge>}
+                    {p.enrolled ? (
+                      <Badge variant="secondary">
+                        <ShieldCheck className="mr-1 size-3" />
+                        {t("2FA 已入网")}
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline">{t("未完成 2FA")}</Badge>
+                    )}
+                    {p.revoked && <Badge variant="destructive">{t("已撤销")}</Badge>}
+                  </div>
+                  <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+                    {p.fingerprint} · {p.endpoint_id}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {!p.revoked && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={p.allowed_for_p2p ? "secondary" : "outline"}
+                      isDisabled={busy}
+                      onPress={() => void onAllowPeer(p.endpoint_id, !p.allowed_for_p2p)}
+                    >
+                      {p.allowed_for_p2p ? t("移出白名单") : t("允许 P2P 分发")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
