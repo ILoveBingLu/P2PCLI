@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.I18n
+import uniffi.p2pcli_mobile.MobileRelayPool
 import uniffi.p2pcli_mobile.MobileSettings
 import uniffi.p2pcli_mobile.SettingsView
 
@@ -71,6 +72,7 @@ fun SettingsScreen(core: Core) {
 @Composable
 private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolean) {
     val context = LocalContext.current
+    val relayPool by core.relayPool.collectAsStateWithLifecycle()
     val s = v.settings
     var name by remember(v) { mutableStateOf(s.deviceName ?: "") }
     // 牵线服务器：选了预设就是它的地址；不在预设里的算“自定义”
@@ -79,7 +81,6 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
     var server by remember(v) { mutableStateOf(if (isPreset) initialServer else "") }
     var custom by remember(v) { mutableStateOf(!isPreset) }
     var customServer by remember(v) { mutableStateOf(if (isPreset) "" else initialServer) }
-    var relay by remember(v) { mutableStateOf(s.relay ?: "") }
     var proxyOn by remember(v) { mutableStateOf(s.proxy != null) }
     var proxy by remember(v) { mutableStateOf(s.proxy ?: "") }
     var error by remember(v) { mutableStateOf<String?>(null) }
@@ -89,7 +90,8 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
         deviceName = name.trim().ifEmpty { null },
         // 选的就是默认服务器时不记，以后默认换了跟着换
         server = chosenServer.ifEmpty { null }.takeIf { it != v.defaultServer },
-        relay = relay.trim().ifEmpty { null },
+        // 中继改在中继页管（存在中继列表里），老版本填的这一串原样留着
+        relay = s.relay,
         proxy = if (proxyOn) proxy.trim().ifEmpty { null } else null,
     )
     val dirty = next != s
@@ -157,9 +159,16 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
 
         item { SectionHeader(t("中继服务器")) }
         item {
-            FieldCard(null, t("直连失败时转发加密数据，多个地址用逗号分隔。留空用公共中继。")) {
-                HeroTextField(relay, { relay = it; error = null }, "https://relay.example.com", keyboardType = KeyboardType.Uri, enabled = !saving)
+            Group {
+                HeroRow(
+                    onClick = { core.openRelays() },
+                    leading = {},
+                    title = { RowTitle(relaySummary(relayPool), modifier = Modifier.weight(1f, fill = false)) },
+                )
             }
+        }
+        item {
+            Text(t("直连不上时经中继转发加密数据。点进去扫码或粘贴口令导入自己的中继。"), color = Hero.Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp))
         }
 
         item { SectionHeader(t("代理")) }
@@ -218,7 +227,7 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
             Text(it, color = Hero.Danger, fontSize = 13.5.sp, modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
                 .clip(RoundedCornerShape(12.dp)).background(Hero.DangerSoft).padding(horizontal = 14.dp, vertical = 10.dp))
         }
-        Text(t("保存后马上生效。改了代理或中继会重新连网络，开着的终端会断开，对方电脑上的会话还在。"),
+        Text(t("保存后马上生效。改了牵线服务器或代理会重新连网络，开着的终端会断开，对方电脑上的会话还在。"),
             color = Hero.Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 10.dp))
         HeroButton(if (saving) t("正在保存…") else t("保存"), { core.saveSettings(next) { error = it } }, Modifier.fillMaxWidth(),
             enabled = dirty && !saving, loading = saving)
@@ -263,9 +272,9 @@ private fun Radio(selected: Boolean) {
     ) { if (selected) Box(Modifier.size(8.dp).clip(RoundedCornerShape(4.dp)).background(Color.White)) }
 }
 
-/** 开关：和桌面 HeroUI 的样子一样，蓝底白圆 */
+/** 开关：和桌面 HeroUI 的样子一样，蓝底白圆（中继页也用） */
 @Composable
-private fun HeroSwitch(on: Boolean) {
+internal fun HeroSwitch(on: Boolean) {
     val offset by animateDpAsState(if (on) 20.dp else 2.dp, label = "switch")
     Box(Modifier.size(44.dp, 26.dp).clip(RoundedCornerShape(13.dp)).background(if (on) Hero.Accent else Hero.Default)) {
         Box(Modifier.offset(x = offset, y = 3.dp).size(20.dp).clip(RoundedCornerShape(10.dp)).background(Color.White))
@@ -282,6 +291,18 @@ private fun InfoRow(title: String, value: String, icon: androidx.compose.ui.grap
         Text(title, color = Hero.Foreground, fontSize = 15.sp, modifier = Modifier.weight(1f))
         if (value.isNotEmpty()) Text(value, color = Hero.Muted, fontSize = 13.sp, fontFamily = Hero.Mono)
         icon?.let { Icon(it, null, Modifier.size(16.dp), tint = Hero.Muted) }
+    }
+}
+
+/** 设置页“中继服务器”下面那一行：自己加了几个、有没有官方保底，点进中继页 */
+private fun relaySummary(pool: MobileRelayPool?): String {
+    if (pool == null) return t("中继服务器")
+    val own = pool.entries.size
+    return when {
+        own == 0 && pool.includeOfficial -> t("没加自己的中继，用官方公共中继")
+        own == 0 -> t("没有可用的中继")
+        pool.includeOfficial -> t("{{count}} 个自己的中继，官方中继保底", "count" to own)
+        else -> t("{{count}} 个自己的中继", "count" to own)
     }
 }
 

@@ -19,9 +19,9 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 #[cfg(test)]
 mod bench;
 mod audio;
-mod capture;
+pub(crate) mod capture;
 pub(crate) mod clip;
-mod cursor;
+pub(crate) mod cursor;
 mod encode;
 mod explorer;
 mod hdr;
@@ -29,7 +29,7 @@ pub(crate) mod input;
 pub(crate) mod key_grab;
 pub(crate) mod mic;
 mod modes;
-mod privacy;
+pub(crate) mod privacy;
 pub(crate) mod service_bridge;
 pub(crate) mod shot;
 mod synthetic;
@@ -37,6 +37,9 @@ pub(crate) mod vdd;
 mod yuv444;
 
 pub fn backend() -> Option<Arc<dyn ScreenBackend>> {
+    // 上次隐私屏没撤干净（程序崩了）：指针、屏幕恢复原样
+    static RESTORE: std::sync::Once = std::sync::Once::new();
+    RESTORE.call_once(privacy::restore_left_over);
     Some(Arc::new(WinBackend {
         input: Mutex::new(input::Injector::default()),
         cursor: cursor::CursorReader::default(),
@@ -312,6 +315,10 @@ impl ScreenBackend for WinBackend {
     fn set_display_mode(&self, display: &str, mode: &p2pcli_core::screen::DisplayMode) -> Result<()> {
         find_monitor(display)?;
         modes::set(display, mode)
+    }
+
+    fn privacy_blackout_supported(&self) -> bool {
+        true
     }
 
     fn start_privacy(&self, style: &p2pcli_core::screen::PrivacyStyle, block_input: bool) -> Result<Box<dyn std::any::Any + Send>> {

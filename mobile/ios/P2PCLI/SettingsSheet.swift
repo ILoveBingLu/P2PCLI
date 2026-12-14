@@ -15,7 +15,9 @@ struct SettingsSheet: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .interactiveDismissDisabled(core.savingSettings)
+        // 设置盖住了首页顶上的提示，这里自己挂一条（中继导入、复制口令这些要看得到）
+        .overlay(alignment: .top) { NoticeView() }
+        .interactiveDismissDisabled(core.savingSettings || core.savingRelays)
     }
 }
 
@@ -27,7 +29,6 @@ private struct SettingsForm: View {
     @State private var server: String
     @State private var custom: Bool
     @State private var customServer: String
-    @State private var relay: String
     @State private var proxyOn: Bool
     @State private var proxy: String
     @State private var error: String?
@@ -42,7 +43,6 @@ private struct SettingsForm: View {
         _server = State(initialValue: preset ? initial : "")
         _custom = State(initialValue: !preset)
         _customServer = State(initialValue: preset ? "" : initial)
-        _relay = State(initialValue: s.relay ?? "")
         _proxyOn = State(initialValue: s.proxy != nil)
         _proxy = State(initialValue: s.proxy ?? "")
     }
@@ -57,7 +57,8 @@ private struct SettingsForm: View {
             deviceName: clean(name),
             // 选的就是默认服务器时不记，以后默认换了跟着换
             server: clean(chosen).flatMap { $0 == v.defaultServer ? nil : $0 },
-            relay: clean(relay),
+            // 老版本填的那串中继地址原样留着：现在用中继页的列表，没存过列表时才拿它迁移
+            relay: v.settings.relay,
             proxy: proxyOn ? clean(proxy) : nil
         )
     }
@@ -115,13 +116,17 @@ private struct SettingsForm: View {
             }
 
             Section {
-                TextField("https://relay.example.com", text: $relay)
-                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .onChange(of: relay) { error = nil }
-            } header: {
-                Text(t("中继服务器"))
+                NavigationLink {
+                    RelayScreen()
+                } label: {
+                    LabeledContent {
+                        Text(relaySummary).foregroundStyle(Hero.muted)
+                    } label: {
+                        Label { Text(t("中继服务器")) } icon: { Icon("server", size: 18) }
+                    }
+                }
             } footer: {
-                Text(t("直连失败时转发加密数据，多个地址用逗号分隔。留空用公共中继。"))
+                Text(t("两台设备连不上直连时，经中继转发加密数据。"))
             }
 
             Section {
@@ -205,6 +210,14 @@ private struct SettingsForm: View {
                 }
             }
         }
+    }
+
+    /// 中继那一行右边的一句：自己加了几个；没加时看官方保底开没开
+    private var relaySummary: String {
+        guard let pool = core.relayPool else { return "" }
+        let own = pool.entries.filter(\.enabled).count
+        if own > 0 { return t("已加 {{count}} 个", ["count": own]) }
+        return pool.includeOfficial ? t("官方公共中继") : t("没有")
     }
 
     private func linkRow(_ title: String) -> some View {

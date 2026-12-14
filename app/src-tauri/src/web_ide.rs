@@ -696,9 +696,6 @@ mod desktop_impl {
 }
 
 #[cfg(desktop)]
-pub(crate) use desktop_impl::detect_app_window_browser;
-
-#[cfg(desktop)]
 #[tauri::command]
 pub(crate) async fn web_ide_status(
     state: State<'_, AppState>,

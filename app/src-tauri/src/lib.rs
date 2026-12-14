@@ -9,6 +9,8 @@ mod links;
 mod permissions;
 mod forwards;
 mod relay;
+#[cfg(desktop)]
+mod relay_deploy;
 mod rescue;
 mod screen;
 mod ssh;
@@ -3320,6 +3322,8 @@ pub fn run() {
                     WindowEvent::Destroyed => {
                         window.app_handle().state::<AppState>().editor_windows.lock().unwrap().remove(window.label());
                         screen::window_closed(&window.app_handle().state::<AppState>(), window.label());
+                        #[cfg(desktop)]
+                        web_window::window_closed(window.label());
                     }
                     #[cfg(desktop)]
                     WindowEvent::Focused(focused) => {
@@ -3443,6 +3447,11 @@ pub fn run() {
             web_window::web_window_status,
             web_window::web_window_start,
             web_window::web_window_stop,
+            web_window::web_window_boot,
+            web_window::web_window_ws_open,
+            web_window::web_window_ws_send,
+            web_window::web_window_ws_close,
+            web_window::web_window_http,
             kick,
             remove_trusted,
             forget_recent,
@@ -3503,7 +3512,12 @@ pub fn run() {
             relay::relay_build_link,
             relay::relay_pick_qr_image,
             relay::relay_decode_qr_bytes,
-            relay::relay_ssh_deploy,
+            relay::relay_shared_list,
+            relay::relay_shared_remove,
+            #[cfg(desktop)]
+            relay_deploy::relay_easy_deploy,
+            #[cfg(mobile)]
+            relay::relay_easy_deploy,
             friend_relay::friend_relay_status,
             friend_relay::friend_relay_set_enabled,
             friend_relay::friend_relay_update_config,

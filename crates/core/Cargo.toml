@@ -75,6 +75,8 @@ rcgen = { version = "0.14", optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+# 测试里起本地中继（tests/relay_pin.rs）
+iroh = { workspace = true, features = ["test-utils"] }
 rcgen = "0.14"
 # 示例程序（examples/nat_probe.rs）打日志用
 tracing-subscriber.workspace = true

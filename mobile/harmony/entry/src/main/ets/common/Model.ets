@@ -149,6 +149,47 @@ export interface SettingsView {
   app_version: string | null;
 }
 
+/** 一个中继：直连不上时经它转发加密数据 */
+export interface MobileRelay {
+  id: string;
+  name: string;
+  url: string;
+  token: string | null;
+  tls_fingerprint: string | null;
+  enabled: boolean;
+  /** 走这个中继时允许远程画面 */
+  allow_screen: boolean;
+  max_screen_mbps: number | null;
+  quic_port: number | null;
+}
+
+/** 连过的设备共享来的中继 */
+export interface MobileSharedRelay {
+  relay: MobileRelay;
+  /** 共享它的设备名字 */
+  from_name: string;
+}
+
+/** 中继页要显示的全部 */
+export interface MobileRelayPool {
+  /** 自己的中继都连不上时用官方公共中继保底（只走终端，不走远程画面） */
+  include_official: boolean;
+  entries: MobileRelay[];
+  shared: MobileSharedRelay[];
+  /** 官方公共中继有几个 */
+  official_count: number;
+}
+
+/** 测一个中继的结果 */
+export interface MobileRelayProbe {
+  url: string;
+  online: boolean;
+  rtt_ms: number | null;
+  /** 口令对不对；没带口令时是空 */
+  auth_ok: boolean | null;
+  error: string | null;
+}
+
 /** 后台变化：type 是 overview_changed、disconnected、transfers、file_request、file_request_cancelled */
 export interface AppEvent {
   type: string;

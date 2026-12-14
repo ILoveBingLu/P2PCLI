@@ -310,8 +310,6 @@ export interface WebWindowStatus {
 }
 export interface WebWindowStatusView {
   supported_by_remote: boolean;
-  app_window_available: boolean;
-  app_window_browser: string | null;
   status: WebWindowStatus | null;
   local_port: number | null;
   url: string | null;
@@ -321,7 +319,20 @@ export interface WebWindowStartParams {
   initial_url?: string | null;
   cdp_port?: number | null;
   open_mode: WebWindowOpenMode;
+  /** 窗口标题里显示的设备名 */
+  device_name?: string | null;
 }
+/** 远程网页窗口启动时取：自己是哪台设备的、本机转发端口 */
+export interface WebWindowBoot {
+  endpoint_id: string;
+  device_name: string;
+  local_port: number;
+}
+/** 后端代连对方服务送回来的消息 */
+export type WebWindowSocketEvent =
+  | { kind: "text"; text: string }
+  | { kind: "binary"; data: ArrayBuffer }
+  | { kind: "closed" };
 export interface WebWindowStartedView {
   url: string;
   local_port: number;
@@ -739,7 +750,7 @@ export type ScreenHostMsg =
   | { t: "paused"; reason: "relay" | "connecting" }
   | { t: "resumed" }
   | { t: "switched"; display: string }
-  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number; scale_percent?: number; webrtc?: boolean }
+  | { t: "stats"; bitrate: number; fps: number; target_fps?: number; encoder?: ScreenEncoderInfo; encode_us?: number; scale_percent?: number; webrtc?: boolean; webrtc_relay?: boolean }
   | { t: "cursor"; x: number; y: number; visible: boolean }
   | { t: "cursor_shape"; shape: ScreenCursorShape }
   /** 被连方的锁定键状态变化 */
@@ -913,26 +924,37 @@ export interface RelayProbeResult {
   error: string | null;
 }
 
-export interface SshDeployRequest {
+/** 连接过的设备共享给本机的中继 */
+export interface SharedRelay {
+  entry: RelayEntry;
+  /** 共享它的设备公钥 */
+  from: string;
+  from_name: string;
+  added_at: number;
+}
+/** 一键部署自建中继：服务器登录信息 + 可选域名，其余自动 */
+export interface EasyDeployRequest {
   host: string;
   port?: number | null;
   user?: string | null;
-  identity_file?: string | null;
-  mode?: "auto" | "sslip" | "nip" | "domain" | "self-signed";
+  auth: { kind: "password"; password: string } | { kind: "key"; path?: string | null; passphrase?: string | null };
   domain?: string | null;
-  acme_email?: string | null;
-  https_port?: number | null;
-  quic_port?: number | null;
-  relay_name?: string | null;
-  max_conns?: number | null;
+  name?: string | null;
   max_screen_mbps?: number | null;
+  with_rendezvous?: boolean;
   mirror?: string | null;
 }
-
-export interface SshDeployResult {
-  share_link: string | null;
-  entry: RelayEntry | null;
-  log: string;
+export type EasyDeployStep = "connect" | "check" | "install" | "verify";
+export type EasyDeployEvent =
+  | { kind: "step"; step: EasyDeployStep; state: "running" | "done" | "failed" }
+  | { kind: "log"; line: string };
+export interface EasyDeployResult {
+  share_link: string;
+  entry: RelayEntry;
+  /** 从这台电脑连上了 */
+  verified: boolean;
+  /** 装好了但没连通时的说明（多半是安全组没放行） */
+  warning: string | null;
 }
 
 export interface RelayOfferCard {
@@ -1727,6 +1749,24 @@ export const api = {
   webWindowStatus: (connId: number) => invoke<WebWindowStatusView>("web_window_status", { connId }),
   webWindowStart: (params: WebWindowStartParams) => invoke<WebWindowStartedView>("web_window_start", { params }),
   webWindowStop: (connId: number) => invoke<void>("web_window_stop", { connId }),
+  webWindowBoot: () => invoke<WebWindowBoot>("web_window_boot"),
+  /** 经后端连对方服务的 WebSocket（/ws 或 /ws-ctrl?clientId=…）。每条消息第一个字节：0 文字，1 二进制，2 断开 */
+  webWindowWsOpen: (path: string, onEvent: (ev: WebWindowSocketEvent) => void) => {
+    const events = new Channel<ArrayBuffer>();
+    const decoder = new TextDecoder();
+    events.onmessage = (raw) => {
+      const buf = new Uint8Array(raw);
+      if (buf[0] === 0) onEvent({ kind: "text", text: decoder.decode(buf.subarray(1)) });
+      else if (buf[0] === 1) onEvent({ kind: "binary", data: raw.slice(1) });
+      else onEvent({ kind: "closed" });
+    };
+    return invoke<number>("web_window_ws_open", { path, events });
+  },
+  webWindowWsSend: (id: number, text: string) => invoke<void>("web_window_ws_send", { id, text }),
+  webWindowWsClose: (id: number) => invoke<void>("web_window_ws_close", { id }),
+  /** 代发对方服务的 HTTP 接口，返回对方的 JSON */
+  webWindowHttp: <T = Record<string, unknown>>(method: "GET" | "POST", path: string) =>
+    invoke<T>("web_window_http", { method, path }),
   reverseInfo: (connId: number) => invoke<{ supported: boolean; proxy: string | null }>("reverse_info", { connId }),
   reverseForward: (connId: number, target: string, proxy: ProxyKind | null, remotePort?: number) =>
     invoke<ReverseView>("reverse_forward", { connId, target, proxy, remotePort: remotePort ?? null }),
@@ -1945,7 +1985,15 @@ export const api = {
   relayBuildLink: (entry: RelayEntry) => invoke<string>("relay_build_link", { entry }),
   relayPickQrImage: () => invoke<string | null>("relay_pick_qr_image"),
   relayDecodeQrBytes: (bytes: number[]) => invoke<string>("relay_decode_qr_bytes", { bytes }),
-  relaySshDeploy: (req: SshDeployRequest) => invoke<SshDeployResult>("relay_ssh_deploy", { req }),
+  /** 连接过的设备共享给本机的中继；可以拿掉 */
+  relaySharedList: () => invoke<SharedRelay[]>("relay_shared_list"),
+  relaySharedRemove: (url: string) => invoke<boolean>("relay_shared_remove", { url }),
+  /** 一键部署自建中继：软件里 SSH 登录服务器，装好、测通，进度从 onEvent 实时送回 */
+  relayEasyDeploy: (req: EasyDeployRequest, onEvent: (ev: EasyDeployEvent) => void) => {
+    const events = new Channel<EasyDeployEvent>();
+    events.onmessage = onEvent;
+    return invoke<EasyDeployResult>("relay_easy_deploy", { req, events });
+  },
   friendRelayStatus: () => invoke<FriendRelayStatus>("friend_relay_status"),
   friendRelaySetEnabled: (enabled: boolean) => invoke<FriendRelayStatus>("friend_relay_set_enabled", { enabled }),
   friendRelayUpdateConfig: (config: FriendRelayConfig) => invoke<FriendRelayStatus>("friend_relay_update_config", { config }),

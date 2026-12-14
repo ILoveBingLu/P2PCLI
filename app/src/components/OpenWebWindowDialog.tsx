@@ -1,5 +1,5 @@
 // 远程网页窗口：受控机内置纯 Rust CDP 单标签页串流（自动探测 9333 cdp-share / 9222 浏览器 CDP），
-// 主控端经 P2PCLI 加密端口转发并用 Chrome/Edge 独立应用窗口打开，无需额外脚本或手动配置转发。
+// 主控端经 P2PCLI 加密端口转发，默认在 P2PCLI 自己的窗口里打开（webwindow/WebWindow.tsx），也可以用系统默认浏览器打开。
 import { useEffect, useState } from "react";
 import { AppWindow, Globe, LoaderCircle, RefreshCw, Square } from "lucide-react";
 import { api, type WebWindowOpenMode, type WebWindowStatusView } from "../api";
@@ -104,15 +104,15 @@ export function OpenWebWindowDialog({ open, onOpenChange, connId, endpointId, de
         initial_url: trimmedUrl || null,
         cdp_port: parsedPort,
         open_mode: openMode,
+        device_name: deviceName,
       });
       onStateChanged?.();
       onOpenChange(false);
-      toast.success(t("已打开 {{name}} 的远程网页窗口（localhost:{{port}}）", {
-        name: deviceName,
-        port: started.local_port,
-      }));
-      if (openMode === "app_window" && started.opened_with === "browser") {
-        toast.notice(t("未检测到 Chrome/Edge 等支持独立窗口的浏览器，已改用默认浏览器打开"));
+      if (started.opened_with === "browser") {
+        toast.success(t("已在浏览器打开 {{name}} 的远程网页（localhost:{{port}}）", {
+          name: deviceName,
+          port: started.local_port,
+        }));
       }
     } catch (e) {
       toast.error(tr(String(e)));
@@ -141,7 +141,7 @@ export function OpenWebWindowDialog({ open, onOpenChange, connId, endpointId, de
         <DialogHeader>
           <DialogTitle>{t("打开 {{name}} 的远程网页窗口", { name: deviceName })}</DialogTitle>
           <DialogDescription>
-            {t("通过 P2PCLI 内置加密转发与 CDP 单标签页串流，在本机以独立应用窗口操作对方电脑已登录的 Gemini、ChatGPT、Claude、Grok 或任意网页（无需额外脚本或手动配端口）。")}
+            {t("在本机窗口里操作对方电脑浏览器上已经登录的 Gemini、ChatGPT、Claude、Grok 或任意网页。经 P2PCLI 加密转发，不用装脚本、不用配端口。")}
           </DialogDescription>
         </DialogHeader>
 
@@ -247,9 +247,7 @@ export function OpenWebWindowDialog({ open, onOpenChange, connId, endpointId, de
                   aria-pressed={openMode === "app_window"}
                   onPress={() => setOpenMode("app_window")}
                 >
-                  {statusView?.app_window_browser
-                    ? t("独立应用窗口（{{browser}}）", { browser: statusView.app_window_browser })
-                    : t("独立应用窗口")}
+                  {t("P2PCLI 窗口")}
                 </Button>
                 <Button
                   size="sm"

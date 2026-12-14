@@ -84,6 +84,11 @@ final class Core {
     var fileRequest: FileRequestView?
     var settings: SettingsView?
     var savingSettings = false
+    /// 中继页：自己的列表、共享来的；测速结果按地址存
+    var relayPool: MobileRelayPool?
+    var relayProbes: [String: MobileRelayProbe] = [:]
+    var probingRelays = false
+    var savingRelays = false
     var notice: Notice?
 
     // MARK: 启动
@@ -505,6 +510,7 @@ final class Core {
 
     func openSettings() {
         settings = p2p?.settings()
+        relayPool = p2p?.relayPool()
         showSettings = true
     }
 
@@ -523,6 +529,73 @@ final class Core {
         } catch {
             return errorText(error)
         }
+    }
+
+    // MARK: 中继
+
+    func loadRelayPool() {
+        relayPool = p2p?.relayPool()
+    }
+
+    /// 存自己的中继列表并马上生效（会换一套网络，开着的终端会断开）；出错时返回原因，列表回到存着的样子
+    func saveRelayPool(includeOfficial: Bool, entries: [MobileRelay]) async -> String? {
+        guard let p = p2p, !savingRelays else { return nil }
+        savingRelays = true
+        defer { savingRelays = false }
+        do {
+            try await p.saveRelayPool(includeOfficial: includeOfficial, entries: entries)
+            relayPool = p.relayPool()
+            await refreshOverview()
+            return nil
+        } catch {
+            relayPool = p.relayPool()
+            return errorText(error)
+        }
+    }
+
+    /// 导入中继口令（扫码、粘贴）：成功时说一声，出错时返回原因
+    func importRelay(_ text: String) async -> String? {
+        guard let p = p2p else { return nil }
+        do {
+            let r = try await p.importRelayLink(text: text)
+            relayPool = p.relayPool()
+            notify(t("已导入中继 {{name}}", ["name": r.name]))
+            await refreshOverview()
+            Task { await probeRelays() }
+            return nil
+        } catch {
+            return errorText(error)
+        }
+    }
+
+    /// 测一遍自己的和共享来的中继
+    func probeRelays() async {
+        guard let p = p2p, !probingRelays else { return }
+        probingRelays = true
+        defer { probingRelays = false }
+        let list = await p.probeRelays()
+        relayProbes = Dictionary(list.map { (Self.relayKey($0.url), $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    func relayProbe(_ url: String) -> MobileRelayProbe? {
+        relayProbes[Self.relayKey(url)]
+    }
+
+    /// 不用某个共享来的中继了
+    func removeSharedRelay(_ url: String) async {
+        guard let p = p2p else { return }
+        if await p.removeSharedRelay(url: url) {
+            relayPool = p.relayPool()
+        } else {
+            notify(t("没删掉，稍后再试"))
+        }
+    }
+
+    /// 测速结果和列表里的地址对上：去掉空格、末尾的斜杠，不分大小写
+    private nonisolated static func relayKey(_ url: String) -> String {
+        var s = url.trimmingCharacters(in: .whitespaces).lowercased()
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
     }
 
     // MARK: 切到后台

@@ -2482,3 +2482,82 @@ async fn control_socket_reads_and_edits_remote_files() {
     guest.shutdown().await;
     host.shutdown().await;
 }
+
+fn relay_entry(url: &str, token: &str) -> p2pcli_core::relay::RelayEntry {
+    p2pcli_core::relay::RelayEntry {
+        id: String::new(),
+        name: String::new(),
+        url: url.into(),
+        token: Some(token.into()),
+        tls_fingerprint: None,
+        enabled: true,
+        allow_screen: true,
+        max_screen_mbps: None,
+        quic_port: Some(0),
+    }
+}
+
+/// 连上一台设备后，两边自动交换自己的自建中继（地址 + 口令）：对方以后换成要口令的中继，本机也能经它找到对方
+#[tokio::test(flavor = "multi_thread")]
+async fn connected_devices_exchange_relays() {
+    let pool = |url: &str, token: &str| p2pcli_core::relay::RelayPoolConfig {
+        include_official: false,
+        entries: vec![relay_entry(url, token)],
+        device_preferred: Default::default(),
+    };
+    let delegate = TestDelegate::new();
+    let host_cfg = NodeConfig {
+        data_dir: temp_dir("share-relay-host"),
+        device_name: Some("被连机".into()),
+        offline: true,
+        relay_pool: Some(pool("https://relay-host.example.com", "host-token")),
+        ..Default::default()
+    };
+    let host = Node::start(host_cfg.clone(), delegate.clone()).await.unwrap();
+    host.host.set_password("abc234");
+    let guest = Node::start(
+        NodeConfig {
+            data_dir: temp_dir("share-relay-guest"),
+            device_name: Some("连接机".into()),
+            offline: true,
+            relay_pool: Some(pool("https://relay-guest.example.com", "guest-token")),
+            ..Default::default()
+        },
+        TestDelegate::new(),
+    )
+    .await
+    .unwrap();
+    let remote = guest.connect_addr(local_addr(&host), Some("abc234".into())).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while (guest.shared_relays().is_empty() || host.shared_relays().is_empty()) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let got = guest.shared_relays();
+    assert_eq!(got.len(), 1, "连接方要拿到被连方的中继");
+    assert!(got[0].entry.url.starts_with("https://relay-host.example.com"));
+    assert_eq!(got[0].entry.token.as_deref(), Some("host-token"));
+    assert_eq!(got[0].from_name, "被连机");
+    let back = host.shared_relays();
+    assert_eq!(back.len(), 1, "被连方也要拿到连接方的中继");
+    assert_eq!(back[0].entry.token.as_deref(), Some("guest-token"));
+    // 共享来的进了网络用的那份，但不进用户自己的列表
+    assert!(guest.network_pool().entries.iter().any(|e| e.url.starts_with("https://relay-host.example.com")));
+    assert_eq!(guest.relay_pool().entries.len(), 1);
+    // 别人共享来的不再往外转
+    assert_eq!(guest.my_relay_cards().len(), 1);
+
+    // 被连方把中继拿掉了：推一遍，连接方那边也撤掉
+    let mut cleared = host_cfg.clone();
+    cleared.relay_pool = Some(p2pcli_core::relay::RelayPoolConfig { include_official: false, entries: vec![], device_preferred: Default::default() });
+    let next = host.prepare_update(cleared, delegate.clone()).await.unwrap();
+    host.stop_rendezvous().await;
+    next.activate();
+    // 测试里没有地址发现：直接按连接方的地址推（实际按设备码问牵线服务器、或 iroh 的地址发现）
+    next.exchange_relays_addr(local_addr(&guest)).await;
+    assert!(guest.shared_relays().is_empty(), "对方不共享了，这边要撤掉");
+
+    remote.close();
+    guest.shutdown().await;
+    next.shutdown().await;
+}

@@ -8,6 +8,7 @@
 //! 不占界面线程。回调（[`AppListener`]、[`TerminalListener`]）也从 Rust 的线程调过来，界面要自己切回主线程。
 
 mod pair;
+mod relays;
 mod screen;
 mod settings;
 mod types;
@@ -27,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 pub use pair::{PairInfo, parse_pair_link};
+pub use relays::{MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSharedRelay, is_relay_link, parse_relay_link_text, relay_share_link};
 pub use screen::*;
 pub use settings::{MobileSettings, ServerPreset, SettingsView};
 pub use types::*;
@@ -520,34 +522,11 @@ impl P2p {
 
     /// 保存设置并马上生效。改了代理、中继会换一套网络，已有的连接会断开（对方电脑上的会话还在）
     pub async fn save_settings(&self, settings: MobileSettings) -> Result<(), P2pError> {
-        let _gate = self.config_gate.lock().await;
         let saved = settings::validate(settings)?;
-        let cfg = settings::apply(&self.base, &saved);
-        let old = self.node();
-        let delegate: Arc<dyn HostDelegate> = self.delegate.clone();
+        let pool = relays::load_relays(&self.base.data_dir, &saved);
+        let cfg = settings::apply(&self.base, &saved, pool.as_ref());
         let data_dir = self.base.data_dir.clone();
-        let cell = self.node.clone();
-        self.run(async move {
-            let transport_changed = old.transport_changed(&cfg);
-            let next = old.prepare_update(cfg, delegate).await.map_err(|e| P2pError::failed(format!("应用网络配置失败：{e:#}")))?;
-            if let Err(e) = settings::store(&data_dir, &saved) {
-                if transport_changed {
-                    next.endpoint.close().await;
-                }
-                return Err(P2pError::failed(format!("保存设置失败，当前配置未更改：{e:#}")));
-            }
-            old.stop_rendezvous().await;
-            next.activate();
-            *cell.write().unwrap() = next;
-            if transport_changed {
-                old.endpoint.close().await;
-            }
-            info!("设置已更新");
-            Ok(())
-        })
-        .await?;
-        self.listener.on_overview_changed();
-        Ok(())
+        self.swap_config(cfg, move || settings::store(&data_dir, &saved)).await
     }
 
     /// 退出前调：断开所有连接、停掉网络
@@ -565,7 +544,8 @@ impl P2p {
     pub fn start_with(mut base: NodeConfig, listener: Arc<dyn AppListener>) -> Result<Arc<Self>, P2pError> {
         // 手机不能被连，不在局域网里显示自己，别人点了也连不上
         base.lan_visible = false;
-        let cfg = settings::apply(&base, &settings::load(&base.data_dir));
+        let saved = settings::load(&base.data_dir);
+        let cfg = settings::apply(&base, &saved, relays::load_relays(&base.data_dir, &saved).as_ref());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("p2pcli")
@@ -595,6 +575,36 @@ impl P2p {
 
     fn remote(&self, conn_id: u64) -> Result<Arc<RemoteHost>, P2pError> {
         self.remotes.lock().unwrap().get(&conn_id).cloned().ok_or(P2pError::Disconnected)
+    }
+
+    /// 换上新的网络配置：先建好新节点，存盘成功了才换（存不了就当没改）。
+    /// 改了代理、中继会换一套网络，已有的连接会断开
+    async fn swap_config(&self, cfg: NodeConfig, persist: impl FnOnce() -> anyhow::Result<()> + Send + 'static) -> Result<(), P2pError> {
+        let _gate = self.config_gate.lock().await;
+        let old = self.node();
+        let delegate: Arc<dyn HostDelegate> = self.delegate.clone();
+        let cell = self.node.clone();
+        self.run(async move {
+            let transport_changed = old.transport_changed(&cfg);
+            let next = old.prepare_update(cfg, delegate).await.map_err(|e| P2pError::failed(format!("应用网络配置失败：{e:#}")))?;
+            if let Err(e) = persist() {
+                if transport_changed {
+                    next.endpoint.close().await;
+                }
+                return Err(P2pError::failed(format!("保存设置失败，当前配置未更改：{e:#}")));
+            }
+            old.stop_rendezvous().await;
+            next.activate();
+            *cell.write().unwrap() = next;
+            if transport_changed {
+                old.endpoint.close().await;
+            }
+            info!("设置已更新");
+            Ok(())
+        })
+        .await?;
+        self.listener.on_overview_changed();
+        Ok(())
     }
 
     /// 放到自己的线程池上跑。界面那边用什么方式等结果都行（Kotlin 协程、Swift async），

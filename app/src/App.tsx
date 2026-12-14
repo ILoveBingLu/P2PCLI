@@ -1,9 +1,11 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
+  type ReactNode,
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
@@ -1565,6 +1567,9 @@ export default function App() {
                 </Button>
               )}
             </div>
+            {/* Tabs 会先把子元素在一棵看不见的树里渲染一遍来收集标签，普通 div 里的终端也会在那里挂上、多开一个会话；
+                只在真正挂到页面上的那一份里渲染 */}
+            <InDocument>
             <div className="terminals" ref={terminalsRef}>
               <Tabs.Panel id="home" className="terminal-panel terminal-home-panel">
                 <Welcome
@@ -1824,6 +1829,7 @@ export default function App() {
               snapshot={liveSessions[activeTab.connId]}
               onOpenEditor={openEditorAt}
             />}
+            </InDocument>
           </Tabs>
 
         </div>
@@ -2033,6 +2039,19 @@ export default function App() {
     </CollaborationProvider>
     </RemarksProvider>
   );
+}
+
+/**
+ * 只在挂到页面上的那一份里渲染子元素。React Aria 的 Tabs 会把子元素放进 <template> 里先渲染一遍收集标签，
+ * 那一份不在页面上：里面的终端照样会开会话、ref 也会指过去，所以那里只放一个占位。
+ */
+function InDocument({ children }: { children: ReactNode }) {
+  const probe = useRef<HTMLSpanElement>(null);
+  const [live, setLive] = useState(false);
+  useLayoutEffect(() => {
+    if (probe.current?.isConnected) setLive(true);
+  }, []);
+  return live ? <>{children}</> : <span ref={probe} hidden />;
 }
 
 function CollaborationTitlebarButton({ active, onPress }: { active: boolean; onPress: () => void }) {

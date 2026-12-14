@@ -92,8 +92,8 @@ pub(crate) fn validate(s: MobileSettings) -> Result<MobileSettings, P2pError> {
     Ok(s)
 }
 
-/// App 给的启动参数，盖上用户改过的项
-pub(crate) fn apply(base: &NodeConfig, s: &MobileSettings) -> NodeConfig {
+/// App 给的启动参数，盖上用户改过的项。relays 是中继页的列表（[`crate::relays`]）：有的话代替老的那一串地址
+pub(crate) fn apply(base: &NodeConfig, s: &MobileSettings, relays: Option<&p2pcli_core::relay::RelayPoolConfig>) -> NodeConfig {
     let mut cfg = base.clone();
     if let Some(name) = &s.device_name {
         cfg.device_name = Some(name.clone());
@@ -101,7 +101,10 @@ pub(crate) fn apply(base: &NodeConfig, s: &MobileSettings) -> NodeConfig {
     if let Some(server) = &s.server {
         cfg.server = Some(server.clone());
     }
-    if let Some(relay) = &s.relay {
+    if let Some(pool) = relays {
+        cfg.relay_pool = Some(pool.clone());
+        cfg.relays.clear();
+    } else if let Some(relay) = &s.relay {
         cfg.relays = relay.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
     }
     if let Some(proxy) = &s.proxy {
@@ -151,7 +154,7 @@ mod tests {
         .unwrap();
         assert_eq!(ok.device_name.as_deref(), Some("我的手机"));
         assert_eq!(ok.server, None);
-        let cfg = apply(&NodeConfig { device_name: Some("Pixel 8".into()), ..Default::default() }, &ok);
+        let cfg = apply(&NodeConfig { device_name: Some("Pixel 8".into()), ..Default::default() }, &ok, None);
         assert_eq!(cfg.device_name.as_deref(), Some("我的手机"));
         assert_eq!(cfg.relays.len(), 2);
         assert_eq!(cfg.proxy.as_deref(), Some("http://127.0.0.1:7890"));

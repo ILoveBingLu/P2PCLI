@@ -1232,3 +1232,57 @@ pub(super) fn texture_2d(device: &ID3D11Device, width: u32, height: u32, format:
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
     tex.ok_or_else(|| anyhow!("建不了纹理"))
 }
+
+/// 验证用：用和远程画面一样的抓屏（Windows.Graphics.Capture）抓一帧，返回每个像素 RGB 的平均亮度（0~255）。
+/// 隐私屏关掉本机显示时拿它看远程那边是不是还看得到桌面
+pub(crate) fn wgc_mean_brightness(display: &str) -> Result<f64> {
+    let monitor = super::find_monitor(display)?;
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let (device, ctx) = create_device()?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
+    let winrt_device: IDirect3DDevice = inspectable.cast()?;
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }?;
+    let size = item.Size()?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size)?;
+    let session = pool.CreateCaptureSession(&item)?;
+    let _ = session.SetIsCursorCaptureEnabled(false);
+    let _ = session.SetIsBorderRequired(false);
+    session.StartCapture()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let frame = loop {
+        if let Ok(f) = pool.TryGetNextFrame() {
+            break f;
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("3 秒内没抓到画面");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+    let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    desc.MiscFlags = 0;
+    let mut staging = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+    let staging = staging.ok_or_else(|| anyhow!("建不了读回用的纹理"))?;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    let mut sum = 0u64;
+    unsafe {
+        ctx.CopyResource(&staging, &texture);
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        for y in 0..desc.Height as usize {
+            let row = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), desc.Width as usize * 4);
+            sum += row.chunks_exact(4).map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum::<u64>();
+        }
+        ctx.Unmap(&staging, 0);
+    }
+    let _ = session.Close();
+    let _ = pool.Close();
+    Ok(sum as f64 / (desc.Width as f64 * desc.Height as f64 * 3.0))
+}

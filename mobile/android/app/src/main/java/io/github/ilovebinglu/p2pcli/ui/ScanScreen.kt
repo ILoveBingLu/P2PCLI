@@ -61,6 +61,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -69,9 +70,17 @@ import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.t
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import uniffi.p2pcli_mobile.isRelayLink
 import uniffi.p2pcli_mobile.parsePairLink
 
-private enum class Phase { SCANNING, FOUND, WRONG, NO_CODE }
+private enum class Phase {
+    SCANNING, FOUND, WRONG, NO_CODE,
+    /** 认出中继口令，正在导入 */
+    IMPORTING;
+
+    /** 认出来了，不再接着认 */
+    val done: Boolean get() = this == FOUND || this == IMPORTING
+}
 
 private fun qrScanner() = BarcodeScanning.getClient(BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
 
@@ -80,6 +89,7 @@ private fun qrScanner() = BarcodeScanning.getClient(BarcodeScannerOptions.Builde
  * 相机画面铺满，不另画取景框、扫描线；下面一行字提示状态：认出来变绿、震一下，扫到别的码变红，接着扫。
  * 二维码在手机自己屏幕上（远程桌面、截图）拍不到，底下可以从相册选图认；没有相机权限、相机打不开时也能用。
  * 系统返回键、左上角的关闭都只关这一页。
+ * 中继口令的二维码（p2pcli://relay）也认：扫到就导入中继，导完关掉这一页。从中继页打开时标题、提示换成导入中继的。
  */
 @Composable
 fun ScanScreen(core: Core) {
@@ -87,12 +97,20 @@ fun ScanScreen(core: Core) {
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val phase = remember { mutableStateOf(Phase.SCANNING) }
+    val relayMode by core.scanRelay.collectAsStateWithLifecycle()
 
-    // 认到一个或几个码（相机一帧、或者一张图片）：有 P2PCLI 的就连，没有就提示一下接着扫
+    // 认到一个或几个码（相机一帧、或者一张图片）：中继口令就导入，连接码就连，都不是就提示一下接着扫
     val onCodes by rememberUpdatedState { codes: List<String> ->
-        val pair = if (phase.value == Phase.FOUND) null else codes.firstNotNullOfOrNull { parsePairLink(it) }
+        val relay = if (phase.value.done) null else codes.firstOrNull { isRelayLink(it) }
+        val pair = if (phase.value.done || relay != null) null else codes.firstNotNullOfOrNull { parsePairLink(it) }
         when {
-            phase.value == Phase.FOUND -> {}
+            phase.value.done -> {}
+            relay != null -> {
+                phase.value = Phase.IMPORTING
+                view.performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.LONG_PRESS)
+                // 导入要换一套网络，等几秒；成没成都弹提示，然后关掉扫码页
+                core.importRelay(relay) { core.closeScan() }
+            }
             pair != null -> {
                 phase.value = Phase.FOUND
                 view.performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.LONG_PRESS)
@@ -109,7 +127,7 @@ fun ScanScreen(core: Core) {
 
     // 从相册选图：系统的照片选择器，不用读相册权限；用同一个 ML Kit 认静态图
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri == null || phase.value == Phase.FOUND) return@rememberLauncherForActivityResult
+        if (uri == null || phase.value.done) return@rememberLauncherForActivityResult
         val image = try {
             InputImage.fromFilePath(context, uri)
         } catch (e: Exception) {
@@ -137,7 +155,10 @@ fun ScanScreen(core: Core) {
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         when {
             granted -> Scanner(phase, onCameraError = { cameraError = it }) { onCodes(listOf(it)) }
-            asked -> Message(t("没有相机权限"), t("在系统设置里允许 P2PCLI 使用相机，或者输入设备码连接。")) {
+            asked -> Message(
+                t("没有相机权限"),
+                if (relayMode) t("在系统设置里允许 P2PCLI 使用相机，或者从相册选二维码图片。") else t("在系统设置里允许 P2PCLI 使用相机，或者输入设备码连接。"),
+            ) {
                 Pill(t("去设置"), primary = true) {
                     context.startActivity(
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + context.packageName))
@@ -148,7 +169,7 @@ fun ScanScreen(core: Core) {
         }
         cameraError?.takeIf { granted }?.let { Message(t("打不开相机"), it) {} }
         // 没有相机画面时，“对准二维码”这句不用说；相册认出结果照样提示
-        if (granted && cameraError == null || phase.value != Phase.SCANNING) Hint(phase.value)
+        if (granted && cameraError == null || phase.value != Phase.SCANNING) Hint(phase.value, relayMode)
         // 顶上：关闭、标题
         Row(
             Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 10.dp),
@@ -158,7 +179,7 @@ fun ScanScreen(core: Core) {
                 Modifier.size(44.dp).clip(RoundedCornerShape(22.dp)).background(Color.Black.copy(alpha = 0.45f)).clickable { core.closeScan() },
                 contentAlignment = Alignment.Center,
             ) { Icon(Lucide.X, t("关闭扫码"), Modifier.size(22.dp), tint = Color.White) }
-            Text(t("扫码连接"), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
+            Text(if (relayMode) t("扫码导入中继") else t("扫码连接"), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
                 modifier = Modifier.weight(1f))
             Spacer(Modifier.size(44.dp))
         }
@@ -170,7 +191,7 @@ fun ScanScreen(core: Core) {
             Pill(t("从相册选择"), icon = Lucide.Image) {
                 pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }
-            Pill(t("输入设备码"), icon = Lucide.KeyRound) { core.scanToManual() }
+            if (!relayMode) Pill(t("输入设备码"), icon = Lucide.KeyRound) { core.scanToManual() }
         }
     }
 }
@@ -226,17 +247,18 @@ private fun Scanner(phase: MutableState<Phase>, onCameraError: (String) -> Unit,
 
 /** 相机画面上的一行提示：放在底下按钮上面 */
 @Composable
-private fun Hint(phase: Phase) {
+private fun Hint(phase: Phase, relayMode: Boolean) {
     Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = 96.dp), contentAlignment = Alignment.BottomCenter) {
         Text(
             when (phase) {
                 Phase.FOUND -> t("已识别，正在连接…")
-                Phase.WRONG -> t("这不是 P2PCLI 的连接二维码")
+                Phase.IMPORTING -> t("已识别，正在导入中继…")
+                Phase.WRONG -> if (relayMode) t("这不是中继的二维码") else t("这不是 P2PCLI 的连接二维码")
                 Phase.NO_CODE -> t("这张图片里没找到二维码")
-                Phase.SCANNING -> t("对准电脑上 P2PCLI 显示的二维码")
+                Phase.SCANNING -> if (relayMode) t("对准中继口令的二维码") else t("对准电脑上 P2PCLI 显示的二维码")
             },
             color = when (phase) {
-                Phase.FOUND -> Color(0xFF86EFAC)
+                Phase.FOUND, Phase.IMPORTING -> Color(0xFF86EFAC)
                 Phase.WRONG, Phase.NO_CODE -> Color(0xFFFCA5A5)
                 Phase.SCANNING -> Color.White
             },

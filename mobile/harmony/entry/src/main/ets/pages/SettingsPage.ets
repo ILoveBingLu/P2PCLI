@@ -20,6 +20,7 @@ export struct SettingsPage {
   @Local server: string = '';
   @Local custom: boolean = false;
   @Local customServer: string = '';
+  /** 老版本在这里填的中继地址：现在在中继页管，保存设置时原样存回去 */
   @Local relay: string = '';
   @Local proxyOn: boolean = false;
   @Local proxy: string = '';
@@ -57,6 +58,18 @@ export struct SettingsPage {
 
   dirty(v: SettingsView): boolean {
     return JSON.stringify(this.next(v)) !== JSON.stringify(v.settings);
+  }
+
+  /** 中继那一行右边的摘要：自己加了几个 */
+  relaySummary(): string {
+    const pool = this.core.relayPool;
+    if (pool === null) {
+      return '';
+    }
+    if (pool.entries.length > 0) {
+      return t('{{count}} 个中继', ['count', pool.entries.length]);
+    }
+    return pool.include_official ? t('用公共中继') : t('没有');
   }
 
   open(url: string): void {
@@ -146,19 +159,21 @@ export struct SettingsPage {
           }
 
           ListItem() {
-            sectionHeader(t('中继服务器'))
+            sectionHeader(t('中继'))
           }
           ListItemGroup() {
+            // 中继单独一页：导入口令、扫码、开关、分享
             ListItem() {
-              Column({ space: 8 }) {
-                TextInput({ placeholder: 'https://relay.example.com', text: this.relay })
-                  .backgroundColor(Hero.tile).fontColor(Hero.foreground).type(InputType.URL)
-                  .onChange((v: string) => {
-                    this.relay = v;
-                    this.error = null;
-                  })
-                Text(t('直连失败时转发加密数据，多个地址用逗号分隔。留空用公共中继。')).fontSize(12).fontColor(Hero.muted)
-              }.alignItems(HorizontalAlign.Start).padding(14)
+              Row({ space: 10 }) {
+                Column({ space: 3 }) {
+                  Text(t('中继服务器')).fontSize(16).fontColor(Hero.foreground)
+                  Text(t('两台设备直连不上时，经中继转发加密数据。')).fontSize(12).fontColor(Hero.muted)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(this.relaySummary()).fontSize(13).fontColor(Hero.muted)
+                Image($r('app.media.lucide_chevron_right_muted')).width(16).height(16)
+              }
+              .width('100%').padding(14)
+              .onClick(() => this.core.openRelays())
             }
           }
           // 卡片：标题在外面，组和组之间靠标题上方的留白隔开（和安卓、iOS 一样）

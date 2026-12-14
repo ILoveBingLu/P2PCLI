@@ -33,6 +33,8 @@ LUCIDE = [
     "layout-grid", "sliders-horizontal", "log-out", "rotate-ccw-square", "volume-2", "volume-x", "eye",
     "picture-in-picture-2", "mouse-left", "mouse-right", "move-vertical", "gamepad-2", "square-dashed-text",
     "app-window", "activity", "panel-bottom-close",
+    # 中继页：节点、分享、二维码
+    "server", "share-2", "qr-code",
 ]
 PLATFORMS = ["apple", "windows", "linux", "android", "harmonyos"]
 

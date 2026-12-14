@@ -5,13 +5,21 @@ import Vision
 import VisionKit
 
 /// 扫码连接：扫电脑上 P2PCLI 显示的二维码（p2pcli://pair?…），里面有设备码和配对密码。
+/// 扫到中继口令（p2pcli://relay?…）就导入中继。中继页里打开时只认中继口令。
 /// 用系统的扫码控件：iPhone Duo 开合、换屏时它自己换摄像头。扫不了（模拟器、没给相机权限）时可以从相册选二维码图片
 struct ScanScreen: View {
     @Environment(Core.self) private var core
+    @Environment(\.dismiss) private var dismiss
+    /// 中继页里打开的：只导入中继，不连设备
+    let relayOnly: Bool
     @State private var permission = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var message: String?
     @State private var done = false
     @State private var photo: PhotosPickerItem?
+
+    init(relayOnly: Bool = false) {
+        self.relayOnly = relayOnly
+    }
 
     var body: some View {
         let canScan = DataScannerViewController.isSupported && permission == .authorized
@@ -44,7 +52,7 @@ struct ScanScreen: View {
         }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 14) {
-                Text(message ?? t("对准电脑上 P2PCLI 显示的二维码"))
+                Text(message ?? (relayOnly ? t("对准中继分享二维码") : t("对准电脑上 P2PCLI 显示的二维码")))
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16).padding(.vertical, 10)
@@ -57,12 +65,14 @@ struct ScanScreen: View {
                         }
                         .buttonStyle(.plain)
                         .heroCapsuleGlass(interactive: true)
-                        Button { core.scanToManual() } label: {
-                            Label { Text(t("输入设备码")) } icon: { Icon("key-round", size: 18) }
-                                .padding(.horizontal, 16).padding(.vertical, 12)
+                        if !relayOnly {
+                            Button { core.scanToManual() } label: {
+                                Label { Text(t("输入设备码")) } icon: { Icon("key-round", size: 18) }
+                                    .padding(.horizontal, 16).padding(.vertical, 12)
+                            }
+                            .buttonStyle(.plain)
+                            .heroCapsuleGlass(interactive: true)
                         }
-                        .buttonStyle(.plain)
-                        .heroCapsuleGlass(interactive: true)
                     }
                 }
                 .foregroundStyle(.white)
@@ -70,7 +80,7 @@ struct ScanScreen: View {
             .padding(.bottom, 20)
         }
         .overlay(alignment: .topLeading) {
-            Button { core.scanning = false } label: {
+            Button { close() } label: {
                 Icon("x", size: 20).foregroundStyle(.white).frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
@@ -99,19 +109,39 @@ struct ScanScreen: View {
         }
     }
 
-    /// 认出一个二维码：是 P2PCLI 的就去连，返回真
+    /// 认出一个二维码：是 P2PCLI 的连接码就去连，是中继口令就导入，返回真
     @discardableResult
     private func handle(_ text: String) -> Bool {
         guard !done else { return true }
-        guard let pair = parsePairLink(text: text) else {
-            message = t("这不是 P2PCLI 的连接二维码")
+        if !relayOnly, let pair = parsePairLink(text: text) {
+            done = true
+            message = t("已识别，正在连接…")
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            core.scanned(pair)
+            return true
+        }
+        guard isRelayLink(text: text) else {
+            message = relayOnly ? t("这不是中继的二维码") : t("这不是 P2PCLI 的连接二维码")
             return false
         }
         done = true
-        message = t("已识别，正在连接…")
+        message = t("已识别，正在导入中继…")
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        core.scanned(pair)
+        Task {
+            if let error = await core.importRelay(text) {
+                // 没导进去：说原因，可以接着扫
+                message = error
+                done = false
+            } else {
+                close()
+            }
+        }
         return true
+    }
+
+    /// 首页打开的由 Core 管开关；中继页打开的自己关
+    private func close() {
+        if relayOnly { dismiss() } else { core.scanning = false }
     }
 
     private nonisolated static func decode(_ data: Data) -> [String] {

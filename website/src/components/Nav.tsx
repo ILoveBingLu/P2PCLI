@@ -63,6 +63,7 @@ export function Footer({ page }: { page: "home" | "docs" }) {
           <a href="/docs?doc=releases"><T zh="更新日志" en="Releases" /></a>
           <a href="/docs?doc=development"><T zh="开发" en="Development" /></a>
           <a href={`https://github.com/${REPO}/issues`} target="_blank" rel="noopener"><T zh="反馈" en="Issues" /></a>
+          <a href="/privacy/"><T zh="隐私政策" en="Privacy" /></a>
         </nav>
       </div>
     </footer>

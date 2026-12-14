@@ -119,3 +119,19 @@ export function shortPath(path: string | null): string {
   const parts = home.split(new RegExp('[/\\\\]')).filter((p: string) => p.length > 0);
   return parts.length > 3 ? '…/' + parts.slice(parts.length - 2).join('/') : home;
 }
+
+/** 中继地址只显示主机名和端口：https://relay.example.com:8443/x → relay.example.com:8443 */
+export function relayHost(url: string): string {
+  let s = url.trim();
+  const i = s.indexOf('://');
+  if (i >= 0) {
+    s = s.substring(i + 3);
+  }
+  const j = s.search(new RegExp('[/?#]'));
+  return j >= 0 ? s.substring(0, j) : s;
+}
+
+/** 比较两个中继地址用：不分大小写、不管末尾的斜杠 */
+export function relayKey(url: string): string {
+  return url.trim().toLowerCase().replace(new RegExp('/+$'), '');
+}

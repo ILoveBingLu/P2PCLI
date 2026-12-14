@@ -14,11 +14,10 @@ import {
   Server,
   Share2,
   ShieldCheck,
-  Terminal,
   Trash2,
   Wifi,
 } from "lucide-react";
-import { Checkbox, ListBox, Select, Switch, Tabs } from "@heroui/react";
+import { Checkbox, ListBox, Select, Switch } from "@heroui/react";
 import { renderSVG } from "uqr";
 import {
   api,
@@ -26,7 +25,7 @@ import {
   type RelayEntry,
   type RelayPoolConfig,
   type RelayProbeResult,
-  type SshDeployResult,
+  type SharedRelay,
 } from "../api";
 import {
   buildRelayLink,
@@ -53,9 +52,8 @@ import { Input } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
 import { t } from "@/i18n";
 import { checkImportedRelay } from "@/lib/relayImportCheck";
+import { RelayDeployDialog } from "./RelayDeployDialog";
 
-const INSTALL_SH_URL = "https://raw.githubusercontent.com/ILoveBingLu/P2PCLI/main/crates/server/install.sh";
-type DeployMode = "auto" | "sslip" | "nip" | "domain" | "self-signed";
 
 function copyText(text: string, okMsg: string) {
   void navigator.clipboard.writeText(text).then(
@@ -135,20 +133,18 @@ export function RelayPoolSection({
 
   // 一键部署向导弹窗
   const [deployOpen, setDeployOpen] = useState(false);
-  const [deployTab, setDeployTab] = useState<string>("script");
-  const [deployMode, setDeployMode] = useState<DeployMode>("auto");
-  const [deployDomain, setDeployDomain] = useState("");
-  const [deployEmail, setDeployEmail] = useState("");
-  const [deployHttpsPort, setDeployHttpsPort] = useState("");
-  const [deployQuicPort, setDeployQuicPort] = useState("7842");
-  const [deployName, setDeployName] = useState("");
-  const [deployMirror, setDeployMirror] = useState("");
-  const [sshHost, setSshHost] = useState("");
-  const [sshPort, setSshPort] = useState("22");
-  const [sshUser, setSshUser] = useState("root");
-  const [sshKeyPath, setSshKeyPath] = useState("");
-  const [deploying, setDeploying] = useState(false);
-  const [deployResult, setDeployResult] = useState<SshDeployResult | null>(null);
+
+  // 连接过的设备共享来的中继
+  const [sharedRelays, setSharedRelays] = useState<SharedRelay[]>([]);
+  const loadShared = useCallback(() => {
+    if (isMobile) return;
+    api.relaySharedList().then(setSharedRelays).catch(() => {});
+  }, []);
+  useEffect(() => {
+    loadShared();
+    const timer = window.setInterval(loadShared, 15000);
+    return () => window.clearInterval(timer);
+  }, [loadShared]);
 
   const probeAll = useCallback(async (targetPool: RelayPoolConfig) => {
     setProbing(true);
@@ -378,91 +374,10 @@ export function RelayPoolSection({
     [shareLink],
   );
 
-  const installScriptCommand = useMemo(() => {
-    const mirror = deployMirror.trim();
-    const scriptUrl = mirror ? `${mirror}${INSTALL_SH_URL}` : INSTALL_SH_URL;
-    const parts = ["--with-relay", `--relay-mode ${deployMode}`];
-    if (deployDomain.trim() && (deployMode === "domain" || deployMode === "auto")) {
-      parts.push(`--relay-domain ${deployDomain.trim()}`);
-    }
-    if (deployEmail.trim()) parts.push(`--relay-acme-email ${deployEmail.trim()}`);
-    if (deployHttpsPort.trim()) parts.push(`--relay-https-port ${deployHttpsPort.trim()}`);
-    if (deployQuicPort.trim() && deployQuicPort.trim() !== "7842") {
-      parts.push(`--relay-quic-port ${deployQuicPort.trim()}`);
-    }
-    if (deployName.trim()) parts.push(`--relay-name '${deployName.trim().replace(/'/g, "'\\''")}'`);
-    if (mirror) parts.push(`--mirror '${mirror.replace(/'/g, "'\\''")}'`);
-    return `curl -fsSL ${scriptUrl} | sudo bash -s -- ${parts.join(" ")}`;
-  }, [deployDomain, deployEmail, deployHttpsPort, deployMirror, deployMode, deployName, deployQuicPort]);
-
-  const composeSnippet = useMemo(() => {
-    const useAcme = (deployMode === "domain" || deployMode === "sslip" || deployMode === "nip") && deployDomain.trim();
-    const lines = [
-      "services:",
-      "  p2pcli-server:",
-      "    image: ghcr.io/ilovebinglu/p2pcli-server:latest",
-      "    # 或用仓库自带 crates/server/docker-compose.yml 本地 build",
-      "    network_mode: host",
-      "    restart: unless-stopped",
-      "    volumes:",
-      "      - ./p2pcli-data:/data",
-      "    command:",
-      "      - --data-dir",
-      "      - /data",
-      "      - --with-relay",
-      `      - --relay-tls=${useAcme ? "acme" : "self-signed"}`,
-    ];
-    if (useAcme) {
-      lines.push(`      - --relay-domain=${deployDomain.trim()}`);
-      lines.push(`      - --relay-https-port=${deployHttpsPort.trim() || "443"}`);
-    } else {
-      lines.push(`      - --relay-https-port=${deployHttpsPort.trim() || "8443"}`);
-      lines.push("      - --relay-http-port=0");
-    }
-    lines.push(`      - --relay-quic-port=${deployQuicPort.trim() || "7842"}`);
-    return lines.join("\n");
-  }, [deployDomain, deployHttpsPort, deployMode, deployQuicPort]);
-
-  const runSshDeploy = async () => {
-    if (!sshHost.trim()) {
-      toast.error(t("请填写服务器 IP 或主机名"));
-      return;
-    }
-    setDeploying(true);
-    setDeployResult(null);
-    try {
-      const port = sshPort.trim() ? Number(sshPort.trim()) : null;
-      const httpsPort = deployHttpsPort.trim() ? Number(deployHttpsPort.trim()) : null;
-      const quicPort = deployQuicPort.trim() ? Number(deployQuicPort.trim()) : null;
-      const res = await api.relaySshDeploy({
-        host: sshHost.trim(),
-        port: port && Number.isInteger(port) ? port : null,
-        user: sshUser.trim() || null,
-        identity_file: sshKeyPath.trim() || null,
-        mode: deployMode,
-        domain: deployDomain.trim() || null,
-        acme_email: deployEmail.trim() || null,
-        https_port: httpsPort && Number.isInteger(httpsPort) ? httpsPort : null,
-        quic_port: quicPort !== null && Number.isInteger(quicPort) ? quicPort : null,
-        relay_name: deployName.trim() || null,
-        mirror: deployMirror.trim() || null,
-      });
-      setDeployResult(res);
-      if (res.entry) {
-        const next: RelayPoolConfig = {
-          ...pool,
-          entries: upsertRelayEntry(pool.entries, res.entry),
-        };
-        await commitPool(next, t("自建中继部署成功，已自动加入节点池并生效"));
-        void probeAll(next);
-      } else {
-        toast.notice(t("SSH 命令已执行完毕，如输出中有分享口令请手动导入"));
-      }
-    } catch (e) {
-      toast.error(String(e));
-    } finally {
-      setDeploying(false);
-    }
+  const addDeployedRelay = async (entry: RelayEntry) => {
+    const next: RelayPoolConfig = { ...pool, entries: upsertRelayEntry(pool.entries, entry) };
+    await commitPool(next);
+    void probeAll(next);
   };
 
   const renderProbeStatus = (p?: RelayProbeResult, hasToken?: boolean) => {
@@ -699,6 +614,35 @@ export function RelayPoolSection({
         </div>
       )}
 
+      {/* 连接过的设备共享来的中继：自动收下，不进上面的列表；可以拿掉 */}
+      {!isMobile && sharedRelays.length > 0 && (
+        <div className="mt-3 flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <Share2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
+            <span className="text-sm font-medium">{t("连过的设备共享来的中继")}</span>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {t("连过的设备会自动把它们的自建中继共享给本机，本机的也会共享给它们；换了中继不用重新配对，连不上直连时照样能经对方的中继找到它。")}
+          </p>
+          {sharedRelays.map((s) => (
+            <div key={s.entry.url} className="flex items-center gap-2 rounded-lg border border-border bg-card/60 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm">{s.entry.name}</div>
+                <div className="truncate text-xs text-muted-foreground">
+                  {t("来自 {{name}}", { name: s.from_name || s.from.slice(0, 8) })} · {s.entry.url}
+                </div>
+              </div>
+              {s.entry.allow_screen && <Badge variant="outline"><Monitor className="mr-1 size-3" />{t("允许画面")}</Badge>}
+              <Button type="button" size="icon-sm" variant="ghost" disabled={disabled}
+                title={t("不用这个中继")} aria-label={t("不用这个中继")}
+                onClick={() => void api.relaySharedRemove(s.entry.url).then(loadShared).catch((e) => toast.error(String(e)))}>
+                <Trash2 className="size-3.5 text-destructive" />
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* 官方公共中继保底抽屉 */}
       <div className="mt-3 rounded-lg border border-border">
         <div className="flex items-center gap-2 px-3 py-2">
@@ -901,149 +845,8 @@ export function RelayPoolSection({
       </Dialog>
 
       {/* 一键部署自建中继向导 */}
-      <Dialog open={deployOpen} onOpenChange={setDeployOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t("一键部署自建牵线 + 中继服务器")}</DialogTitle>
-            <DialogDescription>
-              {t("单个 p2pcli-server 进程即可同时跑牵线与加密中继，开机自动生成防蹭用 Token 与免域名证书（支持 sslip.io ACME 或纯 IP 指纹钉选）。")}
-            </DialogDescription>
-          </DialogHeader>
-
-          <FieldGroup className="gap-3">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Field>
-                <FieldLabel>{t("证书与域名方案")}</FieldLabel>
-                <Select
-                  aria-label={t("证书与域名方案")}
-                  selectedKey={deployMode}
-                  onSelectionChange={(k) => k != null && setDeployMode(String(k) as DeployMode)}
-                >
-                  <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
-                  <Select.Popover>
-                    <ListBox>
-                      <ListBox.Item id="auto">{t("无域名自动择优（推荐：443 空闲用 sslip.io，否则纯 IP 8443 自签）")}</ListBox.Item>
-                      <ListBox.Item id="sslip">{t("无域名 sslip.io + Let's Encrypt（需 TCP 443）")}</ListBox.Item>
-                      <ListBox.Item id="self-signed">{t("纯 IP 自签证书 + SHA-256 指纹钉选（8443，不占 80/443）")}</ListBox.Item>
-                      <ListBox.Item id="domain">{t("自有域名 + Let's Encrypt ACME（需 TCP 443）")}</ListBox.Item>
-                    </ListBox>
-                  </Select.Popover>
-                </Select>
-              </Field>
-              <Field>
-                <FieldLabel>{t("节点名称（可选）")}</FieldLabel>
-                <Input variant="secondary" value={deployName} onChange={(e) => setDeployName(e.target.value)} placeholder={t("例如：日本东京 VPS")} />
-              </Field>
-            </div>
-
-            {deployMode === "domain" && (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Field>
-                  <FieldLabel>{t("中继域名")}</FieldLabel>
-                  <Input variant="secondary" value={deployDomain} onChange={(e) => setDeployDomain(e.target.value)} placeholder="relay.example.com" spellCheck={false} />
-                </Field>
-                <Field>
-                  <FieldLabel>{t("ACME 联系邮箱（可选）")}</FieldLabel>
-                  <Input variant="secondary" value={deployEmail} onChange={(e) => setDeployEmail(e.target.value)} placeholder="you@example.com" spellCheck={false} />
-                </Field>
-              </div>
-            )}
-
-            <div className="grid grid-cols-3 gap-3">
-              <Field>
-                <FieldLabel>{t("HTTPS 端口")}</FieldLabel>
-                <Input variant="secondary" value={deployHttpsPort} onChange={(e) => setDeployHttpsPort(e.target.value)} placeholder={deployMode === "self-signed" ? "8443" : t("自动")} />
-              </Field>
-              <Field>
-                <FieldLabel>{t("QUIC 端口")}</FieldLabel>
-                <Input variant="secondary" value={deployQuicPort} onChange={(e) => setDeployQuicPort(e.target.value)} placeholder="7842" />
-              </Field>
-              <Field>
-                <FieldLabel>{t("GitHub 加速前缀")}</FieldLabel>
-                <Input variant="secondary" value={deployMirror} onChange={(e) => setDeployMirror(e.target.value)} placeholder={t("国内可选 https://...")} spellCheck={false} />
-              </Field>
-            </div>
-          </FieldGroup>
-
-          <Tabs selectedKey={deployTab} onSelectionChange={(k) => setDeployTab(String(k))}>
-            <Tabs.List aria-label={t("部署方式")}>
-              <Tabs.Tab id="script"><Terminal className="mr-1.5 size-3.5" />{t("Linux 一键命令")}<Tabs.Indicator /></Tabs.Tab>
-              <Tabs.Tab id="docker"><Server className="mr-1.5 size-3.5" />{t("Docker Compose")}<Tabs.Indicator /></Tabs.Tab>
-              {!isMobile && <Tabs.Tab id="ssh"><Wifi className="mr-1.5 size-3.5" />{t("SSH 一键自动部署")}<Tabs.Indicator /></Tabs.Tab>}
-            </Tabs.List>
-
-            <Tabs.Panel id="script" className="pt-3">
-              <pre className="overflow-x-auto rounded-md bg-muted-surface p-3 font-mono text-xs whitespace-pre-wrap break-all select-all">
-                {installScriptCommand}
-              </pre>
-              <div className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                <span>{t("运行完毕后将打印 RELAY_SHARE_LINK=p2pcli://relay?... 与二维码，复制或扫码即可导入。")}</span>
-                <Button type="button" size="sm" variant="outline" onClick={() => copyText(installScriptCommand, t("已复制一键安装命令"))}>
-                  <Copy data-icon="inline-start" />
-                  {t("复制命令")}
-                </Button>
-              </div>
-            </Tabs.Panel>
-
-            <Tabs.Panel id="docker" className="pt-3">
-              <pre className="overflow-x-auto rounded-md bg-muted-surface p-3 font-mono text-xs whitespace-pre select-all">
-                {composeSnippet}
-              </pre>
-              <div className="mt-2 flex justify-end">
-                <Button type="button" size="sm" variant="outline" onClick={() => copyText(composeSnippet, t("已复制 Docker Compose 配置"))}>
-                  <Copy data-icon="inline-start" />
-                  {t("复制配置")}
-                </Button>
-              </div>
-            </Tabs.Panel>
-
-            {!isMobile && (
-              <Tabs.Panel id="ssh" className="pt-3">
-                <FieldGroup className="gap-3">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    <Field className="sm:col-span-2">
-                      <FieldLabel>{t("服务器 IP 或域名")}</FieldLabel>
-                      <Input variant="secondary" value={sshHost} onChange={(e) => setSshHost(e.target.value)} placeholder="1.2.3.4" spellCheck={false} />
-                    </Field>
-                    <Field>
-                      <FieldLabel>{t("SSH 端口")}</FieldLabel>
-                      <Input variant="secondary" value={sshPort} onChange={(e) => setSshPort(e.target.value)} placeholder="22" />
-                    </Field>
-                  </div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <Field>
-                      <FieldLabel>{t("SSH 用户名")}</FieldLabel>
-                      <Input variant="secondary" value={sshUser} onChange={(e) => setSshUser(e.target.value)} placeholder="root" spellCheck={false} />
-                    </Field>
-                    <Field>
-                      <FieldLabel>{t("私钥路径（可选，默认用系统 SSH 密钥）")}</FieldLabel>
-                      <Input variant="secondary" value={sshKeyPath} onChange={(e) => setSshKeyPath(e.target.value)} placeholder="~/.ssh/id_ed25519" spellCheck={false} />
-                    </Field>
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    {t("使用本机 OpenSSH 免密登录执行一键安装脚本（非 root 用户需配免密 sudo），成功后自动提取口令并导入节点池。")}
-                  </p>
-                  {deployResult && (
-                    <pre className="max-h-40 overflow-auto rounded-md bg-muted-surface p-2.5 font-mono text-[11px] whitespace-pre-wrap">
-                      {deployResult.log}
-                    </pre>
-                  )}
-                  <div className="flex justify-end gap-2">
-                    <Button type="button" disabled={deploying || !sshHost.trim()} onClick={() => void runSshDeploy()}>
-                      {deploying ? <LoaderCircle data-icon="inline-start" className="animate-spin" /> : <Server data-icon="inline-start" />}
-                      {deploying ? t("正在通过 SSH 部署…") : t("开始 SSH 部署并导入")}
-                    </Button>
-                  </div>
-                </FieldGroup>
-              </Tabs.Panel>
-            )}
-          </Tabs>
-
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setDeployOpen(false)}>{t("关闭")}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RelayDeployDialog open={deployOpen} onOpenChange={setDeployOpen}
+        onDeployed={addDeployedRelay} onShare={(entry) => void openShare(entry)} />
     </Field>
   );
 }
