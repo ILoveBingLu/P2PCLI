@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { PlatformIcon } from "../components/PlatformIcon";
 import { AgentIcon, AgentStateLabel } from "../components/Agent";
 import { useRemarks } from "../components/Remarks";
+import { dedupeNearby, disambiguateLabels } from "@/lib/deviceList";
 import { presence, waitingCount, type Conn, type Term } from "./model";
 import { t } from "@/i18n";
 
@@ -36,12 +37,16 @@ export function HomeScreen({ ov, conns, terms, liveSessions, paths, connecting, 
   onSettings: () => void;
 }) {
   const remarks = useRemarks();
-  const seen = new Set<string>();
+  const selfId = ov?.endpoint_id ?? ov?.local?.info.endpoint_id ?? null;
+  const seen = new Set<string>(selfId ? [selfId] : []);
   const devices = (ov?.recent ?? []).filter((d) => !seen.has(d.endpoint_id) && !!seen.add(d.endpoint_id));
-  const nearby = (ov?.nearby ?? []).filter((d) => !seen.has(d.endpoint_id));
-  const lan = new Set((ov?.nearby ?? []).filter((d) => d.online).map((d) => d.endpoint_id));
+  const nearbyDeduped = dedupeNearby(ov?.nearby ?? [], selfId);
+  const nearby = nearbyDeduped.filter((d) => !seen.has(d.endpoint_id));
+  const lan = new Set(nearbyDeduped.filter((d) => d.online).map((d) => d.endpoint_id));
   const statuses = new Map((ov?.devices ?? []).map((d) => [d.endpoint_id, d]));
-  const label = (d: { endpoint_id: string; name: string }) => remarks.device(d.endpoint_id) || d.name;
+  const rawLabel = (d: { endpoint_id: string; name: string }) => remarks.device(d.endpoint_id) || d.name;
+  const labels = disambiguateLabels([...devices, ...nearby], rawLabel);
+  const label = (d: { endpoint_id: string; name: string }) => labels.get(d.endpoint_id) ?? rawLabel(d);
   const empty = !!ov && !devices.length && !nearby.length;
 
   return (

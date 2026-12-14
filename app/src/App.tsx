@@ -59,6 +59,7 @@ import type { FoundUrl, TerminalPathLink } from "./terminalLinks";
 import { PortForwards } from "./components/PortForwards";
 import { dirName, resolvePath } from "./components/editor/paths";
 import { pollConnections } from "./lib/pollConnections";
+import { planTabClose } from "./lib/closeTabTarget";
 import { withoutClearedSessions } from "./lib/sessionCleanup";
 import { TerminalStatusbar } from "./components/TerminalStatusbar";
 import { selftestSawOverview } from "./selftest";
@@ -817,17 +818,30 @@ export default function App() {
   const closeTab = (key: number) => {
     const tab = tabs.find((tab) => tab.key === key);
     const rest = tabs.filter((tab) => tab.key !== key);
-    // 这条连接上没有别的标签了就断开；会话页还开着时留给它，返回时它自己会断
-    if (tab && !rest.some((other) => other.connId === tab.connId) && sessionTarget?.connId !== tab.connId)
+    const plan = planTabClose({
+      closedTab: tab,
+      remainingTabs: rest,
+      currentSessionTarget: sessionTarget,
+      localConnId: ov?.local?.conn_id,
+    });
+    if (plan.shouldDisconnect && tab)
       api.disconnect(tab.connId).catch((e) => toast.error(String(e)));
     setTabs(rest);
+    if (plan.nextSessionTarget !== sessionTarget) {
+      setSessionTarget(plan.nextSessionTarget);
+      if (plan.refreshSessions) setSessionsRev((v) => v + 1);
+    }
     if (activeKey === key) {
-      // 先换到同一块里旁边的标签；这一块没别的了，换到别的块正在显示的那个
-      const group = groupOf(paneView, key);
-      const siblings = group?.tabs.filter((k) => k !== key) ?? [];
-      const at = group ? group.tabs.indexOf(key) : -1;
-      const other = groups(paneView).find((g) => g.id !== group?.id && g.active !== null)?.active ?? null;
-      setActiveKey(siblings.length ? siblings[Math.max(0, at - 1)] : other ?? (rest.length ? rest[rest.length - 1].key : null));
+      if (plan.nextSessionTarget && !sessionTarget) {
+        setActiveKey(null);
+      } else {
+        // 先换到同一块里旁边的标签；这一块没别的了，换到别的块正在显示的那个
+        const group = groupOf(paneView, key);
+        const siblings = group?.tabs.filter((k) => k !== key) ?? [];
+        const at = group ? group.tabs.indexOf(key) : -1;
+        const other = groups(paneView).find((g) => g.id !== group?.id && g.active !== null)?.active ?? null;
+        setActiveKey(siblings.length ? siblings[Math.max(0, at - 1)] : other ?? (rest.length ? rest[rest.length - 1].key : null));
+      }
     }
   };
 
@@ -1920,15 +1934,15 @@ export default function App() {
           }}
         />
       )}
-      <Dialog open={!!pasteRelayImport} onOpenChange={(open) => !open && !importingPasteRelay && setPasteRelayImport(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("发现中继分享口令，是否导入？")}</DialogTitle>
-            <DialogDescription>
-              {t("确认后将把此中继加入你的节点池并立即生效，直连失败时会自动走它并按设置放行远程画面。")}
-            </DialogDescription>
-          </DialogHeader>
-          {pasteRelayImport && (
+      {pasteRelayImport && (
+        <Dialog open onOpenChange={(open) => !open && !importingPasteRelay && setPasteRelayImport(null)}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{t("发现中继分享口令，是否导入？")}</DialogTitle>
+              <DialogDescription>
+                {t("确认后将把此中继加入你的节点池并立即生效，直连失败时会自动走它并按设置放行远程画面。")}
+              </DialogDescription>
+            </DialogHeader>
             <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-sm font-medium">{pasteRelayImport.name}</span>
@@ -1951,27 +1965,27 @@ export default function App() {
               </div>
               <div className="font-mono text-muted-foreground break-all">{pasteRelayImport.url}</div>
             </div>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={importingPasteRelay} onClick={() => setPasteRelayImport(null)}>
-              {t("取消")}
-            </Button>
-            <Button type="button" disabled={importingPasteRelay} onClick={() => void confirmPasteRelayImport()}>
-              {importingPasteRelay && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
-              {t("导入并立即生效")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-      <Dialog open={!!pastePasscode} onOpenChange={(open) => !open && setPastePasscode(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("发现连接口令，是否立即连接？")}</DialogTitle>
-            <DialogDescription>
-              {t("已从剪贴板识别出对端设备码和配对密码，确认后可直接发起加密连接。")}
-            </DialogDescription>
-          </DialogHeader>
-          {pastePasscode && (
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={importingPasteRelay} onPress={() => setPasteRelayImport(null)}>
+                {t("取消")}
+              </Button>
+              <Button type="button" disabled={importingPasteRelay} onPress={() => void confirmPasteRelayImport()}>
+                {importingPasteRelay && <LoaderCircle data-icon="inline-start" className="animate-spin" />}
+                {t("导入并立即生效")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+      {pastePasscode && (
+        <Dialog open onOpenChange={(open) => !open && setPastePasscode(null)}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{t("发现连接口令，是否立即连接？")}</DialogTitle>
+              <DialogDescription>
+                {t("已从剪贴板识别出对端设备码和配对密码，确认后可直接发起加密连接。")}
+              </DialogDescription>
+            </DialogHeader>
             <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/30 p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-sm font-medium">{pastePasscode.label}</span>
@@ -1981,42 +1995,41 @@ export default function App() {
                 </Badge>
               </div>
             </div>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setPastePasscode(null)}>
-              {t("取消")}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                if (!pastePasscode) return;
-                connection.setLanTarget(null);
-                connection.setTarget(pastePasscode.target);
-                connection.setPassword(pastePasscode.password);
-                setShowConnect(true);
-                setPastePasscode(null);
-              }}
-            >
-              {t("仅填入连接框")}
-            </Button>
-            <Button
-              type="button"
-              onClick={() => {
-                if (!pastePasscode) return;
-                const { target: tgt, password: pw } = pastePasscode;
-                setPastePasscode(null);
-                connection.setLanTarget(null);
-                connection.setTarget(tgt);
-                connection.setPassword(pw);
-                void connection.doConnect(tgt, pw);
-              }}
-            >
-              {t("立即连接")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            <DialogFooter>
+              <Button type="button" variant="outline" onPress={() => setPastePasscode(null)}>
+                {t("取消")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onPress={() => {
+                  const cur = pastePasscode;
+                  connection.setLanTarget(null);
+                  connection.setTarget(cur.target);
+                  connection.setPassword(cur.password);
+                  setShowConnect(true);
+                  setPastePasscode(null);
+                }}
+              >
+                {t("仅填入连接框")}
+              </Button>
+              <Button
+                type="button"
+                onPress={() => {
+                  const { target: tgt, password: pw } = pastePasscode;
+                  setPastePasscode(null);
+                  connection.setLanTarget(null);
+                  connection.setTarget(tgt);
+                  connection.setPassword(pw);
+                  void connection.doConnect(tgt, pw);
+                }}
+              >
+                {t("立即连接")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
       {dropHint && (
         <div className="drop-overlay" data-blocked={"blocked" in dropHint ? "" : undefined} aria-hidden="true">
           <div>

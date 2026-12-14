@@ -188,7 +188,7 @@ impl P2p {
                 let id = d.endpoint_id.clone();
                 DeviceView {
                     remark: remark_of(&id),
-                    code: Some(d.code),
+                    code: (!d.code.is_empty()).then_some(d.code),
                     name: d.name,
                     platform: d.platform,
                     known: true,
@@ -502,9 +502,7 @@ impl P2p {
     /// 从连接历史里去掉一台设备
     pub fn forget_device(&self, endpoint_id: String) -> Result<(), P2pError> {
         let node = self.node();
-        for d in node.recent.list().into_iter().filter(|d| d.endpoint_id == endpoint_id) {
-            node.forget_recent(&d.code).map_err(P2pError::from_anyhow)?;
-        }
+        node.forget_recent(&endpoint_id).map_err(P2pError::from_anyhow)?;
         Ok(())
     }
 

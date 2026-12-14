@@ -17,12 +17,14 @@ export function AlertDialog({
   children: ReactNode;
 }) {
   const id = useId();
+  if (!open) return null;
   return (
     <DescriptionId.Provider value={id}>
       <HeroAlertDialog.Backdrop
         isOpen={open}
         isDismissable={false}
         isKeyboardDismissDisabled
+        onContextMenu={(e) => e.stopPropagation()}
         className="z-50"
       >
         {children}

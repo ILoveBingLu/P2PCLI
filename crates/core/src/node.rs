@@ -646,6 +646,15 @@ impl Node {
                 warn!("把连接历史补进连过的设备失败：{e:#}");
             }
         }
+        // 同样把既有的受信/配对桌面设备补进连接历史（跳过用户明确移出过的设备与纯遥控端手机）
+        for (id, dev) in host.trust.list().into_iter().chain(host.paired.list()) {
+            if !matches!(dev.platform.as_str(), "android" | "ios" | "harmonyos")
+                && id != endpoint.id().to_string()
+                && let Err(e) = recent.backfill_known_endpoint(&id, &dev.name, &dev.platform)
+            {
+                warn!("把互信/配对设备补进连接历史失败：{e:#}");
+            }
+        }
         let files = shared_files.unwrap_or_else(|| {
             let inbox = cfg.inbox_dir.clone().unwrap_or_else(default_inbox_dir);
             Files::new(host.clone(), recent.clone(), &cfg.data_dir, inbox, cfg.file_lanes.unwrap_or(crate::files::DEFAULT_LANES))
@@ -727,7 +736,13 @@ impl Node {
         let punches = Arc::new(std::sync::atomic::AtomicU64::new(0));
         spawn_punch_handler(endpoint.clone(), push_rx, punches.clone());
 
-        let prober = Prober::new(endpoint.clone(), rdv.clone(), recent.clone());
+        let prober = Prober::new(
+            endpoint.clone(),
+            rdv.clone(),
+            recent.clone(),
+            host.trust.clone(),
+            host.paired.clone(),
+        );
 
         Ok(Arc::new(Self {
             endpoint,
@@ -862,7 +877,7 @@ impl Node {
             .await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
-        if let Err(e) = self.recent.touch(&id.to_string(), &remote.info.name, &remote.info.platform) {
+        if let Err(e) = self.recent.upsert_endpoint(&id.to_string(), &remote.info.name, &remote.info.platform) {
             warn!("更新连接历史失败：{e:#}");
         }
         self.prober.refresh_now();
@@ -930,7 +945,11 @@ impl Node {
     pub fn known_devices(&self) -> Vec<KnownDevice> {
         let statuses: HashMap<String, DeviceStatus> = self.devices().into_iter().map(|d| (d.endpoint_id.clone(), d)).collect();
         let mut out: Vec<KnownDevice> = Vec::new();
-        let recent = self.recent.list().into_iter().map(|d| (d.endpoint_id, d.name, d.platform, Some(d.code)));
+        let recent = self
+            .recent
+            .list()
+            .into_iter()
+            .map(|d| (d.endpoint_id, d.name, d.platform, (!d.code.is_empty()).then_some(d.code)));
         let others = self
             .host
             .paired
@@ -1022,7 +1041,12 @@ impl Node {
     /// 发文件的地址：连接历史里有设备码就先问牵线服务器拿最新地址，没有就交给 iroh 自己查
     async fn addr_for(&self, id: EndpointId) -> EndpointAddr {
         let key = id.to_string();
-        let code = self.recent.list().into_iter().find(|d| d.endpoint_id == key).map(|d| d.code);
+        let code = self
+            .recent
+            .list()
+            .into_iter()
+            .find(|d| d.endpoint_id == key && !d.code.is_empty())
+            .map(|d| d.code);
         if let (Some(rdv), Some(code)) = (&self.rdv, code)
             && let Ok(Ok(RdvResponse::Found { endpoint_id, addr: Some(addr), .. })) =
                 tokio::time::timeout(Duration::from_secs(8), rdv.lookup(&code)).await
@@ -1272,8 +1296,7 @@ impl Node {
             .await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
-        // 只更新已有的历史记录：局域网广播里的信息没法核实，不拿它新建记录
-        if let Err(e) = self.recent.touch(&id.to_string(), &remote.info.name, &remote.info.platform) {
+        if let Err(e) = self.recent.upsert_endpoint(&id.to_string(), &remote.info.name, &remote.info.platform) {
             warn!("更新连接历史失败：{e:#}");
         }
         self.prober.refresh_now();
@@ -1316,7 +1339,12 @@ impl Node {
         let addr = self.apply_device_preferred_relay(addr);
         let mut remote = client::connect(&self.endpoint, addr, &self.me, password).await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
-        self.remember_connected(remote.peer_id(), &remote);
+        let peer_id = remote.peer_id();
+        self.remember_connected(peer_id, &remote);
+        if let Err(e) = self.recent.upsert_endpoint(&peer_id.to_string(), &remote.info.name, &remote.info.platform) {
+            warn!("更新连接历史失败：{e:#}");
+        }
+        self.prober.refresh_now();
         Ok(remote)
     }
 
@@ -1365,6 +1393,10 @@ impl Node {
             .await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(target_id, &remote);
+        if let Err(e) = self.recent.upsert_endpoint(&target_id.to_string(), &remote.info.name, &remote.info.platform) {
+            warn!("更新连接历史失败：{e:#}");
+        }
+        self.prober.refresh_now();
         Ok(remote)
     }
 
@@ -1381,15 +1413,16 @@ impl Node {
         self.hop.set_forward_tap(tap);
     }
 
-    /// 从连接历史里删掉一台设备；它没有别的历史记录了，就不再算本机连过的设备，反过来连本机要重新输密码
-    pub fn forget_recent(&self, code: &str) -> Result<()> {
-        let endpoint = self.recent.get(code).map(|d| d.endpoint_id);
-        self.recent.remove(code)?;
+    /// 从连接历史里删掉一台设备（支持设备码或设备公钥）；它没有别的历史记录了，就不再算本机连过的设备，反过来连本机要重新输密码
+    pub fn forget_recent(&self, target: &str) -> Result<()> {
+        let endpoint = self.recent.endpoint_for(target);
+        self.recent.remove(target)?;
         if let Some(id) = endpoint
             && !self.recent.list().iter().any(|d| d.endpoint_id == id)
         {
             self.host.connected.remove(&id)?;
         }
+        self.prober.refresh_now();
         Ok(())
     }
 

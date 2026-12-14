@@ -25,7 +25,7 @@ use crate::ALPN_PRESENCE;
 use crate::path::{self, PathInfo};
 use crate::proto::{TerminalSession, read_json, write_json};
 use crate::rendezvous::{RdvClient, RdvResponse};
-use crate::store::{RecentStore, now_secs};
+use crate::store::{RecentStore, TrustStore, now_secs};
 
 /// 多久完整探测一轮：连不上的设备重试、刷新会话列表
 const PROBE_EVERY: Duration = Duration::from_secs(10);
@@ -351,6 +351,8 @@ pub struct Prober {
     endpoint: Endpoint,
     rdv: Option<Arc<RdvClient>>,
     recent: Arc<RecentStore>,
+    trust: Arc<TrustStore>,
+    paired: Arc<TrustStore>,
     conns: Mutex<HashMap<EndpointId, Connection>>,
     /// 同一台设备可能同时被定时探测和手动刷新，记录进行中的任务数量
     probing: Mutex<HashMap<EndpointId, u32>>,
@@ -368,11 +370,19 @@ pub struct Prober {
 }
 
 impl Prober {
-    pub fn new(endpoint: Endpoint, rdv: Option<Arc<RdvClient>>, recent: Arc<RecentStore>) -> Arc<Self> {
+    pub fn new(
+        endpoint: Endpoint,
+        rdv: Option<Arc<RdvClient>>,
+        recent: Arc<RecentStore>,
+        trust: Arc<TrustStore>,
+        paired: Arc<TrustStore>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
             rdv,
             recent,
+            trust,
+            paired,
             conns: Default::default(),
             probing: Default::default(),
             fails: Default::default(),
@@ -500,13 +510,30 @@ impl Prober {
         self.runtime.spawn(async move { this.probe_all().await });
     }
 
-    /// 连接历史里的设备，每台只算一次（同一台可能换过设备码）
+    /// 连接历史与互信/配对过的桌面设备，每台只算一次（同一台可能换过设备码）
     fn devices(&self) -> Vec<(EndpointId, String)> {
         let mut out: Vec<(EndpointId, String)> = Vec::new();
         for d in self.recent.list() {
             let Ok(id) = d.endpoint_id.parse::<EndpointId>() else { continue };
+            if id != self.endpoint.id() {
+                if let Some((_, existing_code)) = out.iter_mut().find(|(i, _)| *i == id) {
+                    if existing_code.is_empty() && !d.code.is_empty() {
+                        *existing_code = d.code;
+                    }
+                } else {
+                    out.push((id, d.code));
+                }
+            }
+        }
+        for (raw_id, dev) in self.trust.list().into_iter().chain(self.paired.list()) {
+            if matches!(dev.platform.as_str(), "android" | "ios" | "harmonyos")
+                || self.recent.is_forgotten(&raw_id)
+            {
+                continue;
+            }
+            let Ok(id) = raw_id.parse::<EndpointId>() else { continue };
             if id != self.endpoint.id() && !out.iter().any(|(i, _)| *i == id) {
-                out.push((id, d.code));
+                out.push((id, String::new()));
             }
         }
         out
@@ -609,7 +636,8 @@ impl Prober {
             return Ok(conn);
         }
         let mut addr = EndpointAddr::new(id);
-        if let Some(rdv) = &self.rdv
+        if !code.is_empty()
+            && let Some(rdv) = &self.rdv
             && let Ok(Ok(found)) = timeout(Duration::from_secs(8), rdv.lookup_expected(code, Some(id))).await
         {
             match found {

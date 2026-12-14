@@ -16,6 +16,14 @@ export function RemarkDialog({ open, title, description, initialValue, onOpenCha
   const [value, setValue] = useState(initialValue);
   const [saving, setSaving] = useState(false);
   const pending = useRef(false);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (open) setValue(initialValue);
@@ -32,7 +40,7 @@ export function RemarkDialog({ open, title, description, initialValue, onOpenCha
       toast.error(t("保存备注失败：{{error}}", { error: String(error) }));
     } finally {
       pending.current = false;
-      setSaving(false);
+      if (mounted.current) setSaving(false);
     }
   };
 
@@ -54,13 +62,14 @@ export function RemarkDialog({ open, title, description, initialValue, onOpenCha
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
               event.preventDefault();
+              event.stopPropagation();
               void save();
             }
           }}
         />
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>{t("取消")}</Button>
-          <Button onClick={() => void save()} disabled={saving}>{saving ? t("保存中…") : t("保存")}</Button>
+          <Button type="button" variant="outline" onPress={() => !saving && onOpenChange(false)} disabled={saving}>{t("取消")}</Button>
+          <Button type="button" onPress={() => void save()} disabled={saving}>{saving ? t("保存中…") : t("保存")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -1085,7 +1085,7 @@ async fn resolve_peer_input(
             .into_iter()
             .find(|d| d.endpoint_id == ep_id.to_string());
         let name = recent.as_ref().map(|d| d.name.clone());
-        let code = recent.map(|d| d.code);
+        let code = recent.map(|d| d.code).filter(|c| !c.is_empty());
         return Ok((iroh::EndpointAddr::new(ep_id), name, code, None));
     }
     let addr = crate::parse_server(trimmed).map_err(|_| "请填写有效的 9 位设备码、64 位公钥或连接票据".to_string())?;

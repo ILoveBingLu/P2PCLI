@@ -187,12 +187,16 @@ export default function MobileApp() {
     nav.closeOverlay();
   }
 
-  /** 连一台设备：局域网里在线就直接连，不然按设备码连 */
+  /** 连一台设备：局域网里在线就直接连，不然按设备码连；无设备码的互信设备按公钥连 */
   const reach = (endpointId: string): { lan: NearbyDevice } | { code: string } | null => {
     const lan = ov?.nearby.find((d) => d.endpoint_id === endpointId && d.online);
     if (lan) return { lan };
     const recent = ov?.recent.find((d) => d.endpoint_id === endpointId);
-    return recent ? { code: recent.code } : null;
+    if (!recent) return null;
+    if (!recent.code) {
+      return { lan: { endpoint_id: recent.endpoint_id, name: recent.name, platform: recent.platform, online: true } };
+    }
+    return { code: recent.code };
   };
   const connectTo = (endpointId: string, then: Intent["then"]) => {
     if (connection.busy) return;
@@ -254,10 +258,18 @@ export default function MobileApp() {
   };
 
   const closeTerminal = (key: number) => {
+    const closed = termsRef.current.find((x) => x.key === key);
     handles.current.delete(key);
     setTerms((ts) => ts.filter((x) => x.key !== key));
     const top = topRef.current;
-    if (top.name === "terminal" && top.key === key) nav.back();
+    if (top.name === "terminal" && top.key === key) {
+      const prev = nav.stack[nav.stack.length - 2];
+      if (closed && prev?.name !== "device") {
+        nav.replace({ name: "device", endpointId: closed.endpointId });
+      } else {
+        nav.back();
+      }
+    }
   };
   const disconnect = (endpointId: string) => {
     const conn = conns[endpointId];

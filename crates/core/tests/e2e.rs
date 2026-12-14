@@ -2561,3 +2561,103 @@ async fn connected_devices_exchange_relays() {
     guest.shutdown().await;
     next.shutdown().await;
 }
+
+/// Bug 3：别的机器主动连本机并设为“互相信任”后，不经过设备码也能直接进连接历史与在线探测列表；忘掉后重开也不会复活
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_trusted_peer_appears_in_history_and_forgets_cleanly() {
+    let host_dir = temp_dir("inbound-trust-host");
+    let guest_dir = temp_dir("inbound-trust-guest");
+
+    let delegate = TestDelegate::new();
+    let host = Node::start(
+        NodeConfig { data_dir: host_dir.clone(), device_name: Some("宿主机".into()), offline: true, ..Default::default() },
+        delegate.clone(),
+    )
+    .await
+    .unwrap();
+    host.host.set_password("abc234");
+
+    let guest = Node::start(
+        NodeConfig { data_dir: guest_dir.clone(), device_name: Some("远端互信机".into()), offline: true, ..Default::default() },
+        TestDelegate::new(),
+    )
+    .await
+    .unwrap();
+
+    // 远端机主动连入宿主机，宿主勾选“信任”
+    delegate.set(Decision::Allow { trust: true });
+    let remote = guest.connect_addr(local_addr(&host), Some("abc234".into())).await.unwrap();
+    remote.close();
+
+    // 宿主机的连接历史和探测列表里要立刻出现“远端互信机”（桌面端、无设备码占位）
+    let recent = host.recent.list();
+    let guest_id = guest.id().to_string();
+    assert!(
+        recent.iter().any(|d| d.endpoint_id == guest_id && d.code.is_empty()),
+        "互信连入的桌面设备应进入连接历史：{recent:?}"
+    );
+    assert!(
+        host.devices().iter().any(|d| d.endpoint_id == guest_id),
+        "互信连入的桌面设备应出现在探测列表"
+    );
+
+    // 模拟移动设备连入（信任列表里有，但不该挤进电脑的连接历史，重启也不会回填）
+    let mobile_id = iroh::SecretKey::generate().public();
+    host.host.trust.add(&mobile_id, "手机", "ios").unwrap();
+    let recent_after_mobile = host.recent.list();
+    assert!(
+        !recent_after_mobile.iter().any(|d| d.endpoint_id == mobile_id.to_string()),
+        "移动端不应被回填到连接历史：{recent_after_mobile:?}"
+    );
+
+    // 从连接历史忘掉后，立刻消失且重启不会回填复活
+    host.forget_recent(&guest_id).unwrap();
+    assert!(!host.recent.list().iter().any(|d| d.endpoint_id == guest_id));
+    assert!(!host.devices().iter().any(|d| d.endpoint_id == guest_id));
+    host.shutdown().await;
+
+    let reopened = Node::start(
+        NodeConfig { data_dir: host_dir.clone(), device_name: Some("宿主机".into()), offline: true, ..Default::default() },
+        TestDelegate::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !reopened.recent.list().iter().any(|d| d.endpoint_id == guest_id),
+        "已遗忘的互信设备重启后不该被回填复活"
+    );
+    assert!(
+        !reopened.recent.list().iter().any(|d| d.endpoint_id == mobile_id.to_string()),
+        "移动端在重启回填时也应继续被跳过"
+    );
+
+    // 模拟老版本升级场景：历史上仅在 trust 里有记录、forgotten 和 recent 里都没有 -> 启动时自动回填
+    let legacy_dir = temp_dir("inbound-trust-legacy");
+    let legacy = Node::start(
+        NodeConfig { data_dir: legacy_dir.clone(), device_name: Some("老版本主机".into()), offline: true, ..Default::default() },
+        TestDelegate::new(),
+    )
+    .await
+    .unwrap();
+    legacy.host.trust.add(&guest.id(), "老互信设备", "macos").unwrap();
+    assert!(legacy.recent.list().is_empty());
+    legacy.shutdown().await;
+
+    let upgraded = Node::start(
+        NodeConfig { data_dir: legacy_dir.clone(), device_name: Some("老版本主机".into()), offline: true, ..Default::default() },
+        TestDelegate::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        upgraded.recent.list().iter().any(|d| d.endpoint_id == guest_id && d.name == "老互信设备"),
+        "升级启动时应把既有互信桌面设备回填到连接历史"
+    );
+
+    guest.shutdown().await;
+    reopened.shutdown().await;
+    upgraded.shutdown().await;
+    std::fs::remove_dir_all(&host_dir).ok();
+    std::fs::remove_dir_all(&guest_dir).ok();
+    std::fs::remove_dir_all(&legacy_dir).ok();
+}

@@ -962,6 +962,10 @@ fn add_trust_target(node: &Node, target: &str) -> Result<String> {
         bail!("这是本机设备");
     }
     node.host.trust.add(&id, &name, &platform)?;
+    if !matches!(platform.as_str(), "android" | "ios" | "harmonyos") {
+        let _ = node.recent.upsert_endpoint(&id.to_string(), &name, &platform);
+        node.prober.refresh_now();
+    }
     Ok(format!("已将 {name}（{}）加入受信设备", &id.to_string()[..8]))
 }
 
@@ -1017,11 +1021,15 @@ fn forget_device_target(node: &Node, target: &str) -> Result<String> {
         return Ok(format!("已从连接历史移除设备码 {code}"));
     }
     let dev = node.find_device(trimmed)?;
-    let Some(code) = dev.code else {
-        bail!("设备 {} 没有设备码记录，若要取消授权请使用 `p2pcli trust remove` 或 `p2pcli paired remove`", dev.name);
-    };
-    node.forget_recent(&code)?;
-    Ok(format!("已从连接历史移除 {}（设备码 {code}）", dev.name))
+    let target_key = dev.code.as_deref().filter(|c| !c.is_empty()).unwrap_or(&dev.endpoint_id);
+    if !node.recent.list().iter().any(|d| d.endpoint_id == dev.endpoint_id) {
+        bail!("设备 {} 不在连接历史里，若要取消授权请使用 `p2pcli trust remove` 或 `p2pcli paired remove`", dev.name);
+    }
+    node.forget_recent(target_key)?;
+    Ok(match &dev.code {
+        Some(code) if !code.is_empty() => format!("已从连接历史移除 {}（设备码 {code}）", dev.name),
+        _ => format!("已从连接历史移除 {}", dev.name),
+    })
 }
 
 fn set_remark_target(node: &Node, target: &str, remark: &str) -> Result<String> {

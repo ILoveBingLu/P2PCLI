@@ -6,6 +6,7 @@ import { PlatformIcon } from "./PlatformIcon";
 import { useRemarks } from "./Remarks";
 import { canBeControlled, openRemoteControl, type SessionTarget } from "./RemoteSessions";
 import { deviceMenuBridge } from "./ConnectionSidebar";
+import { dedupeNearby, disambiguateLabels } from "@/lib/deviceList";
 import { t } from "@/i18n";
 
 /** 首页卡片上的一台设备：连接历史里的（有设备码），或者只在局域网里看到的 */
@@ -24,14 +25,15 @@ export interface HomeDevice {
  * 局域网里在线的附近设备。顺序照侧边栏，不按在线重排，免得探测状态一变卡片跳来跳去
  */
 export function homeDevices(ov: Overview | null): HomeDevice[] {
-  const seen = new Set<string>();
+  const selfId = ov?.endpoint_id ?? ov?.local?.info.endpoint_id ?? null;
+  const seen = new Set<string>(selfId ? [selfId] : []);
   const list: HomeDevice[] = [];
   for (const d of ov?.recent ?? []) {
     if (seen.has(d.endpoint_id)) continue;
     seen.add(d.endpoint_id);
-    list.push({ endpoint_id: d.endpoint_id, name: d.name, platform: d.platform, code: d.code, lanOnline: false });
+    list.push({ endpoint_id: d.endpoint_id, name: d.name, platform: d.platform, code: d.code || null, lanOnline: false });
   }
-  for (const d of ov?.nearby ?? []) {
+  for (const d of dedupeNearby(ov?.nearby ?? [], selfId)) {
     if (seen.has(d.endpoint_id) || !d.online) continue;
     seen.add(d.endpoint_id);
     list.push({ endpoint_id: d.endpoint_id, name: d.name, platform: d.platform, code: null, lanOnline: true });
@@ -109,12 +111,13 @@ export function DeviceCards({ ov, devices, targets, paths, busy, onConnect, onCo
   const remarks = useRemarks();
   const statuses = new Map((ov?.devices ?? []).map((d) => [d.endpoint_id, d]));
   const wallpapers = useWallpapers(ov?.devices ?? []);
-  const lanOnline = new Set((ov?.nearby ?? []).filter((d) => d.online).map((d) => d.endpoint_id));
+  const lanOnline = new Set(dedupeNearby(ov?.nearby ?? []).filter((d) => d.online).map((d) => d.endpoint_id));
+  const labels = disambiguateLabels(devices, (d) => remarks.device(d.endpoint_id) || d.name);
 
   return (
     <ul className="device-cards" aria-label={t("我的设备")}>
       {devices.map((device) => {
-        const label = remarks.device(device.endpoint_id) || device.name;
+        const label = labels.get(device.endpoint_id) ?? (remarks.device(device.endpoint_id) || device.name);
         const target = targets.get(device.endpoint_id);
         const status = statuses.get(device.endpoint_id);
         // 局域网里看得到的不算离线：照样能按公钥连

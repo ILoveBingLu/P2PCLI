@@ -112,16 +112,17 @@ export function DeviceSessions({ endpointId, deviceName, target, status, tabs, s
 
   const clearDialog = ending && <ClearSessionDialog key={ending.id} label={ending.label}
     needsConnection={!target} onConfirm={end} onCancel={() => setEnding(null)} />;
-  const remarkDialog = (
+  const remarkDialog = remarkTarget && (
     <RemarkDialog
-      open={!!remarkTarget}
+      open
       title={t("会话备注")}
-      description={remarkTarget?.label ?? ""}
-      initialValue={remarkTarget?.remark ?? ""}
+      description={remarkTarget.label}
+      initialValue={remarkTarget.remark}
       onOpenChange={(next) => !next && setRemarkTarget(null)}
       onSave={async (remark) => {
-        if (!remarkTarget || !endpointId) return;
-        await remarks.saveSession(endpointId, remarkTarget.id, remark);
+        if (!endpointId) return;
+        const target = remarkTarget;
+        await remarks.saveSession(endpointId, target.id, remark);
         toast.success(t("会话备注已保存"));
       }}
     />

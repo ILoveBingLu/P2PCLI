@@ -102,18 +102,20 @@ export function RemoteSessions({ target, local = false, snapshot, openSessions, 
       ])}
     >
       {menu.element}
-      <RemarkDialog
-        open={!!remarkTarget}
-        title={t("会话备注")}
-        description={remarkTarget?.label ?? ""}
-        initialValue={remarkTarget?.remark ?? ""}
-        onOpenChange={(next) => !next && setRemarkTarget(null)}
-        onSave={async (remark) => {
-          if (!remarkTarget) return;
-          await remarks.saveSession(target.info.endpoint_id, remarkTarget.id, remark);
-          toast.success(t("会话备注已保存"));
-        }}
-      />
+      {remarkTarget && (
+        <RemarkDialog
+          open
+          title={t("会话备注")}
+          description={remarkTarget.label}
+          initialValue={remarkTarget.remark}
+          onOpenChange={(next) => !next && setRemarkTarget(null)}
+          onSave={async (remark) => {
+            const current = remarkTarget;
+            await remarks.saveSession(target.info.endpoint_id, current.id, remark);
+            toast.success(t("会话备注已保存"));
+          }}
+        />
+      )}
         <header className="remote-device">
           <Button variant="ghost" size="icon-sm" title={t("返回工作区")} aria-label={t("返回工作区")} onClick={onBack}><ArrowLeft /></Button>
           <div className="remote-device-icon">

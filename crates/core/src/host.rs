@@ -960,6 +960,16 @@ impl Host {
         {
             warn!("记配对设备失败：{e:#}");
         }
+        // 来访的是可被控桌面设备（含受信 / 互相信任 / 配对过），补入连接历史并立刻刷新探测，
+        // 这样“别的机器连过来的互相信任”在【连接历史】与【我的设备】卡片上立即可见、也能显示 N 个会话
+        if !matches!(platform.as_str(), "android" | "ios" | "harmonyos")
+            && let Some(node) = self.node()
+        {
+            if let Err(e) = node.recent.upsert_endpoint(&remote.to_string(), &name, &platform) {
+                warn!("记来访设备进连接历史失败：{e:#}");
+            }
+            node.prober.refresh_now();
+        }
 
         let me = self.me.read().unwrap().clone();
         write_msg(

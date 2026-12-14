@@ -21,12 +21,14 @@ export function Dialog({
   children: ReactNode;
 }) {
   const id = useId();
+  if (!open) return null;
   return (
     <DescriptionId.Provider value={id}>
       <Modal.Backdrop
         isOpen={open}
         onOpenChange={onOpenChange}
         isDismissable
+        onContextMenu={(e) => e.stopPropagation()}
         className="z-50"
       >
         {children}

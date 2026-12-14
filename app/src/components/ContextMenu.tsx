@@ -97,7 +97,8 @@ export function useContextMenu() {
             onAction={(key) => {
               const action = state.actions.find((a) => a.id === key);
               close();
-              action?.onAction();
+              // 等右键弹层完全卸掉、释放焦点与遮罩，再打开弹窗，避免 Windows WebView2 上弹层状态串台阻塞
+              if (action) window.setTimeout(() => action.onAction(), 0);
             }}
           >
             {state.actions.map((a) => (

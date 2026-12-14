@@ -1,6 +1,6 @@
 //! 本机小文件：受信设备、配对过的设备、最近连过的设备和它们的会话。都是数据目录下的 JSON。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -138,10 +138,13 @@ pub struct CachedSessions {
     pub at: u64,
 }
 
-/// 连接方记的最近设备，按设备码索引；连上过的配对密码、看到过的会话列表另存文件，按设备公钥索引
+/// 连接方记的最近设备，按设备码索引（没有设备码的按 `ep:<公钥>` 索引）；
+/// 连上过的配对密码、看到过的会话列表另存文件，按设备公钥索引
 pub struct RecentStore {
     path: PathBuf,
     map: Mutex<BTreeMap<String, RecentDevice>>,
+    forgotten_path: PathBuf,
+    forgotten: Mutex<BTreeSet<String>>,
     passwords_path: PathBuf,
     passwords: Mutex<BTreeMap<String, String>>,
     sessions_path: PathBuf,
@@ -153,6 +156,10 @@ pub struct RecentStore {
     /// 设备壁纸小图：wallpapers/<公钥>.jpg，标记记在 wallpapers/index.json
     wallpapers_dir: PathBuf,
     wallpapers: Mutex<BTreeMap<String, String>>,
+}
+
+fn endpoint_key(endpoint_id: &str) -> String {
+    format!("ep:{endpoint_id}")
 }
 
 impl RecentStore {
@@ -167,6 +174,8 @@ impl RecentStore {
         for device in map.values_mut() {
             device.sort_at = order[&device.endpoint_id];
         }
+        let forgotten_path = data_dir.join("forgotten_recent.json");
+        let forgotten = load_json(&forgotten_path);
         let passwords_path = data_dir.join("saved_passwords.json");
         let passwords = load_json(&passwords_path);
         let sessions_path = data_dir.join("sessions_cache.json");
@@ -178,6 +187,8 @@ impl RecentStore {
         Self {
             path,
             map: Mutex::new(map),
+            forgotten_path,
+            forgotten: Mutex::new(forgotten),
             passwords_path,
             passwords: Mutex::new(passwords),
             sessions_path,
@@ -194,28 +205,137 @@ impl RecentStore {
         self.map.lock().unwrap().get(code).cloned()
     }
 
+    pub fn is_forgotten(&self, endpoint_id: &str) -> bool {
+        self.forgotten.lock().unwrap().contains(endpoint_id)
+    }
+
+    fn clear_forgotten(&self, endpoint_id: &str) -> Result<()> {
+        let mut forgotten = self.forgotten.lock().unwrap();
+        if forgotten.remove(endpoint_id) {
+            write_private(&self.forgotten_path, &serde_json::to_vec_pretty(&*forgotten)?)?;
+        }
+        Ok(())
+    }
+
+    fn mark_forgotten(&self, endpoint_id: &str) -> Result<()> {
+        let mut forgotten = self.forgotten.lock().unwrap();
+        if forgotten.insert(endpoint_id.to_string()) {
+            write_private(&self.forgotten_path, &serde_json::to_vec_pretty(&*forgotten)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn endpoint_for(&self, code_or_endpoint: &str) -> Option<String> {
+        let map = self.map.lock().unwrap();
+        map.get(code_or_endpoint)
+            .or_else(|| map.get(&endpoint_key(code_or_endpoint)))
+            .or_else(|| map.values().find(|d| d.endpoint_id == code_or_endpoint))
+            .map(|d| d.endpoint_id.clone())
+    }
+
     pub fn upsert(&self, mut dev: RecentDevice) -> Result<()> {
+        self.clear_forgotten(&dev.endpoint_id)?;
         let mut map = self.map.lock().unwrap();
         dev.sort_at = map.values().find(|d| d.endpoint_id == dev.endpoint_id)
             .map(|d| d.sort_at).unwrap_or(dev.last_used);
-        map.insert(dev.code.clone(), dev);
+        if !dev.code.is_empty() {
+            map.remove(&endpoint_key(&dev.endpoint_id));
+        }
+        let key = if dev.code.is_empty() {
+            endpoint_key(&dev.endpoint_id)
+        } else {
+            dev.code.clone()
+        };
+        map.insert(key, dev);
         write_private(&self.path, &serde_json::to_vec_pretty(&*map)?)
     }
 
-    /// 从历史里删掉；这台设备没有别的记录了，记住的密码也一起删
-    pub fn remove(&self, code: &str) -> Result<()> {
+    /// 按设备公钥记录或刷新连接历史（用于无设备码的局域网直连、票据、跳板，以及来访并互相信任的桌面设备）
+    pub fn upsert_endpoint(&self, endpoint_id: &str, name: &str, platform: &str) -> Result<()> {
+        self.clear_forgotten(endpoint_id)?;
+        let now = now_secs();
         let mut map = self.map.lock().unwrap();
-        let removed = map.remove(code);
-        write_private(&self.path, &serde_json::to_vec_pretty(&*map)?)?;
-        if let Some(dev) = removed
-            && !map.values().any(|d| d.endpoint_id == dev.endpoint_id)
+        let mut updated = false;
+        for dev in map.values_mut().filter(|d| d.endpoint_id == endpoint_id) {
+            dev.name = name.to_string();
+            dev.platform = platform.to_string();
+            dev.last_used = now;
+            updated = true;
+        }
+        if !updated {
+            map.insert(
+                endpoint_key(endpoint_id),
+                RecentDevice {
+                    code: String::new(),
+                    endpoint_id: endpoint_id.to_string(),
+                    name: name.to_string(),
+                    platform: platform.to_string(),
+                    sort_at: now,
+                    last_used: now,
+                },
+            );
+        }
+        write_private(&self.path, &serde_json::to_vec_pretty(&*map)?)
+    }
+
+    /// 启动补齐：把既有受信/配对过的桌面设备补入连接历史；用户明确移出过连接历史的不再自动复活
+    pub fn backfill_known_endpoint(&self, endpoint_id: &str, name: &str, platform: &str) -> Result<()> {
+        if self.is_forgotten(endpoint_id) {
+            return Ok(());
+        }
+        let now = now_secs();
+        let mut map = self.map.lock().unwrap();
+        if map.values().any(|d| d.endpoint_id == endpoint_id) {
+            return Ok(());
+        }
+        map.insert(
+            endpoint_key(endpoint_id),
+            RecentDevice {
+                code: String::new(),
+                endpoint_id: endpoint_id.to_string(),
+                name: name.to_string(),
+                platform: platform.to_string(),
+                sort_at: now,
+                last_used: now,
+            },
+        );
+        write_private(&self.path, &serde_json::to_vec_pretty(&*map)?)
+    }
+
+    /// 从历史里删掉（支持传设备码或设备公钥）；这台设备没有别的记录了，记住的密码与缓存也一起删
+    pub fn remove(&self, code_or_endpoint: &str) -> Result<()> {
+        let mut map = self.map.lock().unwrap();
+        let mut removed_endpoints: Vec<String> = Vec::new();
+        if let Some(dev) = map
+            .remove(code_or_endpoint)
+            .or_else(|| map.remove(&endpoint_key(code_or_endpoint)))
         {
-            drop(map);
-            self.forget_password(&dev.endpoint_id)?;
-            self.forget_sessions(&dev.endpoint_id)?;
-            self.clear_wallpaper(&dev.endpoint_id)?;
+            removed_endpoints.push(dev.endpoint_id);
+        } else {
+            let matching_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, d)| d.endpoint_id == code_or_endpoint)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in matching_keys {
+                if let Some(dev) = map.remove(&key) {
+                    removed_endpoints.push(dev.endpoint_id);
+                }
+            }
+        }
+        write_private(&self.path, &serde_json::to_vec_pretty(&*map)?)?;
+        let orphan_endpoints: Vec<String> = removed_endpoints
+            .into_iter()
+            .filter(|id| !map.values().any(|d| d.endpoint_id == *id))
+            .collect();
+        drop(map);
+        for endpoint_id in orphan_endpoints {
+            self.mark_forgotten(&endpoint_id)?;
+            self.forget_password(&endpoint_id)?;
+            self.forget_sessions(&endpoint_id)?;
+            self.clear_wallpaper(&endpoint_id)?;
             let mut remarks = self.remarks.lock().unwrap();
-            if remarks.remove(&dev.endpoint_id).is_some() {
+            if remarks.remove(&endpoint_id).is_some() {
                 write_private(&self.remarks_path, &serde_json::to_vec_pretty(&*remarks)?)?;
             }
         }
@@ -422,5 +542,51 @@ mod tests {
         assert!(s.remove(&id.to_string()).unwrap());
         assert!(!TrustStore::open(&dir).contains(&id));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn endpoint_only_history_upgrades_dedupes_and_respects_forgotten() {
+        let dir = std::env::temp_dir().join(format!("p2pcli-ep-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = SecretKey::generate().public().to_string();
+
+        let s = RecentStore::open(&dir);
+        s.upsert_endpoint(&id, "MacBook", "macos").unwrap();
+        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.list()[0].code, "");
+        assert_eq!(s.list()[0].endpoint_id, id);
+
+        // 再次按公钥更新时不能产生重复记录
+        s.upsert_endpoint(&id, "MacBook Pro", "macos").unwrap();
+        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.list()[0].name, "MacBook Pro");
+
+        // 随后若用 9 位设备码连接：应替换掉无码占位，绝不留两条
+        s.upsert(RecentDevice {
+            code: "123456789".into(),
+            endpoint_id: id.clone(),
+            name: "MacBook Pro".into(),
+            platform: "macos".into(),
+            sort_at: 0,
+            last_used: 999,
+        })
+        .unwrap();
+        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.list()[0].code, "123456789");
+
+        // 明确从历史移除后记录到 forgotten，重启 backfill 不得复活
+        assert_eq!(s.endpoint_for(&id).as_deref(), Some(id.as_str()));
+        s.remove(&id).unwrap();
+        assert!(s.list().is_empty());
+        assert!(s.is_forgotten(&id));
+        s.backfill_known_endpoint(&id, "MacBook Pro", "macos").unwrap();
+        assert!(s.list().is_empty());
+
+        // 再次显式连接 / 互相信任时清除 forgotten 并恢复历史
+        s.upsert_endpoint(&id, "MacBook Pro", "macos").unwrap();
+        assert!(!s.is_forgotten(&id));
+        assert_eq!(s.list().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

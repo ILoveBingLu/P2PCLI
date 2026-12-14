@@ -22,6 +22,7 @@ import { useRemarks } from "./Remarks";
 import { useContextMenu, type MenuAction } from "./ContextMenu";
 import { canBeControlled, openRemoteControl, type SessionTarget } from "./RemoteSessions";
 import { CollaborationAnchor, CollaborationSidebarStatus } from "./CollaborationPorts";
+import { dedupeNearby, disambiguateLabels } from "@/lib/deviceList";
 import { t } from "@/i18n";
 
 const EXPANDED_DEVICES_KEY = "p2pcli.sidebar.expanded-devices";
@@ -114,15 +115,20 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
     }
   }, [activeDevice, localId]);
   // The store preserves device order; duplicate codes use the most recently used entry.
-  const seen = new Set<string>();
+  const selfId = ov?.endpoint_id ?? localId;
+  const seen = new Set<string>(selfId ? [selfId] : []);
   const devices = (ov?.recent ?? []).filter((device) => {
     if (seen.has(device.endpoint_id)) return false;
     seen.add(device.endpoint_id);
     return true;
   });
+  const nearby = dedupeNearby(ov?.nearby ?? [], selfId);
   const deviceRemark = (device: { endpoint_id: string }) => remarks.device(device.endpoint_id);
-  const deviceLabel = (device: { endpoint_id: string; name: string }) => deviceRemark(device) || device.name;
-  const nearby = ov?.nearby ?? [];
+  const rawDeviceLabel = (device: { endpoint_id: string; name: string }) => deviceRemark(device) || device.name;
+  const deviceLabels = disambiguateLabels(devices, rawDeviceLabel);
+  const nearbyLabels = disambiguateLabels(nearby, rawDeviceLabel);
+  const deviceLabel = (device: { endpoint_id: string; name: string }) =>
+    deviceLabels.get(device.endpoint_id) ?? nearbyLabels.get(device.endpoint_id) ?? rawDeviceLabel(device);
   // 正连着的设备：开着的标签，或者正在看它的会话页
   const connected = new Set(tabs.filter((t) => t.state === "open" || t.state === "opening").map((t) => t.info.endpoint_id));
   if (sessionTarget) connected.add(sessionTarget.info.endpoint_id);
@@ -135,13 +141,13 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   const lanOnline = new Set(nearby.filter((d) => d.online).map((d) => d.endpoint_id));
   const statuses = new Map((ov?.devices ?? []).map((d) => [d.endpoint_id, d]));
 
-  // 正连着就拿到连接，没连着就按局域网或设备码去连
+  // 正连着就拿到连接，没连着就按局域网或设备码去连；没有设备码的（如互相信任来访设备）按公钥直连
   const targetFor = (endpointId: string) =>
     sessionTarget?.info.endpoint_id === endpointId
       ? sessionTarget
       : tabs.find((tab) => tab.info.endpoint_id === endpointId && tab.state !== "closed");
   const connectDevice = (device: { endpoint_id: string; name: string; platform: string; code: string }) =>
-    lanOnline.has(device.endpoint_id)
+    lanOnline.has(device.endpoint_id) || !device.code
       ? onConnectLan({ endpoint_id: device.endpoint_id, name: device.name, platform: device.platform, online: true })
       : onConnect(device.code);
   const connectOpen = (device: { endpoint_id: string; name: string; platform: string; code: string }, sessionId: string | null) => {
@@ -150,7 +156,9 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   };
   const forget = async (endpointId: string) => {
     try {
-      for (const entry of ov?.recent.filter((item) => item.endpoint_id === endpointId) ?? []) await api.forgetRecent(entry.code);
+      const matching = ov?.recent.filter((item) => item.endpoint_id === endpointId) ?? [];
+      for (const entry of matching) await api.forgetRecent(entry.code || entry.endpoint_id);
+      if (!matching.length) await api.forgetRecent(endpointId);
       setExpanded((keys) => new Set([...keys].filter((id) => id !== endpointId)));
       onRefresh();
     } catch (error) { toast.error(String(error)); }
@@ -315,7 +323,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         ...networkActions(endpointId, deviceLabel(device), device.platform, () => connectDevice(device), !target && (busy || offline)),
         { id: "remark", label: deviceRemark(device).trim() ? t("修改备注") : t("添加备注"), icon: <Pencil className="size-4" />, onAction: () => setRemarkTarget({ endpointId, name: device.name, remark: deviceRemark(device) }) },
         ...sendActions(endpointId, !target && offline),
-        { id: "copy", label: t("复制设备码"), icon: <Copy className="size-4" />, onAction: () => void copyCode(device.code) },
+        ...(device.code ? [{ id: "copy", label: t("复制设备码"), icon: <Copy className="size-4" />, onAction: () => void copyCode(device.code) }] : []),
         { id: "forget", label: t("从连接历史移除"), icon: <Trash2 className="size-4" />, danger: true, separated: true, onAction: () => void forget(endpointId) },
       ];
     } else if (kind === "local") {
@@ -347,19 +355,21 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   return (
     <aside id="connection-sidebar" className="connection-sidebar" data-collapsed={open ? undefined : ""} aria-label={t("连接历史")} onContextMenu={onContextMenu}>
       {menu.element}
-      <RemarkDialog
-        open={!!remarkTarget}
-        title={t("设备备注")}
-        description={remarkTarget?.name ?? ""}
-        initialValue={remarkTarget?.remark ?? ""}
-        onOpenChange={(next) => !next && setRemarkTarget(null)}
-        onSave={async (remark) => {
-          if (!remarkTarget) return;
-          await remarks.saveDevice(remarkTarget.endpointId, remark);
-          onRefresh();
-          toast.success(t("设备备注已保存"));
-        }}
-      />
+      {remarkTarget && (
+        <RemarkDialog
+          open
+          title={t("设备备注")}
+          description={remarkTarget.name}
+          initialValue={remarkTarget.remark}
+          onOpenChange={(next) => !next && setRemarkTarget(null)}
+          onSave={async (remark) => {
+            const target = remarkTarget;
+            await remarks.saveDevice(target.endpointId, remark);
+            onRefresh();
+            toast.success(t("设备备注已保存"));
+          }}
+        />
+      )}
       {portsTarget && (
         <PortForwardsDialog open onOpenChange={(next) => !next && setPortsTarget(null)}
           connId={portsTarget.connId} deviceName={portsTarget.name}

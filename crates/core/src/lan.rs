@@ -4,8 +4,8 @@
 //! 设备名和系统放在广播的附加数据里，只发到局域网：iroh 自带的附加数据接口会连带发到公共 DNS，
 //! 所以这里包一层，只在交给 mDNS 的那份地址里塞进去。
 
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ const MAX_NAME_CHARS: usize = 64;
 const RESPONSE_RATE: f32 = 15.0;
 /// 刷新时等待常驻 mDNS 完成约两轮交互查询（默认间隔 700ms），不额外重复绑定 :5353
 const SCAN_SETTLE_WAIT: Duration = Duration::from_millis(1500);
+/// 离线且超过此时间未再次广播的附近设备自动清理，避免重装/换号后长期残留幽灵条目
+const OFFLINE_PRUNE_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// 局域网里发现的一台 P2PCLI 设备
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -45,7 +47,9 @@ pub struct NearbyDevice {
 struct KnownDevice {
     info: NearbyDevice,
     addr: EndpointAddr,
+    ips: BTreeSet<IpAddr>,
     first_seen: Instant,
+    last_seen: Instant,
     /// 每次收到新的 Discovered 事件递增，避免并发 scan 用旧探测结果覆盖刚收到的上线状态
     generation: u64,
 }
@@ -66,6 +70,8 @@ pub struct Lan {
     endpoint: Endpoint,
     visible: bool,
     shared: Arc<Shared>,
+    me_identity: Arc<Mutex<(String, String)>>,
+    local_ips: Arc<Mutex<HashSet<IpAddr>>>,
     mdns_cell: Arc<Mutex<Option<MdnsAddressLookup>>>,
     active: Mutex<Option<ActiveMdns>>,
     mdns_lock: tokio::sync::Mutex<()>,
@@ -121,6 +127,8 @@ impl Lan {
             endpoint: endpoint.clone(),
             visible,
             shared,
+            me_identity: Arc::new(Mutex::new((me.platform.clone(), clean_name(&me.name)))),
+            local_ips: Arc::new(Mutex::new(HashSet::new())),
             mdns_cell,
             active: Mutex::new(None),
             mdns_lock: tokio::sync::Mutex::new(()),
@@ -128,11 +136,25 @@ impl Lan {
             scan_lock: tokio::sync::Mutex::new(()),
         });
         let interfaces = interfaces::ipv4();
+        lan.sync_local_ips(&interfaces);
         info!(?interfaces, "局域网发现使用的 IPv4 网卡");
         if let Err(e) = lan.ensure_and_refresh(&interfaces).await {
             warn!("局域网发现暂未启动，将在后续刷新或权限就绪后重试：{e:#}");
         }
         lan
+    }
+
+    fn sync_local_ips(&self, interfaces: &[Ipv4Addr]) {
+        let mut next: HashSet<IpAddr> = interfaces.iter().copied().map(IpAddr::V4).collect();
+        // 只采集本机实际绑定的网卡/监听 IP，不取 endpoint.addr() 里的 STUN 公网 NAT 映射 IP，
+        // 避免同一局域网路由器后面另一台物理机被误判成同机回声。
+        for addr in self.endpoint.bound_sockets() {
+            let ip = addr.ip();
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                next.insert(ip);
+            }
+        }
+        *self.local_ips.lock().unwrap() = next;
     }
 
     /// 确保常驻 mDNS 实例正在运行并同步当前 IPv4 网卡集合；若实例已异常退出则自动重建。
@@ -171,6 +193,8 @@ impl Lan {
             .context("局域网发现启动失败")?;
         let mut events = mdns.subscribe().await;
         let found = self.devices.clone();
+        let local_ips = self.local_ips.clone();
+        let me_identity = self.me_identity.clone();
         let task = tokio::spawn(async move {
             while let Some(ev) = events.next().await {
                 match ev {
@@ -179,7 +203,9 @@ impl Lan {
                         if id == me_id {
                             continue;
                         }
-                        remember(&mut found.lock().unwrap(), &endpoint_info);
+                        let ips = local_ips.lock().unwrap().clone();
+                        let self_id = me_identity.lock().unwrap().clone();
+                        remember(&mut found.lock().unwrap(), &endpoint_info, &ips, &self_id);
                     }
                     DiscoveryEvent::Expired { endpoint_id } => {
                         if let Some(device) = found.lock().unwrap().get_mut(&endpoint_id) {
@@ -209,6 +235,7 @@ impl Lan {
     /// 网卡或网络环境变化时立即刷新组播绑定。
     pub async fn refresh_interfaces(&self) {
         let interfaces = interfaces::ipv4();
+        self.sync_local_ips(&interfaces);
         if let Err(e) = self.ensure_and_refresh(&interfaces).await {
             debug!("刷新局域网发现网卡失败：{e:#}");
         }
@@ -225,6 +252,7 @@ impl Lan {
             }
         };
         let interfaces = interfaces::ipv4();
+        self.sync_local_ips(&interfaces);
         self.ensure_and_refresh(&interfaces).await?;
         tokio::time::sleep(SCAN_SETTLE_WAIT).await;
 
@@ -262,14 +290,19 @@ impl Lan {
                 && device.generation == generation
             {
                 device.info.online = online;
+                if online {
+                    device.last_seen = Instant::now();
+                }
             }
         }
         checker.close().await;
+        prune_offline_duplicates(&mut self.devices.lock().unwrap(), Instant::now());
         Ok(self.devices())
     }
 
     /// 改了设备名就重新广播
     pub fn set_info(&self, me: &DeviceInfo) {
+        *self.me_identity.lock().unwrap() = (me.platform.clone(), clean_name(&me.name));
         let user_data = encode(me);
         let mut current = self.shared.user_data.lock().unwrap();
         if *current == user_data {
@@ -295,9 +328,44 @@ impl Lan {
     }
 }
 
-fn remember(devices: &mut HashMap<EndpointId, KnownDevice>, endpoint: &EndpointInfo) {
+fn endpoint_ips(endpoint: &EndpointInfo) -> BTreeSet<IpAddr> {
+    endpoint
+        .data
+        .ip_addrs()
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .collect()
+}
+
+fn remember(
+    devices: &mut HashMap<EndpointId, KnownDevice>,
+    endpoint: &EndpointInfo,
+    local_ips: &HashSet<IpAddr>,
+    self_identity: &(String, String),
+) {
     let Some((platform, name)) = endpoint.data.user_data().and_then(|data| decode(data.as_ref())) else { return };
     let id = endpoint.endpoint_id;
+    let ips = endpoint_ips(endpoint);
+    // 同机双开（如正式版 + Canary / 独立守护进程）且名字相同：只要本机任意真实局域网 IP 命中即过滤，
+    // 即使第二个实例多绑了 IPv6 / 虚拟网卡地址也能去重；局域网内另一台同名物理机不会命中本机 local_ips。
+    if !ips.is_empty()
+        && !local_ips.is_empty()
+        && ips.iter().any(|ip| local_ips.contains(ip))
+        && platform == self_identity.0
+        && name == self_identity.1
+    {
+        return;
+    }
+    // 同名/同 IP 的旧离线记录（对方重装或更换数据目录换了公钥）直接清理，防止重复幽灵项
+    devices.retain(|other_id, other| {
+        if *other_id == id || other.info.online {
+            return true;
+        }
+        let same_name = other.info.platform == platform && other.info.name == name;
+        let same_ip = !ips.is_empty() && other.ips.iter().any(|ip| ips.contains(ip));
+        !same_name && !same_ip
+    });
+    let now = Instant::now();
     // 只保留 mDNS 提供的 IP 地址，连通性检查不使用广播中的中继地址。
     let addr = EndpointAddr::from_parts(id, endpoint.data.ip_addrs().copied().map(TransportAddr::Ip));
     if let Some(device) = devices.get_mut(&id) {
@@ -305,15 +373,39 @@ fn remember(devices: &mut HashMap<EndpointId, KnownDevice>, endpoint: &EndpointI
         device.info.platform = platform;
         device.info.online = true;
         device.addr = addr;
+        device.ips = ips;
+        device.last_seen = now;
         device.generation = device.generation.wrapping_add(1);
     } else {
         devices.insert(id, KnownDevice {
             info: NearbyDevice { endpoint_id: id.to_string(), name, platform, online: true },
             addr,
-            first_seen: Instant::now(),
+            ips,
+            first_seen: now,
+            last_seen: now,
             generation: 0,
         });
     }
+}
+
+fn prune_offline_duplicates(devices: &mut HashMap<EndpointId, KnownDevice>, now: Instant) {
+    let online_sigs: Vec<(String, String, BTreeSet<IpAddr>)> = devices
+        .values()
+        .filter(|d| d.info.online)
+        .map(|d| (d.info.platform.clone(), d.info.name.clone(), d.ips.clone()))
+        .collect();
+    devices.retain(|_, dev| {
+        if dev.info.online {
+            return true;
+        }
+        if now.duration_since(dev.last_seen) > OFFLINE_PRUNE_AFTER {
+            return false;
+        }
+        !online_sigs.iter().any(|(plat, name, ips)| {
+            (dev.info.platform == *plat && dev.info.name == *name)
+                || (!dev.ips.is_empty() && dev.ips.iter().any(|ip| ips.contains(ip)))
+        })
+    });
 }
 
 impl Drop for Lan {
@@ -394,7 +486,9 @@ mod tests {
         };
 
         let mut devices = HashMap::new();
-        remember(&mut devices, &make_info("旧名字", 4000));
+        let local_ips = HashSet::new();
+        let self_id = ("macos".to_string(), "本机".to_string());
+        remember(&mut devices, &make_info("旧名字", 4000), &local_ips, &self_id);
         assert!(devices[&id].info.online);
         assert_eq!(devices[&id].generation, 0);
 
@@ -403,7 +497,7 @@ mod tests {
         assert!(!devices[&id].info.online);
 
         // 对方重新广播上线后，必须恢复 online = true 并递增 generation
-        remember(&mut devices, &make_info("新名字", 4001));
+        remember(&mut devices, &make_info("新名字", 4001), &local_ips, &self_id);
         let dev = &devices[&id];
         assert!(dev.info.online);
         assert_eq!(dev.info.name, "新名字");
@@ -412,5 +506,54 @@ mod tests {
             dev.addr.ip_addrs().next().unwrap().port(),
             4001
         );
+    }
+
+    #[test]
+    fn remember_skips_same_host_echo_and_evicts_offline_duplicates() {
+        use iroh_base::SecretKey;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let make_info = |key_byte: u8, name: &str, ip: Ipv4Addr, port: u16| {
+            let id = SecretKey::from_bytes(&[key_byte; 32]).public();
+            let mut data = EndpointData::default();
+            data.set_user_data(encode(&me(name)));
+            data.add_addrs([TransportAddr::Ip(SocketAddr::new(IpAddr::V4(ip), port))]);
+            (id, EndpointInfo::from_parts(id, data))
+        };
+
+        let mut devices = HashMap::new();
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(192, 168, 1, 25);
+        let local_ips = HashSet::from([IpAddr::V4(local_ip)]);
+        let self_id = ("macos".to_string(), "我的 Mac".to_string());
+
+        // 同机另一个进程（命中本机 IP + 相同系统/设备名，哪怕多带了一个 IPv6/虚拟网卡地址）广播：必须忽略
+        let (echo_id, mut echo_info) = make_info(1, "我的 Mac", local_ip, 5000);
+        echo_info.data.add_addrs([TransportAddr::Ip(SocketAddr::new(
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            5000,
+        ))]);
+        remember(&mut devices, &echo_info, &local_ips, &self_id);
+        assert!(!devices.contains_key(&echo_id));
+
+        // 局域网另一台恰好同名的机器（IP 不同）：必须保留
+        let (other_same_name_id, other_same_name_info) = make_info(2, "我的 Mac", remote_ip, 5001);
+        remember(&mut devices, &other_same_name_info, &local_ips, &self_id);
+        assert!(devices.contains_key(&other_same_name_id));
+
+        // 这台远端机器离线后换了新公钥重新上线：旧离线记录必须被替换清理
+        devices.get_mut(&other_same_name_id).unwrap().info.online = false;
+        let (rotated_id, rotated_info) = make_info(3, "我的 Mac", remote_ip, 5002);
+        remember(&mut devices, &rotated_info, &local_ips, &self_id);
+        assert!(!devices.contains_key(&other_same_name_id));
+        assert!(devices.contains_key(&rotated_id));
+
+        // 离线条目超过 5 分钟应被自动清理
+        let (stale_id, stale_info) = make_info(4, "旧机器", Ipv4Addr::new(192, 168, 1, 99), 5003);
+        remember(&mut devices, &stale_info, &local_ips, &self_id);
+        devices.get_mut(&stale_id).unwrap().info.online = false;
+        devices.get_mut(&stale_id).unwrap().last_seen = Instant::now() - OFFLINE_PRUNE_AFTER - Duration::from_secs(1);
+        prune_offline_duplicates(&mut devices, Instant::now());
+        assert!(!devices.contains_key(&stale_id));
     }
 }
