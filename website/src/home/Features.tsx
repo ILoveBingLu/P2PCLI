@@ -63,7 +63,7 @@ function AiAlerts() {
     <AnimatedList delay={1600} className="absolute inset-x-6 top-6 gap-3">
       {items.map((a, i) => (
         <div key={i} className="flex w-full items-center gap-3 rounded-xl border border-border bg-card p-3 shadow-sm">
-          <AiIcon name={a.name} className="size-9 shrink-0 rounded-lg text-sm [&_svg]:size-5" />
+          <AiIcon name={a.name} className="size-9 shrink-0 rounded-lg text-sm" />
           <div className="min-w-0 flex-1 text-left">
             <div className="flex items-center gap-2 text-sm font-medium">
               {a.name}

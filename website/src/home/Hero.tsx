@@ -10,6 +10,8 @@ import { cn } from "@/lib/utils";
 import type { SimpleIcon } from "simple-icons";
 import { siAndroid, siApple, siHarmonyos, siLinux } from "simple-icons";
 import { BrandIcon } from "../components/BrandIcon";
+import windows from "../assets/brands/windows.svg?raw";
+import { RawSvg } from "./Ais";
 import { T, useLang } from "../lib/lang";
 import type { Build, Platform } from "./downloads";
 
@@ -89,7 +91,7 @@ export function Hero({ stable, platform }: { stable: Build; platform: Platform |
 
         <BlurFade delay={0.34}>
           <p className="mt-6 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-            <Os icon={siApple}>macOS</Os><Dot /><span>Windows</span><Dot /><Os icon={siLinux}>Linux</Os><Dot />
+            <Os icon={siApple}>macOS</Os><Dot /><span className="inline-flex items-center gap-1.5"><RawSvg svg={windows} className="size-3.5 [&_path]:fill-current" />Windows</span><Dot /><Os icon={siLinux}>Linux</Os><Dot />
             <Os icon={siAndroid}>Android</Os><Dot /><Os icon={siApple}>iOS</Os><Dot /><Os icon={siHarmonyos}><T zh="鸿蒙" en="HarmonyOS" /></Os><Dot />
             <span className="inline-flex items-center gap-1"><Lock className="size-3.5" /><T zh="端到端加密" en="End-to-end encrypted" /></span>
           </p>

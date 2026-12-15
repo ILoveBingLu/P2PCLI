@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, Download as DownloadIcon, Monitor, Smartphone } from "lucide-react";
+import { ChevronDown, Download as DownloadIcon, Smartphone } from "lucide-react";
+import windows from "../assets/brands/windows.svg?raw";
+import { RawSvg } from "./Ais";
 import { siApple, siLinux } from "simple-icons";
 import { BrandIcon } from "../components/BrandIcon";
 import { BlurFade } from "@/components/ui/blur-fade";
@@ -12,7 +14,7 @@ import { Section, SectionHead } from "./Section";
 
 const OS_ROWS: { os: Os; icon: ReactNode; name: [string, string]; small: [string, string]; note: [ReactNode, ReactNode] }[] = [
   { os: "mac", icon: <BrandIcon icon={siApple} mono />, name: ["macOS", "macOS"], small: ["15 及以上", "15+"], note: ["苹果菜单 → 关于本机 看芯片", "Apple menu → About This Mac"] },
-  { os: "win", icon: <Monitor />, name: ["Windows", "Windows"], small: ["10 及以上", "10+"], note: ["大多数电脑选 x64", "Most PCs use x64"] },
+  { os: "win", icon: <RawSvg svg={windows} className="size-5 [&_path]:fill-current" />, name: ["Windows", "Windows"], small: ["10 及以上", "10+"], note: ["大多数电脑选 x64", "Most PCs use x64"] },
   {
     os: "linux", icon: <BrandIcon icon={siLinux} mono />, name: ["Linux", "Linux"], small: ["x64 · ARM64", "x64 · ARM64"],
     note: [<>内置 tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">说明</a></>, <>Bundled tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">Notes</a></>],

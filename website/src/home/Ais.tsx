@@ -1,51 +1,70 @@
-import type { SimpleIcon } from "simple-icons";
-import { siClaudecode, siCodebuddy, siCursor, siGithubcopilot, siGooglegemini, siKimi, siOpencode, siQwen, siTrae } from "simple-icons";
 import { Marquee } from "@/components/ui/marquee";
-import { BrandIcon } from "../components/BrandIcon";
+import { cn } from "@/lib/utils";
 import { T } from "../lib/lang";
+import amp from "../assets/brands/amp.svg?raw";
+import antigravity from "../assets/brands/antigravity.svg?raw";
+import claudecode from "../assets/brands/claudecode.svg?raw";
+import codebuddy from "../assets/brands/codebuddy.svg?raw";
+import codex from "../assets/brands/codex.svg?raw";
+import cursor from "../assets/brands/cursor.svg?raw";
+import geminicli from "../assets/brands/geminicli.svg?raw";
+import githubcopilot from "../assets/brands/githubcopilot.svg?raw";
+import goose from "../assets/brands/goose.svg?raw";
+import kimi from "../assets/brands/kimi.svg?raw";
+import kiro from "../assets/brands/kiro.svg?raw";
+import opencode from "../assets/brands/opencode.svg?raw";
+import qoder from "../assets/brands/qoder.svg?raw";
+import qwen from "../assets/brands/qwen.svg?raw";
+import trae from "../assets/brands/trae.svg?raw";
+import zai from "../assets/brands/zai.svg?raw";
 
 /** 软件认得的命令行 AI，照 crates/core/src/agents.rs 里的 KNOWN。
- * 图标来自 Simple Icons；那里没有的（比如 OpenAI 的 Codex）用首字母 */
-export const AIS: { name: string; icon?: SimpleIcon }[] = [
-  { name: "Claude Code", icon: siClaudecode },
-  { name: "Codex" },
-  { name: "Antigravity CLI" },
-  { name: "Gemini CLI", icon: siGooglegemini },
-  { name: "OpenCode", icon: siOpencode },
-  { name: "Cursor Agent", icon: siCursor },
-  { name: "Copilot CLI", icon: siGithubcopilot },
-  { name: "Qwen Code", icon: siQwen },
-  { name: "Kimi CLI", icon: siKimi },
-  { name: "CodeBuddy", icon: siCodebuddy },
-  { name: "Qoder CLI" },
+ * 图标来自 LobeHub Icons（见 assets/brands/README.md）；那里没有的用首字母 */
+export const AIS: { name: string; svg?: string }[] = [
+  { name: "Claude Code", svg: claudecode },
+  { name: "Codex", svg: codex },
+  { name: "Antigravity CLI", svg: antigravity },
+  { name: "Gemini CLI", svg: geminicli },
+  { name: "OpenCode", svg: opencode },
+  { name: "Cursor Agent", svg: cursor },
+  { name: "Copilot CLI", svg: githubcopilot },
+  { name: "Qwen Code", svg: qwen },
+  { name: "Kimi CLI", svg: kimi },
+  { name: "CodeBuddy", svg: codebuddy },
+  { name: "Qoder CLI", svg: qoder },
   { name: "iFlow CLI" },
-  { name: "Kiro CLI" },
-  { name: "Trae CLI", icon: siTrae },
-  { name: "Amp" },
+  { name: "Kiro CLI", svg: kiro },
+  { name: "Trae CLI", svg: trae },
+  { name: "Amp", svg: amp },
   { name: "Aider" },
   { name: "Crush" },
   { name: "Droid" },
-  { name: "Goose" },
+  { name: "Goose", svg: goose },
   { name: "Auggie" },
-  { name: "ZCode" },
+  { name: "ZCode", svg: zai },
 ];
+
+/** 内联一段 SVG（单色的 fill 是 currentColor，跟着文字颜色走），大小由外面的 class 定 */
+export function RawSvg({ svg, className }: { svg: string; className?: string }) {
+  return <span aria-hidden="true" className={cn("inline-flex [&>svg]:size-full", className)} dangerouslySetInnerHTML={{ __html: svg }} />;
+}
 
 const HUES = [163, 200, 255, 290, 25, 85, 135];
 
 /** 一个 AI 的图标：有品牌图标用品牌图标，没有就是带颜色的首字母 */
 export function AiIcon({ name, className }: { name: string; className?: string }) {
   const i = AIS.findIndex((a) => a.name === name);
-  const icon = AIS[i]?.icon;
-  if (icon) {
+  const svg = AIS[i]?.svg;
+  if (svg) {
     return (
-      <span className={`flex size-6 items-center justify-center rounded-md bg-muted ${className ?? ""}`}>
-        <BrandIcon icon={icon} className="size-3.5" />
+      <span className={cn("flex size-6 items-center justify-center rounded-md bg-muted", className)}>
+        <RawSvg svg={svg} className="size-[60%]" />
       </span>
     );
   }
   return (
     <span
-      className={`flex size-6 items-center justify-center rounded-md font-mono text-[11px] font-semibold text-white ${className ?? ""}`}
+      className={cn("flex size-6 items-center justify-center rounded-md font-mono text-[11px] font-semibold text-white", className)}
       style={{ background: `oklch(0.62 0.14 ${HUES[Math.max(i, 0) % HUES.length]})` }}
     >
       {name[0]}
