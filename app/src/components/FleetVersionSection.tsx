@@ -99,6 +99,8 @@ export function FleetVersionSection({
   const [peers, setPeers] = useState<FleetPeerVersionView[]>([]);
   const [scanning, setScanning] = useState(false);
   const [notifying, setNotifying] = useState(false);
+  const [togglingPolicy, setTogglingPolicy] = useState(false);
+  const [togglingAutoNotify, setTogglingAutoNotify] = useState(false);
   const [notifyingId, setNotifyingId] = useState<string | null>(null);
   const [noteMessage, setNoteMessage] = useState("");
   const [lastResults, setLastResults] = useState<Record<string, PeerNotifyDeliveryResult>>({});
@@ -146,6 +148,7 @@ export function FleetVersionSection({
   }, [loadStatus]);
 
   const handleTogglePolicy = async (accept: boolean) => {
+    setTogglingPolicy(true);
     try {
       const next = await api.versionSyncSetPolicy(accept ? "notify" : "ignore");
       setStatus(next);
@@ -155,10 +158,13 @@ export function FleetVersionSection({
       );
     } catch (e) {
       toast.error(String(e));
+    } finally {
+      setTogglingPolicy(false);
     }
   };
 
   const handleToggleAutoNotify = async (enabled: boolean) => {
+    setTogglingAutoNotify(true);
     try {
       const next = await api.versionSyncSetAutoNotify(enabled);
       setStatus(next);
@@ -170,6 +176,8 @@ export function FleetVersionSection({
       );
     } catch (e) {
       toast.error(String(e));
+    } finally {
+      setTogglingAutoNotify(false);
     }
   };
 
@@ -368,10 +376,14 @@ export function FleetVersionSection({
           </div>
           <Switch
             isSelected={(status?.receive_policy ?? "notify") === "notify"}
-            onChange={(val) => void handleTogglePolicy(val)}
+            onChange={(val) => {
+              if (!togglingPolicy) void handleTogglePolicy(val);
+            }}
             aria-label={t("接收受信设备版本更新提醒")}
           >
-            <Switch.Control><Switch.Thumb /></Switch.Control>
+            <Switch.Content>
+              <Switch.Control><Switch.Thumb /></Switch.Control>
+            </Switch.Content>
           </Switch>
         </div>
 
@@ -384,10 +396,14 @@ export function FleetVersionSection({
           </div>
           <Switch
             isSelected={status?.auto_notify_peers ?? false}
-            onChange={(val) => void handleToggleAutoNotify(val)}
+            onChange={(val) => {
+              if (!togglingAutoNotify) void handleToggleAutoNotify(val);
+            }}
             aria-label={t("升版后自动提醒落后子设备")}
           >
-            <Switch.Control><Switch.Thumb /></Switch.Control>
+            <Switch.Content>
+              <Switch.Control><Switch.Thumb /></Switch.Control>
+            </Switch.Content>
           </Switch>
         </div>
       </div>

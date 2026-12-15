@@ -1706,3 +1706,46 @@ async fn zero_cost_default_and_clean_purge() {
     assert!(!st.vault_initialized);
     assert!(!st.vault_unlocked);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tilde_paths_expand_and_peer_role_can_clear_pinned_anchor() {
+    use p2pcli_core::external_sync::backends::expand_tilde_path;
+
+    if let Some(home) = std::env::home_dir() {
+        assert_eq!(expand_tilde_path("~"), home);
+        assert_eq!(
+            expand_tilde_path("  ~/Library/CloudStorage/GoogleDrive/vault "),
+            home.join("Library/CloudStorage/GoogleDrive/vault")
+        );
+    }
+
+    let dir = TempDirGuard::new("clear-anchor");
+    let anchor = TempDirGuard::new("clear-anchor-peer");
+    let node = start_offline_node(dir.path(), "PeerBox").await;
+    let anchor_node = start_offline_node(anchor.path(), "AnchorBox").await;
+    node.host
+        .trust
+        .add(&anchor_node.id(), "AnchorBox", "macos")
+        .unwrap();
+
+    node.modules()
+        .set_module_enabled_with_ack(ModuleId::ExternalSync, true, Some(true))
+        .unwrap();
+    node.external_sync
+        .set_role(SyncRole::Peer, Some(anchor_node.id().to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        node.external_sync.status().anchor_endpoint_id.as_deref(),
+        Some(anchor_node.id().to_string().as_str())
+    );
+
+    // 留空保存 Peer 角色时必须清空此前绑定的主 Anchor
+    let cleared = node
+        .external_sync
+        .set_role(SyncRole::Peer, None)
+        .await
+        .unwrap();
+    assert_eq!(cleared.role, SyncRole::Peer);
+    assert_eq!(cleared.anchor_endpoint_id, None);
+}

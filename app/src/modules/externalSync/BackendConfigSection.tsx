@@ -1,13 +1,14 @@
-import { useEffect, useState } from "react";
-import { CheckCircle2, Cloud, FolderSync, GitBranch, Globe, KeyRound, ShieldAlert, Trash2, Wifi } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, CheckCircle2, Cloud, FolderOpen, FolderSync, GitBranch, Globe, KeyRound, ShieldAlert, Trash2, Wifi } from "lucide-react";
 import { Checkbox } from "@heroui/react";
-import type {
-  BackendTestReport,
-  SecretStoreKind,
-  SyncBackendConfig,
-  SyncBackendKind,
-  SyncBackendSecrets,
-  SyncStatusView,
+import {
+  api,
+  type BackendTestReport,
+  type SecretStoreKind,
+  type SyncBackendConfig,
+  type SyncBackendKind,
+  type SyncBackendSecrets,
+  type SyncStatusView,
 } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -16,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { toast } from "@/components/ui/toast";
 import { t } from "@/i18n";
 
 function secretStoreLabel(kind: SecretStoreKind): string {
@@ -108,7 +110,16 @@ export function BackendConfigSection({
     status.backend?.kind === "folder" ? status.backend.path : "",
   );
 
+  const lastBackendSig = useRef<string | null>(null);
+
   useEffect(() => {
+    const sig = JSON.stringify({
+      backend: status.backend ?? null,
+      allow_encrypted_cache: status.allow_encrypted_cache,
+    });
+    if (lastBackendSig.current === sig) return;
+    lastBackendSig.current = sig;
+
     if (status.backend) {
       setTab(status.backend.kind);
       if (status.backend.kind === "s3") {
@@ -132,13 +143,26 @@ export function BackendConfigSection({
     setAllowCache(status.allow_encrypted_cache);
   }, [status.backend, status.allow_encrypted_cache]);
 
+  const hasExistingSecrets =
+    status.backend?.kind === tab && status.backend_has_secrets;
+
   const handleSave = async () => {
     setErrorText(null);
     let config: SyncBackendConfig;
     let secrets: SyncBackendSecrets = { kind: "none" };
     if (tab === "s3") {
-      if (!s3Endpoint.trim() || !s3Bucket.trim() || !s3AccessKey.trim() || !s3SecretKey.trim()) {
+      const anyNewS3Secret =
+        Boolean(s3AccessKey.trim() || s3SecretKey.trim() || s3SessionToken.trim());
+      if (!s3Endpoint.trim() || !s3Bucket.trim()) {
+        setErrorText(t("请填写 S3 Endpoint 与 Bucket 名称。"));
+        return;
+      }
+      if (!anyNewS3Secret && !hasExistingSecrets) {
         setErrorText(t("S3 存储请完整填写 Endpoint、Bucket、AccessKey 与 SecretKey。"));
+        return;
+      }
+      if (anyNewS3Secret && (!s3AccessKey.trim() || !s3SecretKey.trim())) {
+        setErrorText(t("更新 S3 密钥时请同时填写 AccessKey 与 SecretKey。"));
         return;
       }
       config = {
@@ -149,14 +173,17 @@ export function BackendConfigSection({
         prefix: s3Prefix.trim() || "p2pcli-vault",
         path_style: s3PathStyle,
       };
-      secrets = {
-        kind: "s3",
-        access_key_id: s3AccessKey.trim(),
-        secret_access_key: s3SecretKey.trim(),
-        session_token: s3SessionToken.trim() || null,
-      };
+      if (anyNewS3Secret) {
+        secrets = {
+          kind: "s3",
+          access_key_id: s3AccessKey.trim(),
+          secret_access_key: s3SecretKey.trim(),
+          session_token: s3SessionToken.trim() || null,
+        };
+      }
     } else if (tab === "github") {
-      if (!ghRepo.trim() || (!ghPat.trim() && !ghDeployKey.trim())) {
+      const anyNewGhSecret = Boolean(ghPat.trim() || ghDeployKey.trim());
+      if (!ghRepo.trim() || (!anyNewGhSecret && !hasExistingSecrets)) {
         setErrorText(t("GitHub 私有仓库请填写仓库 URL，并提供 Fine-grained PAT 或 Deploy Key 路径。"));
         return;
       }
@@ -167,11 +194,13 @@ export function BackendConfigSection({
         prefix: ghPrefix.trim() || "p2pcli-vault",
         api_base_url: "https://api.github.com",
       };
-      secrets = {
-        kind: "github",
-        pat: ghPat.trim() || null,
-        deploy_key_path: ghDeployKey.trim() || null,
-      };
+      if (anyNewGhSecret) {
+        secrets = {
+          kind: "github",
+          pat: ghPat.trim() || null,
+          deploy_key_path: ghDeployKey.trim() || null,
+        };
+      }
     } else if (tab === "web_dav") {
       if (!davUrl.trim()) {
         setErrorText(t("请填写 WebDAV 服务器地址。"));
@@ -183,12 +212,15 @@ export function BackendConfigSection({
         prefix: davPrefix.trim() || "p2pcli-vault",
         allow_insecure_lan_http: davAllowLanHttp,
       };
-      secrets = {
-        kind: "web_dav",
-        username: davUser.trim() || null,
-        password: davPass || null,
-        bearer_token: davBearer.trim() || null,
-      };
+      const anyNewDavSecret = Boolean(davUser.trim() || davPass || davBearer.trim());
+      if (anyNewDavSecret) {
+        secrets = {
+          kind: "web_dav",
+          username: davUser.trim() || null,
+          password: davPass || null,
+          bearer_token: davBearer.trim() || null,
+        };
+      }
     } else {
       if (!folderPath.trim()) {
         setErrorText(t("请填写本机已同步的云盘文件夹路径。"));
@@ -201,11 +233,26 @@ export function BackendConfigSection({
       secrets = { kind: "none" };
     }
     await onConfigure(config, secrets, allowCache);
+    setS3AccessKey("");
     setS3SecretKey("");
     setS3SessionToken("");
     setGhPat("");
+    setGhDeployKey("");
+    setDavUser("");
     setDavPass("");
     setDavBearer("");
+  };
+
+  const handlePickFolder = async () => {
+    try {
+      const picked = await api.pickPaths(true);
+      if (picked.length > 0 && picked[0]) {
+        setFolderPath(picked[0]);
+        setErrorText(null);
+      }
+    } catch (e) {
+      toast.error(String(e));
+    }
   };
 
   const handleTest = async () => {
@@ -332,7 +379,11 @@ export function BackendConfigSection({
                 <Input
                   value={s3AccessKey}
                   onChange={(e) => setS3AccessKey(e.target.value)}
-                  placeholder={t("输入新 AccessKey ID 以保存或更新")}
+                  placeholder={
+                    hasExistingSecrets
+                      ? t("已保存凭据，留空则保持不变")
+                      : t("输入新 AccessKey ID 以保存或更新")
+                  }
                 />
               </Field>
               <Field>
@@ -341,7 +392,11 @@ export function BackendConfigSection({
                   type="password"
                   value={s3SecretKey}
                   onChange={(e) => setS3SecretKey(e.target.value)}
-                  placeholder={t("不会明文落盘，也不会上传至 Vault")}
+                  placeholder={
+                    hasExistingSecrets
+                      ? t("已保存凭据，留空则保持不变")
+                      : t("不会明文落盘，也不会上传至 Vault")
+                  }
                 />
               </Field>
             </div>
@@ -355,9 +410,9 @@ export function BackendConfigSection({
               />
             </Field>
             <Checkbox isSelected={s3PathStyle} onChange={setS3PathStyle}>
-              <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
-              <Checkbox.Content>
-                <span className="text-xs">{t("使用 Path-Style 路径寻址（R2 / MinIO / B2 推荐开启）")}</span>
+              <Checkbox.Content className="gap-2 text-xs">
+                <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+                <span>{t("使用 Path-Style 路径寻址（R2 / MinIO / B2 推荐开启）")}</span>
               </Checkbox.Content>
             </Checkbox>
           </div>
@@ -402,7 +457,7 @@ export function BackendConfigSection({
                 type="password"
                 value={ghPat}
                 onChange={(e) => setGhPat(e.target.value)}
-                placeholder="github_pat_..."
+                placeholder={hasExistingSecrets ? t("已保存凭据，留空则保持不变") : "github_pat_..."}
               />
             </Field>
             <Field>
@@ -418,9 +473,9 @@ export function BackendConfigSection({
 
         {tab === "web_dav" && (
           <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted-surface/40 p-3.5">
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs leading-relaxed text-muted-foreground">
               {t(
-                "默认强制使用 HTTPS 并配合临时文件 + MOVE/If-Match 原子锁防覆盖，兼容 Nextcloud、Alist / OpenList、群晖 / QNAP NAS、坚果云应用密码及 rclone serve webdav。",
+                "默认强制使用 HTTPS 并配合临时文件 + MOVE/If-Match 原子锁防覆盖，兼容 Nextcloud、Alist / OpenList、群晖 / QNAP NAS、坚果云应用密码及 rclone serve webdav。注：Google Drive 原生不提供 WebDAV；若想借用 Google 账号，请切换到右侧「本地同步盘（Google Drive / iCloud）」，或通过 Alist / rclone 桥接。",
               )}
             </p>
             <div className="grid gap-3 sm:grid-cols-2">
@@ -454,7 +509,11 @@ export function BackendConfigSection({
                   type="password"
                   value={davPass}
                   onChange={(e) => setDavPass(e.target.value)}
-                  placeholder={t("建议使用应用专用密码而非主密码")}
+                  placeholder={
+                    hasExistingSecrets
+                      ? t("已保存凭据，留空则保持不变")
+                      : t("建议使用应用专用密码而非主密码")
+                  }
                 />
               </Field>
             </div>
@@ -468,9 +527,9 @@ export function BackendConfigSection({
               />
             </Field>
             <Checkbox isSelected={davAllowLanHttp} onChange={setDavAllowLanHttp}>
-              <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
-              <Checkbox.Content>
-                <span className="text-xs">
+              <Checkbox.Content className="gap-2 text-xs">
+                <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+                <span>
                   {t("【可选・仅限内网】允许局域网私有 IP / 本机回环使用明文 HTTP")}
                 </span>
               </Checkbox.Content>
@@ -490,18 +549,31 @@ export function BackendConfigSection({
 
         {tab === "folder" && (
           <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted-surface/40 p-3.5">
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs leading-relaxed text-muted-foreground">
               {t(
-                "只需在主锚点机（Anchor）登录一次 Google Drive 桌面版 / iCloud Drive / OneDrive / Syncthing，将其同步目录填在此处；其他设备设成 Peer 即可免登云盘直收加密增量。",
+                "只需在主锚点机（Anchor）登录一次 Google Drive 桌面版 / iCloud Drive / OneDrive / Syncthing，点击「选择文件夹…」选中同步目录（如 Windows 的 G:\\我的云端硬盘\\p2pcli-vault 或 macOS 的 ~/Library/CloudStorage/GoogleDrive-xxx/My Drive/p2pcli-vault）；其他设备设成 Peer 即可免登云盘通过 P2P 直收加密增量。",
               )}
             </p>
             <Field>
               <FieldLabel>{t("【必选】本地已同步云盘文件夹路径")}</FieldLabel>
-              <Input
-                value={folderPath}
-                onChange={(e) => setFolderPath(e.target.value)}
-                placeholder="~/Library/CloudStorage/GoogleDrive-xxx/My Drive/p2pcli-vault"
-              />
+              <div className="flex flex-wrap gap-2">
+                <Input
+                  className="min-w-[220px] flex-1"
+                  value={folderPath}
+                  onChange={(e) => setFolderPath(e.target.value)}
+                  placeholder="~/Library/CloudStorage/GoogleDrive-xxx/My Drive/p2pcli-vault"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  isDisabled={busy}
+                  onPress={() => void handlePickFolder()}
+                >
+                  <FolderOpen data-icon="inline-start" />
+                  {t("选择文件夹…")}
+                </Button>
+              </div>
               <FieldDescription>
                 {t("每台设备独立写入 events/<endpoint_id>/<seq>.vault，彻底免除网盘冲突副本。")}
               </FieldDescription>
@@ -511,9 +583,9 @@ export function BackendConfigSection({
 
         {tab !== "folder" && (
           <Checkbox isSelected={allowCache} onChange={setAllowCache}>
-            <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
-            <Checkbox.Content>
-              <span className="text-xs">
+            <Checkbox.Content className="gap-2 text-xs">
+              <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+              <span>
                 {t("【可选】无系统 Keyring 的无头环境下允许写入本地加密缓存 secrets.enc（0600 权限）")}
               </span>
             </Checkbox.Content>

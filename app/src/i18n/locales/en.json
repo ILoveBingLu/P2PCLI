@@ -3162,5 +3162,11 @@
   "折叠空本机项": "Hide empty local cards",
   "确认在远端「{{name}}」授权 Antigravity 官方 CLI 探针？": "Authorize Antigravity official CLI probe on \"{{name}}\"?",
   "授权后将通知对方设备仅在您手动点击刷新时调用官方 `agy usage --json`（关闭 stdin、禁用自动更新、10s 硬超时），同样强制 15 分钟冷却与 403/429 瞬时熔断，绝不读取 OAuth 令牌或 Cookie。": "Authorizes the peer to invoke `agy usage --json` only on manual refresh (closed stdin, no auto-update, 10s hard timeout), enforcing a 15-min cooldown and instant 403/429 breaker without reading OAuth tokens or cookies.",
-  "授权此远端设备探针": "Authorize probe on peer"
+  "授权此远端设备探针": "Authorize probe on peer",
+  "请填写 S3 Endpoint 与 Bucket 名称。": "Please fill in the S3 Endpoint and Bucket name.",
+  "更新 S3 密钥时请同时填写 AccessKey 与 SecretKey。": "When updating S3 credentials, enter both AccessKey and SecretKey.",
+  "已保存凭据，留空则保持不变": "Credentials saved; leave blank to keep unchanged",
+  "默认强制使用 HTTPS 并配合临时文件 + MOVE/If-Match 原子锁防覆盖，兼容 Nextcloud、Alist / OpenList、群晖 / QNAP NAS、坚果云应用密码及 rclone serve webdav。注：Google Drive 原生不提供 WebDAV；若想借用 Google 账号，请切换到右侧「本地同步盘（Google Drive / iCloud）」，或通过 Alist / rclone 桥接。": "Enforces HTTPS by default with temp file + MOVE/If-Match atomic locks for Nextcloud, Alist/OpenList, Synology/QNAP NAS, Jianguoyun app passwords, and rclone serve webdav. Note: Google Drive has no native WebDAV; to use your Google account, switch to Synced Folder (Google Drive / iCloud) or bridge via Alist / rclone.",
+  "只需在主锚点机（Anchor）登录一次 Google Drive 桌面版 / iCloud Drive / OneDrive / Syncthing，点击「选择文件夹…」选中同步目录（如 Windows 的 G:\\我的云端硬盘\\p2pcli-vault 或 macOS 的 ~/Library/CloudStorage/GoogleDrive-xxx/My Drive/p2pcli-vault）；其他设备设成 Peer 即可免登云盘通过 P2P 直收加密增量。": "Sign in once on your Anchor device with Google Drive for Desktop / iCloud Drive / OneDrive / Syncthing, click \"Choose folder…\" to pick that synced folder (e.g., G:\\My Drive\\p2pcli-vault on Windows or ~/Library/CloudStorage/GoogleDrive-xxx/My Drive/p2pcli-vault on macOS), and set other devices to Peer for direct encrypted P2P delivery.",
+  "选择文件夹…": "Choose folder…"
 }

@@ -891,6 +891,24 @@ let previewScanCancel: (() => void) | null = null;
 let previewScanCount = 0;
 
 const previewSyncModuleEnabled = s === "external-sync";
+const previewSyncConfigured = s === "external-sync";
+let previewSyncAutoAllow = previewSyncConfigured;
+let previewSyncRole: "anchor" | "peer" | "off" = "anchor";
+let previewSyncAnchor: string | null = null;
+let previewSyncAllowCache = false;
+let previewSyncBackend: any = previewSyncConfigured
+  ? {
+      kind: "s3",
+      endpoint: "https://example-account.r2.cloudflarestorage.com",
+      bucket: "p2pcli-sync-vault",
+      region: "auto",
+      prefix: "vault/",
+      path_style: true,
+    }
+  : null;
+let previewVersionPolicy: "notify" | "ignore" = "notify";
+let previewVersionAutoNotify = false;
+
 const previewQuotaModuleEnabled =
   s === "agent-quota" ||
   s === "agent-quota-403" ||
@@ -2011,7 +2029,11 @@ mockIPC(
       case "transfers":
         return transfers.map((t) => ({ ...t }));
       case "pick_paths":
-        return args.folders ? ["/Users/me/Projects/demo"] : ["/Users/me/Desktop/截图 1.png", "/Users/me/Desktop/notes.md"];
+        return args.folders
+          ? s === "external-sync"
+            ? ["~/Library/CloudStorage/GoogleDrive-demo@gmail.com/My Drive/p2pcli-vault"]
+            : ["/Users/me/Projects/demo"]
+          : ["/Users/me/Desktop/截图 1.png", "/Users/me/Desktop/notes.md"];
       case "send_files":
         return fakeSend(args.target, args.paths);
       case "respond_files":
@@ -2447,10 +2469,31 @@ mockIPC(
         return null;
       case "external_sync_rpc": {
         const now = Math.floor(Date.now() / 1000);
-        const configured = s === "external-sync";
+        const configured = previewSyncConfigured;
+        const req = (args as {
+          request?: {
+            op?: string;
+            enabled?: boolean;
+            role?: "anchor" | "peer" | "off";
+            anchor_endpoint_id?: string | null;
+            config?: any;
+            allow_encrypted_cache?: boolean;
+          };
+        })?.request;
+        if (req?.op === "set_auto_allow_enrolled" && typeof req.enabled === "boolean") {
+          previewSyncAutoAllow = req.enabled;
+        } else if (req?.op === "set_role" && req.role) {
+          previewSyncRole = req.role;
+          previewSyncAnchor = req.anchor_endpoint_id ?? null;
+        } else if (req?.op === "configure_backend" && req.config) {
+          previewSyncBackend = req.config;
+          previewSyncAllowCache = Boolean(req.allow_encrypted_cache);
+        } else if (req?.op === "clear_backend") {
+          previewSyncBackend = null;
+        }
         const previewStatus = {
           module_enabled: true,
-          role: "anchor",
+          role: previewSyncRole,
           vault_initialized: configured,
           vault_unlocked: configured,
           two_fa_enrolled: configured,
@@ -2464,21 +2507,12 @@ mockIPC(
           known_event_count: configured ? 24 : 0,
           enrolled_count: configured ? 2 : 0,
           revoked_count: 0,
-          auto_allow_enrolled_peers: true,
-          allow_encrypted_cache: false,
+          auto_allow_enrolled_peers: previewSyncAutoAllow,
+          allow_encrypted_cache: previewSyncAllowCache,
           secret_store_kind: "macos_keychain",
-          backend: configured
-            ? {
-                kind: "s3",
-                endpoint: "https://example-account.r2.cloudflarestorage.com",
-                bucket: "p2pcli-sync-vault",
-                region: "auto",
-                prefix: "vault/",
-                path_style: true,
-              }
-            : null,
-          backend_has_secrets: configured,
-          anchor_endpoint_id: null,
+          backend: previewSyncBackend,
+          backend_has_secrets: Boolean(previewSyncBackend),
+          anchor_endpoint_id: previewSyncAnchor,
           allowed_peers_count: configured ? 2 : 0,
           pending_sas_count: 0,
           last_sync_at: configured ? now - 120 : null,
@@ -2544,18 +2578,26 @@ mockIPC(
               },
             ]
           : [];
-        const req = (args as { request?: { op?: string } })?.request;
-        if (req?.op === "peers_list") return { res: "peers", peers: previewPeers };
-        if (req?.op === "list_details") {
-          return {
-            res: "details",
-            status: previewStatus,
-            enrolled_certs: previewCerts,
-            revocations: [],
-            pending_sas: [],
-          };
-        }
-        return { res: "status", status: previewStatus };
+        const opRes =
+          req?.op === "peers_list"
+            ? { res: "peers", peers: previewPeers }
+            : req?.op === "list_details"
+              ? {
+                  res: "details",
+                  status: previewStatus,
+                  enrolled_certs: previewCerts,
+                  revocations: [],
+                  pending_sas: [],
+                }
+              : req?.op === "configure_backend"
+                ? {
+                    res: "backend_configured",
+                    status: previewStatus,
+                    secret_store_kind: previewStatus.secret_store_kind,
+                    warning: null,
+                  }
+                : { res: "status", status: previewStatus };
+        return opRes;
       }
       case "version_sync_status":
         return {
@@ -2564,8 +2606,8 @@ mockIPC(
           local_mode: "gui",
           portable: false,
           release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
-          receive_policy: "notify",
-          auto_notify_peers: false,
+          receive_policy: previewVersionPolicy,
+          auto_notify_peers: previewVersionAutoNotify,
           last_announced_version: null,
           pending_notice: null,
           queued_fleet_notice: null,
@@ -2581,8 +2623,8 @@ mockIPC(
             mode: "gui",
             portable: false,
             proto_version: 2,
-            update_policy: "notify",
-            sync_role: null,
+            update_policy: previewVersionPolicy,
+            sync_role: previewSyncRole,
           },
           peers: [],
         };
@@ -2595,8 +2637,8 @@ mockIPC(
             local_mode: "gui",
             portable: false,
             release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
-            receive_policy: "notify",
-            auto_notify_peers: false,
+            receive_policy: previewVersionPolicy,
+            auto_notify_peers: previewVersionAutoNotify,
             last_announced_version: null,
             pending_notice: null,
             queued_fleet_notice: null,
@@ -2604,16 +2646,48 @@ mockIPC(
           },
         };
       case "version_sync_dismiss":
-      case "version_sync_set_policy":
-      case "version_sync_set_auto_notify":
         return {
           local_version: "0.1.41",
           local_channel: "stable",
           local_mode: "gui",
           portable: false,
           release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
-          receive_policy: args?.policy ?? "notify",
-          auto_notify_peers: !!args?.enabled,
+          receive_policy: previewVersionPolicy,
+          auto_notify_peers: previewVersionAutoNotify,
+          last_announced_version: null,
+          pending_notice: null,
+          queued_fleet_notice: null,
+          dismissed_versions: [],
+        };
+      case "version_sync_set_policy":
+        if (args?.policy === "notify" || args?.policy === "ignore") {
+          previewVersionPolicy = args.policy;
+        }
+        return {
+          local_version: "0.1.41",
+          local_channel: "stable",
+          local_mode: "gui",
+          portable: false,
+          release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
+          receive_policy: previewVersionPolicy,
+          auto_notify_peers: previewVersionAutoNotify,
+          last_announced_version: null,
+          pending_notice: null,
+          queued_fleet_notice: null,
+          dismissed_versions: [],
+        };
+      case "version_sync_set_auto_notify":
+        if (typeof args?.enabled === "boolean") {
+          previewVersionAutoNotify = args.enabled;
+        }
+        return {
+          local_version: "0.1.41",
+          local_channel: "stable",
+          local_mode: "gui",
+          portable: false,
+          release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
+          receive_policy: previewVersionPolicy,
+          auto_notify_peers: previewVersionAutoNotify,
           last_announced_version: null,
           pending_notice: null,
           queued_fleet_notice: null,

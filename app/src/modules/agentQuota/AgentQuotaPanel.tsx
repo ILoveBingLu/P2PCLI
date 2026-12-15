@@ -44,6 +44,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { toast } from "@/components/ui/toast";
 import { t, tr } from "@/i18n";
+import { writeClipboardText } from "@/lib/clipboard";
 import { QuotaCard } from "./QuotaCard";
 import {
   bucketHasActiveQuota,
@@ -356,7 +357,7 @@ export default function AgentQuotaPanel({
 
   const copySnippet = async (id: string, text: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
       setCopiedId(id);
       toast.success(t("已复制到剪贴板"));
       window.setTimeout(() => {

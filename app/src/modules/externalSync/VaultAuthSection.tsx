@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { KeyRound, Lock, ShieldCheck, ShieldAlert, Unlock } from "lucide-react";
+import { Check, KeyRound, Lock, ShieldCheck, ShieldAlert, Unlock } from "lucide-react";
 import { Checkbox } from "@heroui/react";
 import type { SyncStatusView, TwoFaSetupOutput } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -117,21 +117,21 @@ export function VaultAuthSection({
             </Field>
             <div className="flex flex-col gap-2">
               <Checkbox isSelected={enableTotp} onChange={setEnableTotp}>
-                <Checkbox.Control>
-                  <Checkbox.Indicator />
-                </Checkbox.Control>
-                <Checkbox.Content>
-                  <span className="text-xs">
+                <Checkbox.Content className="gap-2 text-xs">
+                  <Checkbox.Control>
+                    <Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator>
+                  </Checkbox.Control>
+                  <span>
                     {t("【可选・推荐】初始化时同时生成 RFC 6238 TOTP 二维码与 8 组一次性恢复码")}
                   </span>
                 </Checkbox.Content>
               </Checkbox>
               <Checkbox isSelected={rememberKey} onChange={setRememberKey}>
-                <Checkbox.Control>
-                  <Checkbox.Indicator />
-                </Checkbox.Control>
-                <Checkbox.Content>
-                  <span className="text-xs">
+                <Checkbox.Content className="gap-2 text-xs">
+                  <Checkbox.Control>
+                    <Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator>
+                  </Checkbox.Control>
+                  <span>
                     {t("【可选】将衍生解锁密钥安全存入系统凭据区（重启后免重复输口令）")}
                   </span>
                 </Checkbox.Content>
@@ -175,11 +175,11 @@ export function VaultAuthSection({
                   />
                 </Field>
                 <Checkbox isSelected={rememberKey} onChange={setRememberKey}>
-                  <Checkbox.Control>
-                    <Checkbox.Indicator />
-                  </Checkbox.Control>
-                  <Checkbox.Content>
-                    <span className="text-xs">
+                  <Checkbox.Content className="gap-2 text-xs">
+                    <Checkbox.Control>
+                      <Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator>
+                    </Checkbox.Control>
+                    <span>
                       {t("【可选】在系统凭据区记住衍生解锁密钥")}
                     </span>
                   </Checkbox.Content>

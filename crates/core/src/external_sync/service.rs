@@ -1146,9 +1146,7 @@ impl ExternalSyncService {
         {
             let mut st = self.state.lock().unwrap();
             st.role = role;
-            if resolved_anchor.is_some() || role != SyncRole::Peer {
-                st.anchor_endpoint_id = resolved_anchor;
-            }
+            st.anchor_endpoint_id = resolved_anchor;
             self.save_state(&st)?;
         }
         Ok(self.status())

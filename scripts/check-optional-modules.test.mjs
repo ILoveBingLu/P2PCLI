@@ -152,3 +152,48 @@ test("production Vite bundle splits optional module panels into lazy chunks abse
     "main bundle must not inline optional module panel body",
   );
 });
+
+test("all HeroUI v3 Switch and Checkbox controls wrap interactive Control inside Content", () => {
+  const walkTsx = (dir, out = []) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkTsx(p, out);
+      else if (ent.name.endsWith(".tsx")) out.push(p);
+    }
+    return out;
+  };
+  const targets = [
+    ...walkTsx(path.join(root, "app/src/modules")),
+    path.join(root, "app/src/components/OptionalModulesSection.tsx"),
+    path.join(root, "app/src/components/FleetVersionSection.tsx"),
+  ];
+  for (const filePath of targets) {
+    const src = readFileSync(filePath, "utf8");
+    const rel = path.relative(root, filePath);
+    for (const kind of ["Switch", "Checkbox"]) {
+      const re = new RegExp(`<${kind}\\b[\\s\\S]*?<\\/${kind}>`, "g");
+      let m;
+      while ((m = re.exec(src))) {
+        const block = m[0];
+        const contentStart = block.indexOf(`<${kind}.Content`);
+        const contentEnd = block.indexOf(`</${kind}.Content>`);
+        const controlStart = block.indexOf(`<${kind}.Control`);
+        assert.ok(
+          contentStart !== -1 && contentEnd !== -1,
+          `${rel} ${kind} must render <${kind}.Content> (otherwise React Aria click handler is unbound)`,
+        );
+        assert.ok(
+          controlStart > contentStart && controlStart < contentEnd,
+          `${rel} ${kind}.Control must be nested inside <${kind}.Content>`,
+        );
+        if (kind === "Switch") {
+          assert.equal(
+            /\bisDisabled\b/.test(block),
+            false,
+            `${rel} Switch must not use isDisabled`,
+          );
+        }
+      }
+    }
+  }
+});

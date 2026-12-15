@@ -168,8 +168,12 @@ export function PeerWhitelistSection({
     return (
       <button
         type="button"
-        onClick={() => void onSetRole(role, role === "peer" ? anchorInput.trim() || null : null)}
-        className={`flex flex-col gap-1 rounded-lg border p-3 text-left transition-colors ${
+        disabled={busy}
+        onClick={() => {
+          if (active && role !== "peer") return;
+          void onSetRole(role, role === "peer" ? anchorInput.trim() || null : null);
+        }}
+        className={`flex flex-col gap-1 rounded-lg border p-3 text-left transition-colors disabled:opacity-60 ${
           active
             ? "border-primary bg-primary/10 text-foreground"
             : "border-border bg-muted-surface/40 text-muted-foreground hover:bg-muted-surface"
@@ -250,10 +254,14 @@ export function PeerWhitelistSection({
           </div>
           <Switch
             isSelected={status.auto_allow_enrolled_peers}
-            onChange={(val) => void onSetAutoAllow(val)}
+            onChange={(val) => {
+              if (!busy) void onSetAutoAllow(val);
+            }}
             aria-label={t("新设备通过 2FA 后自动纳入 P2P 分发白名单")}
           >
-            <Switch.Control><Switch.Thumb /></Switch.Control>
+            <Switch.Content>
+              <Switch.Control><Switch.Thumb /></Switch.Control>
+            </Switch.Content>
           </Switch>
         </div>
 

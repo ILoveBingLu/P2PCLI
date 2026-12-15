@@ -22,13 +22,14 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
 import { t } from "@/i18n";
+import { writeClipboardText } from "@/lib/clipboard";
 
 function copyText(text: string, msg: string) {
-  void navigator.clipboard.writeText(text).then(
+  void writeClipboardText(text).then(
     () => toast.success(msg),
     () => toast.error(t("复制失败，请手动选中复制")),
   );
@@ -173,10 +174,20 @@ export function TwoFactorSection({
                   placeholder={t("输入设备名、9 位设备码或公钥")}
                 />
                 {peers.length > 0 && (
-                  <FieldDescription>
-                    {t("可选已知设备：")}
-                    {peers.map((p) => p.name).join("、")}
-                  </FieldDescription>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs text-muted-foreground">{t("可选已知设备：")}</span>
+                    {peers.map((p) => (
+                      <Button
+                        key={p.endpoint_id}
+                        type="button"
+                        size="xs"
+                        variant={sasTarget.trim() === p.name ? "secondary" : "outline"}
+                        onPress={() => setSasTarget(p.name)}
+                      >
+                        {p.name}
+                      </Button>
+                    ))}
+                  </div>
                 )}
               </Field>
               <div className="flex flex-wrap gap-2">

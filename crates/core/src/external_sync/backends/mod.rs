@@ -343,6 +343,22 @@ fn is_lan_v6(v6: Ipv6Addr) -> bool {
     v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
 }
 
+pub fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(home) = std::env::home_dir() {
+        if trimmed == "~" {
+            return home;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 pub fn build_backend(
     config: &BackendConfig,
     secrets: Option<&BackendSecrets>,
@@ -353,8 +369,8 @@ pub fn build_backend(
         .validate()
         .map_err(|e| BackendError::Unsupported(format!("{e:#}")))?;
     match config {
-        BackendConfig::Folder(cfg) => Ok(Box::new(folder::FolderBackend::new(PathBuf::from(
-            cfg.path.trim(),
+        BackendConfig::Folder(cfg) => Ok(Box::new(folder::FolderBackend::new(expand_tilde_path(
+            &cfg.path,
         )))),
         #[cfg(feature = "host")]
         BackendConfig::S3(cfg) => {
@@ -388,7 +404,12 @@ pub fn build_backend(
                 Some(BackendSecrets::Github {
                     pat,
                     deploy_key_path,
-                }) => (pat.clone(), deploy_key_path.clone()),
+                }) => (
+                    pat.clone(),
+                    deploy_key_path
+                        .as_deref()
+                        .map(|p| expand_tilde_path(p).to_string_lossy().into_owned()),
+                ),
                 _ => (None, None),
             };
             Ok(Box::new(github::GithubBackend::new(
