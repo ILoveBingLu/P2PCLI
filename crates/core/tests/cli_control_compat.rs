@@ -385,6 +385,11 @@ fn agent_quota_control_messages_roundtrip() {
                 provider: "antigravity".into(),
             },
         },
+        Request::QuotaRemoteControl {
+            target: "M2Canary".into(),
+            action: RemoteQuotaControlAction::InstallClaudeStatusline,
+        },
+        Request::QuotaInstallClaudeStatusline,
     ] {
         let s = serde_json::to_string(&req).unwrap();
         let back: Request = serde_json::from_str(&s).unwrap();

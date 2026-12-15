@@ -407,7 +407,7 @@ pub async fn send_remote_quota_control(
     match ask_presence(
         conn,
         &PresenceReq::RemoteQuotaControl { action },
-        Duration::from_secs(16),
+        Duration::from_secs(40),
     )
     .await?
     {

@@ -10,20 +10,32 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
 use crate::agent_quota::{
     AgentQuotaSnapshot, BreakerState, ClaudeStatusLineGuide, QuotaAvailability, QuotaSourceTier,
     QuotaWindowEntry, display_name_for_kind, round_percent,
 };
 use crate::agents::{AgentQuota, QuotaWindow};
-use crate::store::now_secs;
+use crate::store::{now_secs, write_private};
 
 /// 被动静态快照超过此时长（30 分钟）即标记为过期提示，防止误把旧快照当实时值。
 pub const PASSIVE_STALE_AFTER_SECS: u64 = 30 * 60;
 /// Codex 单文件只读取尾部 512 KiB。
 pub const CODEX_TAIL_BYTES: u64 = 512 * 1024;
 /// Windows NTFS 写入活动日志时 mtime 可能延迟，扫描最近数日与多个候选文件再按 JSON 时间戳排序。
-const MAX_CODEX_DAYS_SCAN: usize = 3;
-const MAX_CODEX_FILES_SCAN: usize = 48;
+const MAX_CODEX_DAYS_SCAN: usize = 30;
+const MAX_CODEX_FILES_SCAN: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeStatusLineInstallReport {
+    pub settings_path: String,
+    pub script_path: String,
+    pub output_path: String,
+    pub chained_existing: bool,
+    pub already_configured: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PassiveQuotaRead {
@@ -111,16 +123,19 @@ fn unsupported_passive(
     .into_snapshot(endpoint_id, device_name, platform)
 }
 
-fn resolve_claude_quota_path(home: &Path, ignore_env: bool) -> PathBuf {
-    let config_dir = if !ignore_env {
+fn resolve_claude_config_dir(home: &Path, ignore_env: bool) -> PathBuf {
+    if !ignore_env {
         std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     } else {
         None
     }
-    .unwrap_or_else(|| home.join(".claude"));
-    config_dir.join(".statusline-ratelimits.json")
+    .unwrap_or_else(|| home.join(".claude"))
+}
+
+fn resolve_claude_quota_path(home: &Path, ignore_env: bool) -> PathBuf {
+    resolve_claude_config_dir(home, ignore_env).join(".statusline-ratelimits.json")
 }
 
 fn resolve_codex_sessions_dir(home: &Path, ignore_env: bool) -> PathBuf {
@@ -403,6 +418,14 @@ fn collect_codex_candidate_files(sessions_dir: &Path) -> Vec<PathBuf> {
         }
     }
 
+    // 3. 若未达上限，也回扫同级的 archived_sessions（部分较老或刚归档会话仅在此保留最近快照）
+    if files.len() < MAX_CODEX_FILES_SCAN
+        && let Some(archived) = sessions_dir.parent().map(|p| p.join("archived_sessions"))
+        && archived.is_dir()
+    {
+        push_dir_jsonl(&archived, &mut files, &mut seen);
+    }
+
     files
 }
 
@@ -441,37 +464,29 @@ fn parse_codex_rollout_file(path: &Path) -> Option<CodexCandidate> {
         .to_string();
 
     text.lines().rev().find_map(|line| {
-        if !line.contains("rate_limits") {
+        if !line.contains("rate_limits") && !line.contains("rateLimits") {
             return None;
         }
         let value: serde_json::Value = serde_json::from_str(line).ok()?;
-        let limits = find_object_by_key(&value, "rate_limits")?;
-        let mut windows = Vec::new();
-        for (key, default_minutes) in [("primary", 300u64), ("secondary", 10080u64)] {
-            let Some(w) = limits.get(key) else {
-                continue;
-            };
-            let Some(used_percent) = parse_used_percent(w) else {
-                continue;
-            };
-            let minutes = w
-                .get("window_minutes")
-                .and_then(|v| v.as_u64())
-                .filter(|&m| m > 0)
-                .unwrap_or(default_minutes);
-            let resets_at = parse_resets_at(w.get("resets_at").or_else(|| w.get("reset_time")));
-            let label = match minutes {
-                300 => Some("5 小时".to_string()),
-                10080 => Some("7 天".to_string()),
-                _ => None,
-            };
-            windows.push(QuotaWindowEntry {
-                group: None,
-                label,
-                minutes,
-                used_percent,
-                resets_at,
-            });
+        let limits = find_object_by_key(&value, "rate_limits")
+            .or_else(|| find_object_by_key(&value, "rateLimits"))?;
+        let mut windows = extract_codex_windows_from_limit_obj(limits, None);
+        if windows.is_empty()
+            && let Some(by_id) = find_object_by_key(&value, "rate_limits_by_limit_id")
+                .or_else(|| find_object_by_key(&value, "rateLimitsByLimitId"))
+                .and_then(|v| v.as_object())
+        {
+            for (limit_id, snap) in by_id {
+                let group = snap
+                    .get("limitName")
+                    .or_else(|| snap.get("limit_name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| (limit_id != "codex").then(|| limit_id.clone()));
+                windows.extend(extract_codex_windows_from_limit_obj(snap, group));
+            }
         }
         if windows.is_empty() {
             return None;
@@ -490,6 +505,45 @@ fn parse_codex_rollout_file(path: &Path) -> Option<CodexCandidate> {
     })
 }
 
+fn extract_codex_windows_from_limit_obj(
+    limits: &serde_json::Value,
+    group_name: Option<String>,
+) -> Vec<QuotaWindowEntry> {
+    let mut windows = Vec::new();
+    for (key, default_minutes) in [("primary", 300u64), ("secondary", 10080u64)] {
+        let Some(w) = limits.get(key) else {
+            continue;
+        };
+        let Some(used_percent) = parse_used_percent(w) else {
+            continue;
+        };
+        let minutes = w
+            .get("window_minutes")
+            .or_else(|| w.get("windowDurationMins"))
+            .and_then(|v| v.as_u64())
+            .filter(|&m| m > 0)
+            .unwrap_or(default_minutes);
+        let resets_at = parse_resets_at(
+            w.get("resets_at")
+                .or_else(|| w.get("resetsAt"))
+                .or_else(|| w.get("reset_time")),
+        );
+        let label = match minutes {
+            300 => Some("5 小时".to_string()),
+            10080 => Some("7 天".to_string()),
+            _ => None,
+        };
+        windows.push(QuotaWindowEntry {
+            group: group_name.clone(),
+            label,
+            minutes,
+            used_percent,
+            resets_at,
+        });
+    }
+    windows
+}
+
 fn find_object_by_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
     match value {
         serde_json::Value::Object(map) => map
@@ -504,6 +558,7 @@ fn parse_used_percent(w: &serde_json::Value) -> Option<f64> {
     if let Some(used) = w
         .get("used_percentage")
         .or_else(|| w.get("used_percent"))
+        .or_else(|| w.get("usedPercent"))
         .and_then(|v| v.as_f64())
         && used.is_finite()
     {
@@ -681,12 +736,200 @@ fn non_zero_mtime_val(ts: u64) -> Option<u64> {
     (ts > 0).then_some(ts)
 }
 
+/// 一键在 `~/.claude/settings.json`（或 `$CLAUDE_CONFIG_DIR/settings.json`）无损安装 Claude Code `statusLine` 配额采集钩子；
+/// 若原有配置里已挂有其他状态栏命令（如终端工具钩子），将保留并串联执行原命令，绝不覆盖。
+pub fn install_claude_statusline_hook(
+    home_override: Option<&Path>,
+) -> Result<ClaudeStatusLineInstallReport> {
+    let ignore_env = home_override.is_some();
+    let home = home_override
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+        .context("无法解析当前用户主目录")?;
+    let config_dir = resolve_claude_config_dir(&home, ignore_env);
+    std::fs::create_dir_all(&config_dir)
+        .with_context(|| format!("创建 Claude 配置目录失败：{}", config_dir.display()))?;
+
+    let settings_path = config_dir.join("settings.json");
+    let output_path = config_dir.join(".statusline-ratelimits.json");
+    let prev_cmd_path = config_dir.join(".p2pcli-statusline-prev.cmd");
+    let script_path = if cfg!(windows) {
+        config_dir.join("p2pcli-statusline.ps1")
+    } else {
+        config_dir.join("p2pcli-statusline.sh")
+    };
+
+    let mut cfg = if settings_path.exists() {
+        let raw = std::fs::read_to_string(&settings_path)
+            .with_context(|| format!("读取 {} 失败", settings_path.display()))?;
+        if raw.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .with_context(|| format!("解析 {} 失败（保留原文件未修改）", settings_path.display()))?
+        }
+    } else {
+        serde_json::json!({})
+    };
+
+    let Some(root_obj) = cfg.as_object_mut() else {
+        bail!("{} 根节点不是 JSON 对象，已中止写入", settings_path.display());
+    };
+
+    let existing_cmd = root_obj
+        .get("statusLine")
+        .and_then(|v| v.get("command"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let already_configured = existing_cmd
+        .as_deref()
+        .is_some_and(|c| c.contains("p2pcli-statusline.sh") || c.contains("p2pcli-statusline.ps1"));
+
+    if settings_path.exists() {
+        let backup_path = config_dir.join("settings.json.p2pcli.bak");
+        if !backup_path.exists()
+            && let Ok(orig_bytes) = std::fs::read(&settings_path)
+        {
+            let _ = write_private(&backup_path, &orig_bytes);
+        }
+    }
+
+    let chained_existing = if already_configured {
+        prev_cmd_path.is_file()
+    } else if let Some(ref prev_cmd) = existing_cmd {
+        write_private(&prev_cmd_path, prev_cmd.as_bytes())?;
+        true
+    } else {
+        false
+    };
+
+    if cfg!(windows) {
+        const WIN_SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+$raw = [Console]::In.ReadToEnd()
+if (-not [string]::IsNullOrWhiteSpace($raw)) {
+  try {
+    $data = $raw | ConvertFrom-Json
+    if ($null -ne $data -and $null -ne $data.rate_limits) {
+      $outPath = Join-Path $PSScriptRoot '.statusline-ratelimits.json'
+      $tmpPath = "$outPath.tmp.$PID"
+      $payload = @{
+        rate_limits = $data.rate_limits
+        at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      } | ConvertTo-Json -Depth 12 -Compress
+      [System.IO.File]::WriteAllText($tmpPath, $payload, [System.Text.UTF8Encoding]::new($false))
+      Move-Item -Force -Path $tmpPath -Destination $outPath
+    }
+  } catch {}
+}
+$prevFile = Join-Path $PSScriptRoot '.p2pcli-statusline-prev.cmd'
+if (Test-Path -LiteralPath $prevFile) {
+  $prevCmd = (Get-Content -LiteralPath $prevFile -Raw -Encoding UTF8).Trim()
+  if (-not [string]::IsNullOrWhiteSpace($prevCmd)) {
+    $raw | & cmd.exe /D /C $prevCmd
+  }
+}
+"#;
+        write_private(&script_path, WIN_SCRIPT.as_bytes())?;
+    } else {
+        const UNIX_SCRIPT: &str = r#"#!/bin/sh
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
+[ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+OUT_FILE="$SCRIPT_DIR/.statusline-ratelimits.json"
+PREV_FILE="$SCRIPT_DIR/.p2pcli-statusline-prev.cmd"
+TMP_IN=$(mktemp "${TMPDIR:-/tmp}/p2pcli-claudeline.XXXXXX" 2>/dev/null) || exit 0
+trap 'rm -f "$TMP_IN"' EXIT INT TERM
+cat > "$TMP_IN" 2>/dev/null || :
+PY_BIN=""
+if [ -x /usr/bin/python3 ]; then
+  PY_BIN=/usr/bin/python3
+elif command -v python3 >/dev/null 2>&1; then
+  PY_BIN=$(command -v python3)
+fi
+if [ -n "$PY_BIN" ]; then
+  P2PCLI_CLAUDE_IN="$TMP_IN" P2PCLI_CLAUDE_OUT="$OUT_FILE" "$PY_BIN" -c '
+import json, os, time
+try:
+    with open(os.environ["P2PCLI_CLAUDE_IN"], "r", encoding="utf-8", errors="ignore") as f:
+        data = json.load(f)
+    rl = data.get("rate_limits") if isinstance(data, dict) else None
+    if isinstance(rl, dict):
+        out = os.environ["P2PCLI_CLAUDE_OUT"]
+        tmp = out + ".tmp." + str(os.getpid())
+        with open(tmp, "w", encoding="utf-8") as w:
+            json.dump({"rate_limits": rl, "at": int(time.time())}, w)
+        os.replace(tmp, out)
+except Exception:
+    pass
+' >/dev/null 2>&1 || :
+elif command -v node >/dev/null 2>&1; then
+  P2PCLI_CLAUDE_IN="$TMP_IN" P2PCLI_CLAUDE_OUT="$OUT_FILE" node -e '
+const fs = require("fs");
+try {
+  const data = JSON.parse(fs.readFileSync(process.env.P2PCLI_CLAUDE_IN, "utf8"));
+  const rl = data && data.rate_limits;
+  if (rl && typeof rl === "object") {
+    const out = process.env.P2PCLI_CLAUDE_OUT;
+    const tmp = out + ".tmp." + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify({ rate_limits: rl, at: Math.floor(Date.now() / 1000) }));
+    fs.renameSync(tmp, out);
+  }
+} catch {}
+' >/dev/null 2>&1 || :
+fi
+if [ -s "$PREV_FILE" ]; then
+  PREV_CMD=$(cat "$PREV_FILE" 2>/dev/null)
+  if [ -n "$PREV_CMD" ]; then
+    /bin/sh -c "$PREV_CMD" < "$TMP_IN"
+  fi
+fi
+"#;
+        write_private(&script_path, UNIX_SCRIPT.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let wrapper_command = if cfg!(windows) {
+        format!(
+            "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+            script_path.display()
+        )
+    } else {
+        let escaped = script_path.display().to_string().replace('\'', "'\"'\"'");
+        format!("/bin/sh '{escaped}'")
+    };
+
+    root_obj.insert(
+        "statusLine".to_string(),
+        serde_json::json!({
+            "type": "command",
+            "command": wrapper_command,
+        }),
+    );
+
+    let pretty = serde_json::to_vec_pretty(&cfg).context("序列化 settings.json 失败")?;
+    write_private(&settings_path, &pretty)?;
+
+    Ok(ClaudeStatusLineInstallReport {
+        settings_path: settings_path.display().to_string(),
+        script_path: script_path.display().to_string(),
+        output_path: output_path.display().to_string(),
+        chained_existing,
+        already_configured,
+    })
+}
+
 /// 生成 Claude Code `statusLine` 只读快照配置指引（不启用任何网络探针，也不接触凭据）。
 pub fn claude_statusline_guide() -> ClaudeStatusLineGuide {
     ClaudeStatusLineGuide {
         settings_path: "~/.claude/settings.json".to_string(),
         output_path: "~/.claude/.statusline-ratelimits.json".to_string(),
-        summary: "在 Claude Code 的 statusLine 脚本中将它传给状态栏的 rate_limits 与当前时间戳顺手写入本地只读快照文件；P2PCLI 仅被动读取该文件，零网络请求且完全不接触登录凭据。".to_string(),
+        summary: "在 Claude Code 的 statusLine 脚本中将传给状态栏的 rate_limits 与当前时间戳写入本地只读快照文件；使用一键配置时会自动备份并串联保留您原有的 statusLine 命令（零覆盖、零网络请求、不接触登录凭据）。".to_string(),
         settings_snippet: r#"{
   "statusLine": {
     "type": "command",
@@ -694,8 +937,8 @@ pub fn claude_statusline_guide() -> ClaudeStatusLineGuide {
   }
 }"#
         .to_string(),
-        unix_command: "python3 -c 'import json,os; p=os.path.expanduser(\"~/.claude/settings.json\"); os.makedirs(os.path.dirname(p),exist_ok=True); cfg=json.load(open(p)) if os.path.exists(p) else {}; cfg[\"statusLine\"]={\"type\":\"command\",\"command\":\"python3 -c \\x27import json,os,sys,time; d=json.load(sys.stdin); rl=d.get(\\\"rate_limits\\\"); rl and open(os.path.expanduser(\\\"~/.claude/.statusline-ratelimits.json\\\"),\\\"w\\\").write(json.dumps({\\\"rate_limits\\\":rl,\\\"at\\\":int(time.time())}))\\x27\"}; json.dump(cfg,open(p,\"w\"),indent=2)'".to_string(),
-        windows_command: r#"powershell -NoProfile -Command "$p=Join-Path $env:USERPROFILE '.claude\settings.json'; New-Item -ItemType Directory -Force -Path (Split-Path $p) | Out-Null; $cfg=if(Test-Path $p){Get-Content $p -Raw | ConvertFrom-Json -AsHashtable}else{@{}}; $cfg['statusLine']=@{type='command';command='powershell -NoProfile -Command \"$j=[Console]::In.ReadToEnd()|ConvertFrom-Json; if($j.rate_limits){@{rate_limits=$j.rate_limits;at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()}|ConvertTo-Json -Depth 6|Set-Content -Encoding utf8 (Join-Path $env:USERPROFILE ''.claude\.statusline-ratelimits.json'')}\"'} ; $cfg|ConvertTo-Json -Depth 8|Set-Content -Encoding utf8 $p""#.to_string(),
+        unix_command: "p2pcli quota setup claude".to_string(),
+        windows_command: r#"p2pcli quota setup claude"#.to_string(),
         collected_example_ts: now_secs(),
     }
 }

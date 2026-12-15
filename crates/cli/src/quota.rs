@@ -8,10 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use p2pcli_core::agent_quota::{
-    AgentQuotaConfig, AgentQuotaService, AgentQuotaSnapshot, BreakerState, QuotaAvailability,
-    QuotaOverview, QuotaSourceTier, QuotaWindowEntry, RefreshTrigger, RemotePeerQuotaProbeState,
-    RemoteQuotaControlAction, RemoteQuotaControlResult, claude_setup_guide,
-    guard::MIN_TIER1_COOLDOWN_SECS,
+    AgentQuotaConfig, AgentQuotaService, AgentQuotaSnapshot, BreakerState,
+    ClaudeStatusLineInstallReport, QuotaAvailability, QuotaOverview, QuotaSourceTier,
+    QuotaWindowEntry, RefreshTrigger, RemotePeerQuotaProbeState, RemoteQuotaControlAction,
+    RemoteQuotaControlResult, claude_setup_guide, guard::MIN_TIER1_COOLDOWN_SECS,
 };
 use p2pcli_core::control::{self, Reply, Request};
 use p2pcli_core::identity::DeviceInfo;
@@ -50,9 +50,9 @@ pub enum QuotaCmd {
     },
     /// 查看当前防封号护栏与 Tier-1 探针授权配置
     Config,
-    /// 显式授权启用指定 Tier-1 官方 CLI 探针（如 antigravity）
+    /// 显式授权启用指定 Tier-1 官方 CLI 探针（如 antigravity、codex）
     Allow {
-        /// 提供方标识（目前支持 antigravity）
+        /// 提供方标识（支持 antigravity、codex）
         provider: String,
     },
     /// 关闭指定 Tier-1 官方 CLI 探针授权
@@ -75,6 +75,12 @@ pub enum QuotaCmd {
     },
     /// 输出 Claude Code statusLine 只读配额快照配置指引（不触碰任何凭据）
     Guide {
+        /// 目标工具（claude）
+        #[arg(default_value = "claude")]
+        agent: String,
+    },
+    /// 一键无损在本机配置只读配额采集钩子（保留并串联原有 statusLine 命令）
+    Setup {
         /// 目标工具（claude）
         #[arg(default_value = "claude")]
         agent: String,
@@ -116,6 +122,10 @@ pub enum RemoteCmd {
         device: String,
         #[arg(default_value = "antigravity")]
         provider: String,
+    },
+    /// 一键为受信远端设备无损安装 Claude Code statusLine 配额采集钩子（保留并串联原有命令）
+    SetupClaude {
+        device: String,
     },
 }
 
@@ -275,6 +285,31 @@ pub async fn run(dir: &Path, cmd: QuotaCmd, json: bool) -> Result<()> {
                 println!("\nWindows PowerShell 一键配置命令：\n{}", guide.windows_command);
             }
         }
+        QuotaCmd::Setup { agent } => {
+            let norm = agent.trim().to_ascii_lowercase();
+            if norm != "claude" && norm != "claude-code" && norm != "claude_code" {
+                anyhow::bail!("暂仅支持一键配置 claude 的只读 statusLine 钩子（收到：{agent}）");
+            }
+            let report = if use_ipc {
+                runtime::ask(dir, Request::QuotaInstallClaudeStatusline, pick_claude_install).await?
+            } else {
+                offline_service(dir).install_claude_statusline()?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("已完成 Claude Code statusLine 只读配额采集配置：");
+                println!("- 配置文件：{}", report.settings_path);
+                println!("- 封装脚本：{}", report.script_path);
+                println!("- 快照输出：{}", report.output_path);
+                if report.chained_existing {
+                    println!("- 原有 statusLine 命令已无损备份并保留串联执行");
+                }
+                if report.already_configured {
+                    println!("- 检测到已配置过同类封装脚本，已幂等刷新脚本文本");
+                }
+            }
+        }
         QuotaCmd::Remote { cmd } => {
             let (device, action, desc) = match cmd {
                 RemoteCmd::Enable { device } => (
@@ -307,6 +342,11 @@ pub async fn run(dir: &Path, cmd: QuotaCmd, json: bool) -> Result<()> {
                     device,
                     RemoteQuotaControlAction::ResetBreaker { provider },
                     "已远程解除熔断器",
+                ),
+                RemoteCmd::SetupClaude { device } => (
+                    device,
+                    RemoteQuotaControlAction::InstallClaudeStatusline,
+                    "已远程无损安装 Claude Code statusLine 采集钩子",
                 ),
             };
             let res = runtime::ask(
@@ -467,6 +507,13 @@ fn pick_config(reply: Reply) -> Option<AgentQuotaConfig> {
 fn pick_remote_result(reply: Reply) -> Option<RemoteQuotaControlResult> {
     match reply {
         Reply::QuotaRemoteControl { result } => Some(result),
+        _ => None,
+    }
+}
+
+fn pick_claude_install(reply: Reply) -> Option<ClaudeStatusLineInstallReport> {
+    match reply {
+        Reply::QuotaClaudeInstall { report } => Some(report),
         _ => None,
     }
 }

@@ -29,8 +29,12 @@ use guard::{
     record_attempt_start, record_non_breaker_failure, record_probe_success,
     reset_provider_breaker, save_state,
 };
-use passive::{claude_statusline_guide, collect_local_passive_snapshots};
-use probe::{CliProbeRunner, OfficialCliRunner, ProbeParseOutcome, TIER1_PROBE_TIMEOUT, parse_agy_usage_output};
+use passive::{claude_statusline_guide, collect_local_passive_snapshots, install_claude_statusline_hook};
+pub use passive::ClaudeStatusLineInstallReport;
+use probe::{
+    CliProbeRunner, OfficialCliRunner, ProbeParseOutcome, TIER1_PROBE_TIMEOUT,
+    parse_agy_usage_output, parse_codex_rate_limits_output,
+};
 
 pub const QUOTA_PROBE_PROTOCOL_VERSION: u32 = 1;
 const PASSIVE_MEMORY_TTL: Duration = Duration::from_secs(10);
@@ -166,10 +170,9 @@ pub struct AgentQuotaConfig {
 impl Default for AgentQuotaConfig {
     fn default() -> Self {
         let mut tier1_providers = BTreeMap::new();
-        tier1_providers.insert(
-            "antigravity".to_string(),
-            Tier1ProviderConfig { enabled: false },
-        );
+        for kind in guard::KNOWN_TIER1_PROVIDERS {
+            tier1_providers.insert((*kind).to_string(), Tier1ProviderConfig { enabled: false });
+        }
         Self {
             tier1_providers,
             auto_refresh_enabled: false,
@@ -185,9 +188,11 @@ impl AgentQuotaConfig {
         if self.auto_refresh_interval_secs < MIN_TIER1_COOLDOWN_SECS {
             self.auto_refresh_interval_secs = MIN_TIER1_COOLDOWN_SECS;
         }
-        self.tier1_providers
-            .entry("antigravity".to_string())
-            .or_default();
+        for kind in guard::KNOWN_TIER1_PROVIDERS {
+            self.tier1_providers
+                .entry((*kind).to_string())
+                .or_default();
+        }
     }
 
     pub fn effective_interval_secs(&self) -> u64 {
@@ -343,6 +348,7 @@ pub enum RemoteQuotaControlAction {
     ResetBreaker {
         provider: String,
     },
+    InstallClaudeStatusline,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -358,6 +364,8 @@ pub struct RemoteQuotaControlResult {
     pub refresh_outcome: RefreshOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_install: Option<ClaudeStatusLineInstallReport>,
 }
 
 /// 挂载在 `ModuleHost` 上的 `agent_quota` 服务实例。
@@ -429,7 +437,7 @@ impl AgentQuotaService {
     pub fn set_provider_enabled(&self, provider: &str, enabled: bool) -> Result<AgentQuotaConfig> {
         let kind = normalize_provider_name(provider);
         if !is_known_tier1_provider(&kind) {
-            bail!("不支持的 Tier-1 探针提供方：{provider}（当前仅支持 antigravity）");
+            bail!("不支持的 Tier-1 探针提供方：{provider}（当前支持 antigravity、codex）");
         }
         let _lock = CrossProcessLock::acquire(&self.data_dir)?;
         let mut persisted = load_state_readonly(&self.data_dir);
@@ -476,6 +484,14 @@ impl AgentQuotaService {
         }
         save_state(&self.data_dir, &persisted)?;
         Ok(persisted.config)
+    }
+
+    /// 一键以非破坏方式在本机 `~/.claude/settings.json` 安装（并串联既有命令）Claude Code `statusLine` 配额采集钩子。
+    pub fn install_claude_statusline(&self) -> Result<ClaudeStatusLineInstallReport> {
+        let home_override = self.home_override.read().unwrap().clone();
+        let report = install_claude_statusline_hook(home_override.as_deref())?;
+        *self.passive_cache.lock().unwrap() = None;
+        Ok(report)
     }
 
     pub fn reset_breaker(&self, provider: &str) -> Result<AgentQuotaConfig> {
@@ -541,12 +557,27 @@ impl AgentQuotaService {
 
         let passive = self.read_passive_snapshots(refresh, now);
         let info = self.device_info.read().unwrap().clone();
+        let mut snapshots = self.assemble_snapshots(passive, &persisted, &info, now);
 
+        if let Some(ref f) = filter {
+            snapshots.retain(|s| s.agent_kind == *f);
+        }
+
+        Ok((snapshots, persisted.config, outcome))
+    }
+
+    fn assemble_snapshots(
+        &self,
+        passive: Vec<AgentQuotaSnapshot>,
+        persisted: &PersistedQuotaState,
+        info: &DeviceInfo,
+        now: u64,
+    ) -> Vec<AgentQuotaSnapshot> {
         let mut snapshots = passive;
         for kind in guard::KNOWN_TIER1_PROVIDERS {
             let provider_cfg = persisted.config.provider(kind);
             let provider_state = persisted.provider_state(kind);
-            snapshots.push(build_tier1_snapshot(
+            let tier1_snap = build_tier1_snapshot(
                 kind,
                 &provider_cfg,
                 &provider_state,
@@ -554,14 +585,29 @@ impl AgentQuotaService {
                 &info.name,
                 &info.platform,
                 now,
-            ));
+            );
+            if *kind == "codex"
+                && let Some(passive_slot) = snapshots.iter_mut().find(|s| s.agent_kind == "codex")
+            {
+                if !provider_cfg.enabled {
+                    continue;
+                }
+                let passive_ok = passive_slot.availability == QuotaAvailability::Ok;
+                let tier1_ok = tier1_snap.availability == QuotaAvailability::Ok;
+                let keep_passive = passive_ok
+                    && (!tier1_ok || passive_slot.collected_at >= tier1_snap.collected_at);
+                if keep_passive {
+                    passive_slot.tier1_authorized = true;
+                    passive_slot.breaker_state = tier1_snap.breaker_state;
+                    passive_slot.cooldown_until = tier1_snap.cooldown_until;
+                } else {
+                    *passive_slot = tier1_snap;
+                }
+                continue;
+            }
+            snapshots.push(tier1_snap);
         }
-
-        if let Some(ref f) = filter {
-            snapshots.retain(|s| s.agent_kind == *f);
-        }
-
-        Ok((snapshots, persisted.config, outcome))
+        snapshots
     }
 
     async fn maybe_refresh_tier1(
@@ -630,55 +676,65 @@ impl AgentQuotaService {
         // 绝不在持有文件锁时等待外部子进程，且严格零自动重试
         for kind in to_probe {
             outcome.attempted = true;
-            if kind == "antigravity" {
-                let runner = self.runner.read().unwrap().clone();
-                let raw = runner.run_agy_usage(TIER1_PROBE_TIMEOUT).await;
-                let parsed = parse_agy_usage_output(&raw, now);
-
-                let _file_lock = CrossProcessLock::acquire(&self.data_dir)?;
-                let mut persisted = load_state_readonly(&self.data_dir);
-                let st = persisted.providers.entry(kind).or_default();
-                match parsed {
-                    ProbeParseOutcome::Ok {
-                        windows,
-                        collected_at,
-                    } => record_probe_success(st, windows, collected_at),
-                    ProbeParseOutcome::Tripped403 { reason_code } => {
-                        record_403_trip(st, now, reason_code);
-                    }
-                    ProbeParseOutcome::RateLimited429 { reason_code } => {
-                        record_429_backoff(st, now, reason_code);
-                    }
-                    ProbeParseOutcome::LoginRequired => {
-                        record_non_breaker_failure(
-                            st,
-                            QuotaAvailability::NeedsLogin,
-                            "login_required",
-                        );
-                    }
-                    ProbeParseOutcome::NotFound => {
-                        record_non_breaker_failure(
-                            st,
-                            QuotaAvailability::CliNotFound,
-                            "cli_not_found",
-                        );
-                    }
-                    ProbeParseOutcome::UnsupportedPlatform => {
-                        record_non_breaker_failure(
-                            st,
-                            QuotaAvailability::UnsupportedPlatform,
-                            "unsupported_platform",
-                        );
-                    }
-                    ProbeParseOutcome::TimedOut => {
-                        record_non_breaker_failure(st, QuotaAvailability::Error, "timeout");
-                    }
-                    ProbeParseOutcome::Error { reason_code } => {
-                        record_non_breaker_failure(st, QuotaAvailability::Error, reason_code);
-                    }
+            let runner = self.runner.read().unwrap().clone();
+            let parsed = match kind.as_str() {
+                "antigravity" => {
+                    let raw = runner.run_agy_usage(TIER1_PROBE_TIMEOUT).await;
+                    parse_agy_usage_output(&raw, now)
                 }
-                save_state(&self.data_dir, &persisted)?;
+                "codex" => {
+                    let raw = runner.run_codex_rate_limits(TIER1_PROBE_TIMEOUT).await;
+                    parse_codex_rate_limits_output(&raw, now)
+                }
+                _ => continue,
+            };
+
+            let _file_lock = CrossProcessLock::acquire(&self.data_dir)?;
+            let mut persisted = load_state_readonly(&self.data_dir);
+            let st = persisted.providers.entry(kind).or_default();
+            match parsed {
+                ProbeParseOutcome::Ok {
+                    windows,
+                    collected_at,
+                } => record_probe_success(st, windows, collected_at),
+                ProbeParseOutcome::Tripped403 { reason_code } => {
+                    record_403_trip(st, now, reason_code);
+                }
+                ProbeParseOutcome::RateLimited429 { reason_code } => {
+                    record_429_backoff(st, now, reason_code);
+                }
+                ProbeParseOutcome::LoginRequired => {
+                    record_non_breaker_failure(
+                        st,
+                        QuotaAvailability::NeedsLogin,
+                        "login_required",
+                        now,
+                    );
+                }
+                ProbeParseOutcome::NotFound => {
+                    record_non_breaker_failure(
+                        st,
+                        QuotaAvailability::CliNotFound,
+                        "cli_not_found",
+                        now,
+                    );
+                }
+                ProbeParseOutcome::UnsupportedPlatform => {
+                    record_non_breaker_failure(
+                        st,
+                        QuotaAvailability::UnsupportedPlatform,
+                        "unsupported_platform",
+                        now,
+                    );
+                }
+                ProbeParseOutcome::TimedOut => {
+                    record_non_breaker_failure(st, QuotaAvailability::Error, "timeout", now);
+                }
+                ProbeParseOutcome::Error { reason_code } => {
+                    record_non_breaker_failure(st, QuotaAvailability::Error, reason_code, now);
+                }
             }
+            save_state(&self.data_dir, &persisted)?;
         }
 
         Ok(load_state_readonly(&self.data_dir))
@@ -709,20 +765,8 @@ impl AgentQuotaService {
         let persisted = load_state_readonly(&self.data_dir);
         let info = self.device_info.read().unwrap().clone();
 
-        let mut snapshots = self.read_passive_snapshots(refresh_passive, now);
-        for kind in guard::KNOWN_TIER1_PROVIDERS {
-            let p_cfg = persisted.config.provider(kind);
-            let p_state = persisted.provider_state(kind);
-            snapshots.push(build_tier1_snapshot(
-                kind,
-                &p_cfg,
-                &p_state,
-                &self.endpoint_id,
-                &info.name,
-                &info.platform,
-                now,
-            ));
-        }
+        let passive = self.read_passive_snapshots(refresh_passive, now);
+        let snapshots = self.assemble_snapshots(passive, &persisted, &info, now);
 
         let tier1_antigravity_authorized = persisted.config.provider("antigravity").enabled;
         AgentQuotaProbeResponse {

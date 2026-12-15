@@ -61,25 +61,38 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[derive(Default)]
 struct MockRunner {
     calls: AtomicUsize,
-    next: Mutex<CliExecOutput>,
+    codex_calls: AtomicUsize,
+    next: Mutex<Option<CliExecOutput>>,
+    next_codex: Mutex<Option<CliExecOutput>>,
 }
 
 impl MockRunner {
     fn new(initial: CliExecOutput) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
-            next: Mutex::new(initial),
+            codex_calls: AtomicUsize::new(0),
+            next: Mutex::new(Some(initial)),
+            next_codex: Mutex::new(None),
         })
     }
 
     fn set_output(&self, out: CliExecOutput) {
-        *self.next.lock().unwrap() = out;
+        *self.next.lock().unwrap() = Some(out);
+    }
+
+    fn set_codex_output(&self, out: CliExecOutput) {
+        *self.next_codex.lock().unwrap() = Some(out);
     }
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::Acquire)
+    }
+
+    fn codex_calls(&self) -> usize {
+        self.codex_calls.load(Ordering::Acquire)
     }
 }
 
@@ -89,7 +102,26 @@ impl CliProbeRunner for MockRunner {
         _timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = CliExecOutput> + Send + '_>> {
         self.calls.fetch_add(1, Ordering::AcqRel);
-        let out = self.next.lock().unwrap().clone();
+        let out = self
+            .next
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(CliExecOutput::unsupported_platform);
+        Box::pin(async move { out })
+    }
+
+    fn run_codex_rate_limits(
+        &self,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = CliExecOutput> + Send + '_>> {
+        self.codex_calls.fetch_add(1, Ordering::AcqRel);
+        let out = self
+            .next_codex
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(CliExecOutput::unsupported_platform);
         Box::pin(async move { out })
     }
 }
@@ -1059,4 +1091,256 @@ fn static_source_audit_no_credential_scraping_or_http_clients() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn tier1_local_not_found_and_timeout_avoid_15min_manual_lockout() {
+    use p2pcli_core::agent_quota::guard::FAILURE_RETRY_COOLDOWN_SECS;
+
+    let data = TempDirGuard::new("fail-cd");
+    let home = TempDirGuard::new("fail-cd-home");
+    let runner = MockRunner::new(CliExecOutput {
+        not_found: true,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+    });
+    let svc = AgentQuotaService::with_test_deps(
+        data.path(),
+        "ep-local",
+        test_device_info(),
+        runner.clone(),
+        Some(home.path().to_path_buf()),
+    );
+    svc.set_provider_enabled("antigravity", true).unwrap();
+
+    let t0 = 1_765_700_000_u64;
+    let (s1, _, o1) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t0, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1);
+    assert!(o1.attempted);
+    assert_eq!(s1[0].availability, QuotaAvailability::CliNotFound);
+    assert_eq!(s1[0].cooldown_until, None);
+
+    // 5 秒后安装好或登录后（模拟变为 login_required），允许立即重测不被 15 分钟冷却锁死
+    runner.set_output(CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "not logged in".into(),
+    });
+    let (s2, _, o2) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t0 + 5, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 2);
+    assert!(o2.attempted);
+    assert_eq!(s2[0].availability, QuotaAvailability::NeedsLogin);
+    assert_eq!(s2[0].cooldown_until, None);
+
+    // 超时场景仅进入 60 秒短暂退避（而非 15 分钟锁死），满 60 秒即可重试并成功
+    runner.set_output(CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: true,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+    });
+    let t_to = t0 + 10;
+    let (s3, _, _) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t_to, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 3);
+    assert_eq!(s3[0].availability, QuotaAvailability::Error);
+    assert_eq!(s3[0].last_error_code.as_deref(), Some("timeout"));
+    assert_eq!(s3[0].cooldown_until, Some(t_to + FAILURE_RETRY_COOLDOWN_SECS));
+
+    // 30 秒后仍在 60s 短冷却期内，拦截防连点
+    let (_, _, o4) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t_to + 30, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 3);
+    assert!(!o4.attempted);
+
+    // 满 60 秒后放行重试，成功后恢复完整 15 分钟冷却
+    runner.set_output(sample_agy_success_json(
+        "2030-01-01T00:00:00Z",
+        "2030-01-07T00:00:00Z",
+    ));
+    let t_ok = t_to + FAILURE_RETRY_COOLDOWN_SECS;
+    let (s5, _, o5) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, Some("antigravity"), t_ok, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 4);
+    assert!(o5.attempted);
+    assert_eq!(s5[0].availability, QuotaAvailability::Ok);
+    assert_eq!(s5[0].cooldown_until, Some(t_ok + MIN_TIER1_COOLDOWN_SECS));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_statusline_installer_chains_existing_hook_idempotently() {
+    let data = TempDirGuard::new("claude-install-data");
+    let home = TempDirGuard::new("claude-install-home");
+    let claude_dir = home.path().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+
+    // 写入既有 statusLine 与测试辅助标记，验证新钩子完整透传 stdin 并执行原命令
+    let prev_marker = claude_dir.join("prev-called.txt");
+    let orig_cmd = format!("cat > \"{}\"", prev_marker.display());
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "model": "fable",
+            "statusLine": {
+                "type": "command",
+                "command": orig_cmd
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let svc = AgentQuotaService::with_test_deps(
+        data.path(),
+        "ep-local",
+        test_device_info(),
+        MockRunner::new(CliExecOutput::unsupported_platform()),
+        Some(home.path().to_path_buf()),
+    );
+
+    let rep1 = svc.install_claude_statusline().unwrap();
+    assert!(rep1.chained_existing);
+    assert!(!rep1.already_configured);
+    assert!(claude_dir.join("settings.json.p2pcli.bak").exists());
+    assert!(claude_dir.join(".p2pcli-statusline-prev.cmd").exists());
+
+    // 二次重复安装须保持幂等，不覆盖 .p2pcli-statusline-prev.cmd
+    let rep2 = svc.install_claude_statusline().unwrap();
+    assert!(rep2.chained_existing);
+    assert!(rep2.already_configured);
+    assert_eq!(
+        std::fs::read_to_string(claude_dir.join(".p2pcli-statusline-prev.cmd"))
+            .unwrap()
+            .trim(),
+        orig_cmd
+    );
+
+    // 通过 settings.json 的新 statusLine 命令实际喂入 Claude Code payload
+    let new_settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+            .unwrap();
+    let new_cmd = new_settings["statusLine"]["command"].as_str().unwrap();
+    assert_eq!(new_settings["model"].as_str(), Some("fable"));
+
+    let future_reset = now_secs() + 7200;
+    let payload = serde_json::json!({
+        "session_id": "test-123",
+        "rate_limits": {
+            "five_hour": { "used_percentage": 41.5, "resets_at": future_reset },
+            "seven_day": { "used_percentage": 18.0, "resets_at": future_reset + 86400 }
+        }
+    })
+    .to_string();
+
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(new_cmd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "hook stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // 原有命令确实收到了完整相同的 stdin payload
+    assert_eq!(std::fs::read_to_string(&prev_marker).unwrap(), payload);
+
+    // 且 P2PCLI 被动读取直接拿到新写入的 Claude 窗口
+    let (snaps, _, _) = svc
+        .local_snapshots(false, RefreshTrigger::CachedOnly, Some("claude"))
+        .await
+        .unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].availability, QuotaAvailability::Ok);
+    assert_eq!(snaps[0].windows[0].used_percent, 41.5);
+    assert_eq!(snaps[0].windows[1].used_percent, 18.0);
+}
+
+#[tokio::test]
+async fn codex_tier1_app_server_probe_merges_cleanly_without_duplicating_card() {
+    let data = TempDirGuard::new("codex-t1");
+    let home = TempDirGuard::new("codex-t1-home");
+    let now = 1_797_300_000_u64;
+
+    let runner = MockRunner::new(CliExecOutput::unsupported_platform());
+    runner.set_codex_output(CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: Some(0),
+        stdout: format!(
+            "{{\"id\":1,\"result\":{{}}}}\n{{\"id\":2,\"result\":{{\"rateLimits\":{{\"limitId\":\"codex\",\"primary\":{{\"usedPercent\":31.0,\"windowDurationMins\":300,\"resetsAt\":{}}},\"secondary\":{{\"usedPercent\":12.5,\"windowDurationMins\":10080,\"resetsAt\":{}}}}}}}}}",
+            now + 3600,
+            now + 86400
+        ),
+        stderr: String::new(),
+    });
+
+    let svc = AgentQuotaService::with_test_deps(
+        data.path(),
+        "ep-local",
+        test_device_info(),
+        runner.clone(),
+        Some(home.path().to_path_buf()),
+    );
+
+    // 默认仅存在 1 张 codex 被动卡（no_snapshot）且不会调用 app-server
+    let (snaps_before, _, _) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, None, now, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.codex_calls(), 0);
+    assert_eq!(
+        snaps_before.iter().filter(|s| s.agent_kind == "codex").count(),
+        1
+    );
+
+    // 显式授权 codex Tier-1 并手动刷新：合并入同一张 codex 卡（无重复卡片）
+    svc.set_provider_enabled("codex", true).unwrap();
+    let (snaps_after, _, _) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, None, now, 0)
+        .await
+        .unwrap();
+    assert_eq!(runner.codex_calls(), 1);
+    let codex_cards: Vec<_> = snaps_after
+        .iter()
+        .filter(|s| s.agent_kind == "codex")
+        .collect();
+    assert_eq!(codex_cards.len(), 1);
+    assert_eq!(codex_cards[0].availability, QuotaAvailability::Ok);
+    assert_eq!(codex_cards[0].source_tier, QuotaSourceTier::OfficialCli);
+    assert!(codex_cards[0].tier1_authorized);
+    assert_eq!(codex_cards[0].windows[0].used_percent, 31.0);
+    assert_eq!(codex_cards[0].windows[1].used_percent, 12.5);
 }

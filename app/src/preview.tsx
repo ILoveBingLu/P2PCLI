@@ -2407,12 +2407,20 @@ mockIPC(
           settings_path: "~/.claude/settings.json",
           output_path: "~/.claude/.statusline-ratelimits.json",
           summary:
-            "在 Claude Code 的 statusLine 脚本中将它传给状态栏的 rate_limits 与当前时间戳顺手写入本地只读快照文件；P2PCLI 仅被动读取该文件，零网络请求且完全不接触登录凭据。",
+            "在 Claude Code 的 statusLine 脚本中将传给状态栏的 rate_limits 与当前时间戳写入本地只读快照文件；使用一键配置时会自动备份并串联保留您原有的 statusLine 命令（零覆盖、零网络请求、不接触登录凭据）。",
           settings_snippet:
             '{\n  "statusLine": {\n    "type": "command",\n    "command": "python3 -c \'import json,os,sys,time; d=json.load(sys.stdin); rl=d.get(\\"rate_limits\\"); rl and open(os.path.expanduser(\\"~/.claude/.statusline-ratelimits.json\\"),\\"w\\").write(json.dumps({\\"rate_limits\\":rl,\\"at\\":int(time.time())}))\'"\n  }\n}',
-          unix_command: "python3 -c '...'",
-          windows_command: "powershell -NoProfile -Command ...",
+          unix_command: "p2pcli quota setup claude",
+          windows_command: "p2pcli quota setup claude",
           collected_example_ts: Math.floor(Date.now() / 1000),
+        };
+      case "agent_quota_install_claude_statusline":
+        return {
+          settings_path: "~/.claude/settings.json",
+          script_path: "~/.claude/p2pcli-statusline.sh",
+          output_path: "~/.claude/.statusline-ratelimits.json",
+          chained_existing: true,
+          already_configured: false,
         };
       case "agent_quota_remote_control": {
         const { target, action } = args as {
@@ -2432,6 +2440,16 @@ mockIPC(
           snapshots: ovNow.snapshots.filter((sn) => sn.endpoint_id === target),
           refresh_outcome: { attempted: action.op === "refresh_manual", skipped_reasons: [] },
           error: null,
+          claude_install:
+            action.op === "install_claude_statusline"
+              ? {
+                  settings_path: "~/.claude/settings.json",
+                  script_path: "~/.claude/p2pcli-statusline.sh",
+                  output_path: "~/.claude/.statusline-ratelimits.json",
+                  chained_existing: false,
+                  already_configured: false,
+                }
+              : null,
         };
         return result;
       }

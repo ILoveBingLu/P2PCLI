@@ -87,25 +87,37 @@ function availabilityNotice(snap: AgentQuotaSnapshot): string | null {
       return null;
     case "no_snapshot":
       return snap.agent_kind === "claude"
-        ? t("尚未检测到 Claude Code statusLine 快照文件（~/.claude/.statusline-ratelimits.json）。")
+        ? t("尚未检测到 Claude Code statusLine 快照文件（~/.claude/.statusline-ratelimits.json），可点击下方一键无损配置采集钩子。")
         : snap.agent_kind === "codex"
-          ? t("暂未在 $CODEX_HOME/sessions 日志中读到 rate_limits 记录。")
+          ? t("暂未在 $CODEX_HOME/sessions 日志中读到 subscription rate_limits（可能是未用订阅跑过会话或仅用 API Key），也可授权 Codex 官方 CLI 探针。")
           : t("暂无缓存快照，可点击上方手动刷新获取最新官方配额。");
     case "expired":
-      return t("最近记录的配额窗口均已过重置时间，等待下一次交互写入新快照。");
+      return t("最近记录的配额窗口均已过重置时间（通常已清零等待下一轮交互写入），或可点击手动刷新。");
     case "unsupported_passive":
-      return t("未知 / 不支持被动读取（此工具无公开本地只读配额文件，绝不抓凭证探测）。");
+      return snap.agent_kind === "gemini"
+        ? t("Gemini CLI 暂未提供官方配额查询命令或本机只读快照文件（严格不抓凭证），仅展示显式缓存。")
+        : t("未知 / 不支持被动读取（此工具无公开本地只读配额文件，绝不抓凭证探测）。");
     case "not_authorized":
       return t("Tier-1 官方 CLI 探针未授权（默认关闭，保护账号防误封）。");
     case "cli_not_found":
-      return t("未在当前机器检测到官方 CLI 可执行文件（agy）。");
+      return snap.agent_kind === "codex"
+        ? t("未在当前机器常见目录或 PATH 检测到 codex 可执行文件（安装并登录后可立即重试，不锁定 15 分钟冷却）。")
+        : t("未在当前机器常见安装目录或 PATH 检测到 agy 可执行文件（安装并登录后可立即重试）。");
     case "needs_login":
-      return t("官方 CLI 尚未在本机登录，请先在终端完成官方登录（不会自动弹浏览器）。");
+      return snap.agent_kind === "codex"
+        ? t("Codex CLI 当前未登录 ChatGPT 订阅账号（若仅配置了 API Key 无订阅限额），运行 `codex login` 后可立即重试。")
+        : t("官方 CLI 尚未在本机登录或钥匙串访问受限，请先在终端完成官方登录（不会自动弹浏览器）。");
     case "breaker_tripped":
       return t("已进入安全熔断保护，暂停该 Provider 的一切主动探测。");
     case "unsupported_platform":
       return t("当前平台（如移动端）不支持调用桌面 CLI 子进程探针。");
     default:
+      if (snap.last_error_code === "timeout") {
+        return t("官方 CLI 探针在 30 秒内未返回结果（请检查目标机器联网/系统代理连通性，仅退避 60 秒即可重试）。");
+      }
+      if (snap.last_error_code === "codex_no_ratelimits") {
+        return t("Codex 官方 CLI 未返回订阅限额窗口（当前可能为 API Key 模式或无订阅限额）。");
+      }
       return t("本次读取或探针执行失败（错误码：{{code}}）。", {
         code: snap.last_error_code ?? "unknown",
       });
@@ -120,8 +132,8 @@ export function QuotaCard({
   canRemoteManage = false,
   onResetBreaker,
   onAuthorizeTier1,
+  onInstallClaudeStatusline,
   onOpenClaudeGuide,
-  onOpenGuardSettings,
 }: {
   snapshot: AgentQuotaSnapshot;
   nowSecs: number;
@@ -129,9 +141,9 @@ export function QuotaCard({
   busy: boolean;
   canRemoteManage?: boolean;
   onResetBreaker: (provider: string) => void;
-  onAuthorizeTier1?: () => void;
+  onAuthorizeTier1?: (provider: "antigravity" | "codex") => void;
+  onInstallClaudeStatusline?: () => void;
   onOpenClaudeGuide: () => void;
-  onOpenGuardSettings: () => void;
 }) {
   const [confirmReset, setConfirmReset] = useState(false);
 
@@ -312,33 +324,31 @@ export function QuotaCard({
               <p>{notice}</p>
               {snapshot.agent_kind === "claude" &&
                 snapshot.availability === "no_snapshot" && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="mt-2"
-                    onPress={onOpenClaudeGuide}
-                  >
-                    {t("查看 Claude Code 配置指引")}
-                  </Button>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {(snapshot.is_local || canRemoteManage) && onInstallClaudeStatusline && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={busy}
+                        onPress={onInstallClaudeStatusline}
+                      >
+                        {t("一键无损配置配额采集")}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onPress={onOpenClaudeGuide}
+                    >
+                      {t("查看 Claude Code 配置指引")}
+                    </Button>
+                  </div>
                 )}
-              {snapshot.source_tier === "official_cli" &&
+              {snapshot.agent_kind === "antigravity" &&
                 snapshot.availability === "not_authorized" &&
-                snapshot.is_local && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="mt-2"
-                    onPress={onOpenGuardSettings}
-                  >
-                    {t("前往显式授权设置")}
-                  </Button>
-                )}
-              {snapshot.source_tier === "official_cli" &&
-                snapshot.availability === "not_authorized" &&
-                !snapshot.is_local &&
-                canRemoteManage &&
+                (snapshot.is_local || canRemoteManage) &&
                 onAuthorizeTier1 && (
                   <Button
                     type="button"
@@ -346,9 +356,28 @@ export function QuotaCard({
                     variant="outline"
                     className="mt-2"
                     disabled={busy}
-                    onPress={onAuthorizeTier1}
+                    onPress={() => onAuthorizeTier1("antigravity")}
                   >
-                    {t("授权此远端设备探针")}
+                    {snapshot.is_local
+                      ? t("授权并立即探测 Antigravity")
+                      : t("授权此远端设备探针")}
+                  </Button>
+                )}
+              {snapshot.agent_kind === "codex" &&
+                !snapshot.tier1_authorized &&
+                (snapshot.availability === "no_snapshot" ||
+                  snapshot.availability === "expired") &&
+                (snapshot.is_local || canRemoteManage) &&
+                onAuthorizeTier1 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="mt-2"
+                    disabled={busy}
+                    onPress={() => onAuthorizeTier1("codex")}
+                  >
+                    {t("启用 Codex 官方 CLI 探针")}
                   </Button>
                 )}
             </div>

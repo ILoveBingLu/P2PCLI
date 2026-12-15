@@ -996,6 +996,9 @@ fn quota_probe_and_remote_control_wire_backward_and_forward_compat() {
                 provider: "antigravity".into(),
             },
         },
+        PresenceReq::RemoteQuotaControl {
+            action: RemoteQuotaControlAction::InstallClaudeStatusline,
+        },
     ];
     for req in reqs {
         let s = serde_json::to_string(&req).unwrap();

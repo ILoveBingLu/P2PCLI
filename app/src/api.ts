@@ -482,7 +482,16 @@ export type RemoteQuotaControlAction =
   | { op: "enable_module" }
   | { op: "set_tier1_provider"; provider: string; enabled: boolean }
   | { op: "refresh_manual"; provider?: string | null }
-  | { op: "reset_breaker"; provider: string };
+  | { op: "reset_breaker"; provider: string }
+  | { op: "install_claude_statusline" };
+
+export interface ClaudeStatusLineInstallReport {
+  settings_path: string;
+  script_path: string;
+  output_path: string;
+  chained_existing: boolean;
+  already_configured: boolean;
+}
 
 export interface RemoteQuotaControlResult {
   ok: boolean;
@@ -491,6 +500,7 @@ export interface RemoteQuotaControlResult {
   snapshots: AgentQuotaSnapshot[];
   refresh_outcome: RefreshOutcome;
   error?: string | null;
+  claude_install?: ClaudeStatusLineInstallReport | null;
 }
 
 export interface ClaudeStatusLineGuide {
@@ -2589,6 +2599,8 @@ export const api = {
     invoke<AgentQuotaConfig>("agent_quota_reset_breaker", { provider }),
   agentQuotaClaudeGuide: () =>
     invoke<ClaudeStatusLineGuide>("agent_quota_claude_guide"),
+  agentQuotaInstallClaudeStatusline: () =>
+    invoke<ClaudeStatusLineInstallReport>("agent_quota_install_claude_statusline"),
   agentQuotaRemoteControl: (target: string, action: RemoteQuotaControlAction) =>
     invoke<RemoteQuotaControlResult>("agent_quota_remote_control", {
       target,

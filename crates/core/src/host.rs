@@ -1030,6 +1030,7 @@ impl Host {
             snapshots: Vec::new(),
             refresh_outcome: RefreshOutcome::default(),
             error: Some(msg),
+            claude_install: None,
         };
 
         let snapshot_result = |snapshots, config, refresh_outcome| RemoteQuotaControlResult {
@@ -1039,6 +1040,7 @@ impl Host {
             snapshots,
             refresh_outcome,
             error: None,
+            claude_install: None,
         };
 
         match action {
@@ -1121,6 +1123,34 @@ impl Host {
                     Ok((snapshots, config, refresh_outcome)) => {
                         snapshot_result(snapshots, config, refresh_outcome)
                     }
+                    Err(e) => err_result(true, format!("{e:#}")),
+                }
+            }
+            RemoteQuotaControlAction::InstallClaudeStatusline => {
+                if !self.modules.is_enabled(ModuleId::AgentQuota) {
+                    return err_result(
+                        false,
+                        "对方设备尚未启用「跨机 Agent 配额总览」可选子模块".into(),
+                    );
+                }
+                let report = match self.agent_quota.install_claude_statusline() {
+                    Ok(r) => r,
+                    Err(e) => return err_result(true, format!("{e:#}")),
+                };
+                match self
+                    .agent_quota
+                    .local_snapshots(false, RefreshTrigger::CachedOnly, None)
+                    .await
+                {
+                    Ok((snapshots, config, refresh_outcome)) => RemoteQuotaControlResult {
+                        ok: true,
+                        module_enabled: true,
+                        config: Some(config),
+                        snapshots,
+                        refresh_outcome,
+                        error: None,
+                        claude_install: Some(report),
+                    },
                     Err(e) => err_result(true, format!("{e:#}")),
                 }
             }

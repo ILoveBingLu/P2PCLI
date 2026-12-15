@@ -21,6 +21,8 @@ use crate::store::write_private;
 
 /// 单家 Provider 跨实例强制最小冷却时长：15 分钟（900 秒）。
 pub const MIN_TIER1_COOLDOWN_SECS: u64 = 15 * 60;
+/// 外部命令行短暂失败（如网络超时 / 临时错误）的最小重试退避：60 秒。
+pub const FAILURE_RETRY_COOLDOWN_SECS: u64 = 60;
 /// 自动刷新随机抖动上限：180 秒（3 分钟）。
 pub const AUTO_REFRESH_MAX_JITTER_SECS: u64 = 180;
 /// 429 限流指数退避阶梯：1 小时 -> 6 小时 -> 24 小时。
@@ -35,7 +37,7 @@ pub const STATE_FILE_NAME: &str = "state.json";
 const LOCK_FILE_NAME: &str = "probe.lock";
 
 /// 当前支持 Tier-1 官方公开 CLI 探针的 Provider 列表。
-pub const KNOWN_TIER1_PROVIDERS: &[&str] = &["antigravity"];
+pub const KNOWN_TIER1_PROVIDERS: &[&str] = &["antigravity", "codex"];
 
 pub fn is_known_tier1_provider(provider: &str) -> bool {
     KNOWN_TIER1_PROVIDERS.contains(&provider)
@@ -342,11 +344,24 @@ pub fn record_non_breaker_failure(
     state: &mut Tier1ProviderState,
     availability: QuotaAvailability,
     error_code: &str,
+    now: u64,
 ) {
     if state.cached_windows.is_empty() {
         state.last_availability = availability;
     }
     state.last_error_code = Some(error_code.to_string());
+    // 仅当实际命中了外部服务端（成功 / 429 / 403）才保持 >=15 分钟或长期锁；
+    // 本机未找到 CLI / 未登录 / 平台不支持不进入 15 分钟冷却，超时或临时错误缩短为 60 秒退避（同时保留 next_auto_refresh_at 不变）。
+    match availability {
+        QuotaAvailability::CliNotFound
+        | QuotaAvailability::NeedsLogin
+        | QuotaAvailability::UnsupportedPlatform => {
+            state.cooldown_until = None;
+        }
+        _ => {
+            state.cooldown_until = Some(now.saturating_add(FAILURE_RETRY_COOLDOWN_SECS));
+        }
+    }
 }
 
 pub fn reset_provider_breaker(state: &mut Tier1ProviderState, now: u64) {

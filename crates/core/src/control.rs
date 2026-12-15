@@ -222,6 +222,8 @@ pub enum Request {
         target: String,
         action: crate::agent_quota::RemoteQuotaControlAction,
     },
+    /// 无损安装或修复本机 Claude Code `statusLine` 只读配额采集脚本（串联原有命令）
+    QuotaInstallClaudeStatusline,
     /// 外置加密同步与自托管二次验证指令（AME-1997）
     SyncCommand {
         request: crate::external_sync::SyncRpcRequest,
@@ -405,6 +407,9 @@ pub enum Reply {
     },
     QuotaRemoteControl {
         result: crate::agent_quota::RemoteQuotaControlResult,
+    },
+    QuotaClaudeInstall {
+        report: crate::agent_quota::ClaudeStatusLineInstallReport,
     },
     SyncResult {
         response: crate::external_sync::SyncRpcResponse,
@@ -970,6 +975,14 @@ async fn handle_with_ctx<S: AsyncRead + AsyncWrite + Unpin>(stream: S, ctx: Serv
                 .remote_quota_control(&target, action)
                 .await
                 .map(|result| Reply::QuotaRemoteControl { result });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::QuotaInstallClaudeStatusline => {
+            let reply = node
+                .host
+                .agent_quota
+                .install_claude_statusline()
+                .map(|report| Reply::QuotaClaudeInstall { report });
             send(&mut w, &reply_or_error(reply)).await?;
         }
         Request::SyncCommand { request } => {

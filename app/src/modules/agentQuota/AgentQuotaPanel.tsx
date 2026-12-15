@@ -72,10 +72,11 @@ export default function AgentQuotaPanel({
   const [error, setError] = useState<string | null>(null);
   const [groupBy, setGroupBy] = useState<QuotaGroupBy>("device");
   const [showSettingsAndGuide, setShowSettingsAndGuide] = useState(false);
-  const [confirmTier1, setConfirmTier1] = useState(false);
+  const [confirmTier1, setConfirmTier1] = useState<"antigravity" | "codex" | null>(null);
   const [confirmRemoteTier1, setConfirmRemoteTier1] = useState<{
     endpointId: string;
     deviceName: string;
+    provider: "antigravity" | "codex";
   } | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -139,20 +140,65 @@ export default function AgentQuotaPanel({
     return () => window.clearInterval(timer);
   }, [autoRefreshEnabled, fetchOverview]);
 
-  const handleSetTier1 = async (next: boolean) => {
+  const handleSetTier1 = async (provider: "antigravity" | "codex", next: boolean) => {
     setMutating(true);
     try {
-      await api.agentQuotaSetProviderEnabled("antigravity", next);
+      await api.agentQuotaSetProviderEnabled(provider, next);
+      const label = provider === "codex" ? "Codex" : "Antigravity";
       toast.success(
         next
-          ? t("已显式授权 Antigravity 官方 CLI 探针（仍受 15 分钟冷却与熔断保护）")
-          : t("已关闭 Antigravity 官方 CLI 探针授权"),
+          ? t("已显式授权 {{provider}} 官方 CLI 探针（仍受 15 分钟冷却与熔断保护）", {
+              provider: label,
+            })
+          : t("已关闭 {{provider}} 官方 CLI 探针授权", { provider: label }),
       );
-      await fetchOverview(false, "cached_only");
+      await fetchOverview(next, next ? "manual" : "cached_only");
     } catch (e) {
       toast.error(String(e));
     } finally {
       setMutating(false);
+    }
+  };
+
+  const handleInstallClaudeStatusline = async (
+    endpointId: string | null,
+    deviceName: string,
+  ) => {
+    if (endpointId) {
+      setBusyPeerId(endpointId);
+    } else {
+      setMutating(true);
+    }
+    try {
+      if (endpointId) {
+        const res = await api.agentQuotaRemoteControl(endpointId, {
+          op: "install_claude_statusline",
+        });
+        const chained = res.claude_install?.chained_existing ?? false;
+        toast.success(
+          chained
+            ? t("已在「{{name}}」无损配置 Claude 采集钩子（已保留串联原命令）", {
+                name: deviceName,
+              })
+            : t("已在「{{name}}」配置 Claude Code 配额采集钩子", { name: deviceName }),
+        );
+      } else {
+        const rep = await api.agentQuotaInstallClaudeStatusline();
+        toast.success(
+          rep.chained_existing
+            ? t("已无损安装本机 Claude 配额采集钩子（已保留串联原有 statusLine 命令）")
+            : t("已在本机安装 Claude Code 配额采集钩子，下次交互自动生效"),
+        );
+      }
+      await fetchOverview(false, "cached_only");
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      if (endpointId) {
+        setBusyPeerId(null);
+      } else {
+        setMutating(false);
+      }
     }
   };
 
@@ -275,24 +321,28 @@ export default function AgentQuotaPanel({
   const handleRemoteAuthorizeTier1 = async (
     endpointId: string,
     deviceName: string,
+    provider: "antigravity" | "codex",
   ) => {
     setBusyPeerId(endpointId);
+    const label = provider === "codex" ? "Codex" : "Antigravity";
     try {
       const res = await api.agentQuotaRemoteControl(endpointId, {
         op: "set_tier1_provider",
-        provider: "antigravity",
+        provider,
         enabled: true,
       });
       if (res.refresh_outcome.skipped_reasons.length > 0) {
         toast.notice(
-          t("已在「{{name}}」授权 Antigravity 探针，但本次刷新受护栏跳过", {
+          t("已在「{{name}}」授权 {{provider}} 探针，但本次刷新受护栏跳过", {
             name: deviceName,
+            provider: label,
           }),
         );
       } else {
         toast.success(
-          t("已在「{{name}}」授权并探测 Antigravity 官方 CLI", {
+          t("已在「{{name}}」授权并探测 {{provider}} 官方 CLI", {
             name: deviceName,
+            provider: label,
           }),
         );
       }
@@ -424,6 +474,8 @@ export default function AgentQuotaPanel({
   const badge = moduleStateBadge(mod);
   const agyAuthorized =
     overview?.config.tier1_providers?.antigravity?.enabled ?? false;
+  const codexAuthorized =
+    overview?.config.tier1_providers?.codex?.enabled ?? false;
   const currentIntervalMins = Math.max(
     15,
     Math.round((overview?.config.auto_refresh_interval_secs ?? 900) / 60),
@@ -587,7 +639,7 @@ export default function AgentQuotaPanel({
                   </div>
                   <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
                     {t(
-                      "仅通过受限子进程调用官方 CLI（关闭 stdin、禁用自动更新与自动弹窗、10 秒硬超时），强制 >=15 分钟冷却与 403/429 瞬时熔断，零自动重试。",
+                      "仅通过受限子进程调用官方 CLI（关闭 stdin、禁用自动更新与自动弹窗、30 秒硬超时并继承系统代理），强制 >=15 分钟成功冷却与 403/429 瞬时熔断，零自动重试。",
                     )}
                   </p>
                 </div>
@@ -597,9 +649,45 @@ export default function AgentQuotaPanel({
                   onChange={(next) => {
                     if (mutating) return;
                     if (next && !agyAuthorized) {
-                      setConfirmTier1(true);
+                      setConfirmTier1("antigravity");
                     } else {
-                      void handleSetTier1(false);
+                      void handleSetTier1("antigravity", false);
+                    }
+                  }}
+                >
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                  </Switch.Content>
+                </Switch>
+              </div>
+
+              <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted-surface/40 p-3.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">
+                      {t("Codex 官方 CLI 订阅探针（codex app-server）")}
+                    </span>
+                    <Badge variant={codexAuthorized ? "success" : "outline"}>
+                      {codexAuthorized ? t("已授权") : t("默认关闭")}
+                    </Badge>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                    {t(
+                      "当本机尚未运行新会话写日志时，通过官方 `codex app-server --stdio` 只读读取订阅 5h/7d 限额（ChatGPT 订阅账号适用，30 秒硬超时，遵循 >=15 分钟冷却与熔断保护）。",
+                    )}
+                  </p>
+                </div>
+                <Switch
+                  aria-label={t("授权 Codex 官方 CLI 探针")}
+                  isSelected={codexAuthorized}
+                  onChange={(next) => {
+                    if (mutating) return;
+                    if (next && !codexAuthorized) {
+                      setConfirmTier1("codex");
+                    } else {
+                      void handleSetTier1("codex", false);
                     }
                   }}
                 >
@@ -693,6 +781,15 @@ export default function AgentQuotaPanel({
                 </div>
 
                 <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    disabled={mutating}
+                    onPress={() => void handleInstallClaudeStatusline(null, "")}
+                  >
+                    {t("在本机一键无损配置 Claude 采集")}
+                  </Button>
                   <Button
                     type="button"
                     size="sm"
@@ -902,6 +999,7 @@ export default function AgentQuotaPanel({
                                 setConfirmRemoteTier1({
                                   endpointId: peer.endpoint_id,
                                   deviceName: peer.device_name,
+                                  provider: "antigravity",
                                 })
                               }
                             >
@@ -1070,14 +1168,24 @@ export default function AgentQuotaPanel({
                             ? void handleResetBreaker(p)
                             : void handleRemoteResetBreaker(snap.endpoint_id, p)
                         }
-                        onAuthorizeTier1={() =>
-                          setConfirmRemoteTier1({
-                            endpointId: snap.endpoint_id,
-                            deviceName: snap.device_name,
-                          })
+                        onAuthorizeTier1={(provider) => {
+                          if (snap.is_local) {
+                            setConfirmTier1(provider);
+                          } else {
+                            setConfirmRemoteTier1({
+                              endpointId: snap.endpoint_id,
+                              deviceName: snap.device_name,
+                              provider,
+                            });
+                          }
+                        }}
+                        onInstallClaudeStatusline={() =>
+                          void handleInstallClaudeStatusline(
+                            snap.is_local ? null : snap.endpoint_id,
+                            snap.device_name,
+                          )
                         }
                         onOpenClaudeGuide={() => setShowSettingsAndGuide(true)}
-                        onOpenGuardSettings={() => setShowSettingsAndGuide(true)}
                       />
                     );
                   })}
@@ -1101,8 +1209,11 @@ export default function AgentQuotaPanel({
                 "p2pcli quota list --all --json",
                 "p2pcli quota list --all --refresh",
                 "p2pcli quota allow antigravity",
+                "p2pcli quota allow codex",
+                "p2pcli quota setup claude",
                 "p2pcli quota remote enable <device>",
                 "p2pcli quota remote allow <device> antigravity",
+                "p2pcli quota remote setup-claude <device>",
                 "p2pcli quota guide claude",
               ].join("\n")}
             </pre>
@@ -1149,27 +1260,34 @@ export default function AgentQuotaPanel({
           <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>
-                {t("确认授权 Antigravity 官方 CLI 探针？")}
+                {confirmTier1 === "codex"
+                  ? t("确认授权 Codex 官方 CLI 订阅探针？")
+                  : t("确认授权 Antigravity 官方 CLI 探针？")}
               </AlertDialogTitle>
               <AlertDialogDescription>
-                {t(
-                  "授权后将仅在您手动点击刷新（或额外开启低频前景刷新）时调用官方 `agy usage --json`（关闭 stdin、禁用自动更新、10s 硬超时）。系统强制 15 分钟冷却与 403/429 瞬时熔断且绝不自动重试，绝不读取 OAuth 令牌或 Cookie。",
-                )}
+                {confirmTier1 === "codex"
+                  ? t(
+                      "授权后将仅在您手动点击刷新时调用官方 `codex app-server` 读取订阅限额（30s 硬超时，强制 15 分钟冷却与 403/429 瞬时熔断），绝不读取 auth.json 令牌，API Key 模式不会消耗订阅配额。",
+                    )
+                  : t(
+                      "授权后将仅在您手动点击刷新（或额外开启低频前景刷新）时调用官方 `agy usage --json`（关闭 stdin、禁用自动更新、30s 硬超时并继承系统代理）。系统强制 15 分钟冷却与 403/429 瞬时熔断且绝不自动重试，绝不读取 OAuth 令牌或 Cookie。",
+                    )}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
               <Button
                 type="button"
                 variant="outline"
-                onPress={() => setConfirmTier1(false)}
+                onPress={() => setConfirmTier1(null)}
               >
                 {t("取消")}
               </Button>
               <Button
                 type="button"
                 onPress={() => {
-                  setConfirmTier1(false);
-                  void handleSetTier1(true);
+                  const prov = confirmTier1;
+                  setConfirmTier1(null);
+                  void handleSetTier1(prov, true);
                 }}
               >
                 {t("确认授权")}
@@ -1184,14 +1302,22 @@ export default function AgentQuotaPanel({
           <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>
-                {t("确认在远端「{{name}}」授权 Antigravity 官方 CLI 探针？", {
-                  name: confirmRemoteTier1.deviceName,
-                })}
+                {confirmRemoteTier1.provider === "codex"
+                  ? t("确认在远端「{{name}}」授权 Codex 官方 CLI 探针？", {
+                      name: confirmRemoteTier1.deviceName,
+                    })
+                  : t("确认在远端「{{name}}」授权 Antigravity 官方 CLI 探针？", {
+                      name: confirmRemoteTier1.deviceName,
+                    })}
               </AlertDialogTitle>
               <AlertDialogDescription>
-                {t(
-                  "授权后将通知对方设备仅在您手动点击刷新时调用官方 `agy usage --json`（关闭 stdin、禁用自动更新、10s 硬超时），同样强制 15 分钟冷却与 403/429 瞬时熔断，绝不读取 OAuth 令牌或 Cookie。",
-                )}
+                {confirmRemoteTier1.provider === "codex"
+                  ? t(
+                      "授权后将通知对方设备在手动刷新时调用官方 `codex app-server` 读取订阅限额（30s 硬超时、15 分钟冷却与 403/429 熔断保护），绝不读取本地凭证文件。",
+                    )
+                  : t(
+                      "授权后将通知对方设备仅在您手动点击刷新时调用官方 `agy usage --json`（关闭 stdin、禁用自动更新、30s 硬超时），同样强制 15 分钟冷却与 403/429 瞬时熔断，绝不读取 OAuth 令牌或 Cookie。",
+                    )}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
@@ -1210,6 +1336,7 @@ export default function AgentQuotaPanel({
                   void handleRemoteAuthorizeTier1(
                     target.endpointId,
                     target.deviceName,
+                    target.provider,
                   );
                 }}
               >
