@@ -937,3 +937,86 @@ mod host_loopback {
         let _ = std::fs::remove_dir_all(&upg_dir);
     }
 }
+
+#[test]
+fn quota_probe_and_remote_control_wire_backward_and_forward_compat() {
+    use p2pcli_core::agent_quota::{
+        AgentQuotaProbeResponse, RemotePeerQuotaProbeState, RemotePeerQuotaStatus,
+        RemoteQuotaControlAction, RemoteQuotaControlResult,
+    };
+
+    // 1. 旧版 AgentQuotaProbeResponse（无 supports_remote_control / tier1_antigravity_authorized）向后兼容
+    let legacy_probe_json = r#"{
+        "v": 1,
+        "endpoint_id": "ep-old",
+        "device_name": "OldMac",
+        "platform": "macos",
+        "generated_at": 1797261000,
+        "snapshots": []
+    }"#;
+    let probe: AgentQuotaProbeResponse = serde_json::from_str(legacy_probe_json).unwrap();
+    assert!(!probe.supports_remote_control);
+    assert!(!probe.tier1_antigravity_authorized);
+
+    // 2. 旧版 RemotePeerQuotaStatus（无新增管理/版本字段）向后兼容
+    let legacy_peer_status_json = r#"{
+        "endpoint_id": "ep-old",
+        "device_name": "OldMac",
+        "platform": "macos",
+        "state": "module_disabled",
+        "snapshot_count": 0,
+        "collected_at": 1797261000
+    }"#;
+    let status: RemotePeerQuotaStatus = serde_json::from_str(legacy_peer_status_json).unwrap();
+    assert_eq!(status.state, RemotePeerQuotaProbeState::ModuleDisabled);
+    assert!(!status.trusted);
+    assert!(!status.can_remote_manage);
+    assert_eq!(status.remote_version, None);
+    assert_eq!(status.remote_channel, None);
+    assert!(!status.tier1_antigravity_authorized);
+
+    // 3. ALPN_PRESENCE RemoteQuotaControl 请求与响应往返
+    let reqs = [
+        PresenceReq::RemoteQuotaControl {
+            action: RemoteQuotaControlAction::EnableModule,
+        },
+        PresenceReq::RemoteQuotaControl {
+            action: RemoteQuotaControlAction::SetTier1Provider {
+                provider: "antigravity".into(),
+                enabled: true,
+            },
+        },
+        PresenceReq::RemoteQuotaControl {
+            action: RemoteQuotaControlAction::RefreshManual {
+                provider: Some("antigravity".into()),
+            },
+        },
+        PresenceReq::RemoteQuotaControl {
+            action: RemoteQuotaControlAction::ResetBreaker {
+                provider: "antigravity".into(),
+            },
+        },
+    ];
+    for req in reqs {
+        let s = serde_json::to_string(&req).unwrap();
+        let back: PresenceReq = serde_json::from_str(&s).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    let resp = PresenceResp::RemoteQuotaControl {
+        result: RemoteQuotaControlResult {
+            ok: true,
+            module_enabled: true,
+            ..Default::default()
+        },
+    };
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    let resp_back: PresenceResp = serde_json::from_str(&resp_json).unwrap();
+    assert_eq!(
+        serde_json::to_value(&resp_back).unwrap(),
+        serde_json::to_value(&resp).unwrap()
+    );
+}

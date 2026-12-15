@@ -6,12 +6,15 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  bucketHasActiveQuota,
   clampPercent,
   groupQuotaSnapshots,
   groupWindowsByModelGroup,
   hasActiveBreaker,
+  orderDeviceBucketsForDisplay,
   quotaBarSeverity,
   summarizePeerProbeCounts,
+  summarizePeerProbeDetails,
 } from "../app/src/modules/agentQuota/quotaHelpers.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -103,6 +106,48 @@ test("quota helper severity thresholds, model groups, peer counts, and breaker c
   ]);
   assert.deepEqual(counts, { okCount: 1, skippedCount: 2, offlineCount: 1 });
 
+  const details = summarizePeerProbeDetails([
+    { endpoint_id: "1", device_name: "A", platform: "macos", state: "ok", snapshot_count: 2, collected_at: 1, trusted: true, can_remote_manage: true },
+    { endpoint_id: "2", device_name: "B", platform: "windows", state: "module_disabled", snapshot_count: 0, collected_at: 1, trusted: true, can_remote_manage: true },
+    { endpoint_id: "3", device_name: "C", platform: "linux", state: "module_disabled", snapshot_count: 0, collected_at: 1, trusted: false, can_remote_manage: false },
+    { endpoint_id: "4", device_name: "D", platform: "macos", state: "old_version_or_unsupported", snapshot_count: 0, collected_at: 1 },
+    { endpoint_id: "5", device_name: "E", platform: "windows", state: "offline", snapshot_count: 0, collected_at: 1 },
+  ]);
+  assert.deepEqual(details, {
+    okCount: 1,
+    disabledCount: 2,
+    legacyCount: 1,
+    notPairedCount: 0,
+    offlineCount: 1,
+    remoteManageableDisabledCount: 1,
+  });
+
+  const emptyLocalPlusActiveRemote = groupQuotaSnapshots(
+    [
+      makeSnap({
+        endpoint_id: "win-local",
+        device_name: "DESKTOP-Zhan99",
+        platform: "windows",
+        availability: "expired",
+        windows: [{ group: null, label: "5 小时", minutes: 300, used_percent: 0, resets_at: 100 }],
+        is_local: true,
+      }),
+      makeSnap({
+        endpoint_id: "mac-remote",
+        device_name: "M2Canary",
+        platform: "macos",
+        availability: "ok",
+        is_local: false,
+      }),
+    ],
+    "device",
+  );
+  assert.equal(emptyLocalPlusActiveRemote[0].isLocal, true);
+  assert.equal(bucketHasActiveQuota(emptyLocalPlusActiveRemote[0].items), false);
+  const reordered = orderDeviceBucketsForDisplay(emptyLocalPlusActiveRemote);
+  assert.equal(reordered[0].title, "M2Canary");
+  assert.equal(reordered[1].title, "DESKTOP-Zhan99");
+
   assert.equal(
     hasActiveBreaker(
       {
@@ -140,6 +185,7 @@ test("AgentQuotaPanel honors HeroUI conditional AlertDialog and zero isDisabled 
 
   assert.doesNotMatch(panelSrc, /<Switch[\s\S]*?isDisabled/);
   assert.match(panelSrc, /\{confirmTier1\s*&&\s*\([\s\S]*?<AlertDialog\s+open/);
+  assert.match(panelSrc, /\{confirmRemoteTier1\s*&&\s*\([\s\S]*?<AlertDialog\s+open/);
   assert.match(panelSrc, /\{confirmPurge\s*&&\s*\([\s\S]*?<AlertDialog\s+open/);
   assert.match(cardSrc, /\{confirmReset\s*&&\s*\([\s\S]*?<AlertDialog\s+open/);
 });

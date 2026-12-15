@@ -159,6 +159,79 @@ export function summarizePeerProbeCounts(peers: RemotePeerQuotaStatus[]): {
   return { okCount, skippedCount, offlineCount };
 }
 
+export interface PeerProbeDetailCounts {
+  okCount: number;
+  disabledCount: number;
+  legacyCount: number;
+  notPairedCount: number;
+  offlineCount: number;
+  remoteManageableDisabledCount: number;
+}
+
+export function summarizePeerProbeDetails(
+  peers: RemotePeerQuotaStatus[],
+): PeerProbeDetailCounts {
+  let okCount = 0;
+  let disabledCount = 0;
+  let legacyCount = 0;
+  let notPairedCount = 0;
+  let offlineCount = 0;
+  let remoteManageableDisabledCount = 0;
+  for (const p of peers) {
+    switch (p.state) {
+      case "ok":
+        okCount += 1;
+        break;
+      case "module_disabled":
+        disabledCount += 1;
+        if (p.can_remote_manage) {
+          remoteManageableDisabledCount += 1;
+        }
+        break;
+      case "old_version_or_unsupported":
+        legacyCount += 1;
+        break;
+      case "not_paired":
+        notPairedCount += 1;
+        break;
+      default:
+        offlineCount += 1;
+        break;
+    }
+  }
+  return {
+    okCount,
+    disabledCount,
+    legacyCount,
+    notPairedCount,
+    offlineCount,
+    remoteManageableDisabledCount,
+  };
+}
+
+export function bucketHasActiveQuota(items: AgentQuotaSnapshot[]): boolean {
+  return items.some(
+    (s) =>
+      s.availability === "ok" ||
+      (s.windows.length > 0 && s.availability !== "expired"),
+  );
+}
+
+export function orderDeviceBucketsForDisplay(
+  buckets: QuotaGroupBucket[],
+): QuotaGroupBucket[] {
+  const active: QuotaGroupBucket[] = [];
+  const inactive: QuotaGroupBucket[] = [];
+  for (const bucket of buckets) {
+    if (bucketHasActiveQuota(bucket.items)) {
+      active.push(bucket);
+    } else {
+      inactive.push(bucket);
+    }
+  }
+  return [...active, ...inactive];
+}
+
 export function hasActiveBreaker(overview: QuotaOverview | null, nowSecs: number): boolean {
   if (!overview) return false;
   return overview.snapshots.some((s) => {

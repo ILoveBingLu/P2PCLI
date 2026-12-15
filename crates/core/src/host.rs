@@ -883,23 +883,40 @@ impl Host {
                         }
                     }
                     PresenceReq::RelayShare { .. } => PresenceResp::NotPaired,
-                    // 可选子模块探针：仅当对方已配对/受信且本机已启用该模块时回应；未启用直接关流不泄漏
+                    // 可选子模块探针：仅当对方已配对/受信时回应；已配对但未启用时返回 available=false 以便区分「未启用」与「旧版本」
                     PresenceReq::ModuleProbe { module_id, payload }
                         if host.trust.contains(&remote) || host.paired.contains(&remote) =>
                     {
                         let Ok(id) = module_id.parse::<crate::modules::ModuleId>() else {
                             return;
                         };
-                        let Some(resp_payload) = host.modules.handle_probe(id, &owner, payload) else {
-                            return;
-                        };
-                        PresenceResp::ModuleProbe {
-                            module_id,
-                            available: true,
-                            payload: resp_payload,
+                        match host.modules.handle_probe(id, &owner, payload) {
+                            Some(resp_payload) => PresenceResp::ModuleProbe {
+                                module_id,
+                                available: true,
+                                payload: resp_payload,
+                            },
+                            None => PresenceResp::ModuleProbe {
+                                module_id,
+                                available: false,
+                                payload: None,
+                            },
                         }
                     }
                     PresenceReq::ModuleProbe { .. } => PresenceResp::NotPaired,
+                    PresenceReq::RemoteQuotaControl { action } if host.trust.contains(&remote) => {
+                        let is_revoked = host
+                            .node()
+                            .is_some_and(|n| n.external_sync.is_peer_revoked(&owner));
+                        if is_revoked {
+                            PresenceResp::NotPaired
+                        } else {
+                            PresenceResp::RemoteQuotaControl {
+                                result: host.handle_remote_quota_control(action).await,
+                            }
+                        }
+                    }
+                    PresenceReq::RemoteQuotaControl { .. } => PresenceResp::NotPaired,
                     PresenceReq::VersionInfo
                         if host.trust.contains(&remote) || host.paired.contains(&remote) =>
                     {
@@ -942,6 +959,119 @@ impl Host {
                     let _ = send.finish();
                 }
             });
+        }
+    }
+
+    async fn handle_remote_quota_control(
+        &self,
+        action: crate::agent_quota::RemoteQuotaControlAction,
+    ) -> crate::agent_quota::RemoteQuotaControlResult {
+        use crate::agent_quota::{
+            RefreshOutcome, RefreshTrigger, RemoteQuotaControlAction, RemoteQuotaControlResult,
+        };
+        use crate::modules::ModuleId;
+
+        let err_result = |module_enabled: bool, msg: String| RemoteQuotaControlResult {
+            ok: false,
+            module_enabled,
+            config: None,
+            snapshots: Vec::new(),
+            refresh_outcome: RefreshOutcome::default(),
+            error: Some(msg),
+        };
+
+        let snapshot_result = |snapshots, config, refresh_outcome| RemoteQuotaControlResult {
+            ok: true,
+            module_enabled: true,
+            config: Some(config),
+            snapshots,
+            refresh_outcome,
+            error: None,
+        };
+
+        match action {
+            RemoteQuotaControlAction::EnableModule => {
+                if let Err(e) =
+                    self.modules
+                        .set_module_enabled_with_ack(ModuleId::AgentQuota, true, Some(true))
+                {
+                    return err_result(
+                        self.modules.is_enabled(ModuleId::AgentQuota),
+                        format!("{e:#}"),
+                    );
+                }
+                match self
+                    .agent_quota
+                    .local_snapshots(false, RefreshTrigger::CachedOnly, None)
+                    .await
+                {
+                    Ok((snapshots, config, refresh_outcome)) => {
+                        snapshot_result(snapshots, config, refresh_outcome)
+                    }
+                    Err(e) => err_result(true, format!("{e:#}")),
+                }
+            }
+            RemoteQuotaControlAction::SetTier1Provider { provider, enabled } => {
+                if !self.modules.is_enabled(ModuleId::AgentQuota) {
+                    return err_result(
+                        false,
+                        "对方设备尚未启用「跨机 Agent 配额总览」可选子模块".into(),
+                    );
+                }
+                if let Err(e) = self.agent_quota.set_provider_enabled(&provider, enabled) {
+                    return err_result(true, format!("{e:#}"));
+                }
+                let trigger = if enabled {
+                    RefreshTrigger::Manual
+                } else {
+                    RefreshTrigger::CachedOnly
+                };
+                match self.agent_quota.local_snapshots(enabled, trigger, None).await {
+                    Ok((snapshots, config, refresh_outcome)) => {
+                        snapshot_result(snapshots, config, refresh_outcome)
+                    }
+                    Err(e) => err_result(true, format!("{e:#}")),
+                }
+            }
+            RemoteQuotaControlAction::RefreshManual { provider } => {
+                if !self.modules.is_enabled(ModuleId::AgentQuota) {
+                    return err_result(
+                        false,
+                        "对方设备尚未启用「跨机 Agent 配额总览」可选子模块".into(),
+                    );
+                }
+                match self
+                    .agent_quota
+                    .local_snapshots(true, RefreshTrigger::Manual, provider.as_deref())
+                    .await
+                {
+                    Ok((snapshots, config, refresh_outcome)) => {
+                        snapshot_result(snapshots, config, refresh_outcome)
+                    }
+                    Err(e) => err_result(true, format!("{e:#}")),
+                }
+            }
+            RemoteQuotaControlAction::ResetBreaker { provider } => {
+                if !self.modules.is_enabled(ModuleId::AgentQuota) {
+                    return err_result(
+                        false,
+                        "对方设备尚未启用「跨机 Agent 配额总览」可选子模块".into(),
+                    );
+                }
+                if let Err(e) = self.agent_quota.reset_breaker(&provider) {
+                    return err_result(true, format!("{e:#}"));
+                }
+                match self
+                    .agent_quota
+                    .local_snapshots(false, RefreshTrigger::CachedOnly, None)
+                    .await
+                {
+                    Ok((snapshots, config, refresh_outcome)) => {
+                        snapshot_result(snapshots, config, refresh_outcome)
+                    }
+                    Err(e) => err_result(true, format!("{e:#}")),
+                }
+            }
         }
     }
 

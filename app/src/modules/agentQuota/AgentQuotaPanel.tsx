@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Switch } from "@heroui/react";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -9,6 +10,7 @@ import {
   Gauge,
   Laptop,
   LoaderCircle,
+  Power,
   PowerOff,
   RefreshCw,
   Settings2,
@@ -20,9 +22,11 @@ import {
 import {
   api,
   formatSize,
+  platformLabel,
   type ClaudeStatusLineGuide,
   type QuotaOverview,
   type RefreshTrigger,
+  type RemotePeerQuotaStatus,
 } from "../../api";
 import type { ModulePanelProps } from "../registry";
 import { moduleStateBadge } from "../ModuleSlotOverview";
@@ -42,8 +46,10 @@ import { toast } from "@/components/ui/toast";
 import { t, tr } from "@/i18n";
 import { QuotaCard } from "./QuotaCard";
 import {
+  bucketHasActiveQuota,
   groupQuotaSnapshots,
-  summarizePeerProbeCounts,
+  orderDeviceBucketsForDisplay,
+  summarizePeerProbeDetails,
   type QuotaGroupBy,
 } from "./quotaHelpers";
 
@@ -66,8 +72,16 @@ export default function AgentQuotaPanel({
   const [groupBy, setGroupBy] = useState<QuotaGroupBy>("device");
   const [showSettingsAndGuide, setShowSettingsAndGuide] = useState(false);
   const [confirmTier1, setConfirmTier1] = useState(false);
+  const [confirmRemoteTier1, setConfirmRemoteTier1] = useState<{
+    endpointId: string;
+    deviceName: string;
+  } | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [busyPeerId, setBusyPeerId] = useState<string | null>(null);
+  const [batchEnabling, setBatchEnabling] = useState(false);
+  const [showPeersCard, setShowPeersCard] = useState<boolean | null>(null);
+  const [expandEmptyLocal, setExpandEmptyLocal] = useState(false);
   const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000));
 
   const fetchOverview = useCallback(
@@ -173,6 +187,173 @@ export default function AgentQuotaPanel({
     }
   };
 
+  const handleRemoteEnable = async (peer: RemotePeerQuotaStatus) => {
+    setBusyPeerId(peer.endpoint_id);
+    try {
+      const res = await api.agentQuotaRemoteControl(peer.endpoint_id, {
+        op: "enable_module",
+      });
+      toast.success(
+        t("已在「{{name}}」远程开启跨机配额总览（获取 {{count}} 项）", {
+          name: peer.device_name,
+          count: res.snapshots.length,
+        }),
+      );
+      await fetchOverview(false, "cached_only");
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusyPeerId(null);
+    }
+  };
+
+  const handleRemoteEnableAll = async () => {
+    const targets = (overview?.peers ?? []).filter(
+      (p) => p.state === "module_disabled" && p.can_remote_manage,
+    );
+    if (targets.length === 0) return;
+    setBatchEnabling(true);
+    let succeeded = 0;
+    let failed = 0;
+    let lastError = "";
+    try {
+      for (const peer of targets) {
+        try {
+          await api.agentQuotaRemoteControl(peer.endpoint_id, {
+            op: "enable_module",
+          });
+          succeeded += 1;
+        } catch (e) {
+          failed += 1;
+          lastError = String(e);
+        }
+      }
+      if (succeeded > 0 && failed === 0) {
+        toast.success(t("已为 {{count}} 台受信远端开启配额模块", { count: succeeded }));
+      } else if (succeeded > 0) {
+        toast.notice(
+          t("已开启 {{ok}} 台远端，{{fail}} 台失败：{{err}}", {
+            ok: succeeded,
+            fail: failed,
+            err: lastError,
+          }),
+        );
+      } else if (failed > 0) {
+        toast.error(lastError);
+      }
+      await fetchOverview(false, "cached_only");
+    } finally {
+      setBatchEnabling(false);
+    }
+  };
+
+  const handleRemoteRefresh = async (peer: RemotePeerQuotaStatus) => {
+    setBusyPeerId(peer.endpoint_id);
+    try {
+      const res = await api.agentQuotaRemoteControl(peer.endpoint_id, {
+        op: "refresh_manual",
+        provider: null,
+      });
+      if (res.refresh_outcome.skipped_reasons.length > 0) {
+        toast.notice(
+          t("「{{name}}」部分探针受防封号护栏跳过（冷却期 / 熔断 / 未授权）", {
+            name: peer.device_name,
+          }),
+        );
+      } else {
+        toast.success(t("已刷新「{{name}}」配额快照", { name: peer.device_name }));
+      }
+      await fetchOverview(false, "cached_only");
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusyPeerId(null);
+    }
+  };
+
+  const handleRemoteAuthorizeTier1 = async (
+    endpointId: string,
+    deviceName: string,
+  ) => {
+    setBusyPeerId(endpointId);
+    try {
+      const res = await api.agentQuotaRemoteControl(endpointId, {
+        op: "set_tier1_provider",
+        provider: "antigravity",
+        enabled: true,
+      });
+      if (res.refresh_outcome.skipped_reasons.length > 0) {
+        toast.notice(
+          t("已在「{{name}}」授权 Antigravity 探针，但本次刷新受护栏跳过", {
+            name: deviceName,
+          }),
+        );
+      } else {
+        toast.success(
+          t("已在「{{name}}」授权并探测 Antigravity 官方 CLI", {
+            name: deviceName,
+          }),
+        );
+      }
+      await fetchOverview(false, "cached_only");
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusyPeerId(null);
+    }
+  };
+
+  const handleRemoteResetBreaker = async (endpointId: string, provider: string) => {
+    setBusyPeerId(endpointId);
+    try {
+      await api.agentQuotaRemoteControl(endpointId, {
+        op: "reset_breaker",
+        provider,
+      });
+      toast.success(t("已手动解除「{{provider}}」熔断状态", { provider }));
+      await fetchOverview(false, "cached_only");
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusyPeerId(null);
+    }
+  };
+
+  const handleNotifyUpdate = async (peer: RemotePeerQuotaStatus) => {
+    setBusyPeerId(peer.endpoint_id);
+    try {
+      const res = await api.versionSyncNotify({
+        target: peer.endpoint_id,
+        force: false,
+        allowChannelMismatch: false,
+        queueOffline: true,
+      });
+      const first = res.results[0];
+      if (!first) {
+        toast.notice(t("未返回发送结果，请确认设备处于可连通状态"));
+      } else if (first.outcome === "notified") {
+        toast.success(t("已向 {{name}} 推送版本更新提醒", { name: peer.device_name }));
+      } else if (first.outcome === "offline_queued") {
+        toast.notice(t("已排队等待「{{name}}」上线后补发更新提醒", { name: peer.device_name }));
+      } else {
+        toast.notice(
+          first.detail ||
+            t("版本提醒结果：{{outcome}}", { outcome: first.outcome }),
+        );
+      }
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusyPeerId(null);
+    }
+  };
+
+  const copyLegacyUpgradeGuide = async (peer: RemotePeerQuotaStatus) => {
+    const snippet =
+      "# 请在对方设备升级 P2PCLI Canary 至最新版：https://github.com/ILoveBingLu/P2PCLI/releases/tag/canary";
+    await copySnippet(`upgrade-${peer.endpoint_id}`, snippet);
+  };
+
   const copySnippet = async (id: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -190,10 +371,46 @@ export default function AgentQuotaPanel({
     () => groupQuotaSnapshots(overview?.snapshots ?? [], groupBy),
     [overview?.snapshots, groupBy],
   );
-  const peerSummary = useMemo(
-    () => summarizePeerProbeCounts(overview?.peers ?? []),
+  const displayBuckets = useMemo(
+    () =>
+      groupBy === "device"
+        ? orderDeviceBucketsForDisplay(groupedBuckets)
+        : groupedBuckets,
+    [groupedBuckets, groupBy],
+  );
+  const peerDetails = useMemo(
+    () => summarizePeerProbeDetails(overview?.peers ?? []),
     [overview?.peers],
   );
+  const peerByEndpoint = useMemo(() => {
+    const map = new Map<string, RemotePeerQuotaStatus>();
+    for (const p of overview?.peers ?? []) {
+      map.set(p.endpoint_id, p);
+    }
+    return map;
+  }, [overview?.peers]);
+  const peersExpanded =
+    showPeersCard ??
+    (peerDetails.okCount === 0 ||
+      peerDetails.disabledCount > 0 ||
+      peerDetails.legacyCount > 0 ||
+      peerDetails.notPairedCount > 0);
+  const localDeviceBucket = useMemo(
+    () =>
+      groupBy === "device"
+        ? displayBuckets.find((b) => b.isLocal) ?? null
+        : null,
+    [displayBuckets, groupBy],
+  );
+  const hasActiveRemoteBucket = useMemo(
+    () =>
+      groupBy === "device" &&
+      displayBuckets.some((b) => !b.isLocal && bucketHasActiveQuota(b.items)),
+    [displayBuckets, groupBy],
+  );
+  const localHasActiveQuota = localDeviceBucket
+    ? bucketHasActiveQuota(localDeviceBucket.items)
+    : false;
 
   const badge = moduleStateBadge(mod);
   const agyAuthorized =
@@ -287,19 +504,33 @@ export default function AgentQuotaPanel({
             {overview && (
               <>
                 <Badge variant="outline">
-                  {t("已连通远端：{{count}} 台", { count: peerSummary.okCount })}
+                  {t("已连通远端：{{count}} 台", { count: peerDetails.okCount })}
                 </Badge>
-                {peerSummary.skippedCount > 0 && (
-                  <Badge variant="outline">
-                    {t("静默跳过（未启用/旧版）：{{count}} 台", {
-                      count: peerSummary.skippedCount,
+                {peerDetails.disabledCount > 0 && (
+                  <Badge variant="warning">
+                    {t("未启用模块：{{count}} 台", {
+                      count: peerDetails.disabledCount,
                     })}
                   </Badge>
                 )}
-                {peerSummary.offlineCount > 0 && (
+                {peerDetails.legacyCount > 0 && (
+                  <Badge variant="outline">
+                    {t("旧版未支持：{{count}} 台", {
+                      count: peerDetails.legacyCount,
+                    })}
+                  </Badge>
+                )}
+                {peerDetails.notPairedCount > 0 && (
+                  <Badge variant="outline">
+                    {t("未配对：{{count}} 台", {
+                      count: peerDetails.notPairedCount,
+                    })}
+                  </Badge>
+                )}
+                {peerDetails.offlineCount > 0 && (
                   <Badge variant="outline">
                     {t("离线设备：{{count}} 台", {
-                      count: peerSummary.offlineCount,
+                      count: peerDetails.offlineCount,
                     })}
                   </Badge>
                 )}
@@ -486,6 +717,223 @@ export default function AgentQuotaPanel({
         </div>
       )}
 
+      {/* 远端设备配额接入状态：清晰展示未启用、旧版、离线及一键远程开启 */}
+      {overview && overview.peers.length > 0 && (
+        <Card>
+          <CardHeader className="pb-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-sm">
+                  {t("远端设备配额接入状态")}
+                </CardTitle>
+                <Badge variant="secondary" className="text-[11px]">
+                  {t("共 {{count}} 台", { count: overview.peers.length })}
+                </Badge>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {peerDetails.remoteManageableDisabledCount > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={batchEnabling || busyPeerId !== null || refreshing}
+                    onPress={() => void handleRemoteEnableAll()}
+                  >
+                    <Power data-icon="inline-start" />
+                    {batchEnabling
+                      ? t("正在批量开启…")
+                      : t("一键开启全部受信远端（{{count}}）", {
+                          count: peerDetails.remoteManageableDisabledCount,
+                        })}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onPress={() => setShowPeersCard(!peersExpanded)}
+                >
+                  {peersExpanded ? t("收起") : t("展开明细")}
+                  {peersExpanded ? (
+                    <ChevronUp className="ml-1 size-3.5" />
+                  ) : (
+                    <ChevronDown className="ml-1 size-3.5" />
+                  )}
+                </Button>
+              </div>
+            </div>
+          </CardHeader>
+
+          {peersExpanded && (
+            <CardContent className="flex flex-col gap-2 pt-0">
+              {overview.peers.map((peer) => {
+                const peerBusy = busyPeerId === peer.endpoint_id || batchEnabling;
+                return (
+                  <div
+                    key={peer.endpoint_id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted-surface/40 px-3 py-2.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-xs font-medium text-foreground">
+                          {peer.device_name}
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">
+                          {platformLabel(peer.platform)}
+                        </span>
+                        <span className="font-mono text-[10px] text-muted-foreground">
+                          {peer.endpoint_id.slice(0, 8)}
+                        </span>
+                        {peer.trusted ? (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                            {t("受信")}
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                            {t("未加信任")}
+                          </Badge>
+                        )}
+                        {peer.remote_version ? (
+                          <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
+                            {`v${peer.remote_version}`}
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                            {t("旧版（未上报版本）")}
+                          </Badge>
+                        )}
+                        {peer.state === "ok" && (
+                          <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+                            {t("已接入（{{count}} 项）", { count: peer.snapshot_count })}
+                          </Badge>
+                        )}
+                        {peer.state === "module_disabled" && (
+                          <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                            {t("未启用模块")}
+                          </Badge>
+                        )}
+                        {peer.state === "old_version_or_unsupported" && (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                            {t("旧版未支持")}
+                          </Badge>
+                        )}
+                        {peer.state === "not_paired" && (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                            {t("未配对")}
+                          </Badge>
+                        )}
+                        {(peer.state === "offline" || peer.state === "error") && (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                            {peer.state === "offline" ? t("离线") : t("探针异常")}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                        {peer.state === "ok"
+                          ? peer.tier1_antigravity_authorized
+                            ? t("已同步实时/缓存配额快照（含 Antigravity 探针授权）")
+                            : t("已同步被动只读配额；若需查看 Antigravity，可授权官方 CLI 探针")
+                          : peer.state === "module_disabled"
+                            ? peer.can_remote_manage
+                              ? t("对方已升级且互为受信设备，支持直接一键远程开启「跨机 Agent 配额总览」。")
+                              : t("对方暂未启用此模块；请在对方设备的「设置 → 可选子模块」开启，或互加信任后远程开启。")
+                            : peer.state === "old_version_or_unsupported"
+                              ? peer.remote_version
+                                ? t("对方当前运行 v{{ver}}，尚未包含跨机配额能力，请先更新至最新 Canary。", {
+                                    ver: peer.remote_version,
+                                  })
+                                : t("对方运行的旧版 P2PCLI 尚未包含版本探查与跨机配额，请先在对方更新至最新 Canary。")
+                              : peer.state === "not_paired"
+                                ? t("本机尚未在对方配对或已撤销信任，无法读取其配额。")
+                                : peer.state === "offline"
+                                  ? t("设备当前离线或尚未建立连接，上线后点击「手动刷新」即可拉取。")
+                                  : t("远端探针执行异常，可稍后点击「手动刷新」重试。")}
+                      </p>
+                    </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {peer.state === "module_disabled" && peer.can_remote_manage && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          disabled={peerBusy || mutating}
+                          onPress={() => void handleRemoteEnable(peer)}
+                        >
+                          <Power data-icon="inline-start" />
+                          {t("一键远程开启")}
+                        </Button>
+                      )}
+                      {peer.state === "ok" && peer.can_remote_manage && (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={peerBusy || mutating || refreshing}
+                            onPress={() => void handleRemoteRefresh(peer)}
+                          >
+                            <RefreshCw
+                              data-icon="inline-start"
+                              className={peerBusy ? "animate-spin" : ""}
+                            />
+                            {t("刷新")}
+                          </Button>
+                          {!peer.tier1_antigravity_authorized && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={peerBusy || mutating}
+                              onPress={() =>
+                                setConfirmRemoteTier1({
+                                  endpointId: peer.endpoint_id,
+                                  deviceName: peer.device_name,
+                                })
+                              }
+                            >
+                              <Shield data-icon="inline-start" />
+                              {t("授权 Antigravity")}
+                            </Button>
+                          )}
+                        </>
+                      )}
+                      {peer.state === "old_version_or_unsupported" &&
+                        (peer.remote_version ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={peerBusy || mutating}
+                            onPress={() => void handleNotifyUpdate(peer)}
+                          >
+                            <ArrowUpCircle data-icon="inline-start" />
+                            {t("推送更新通知")}
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onPress={() => void copyLegacyUpgradeGuide(peer)}
+                          >
+                            {copiedId === `upgrade-${peer.endpoint_id}` ? (
+                              <Check data-icon="inline-start" />
+                            ) : (
+                              <Copy data-icon="inline-start" />
+                            )}
+                            {t("复制更新指引")}
+                          </Button>
+                        ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </CardContent>
+          )}
+        </Card>
+      )}
+
       {/* 主体看板区域 */}
       {loading && !overview ? (
         <div className="loading-state py-10" role="status">
@@ -494,41 +942,136 @@ export default function AgentQuotaPanel({
         </div>
       ) : (
         <div className="flex flex-col gap-5">
-          {groupedBuckets.map((bucket) => (
-            <section key={bucket.key} className="flex flex-col gap-2.5">
-              <div className="flex items-center gap-2 px-0.5">
-                {groupBy === "device" ? (
-                  <Laptop className="size-4 text-muted-foreground" aria-hidden="true" />
-                ) : null}
-                <h3 className="text-sm font-semibold text-foreground">{bucket.title}</h3>
-                {bucket.isLocal && (
-                  <Badge variant="secondary" className="text-[11px]">
-                    {t("当前设备")}
-                  </Badge>
-                )}
-                {bucket.subtitle && (
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {bucket.subtitle}
-                  </span>
-                )}
-              </div>
+          {groupBy === "device" &&
+            localDeviceBucket &&
+            !localHasActiveQuota &&
+            !hasActiveRemoteBucket &&
+            (overview?.peers.length ?? 0) > 0 && (
+              <Alert>
+                <AlertTriangle className="size-4" />
+                <AlertTitle>
+                  {t("当前设备与在线远端均未产生可展示的 AI 配额")}
+                </AlertTitle>
+                <AlertDescription className="text-xs">
+                  {t(
+                    "本机暂未检测到活跃 AI 配额（未安装对应工具或仅有过期记录）。请在上方「远端设备配额接入状态」一键开启受信设备，或先更新旧版远端至最新 Canary。",
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
 
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                {bucket.items.map((snap) => (
-                  <QuotaCard
-                    key={`${snap.endpoint_id}:${snap.agent_kind}`}
-                    snapshot={snap}
-                    nowSecs={nowSecs}
-                    showDeviceHeader={groupBy === "agent"}
-                    busy={mutating || refreshing}
-                    onResetBreaker={(p) => void handleResetBreaker(p)}
-                    onOpenClaudeGuide={() => setShowSettingsAndGuide(true)}
-                    onOpenGuardSettings={() => setShowSettingsAndGuide(true)}
-                  />
-                ))}
-              </div>
-            </section>
-          ))}
+          {displayBuckets.map((bucket) => {
+            const bucketActive = bucketHasActiveQuota(bucket.items);
+            const collapseEmptyLocal =
+              groupBy === "device" &&
+              Boolean(bucket.isLocal) &&
+              !bucketActive &&
+              hasActiveRemoteBucket &&
+              !expandEmptyLocal;
+
+            if (collapseEmptyLocal) {
+              return (
+                <div
+                  key={bucket.key}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-muted-surface/30 px-3.5 py-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Laptop className="size-4 text-muted-foreground" aria-hidden="true" />
+                    <span className="font-medium text-foreground">{bucket.title}</span>
+                    <Badge variant="secondary" className="text-[11px]">
+                      {t("当前设备")}
+                    </Badge>
+                    <span className="text-muted-foreground">
+                      {t("本机未检测到活跃 AI 配额（已折叠 {{count}} 项空闲/过期状态）", {
+                        count: bucket.items.length,
+                      })}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => setExpandEmptyLocal(true)}
+                  >
+                    {t("展开本机 {{count}} 项", { count: bucket.items.length })}
+                    <ChevronDown className="ml-1 size-3.5" />
+                  </Button>
+                </div>
+              );
+            }
+
+            return (
+              <section key={bucket.key} className="flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {groupBy === "device" ? (
+                      <Laptop className="size-4 text-muted-foreground" aria-hidden="true" />
+                    ) : null}
+                    <h3 className="text-sm font-semibold text-foreground">{bucket.title}</h3>
+                    {bucket.isLocal && (
+                      <Badge variant="secondary" className="text-[11px]">
+                        {t("当前设备")}
+                      </Badge>
+                    )}
+                    {bucket.subtitle && (
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {bucket.subtitle}
+                      </span>
+                    )}
+                  </div>
+                  {groupBy === "device" &&
+                    bucket.isLocal &&
+                    !bucketActive &&
+                    hasActiveRemoteBucket && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onPress={() => setExpandEmptyLocal(false)}
+                      >
+                        {t("折叠空本机项")}
+                        <ChevronUp className="ml-1 size-3.5" />
+                      </Button>
+                    )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                  {bucket.items.map((snap) => {
+                    const peerMeta = peerByEndpoint.get(snap.endpoint_id);
+                    const canRemoteManage = Boolean(peerMeta?.can_remote_manage);
+                    return (
+                      <QuotaCard
+                        key={`${snap.endpoint_id}:${snap.agent_kind}`}
+                        snapshot={snap}
+                        nowSecs={nowSecs}
+                        showDeviceHeader={groupBy === "agent"}
+                        busy={
+                          mutating ||
+                          refreshing ||
+                          batchEnabling ||
+                          busyPeerId === snap.endpoint_id
+                        }
+                        canRemoteManage={canRemoteManage}
+                        onResetBreaker={(p) =>
+                          snap.is_local
+                            ? void handleResetBreaker(p)
+                            : void handleRemoteResetBreaker(snap.endpoint_id, p)
+                        }
+                        onAuthorizeTier1={() =>
+                          setConfirmRemoteTier1({
+                            endpointId: snap.endpoint_id,
+                            deviceName: snap.device_name,
+                          })
+                        }
+                        onOpenClaudeGuide={() => setShowSettingsAndGuide(true)}
+                        onOpenGuardSettings={() => setShowSettingsAndGuide(true)}
+                      />
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
         </div>
       )}
 
@@ -545,6 +1088,8 @@ export default function AgentQuotaPanel({
                 "p2pcli quota list --all --json",
                 "p2pcli quota list --all --refresh",
                 "p2pcli quota allow antigravity",
+                "p2pcli quota remote enable <device>",
+                "p2pcli quota remote allow <device> antigravity",
                 "p2pcli quota guide claude",
               ].join("\n")}
             </pre>
@@ -612,6 +1157,47 @@ export default function AgentQuotaPanel({
                 onPress={() => {
                   setConfirmTier1(false);
                   void handleSetTier1(true);
+                }}
+              >
+                {t("确认授权")}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
+
+      {confirmRemoteTier1 && (
+        <AlertDialog open>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {t("确认在远端「{{name}}」授权 Antigravity 官方 CLI 探针？", {
+                  name: confirmRemoteTier1.deviceName,
+                })}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {t(
+                  "授权后将通知对方设备仅在您手动点击刷新时调用官方 `agy usage --json`（关闭 stdin、禁用自动更新、10s 硬超时），同样强制 15 分钟冷却与 403/429 瞬时熔断，绝不读取 OAuth 令牌或 Cookie。",
+                )}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onPress={() => setConfirmRemoteTier1(null)}
+              >
+                {t("取消")}
+              </Button>
+              <Button
+                type="button"
+                onPress={() => {
+                  const target = confirmRemoteTier1;
+                  setConfirmRemoteTier1(null);
+                  void handleRemoteAuthorizeTier1(
+                    target.endpointId,
+                    target.deviceName,
+                  );
                 }}
               >
                 {t("确认授权")}

@@ -117,7 +117,9 @@ export function QuotaCard({
   nowSecs,
   showDeviceHeader,
   busy,
+  canRemoteManage = false,
   onResetBreaker,
+  onAuthorizeTier1,
   onOpenClaudeGuide,
   onOpenGuardSettings,
 }: {
@@ -125,7 +127,9 @@ export function QuotaCard({
   nowSecs: number;
   showDeviceHeader: boolean;
   busy: boolean;
+  canRemoteManage?: boolean;
   onResetBreaker: (provider: string) => void;
+  onAuthorizeTier1?: () => void;
   onOpenClaudeGuide: () => void;
   onOpenGuardSettings: () => void;
 }) {
@@ -207,7 +211,7 @@ export function QuotaCard({
                   "检测到官方返回 403 / 权限或服务条款风险信号，已立即永久锁死该 CLI 主动探针。请先检查账号与网络状态确认安全，切勿频繁重试。",
                 )}
               </span>
-              {snapshot.is_local && (
+              {(snapshot.is_local || canRemoteManage) && (
                 <div>
                   <Button
                     type="button"
@@ -237,7 +241,7 @@ export function QuotaCard({
                   remain: formatDurationLabel(snapshot.breaker_state.retry_after - nowSecs),
                 })}
               </span>
-              {snapshot.is_local && (
+              {(snapshot.is_local || canRemoteManage) && (
                 <div>
                   <Button
                     type="button"
@@ -329,6 +333,22 @@ export function QuotaCard({
                     onPress={onOpenGuardSettings}
                   >
                     {t("前往显式授权设置")}
+                  </Button>
+                )}
+              {snapshot.source_tier === "official_cli" &&
+                snapshot.availability === "not_authorized" &&
+                !snapshot.is_local &&
+                canRemoteManage &&
+                onAuthorizeTier1 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="mt-2"
+                    disabled={busy}
+                    onPress={onAuthorizeTier1}
+                  >
+                    {t("授权此远端设备探针")}
                   </Button>
                 )}
             </div>

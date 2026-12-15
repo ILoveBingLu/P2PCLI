@@ -19,13 +19,18 @@ use p2pcli_core::agent_quota::passive::{
 use p2pcli_core::agent_quota::probe::{CliExecOutput, CliProbeRunner, ProbeParseOutcome, parse_agy_usage_output};
 use p2pcli_core::agent_quota::{
     AgentQuotaService, BreakerState, QuotaAvailability, QuotaSourceTier, RefreshTrigger,
-    RemotePeerQuotaProbeState,
+    RemotePeerQuotaProbeState, RemoteQuotaControlAction,
 };
+use p2pcli_core::external_sync::SyncRpcRequest;
+use p2pcli_core::external_sync::backends::{BackendConfig, FolderConfig};
+use p2pcli_core::external_sync::keyring::BackendSecrets;
 use p2pcli_core::host::{BoxFuture, Decision, HostDelegate, HostEvent, IncomingRequest};
 use p2pcli_core::identity::DeviceInfo;
 use p2pcli_core::modules::ModuleId;
 use p2pcli_core::node::{Node, NodeConfig};
-use p2pcli_core::presence::connect as connect_presence;
+use p2pcli_core::presence::{
+    RemoteQuotaControlAnswer, connect as connect_presence, send_remote_quota_control,
+};
 use p2pcli_core::store::now_secs;
 
 struct TempDirGuard(PathBuf);
@@ -679,7 +684,7 @@ async fn cross_machine_presence_probe_aggregates_sanitized_snapshots_and_gates_d
     assert!(!ov_ctrl_off.module_enabled);
     assert!(ov_ctrl_off.snapshots.is_empty());
 
-    // 开启主控端模块，但被控端仍关闭模块：静默跳过且不报错
+    // 开启主控端模块，但被控端仍关闭模块：返回 ModuleDisabled 且带 can_remote_manage=true
     ctrl.modules()
         .set_module_enabled_with_ack(ModuleId::AgentQuota, true, Some(true))
         .unwrap();
@@ -691,8 +696,10 @@ async fn cross_machine_presence_probe_aggregates_sanitized_snapshots_and_gates_d
     assert_eq!(ov_host_off.peers.len(), 1);
     assert_eq!(
         ov_host_off.peers[0].state,
-        RemotePeerQuotaProbeState::OldVersionOrUnsupported
+        RemotePeerQuotaProbeState::ModuleDisabled
     );
+    assert!(ov_host_off.peers[0].trusted);
+    assert!(ov_host_off.peers[0].can_remote_manage);
     assert!(ov_host_off.snapshots.iter().all(|s| s.is_local));
 
     // 开启被控端模块：无需打开终端会话即可聚合脱敏配额快照
@@ -740,6 +747,267 @@ async fn cross_machine_presence_probe_aggregates_sanitized_snapshots_and_gates_d
     }
 
     drop(pconn);
+    ctrl.shutdown().await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_quota_control_trusted_enable_authorize_refresh_cooldown_and_reject_untrusted() {
+    let host_dir = TempDirGuard::new("rc-host");
+    let ctrl_dir = TempDirGuard::new("rc-ctrl");
+    let unpaired_dir = TempDirGuard::new("rc-unpaired");
+    let paired_only_dir = TempDirGuard::new("rc-paired");
+    let host_home = TempDirGuard::new("rc-host-home");
+    let ctrl_home = TempDirGuard::new("rc-ctrl-home");
+    let vault_dir = TempDirGuard::new("rc-vault");
+
+    let now = now_secs();
+    std::fs::create_dir_all(host_home.path().join(".claude")).unwrap();
+    std::fs::write(
+        host_home.path().join(".claude/.statusline-ratelimits.json"),
+        format!(
+            "{{\"rate_limits\":{{\"five_hour\":{{\"used_percentage\":33.0,\"resets_at\":{}}}}},\"at\":{now}}}",
+            now + 3600
+        ),
+    )
+    .unwrap();
+
+    let runner = MockRunner::new(sample_agy_success_json(
+        "2026-12-15T18:00:00Z",
+        "2026-12-21T00:00:00Z",
+    ));
+
+    let start_node = |dir: &Path, name: &str| {
+        let dir = dir.to_path_buf();
+        let name = name.to_string();
+        async move {
+            Node::start(
+                NodeConfig {
+                    data_dir: dir,
+                    device_name: Some(name),
+                    offline: true,
+                    lan: false,
+                    lan_visible: false,
+                    bind_ip: Some(Ipv4Addr::LOCALHOST.into()),
+                    ..Default::default()
+                },
+                Arc::new(TestDelegate),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let host = start_node(host_dir.path(), "RemoteMac").await;
+    let ctrl = start_node(ctrl_dir.path(), "CtrlWin").await;
+    let unpaired = start_node(unpaired_dir.path(), "StrangerBox").await;
+    let paired_only = start_node(paired_only_dir.path(), "PairedOnlyBox").await;
+
+    host.host
+        .agent_quota
+        .set_home_override(Some(host_home.path().to_path_buf()));
+    host.host.agent_quota.set_runner_for_test(runner.clone());
+    ctrl.host
+        .agent_quota
+        .set_home_override(Some(ctrl_home.path().to_path_buf()));
+
+    host.host
+        .paired
+        .add(&paired_only.id(), "PairedOnlyBox", "linux")
+        .unwrap();
+    host.host
+        .trust
+        .add(&ctrl.id(), "CtrlWin", "windows")
+        .unwrap();
+    ctrl.host
+        .trust
+        .add(&host.id(), "RemoteMac", "macos")
+        .unwrap();
+    ctrl.recent
+        .upsert_endpoint(&host.id().to_string(), "RemoteMac", "macos")
+        .unwrap();
+
+    let pconn_unpaired = connect_presence(&unpaired.endpoint, local_addr(&host))
+        .await
+        .unwrap();
+    let pconn_paired_only = connect_presence(&paired_only.endpoint, local_addr(&host))
+        .await
+        .unwrap();
+    let pconn_ctrl = connect_presence(&ctrl.endpoint, local_addr(&host))
+        .await
+        .unwrap();
+    ctrl.prober.cache_connection(host.id(), pconn_ctrl.clone());
+
+    ctrl.modules()
+        .set_module_enabled_with_ack(ModuleId::AgentQuota, true, Some(true))
+        .unwrap();
+
+    // 1. 未配对或仅配对（未加 trust）的设备调用 RemoteQuotaControl 必须被拒绝且不能启用模块
+    let r_unpaired = send_remote_quota_control(&pconn_unpaired, RemoteQuotaControlAction::EnableModule)
+        .await
+        .unwrap();
+    assert_eq!(r_unpaired, Some(RemoteQuotaControlAnswer::NotTrusted));
+    let r_paired_only =
+        send_remote_quota_control(&pconn_paired_only, RemoteQuotaControlAction::EnableModule)
+            .await
+            .unwrap();
+    assert_eq!(r_paired_only, Some(RemoteQuotaControlAnswer::NotTrusted));
+    assert!(!host.modules().is_enabled(ModuleId::AgentQuota));
+
+    // 2. 互信主控读取总览：识别为 ModuleDisabled + can_remote_manage=true + 带版本信息
+    let ov_disabled = ctrl
+        .quota_overview(true, false, RefreshTrigger::CachedOnly, None)
+        .await
+        .unwrap();
+    assert_eq!(ov_disabled.peers.len(), 1);
+    assert_eq!(ov_disabled.peers[0].state, RemotePeerQuotaProbeState::ModuleDisabled);
+    assert!(ov_disabled.peers[0].can_remote_manage);
+    assert!(ov_disabled.peers[0].remote_version.is_some());
+
+    // 3. 互信主控一键远程开启远端模块
+    let enabled_res = ctrl
+        .remote_quota_control(&host.id().to_string(), RemoteQuotaControlAction::EnableModule)
+        .await
+        .unwrap();
+    assert!(enabled_res.ok);
+    assert!(enabled_res.module_enabled);
+    assert!(host.modules().is_enabled(ModuleId::AgentQuota));
+    assert!(
+        enabled_res
+            .snapshots
+            .iter()
+            .any(|s| s.agent_kind == "claude" && !s.is_local && s.windows[0].used_percent == 33.0)
+    );
+
+    // 4. 远程授权 Antigravity Tier-1 探针并触发 1 次受控探测
+    let auth_res = ctrl
+        .remote_quota_control(
+            &host.id().to_string(),
+            RemoteQuotaControlAction::SetTier1Provider {
+                provider: "antigravity".into(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(auth_res.ok);
+    assert_eq!(runner.calls(), 1);
+    let agy_snap = auth_res
+        .snapshots
+        .iter()
+        .find(|s| s.agent_kind == "antigravity")
+        .expect("missing remote antigravity snapshot");
+    assert_eq!(agy_snap.availability, QuotaAvailability::Ok);
+    assert_eq!(agy_snap.windows.len(), 4);
+
+    // 5. 立即再次手动刷新全览：被控端受 15 分钟冷却拦截，runner 调用次数保持 1
+    let ov_cooldown = ctrl
+        .quota_overview(true, true, RefreshTrigger::Manual, None)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 1, "15 分钟冷却期内绝不能重复调用远端 CLI");
+    assert!(
+        ov_cooldown
+            .refresh_outcome
+            .skipped_reasons
+            .iter()
+            .any(|r| r.contains("RemoteMac") && r.contains("cooldown")),
+        "skipped_reasons should record remote cooldown: {:?}",
+        ov_cooldown.refresh_outcome.skipped_reasons
+    );
+
+    // 6. 被控端触发 403 熔断后，允许受信主控远程手动解除熔断
+    runner.set_output(CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "HTTP 403 Forbidden: ToS violation".into(),
+    });
+    let (s_403, _, _) = host
+        .host
+        .agent_quota
+        .local_snapshots_at(
+            true,
+            RefreshTrigger::Manual,
+            Some("antigravity"),
+            now_secs() + 3600,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.calls(), 2);
+    assert!(matches!(
+        s_403[0].breaker_state,
+        BreakerState::Tripped403 { .. }
+    ));
+
+    let reset_res = ctrl
+        .remote_quota_control(
+            &host.id().to_string(),
+            RemoteQuotaControlAction::ResetBreaker {
+                provider: "antigravity".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(reset_res.ok);
+    let reset_agy = reset_res
+        .snapshots
+        .iter()
+        .find(|s| s.agent_kind == "antigravity")
+        .expect("missing antigravity snapshot after remote reset");
+    assert_eq!(reset_agy.breaker_state, BreakerState::Normal);
+
+    // 7. 已撤销设备即使遗留旧 trust 条目，也必须被 Host::is_peer_revoked 拒绝
+    host.modules()
+        .set_module_enabled_with_ack(ModuleId::ExternalSync, true, Some(true))
+        .unwrap();
+    host.external_sync
+        .handle_rpc(SyncRpcRequest::ConfigureBackend {
+            config: BackendConfig::Folder(FolderConfig {
+                path: vault_dir.path().display().to_string(),
+            }),
+            secrets: BackendSecrets::None,
+            allow_encrypted_cache: false,
+        })
+        .await
+        .unwrap();
+    host.external_sync
+        .handle_rpc(SyncRpcRequest::Init {
+            passphrase: "quota-revoke-test-pass".into(),
+            enable_totp: false,
+            fast_kdf: true,
+            remember_unlock_key: false,
+        })
+        .await
+        .unwrap();
+    host.external_sync
+        .handle_rpc(SyncRpcRequest::RevokeDevice {
+            target: ctrl.id().to_string(),
+            reason: Some("revoked-peer-test".into()),
+        })
+        .await
+        .unwrap();
+    // 模拟即便有残留 trust 记录，is_peer_revoked 仍必须在协议入口直接拦截
+    host.host
+        .trust
+        .add(&ctrl.id(), "CtrlWin", "windows")
+        .unwrap();
+    let r_revoked = send_remote_quota_control(
+        &pconn_ctrl,
+        RemoteQuotaControlAction::RefreshManual { provider: None },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_revoked, Some(RemoteQuotaControlAnswer::NotTrusted));
+
+    drop(pconn_ctrl);
+    drop(pconn_unpaired);
+    drop(pconn_paired_only);
+    unpaired.shutdown().await;
+    paired_only.shutdown().await;
     ctrl.shutdown().await;
     host.shutdown().await;
 }

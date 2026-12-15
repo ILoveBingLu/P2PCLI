@@ -78,6 +78,10 @@ pub enum PresenceReq {
     VersionUpdateNotice {
         notice: crate::version_sync::VersionUpdateNotice,
     },
+    /// 受信任主控端对远端 `agent_quota` 子模块的受控管理（启用模块、授权 Tier-1 探针、触发受限手动刷新、解除熔断）。
+    RemoteQuotaControl {
+        action: crate::agent_quota::RemoteQuotaControlAction,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -129,6 +133,10 @@ pub enum PresenceResp {
     /// 回 [`PresenceReq::VersionUpdateNotice`]：接收端回执
     VersionUpdateAck {
         ack: crate::version_sync::VersionUpdateAck,
+    },
+    /// 回 [`PresenceReq::RemoteQuotaControl`]：远端配额控制结果
+    RemoteQuotaControl {
+        result: crate::agent_quota::RemoteQuotaControlResult,
     },
 }
 
@@ -340,7 +348,7 @@ pub enum ModuleProbeAnswer {
     NotPaired,
 }
 
-/// 在探测连接上按需发送可选子模块探针；对方模块关闭或旧版本不认时返回 `Ok(None)`。
+/// 在探测连接上按需发送可选子模块探针；对方旧版本不认时返回 `Ok(None)`，未启用模块返回 `Ok(Some(ModuleProbeAnswer::Disabled))`。
 pub async fn ask_module_probe(
     conn: &Connection,
     module_id: crate::modules::ModuleId,
@@ -381,6 +389,34 @@ pub async fn ask_version_info(
         None | Some(PresenceResp::NotPaired) => Ok(None),
         Some(PresenceResp::VersionInfo { info }) => Ok(Some(info)),
         Some(other) => Err(anyhow!("对方回了意外的版本响应：{other:?}")),
+    }
+}
+
+/// 远端配额受控操作响应（`Ok(None)` 表示对方旧版本不认该请求）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteQuotaControlAnswer {
+    Done(crate::agent_quota::RemoteQuotaControlResult),
+    NotTrusted,
+}
+
+/// 通过 `ALPN_PRESENCE` 向受信远端设备发送受控 `agent_quota` 管理操作。
+pub async fn send_remote_quota_control(
+    conn: &Connection,
+    action: crate::agent_quota::RemoteQuotaControlAction,
+) -> Result<Option<RemoteQuotaControlAnswer>> {
+    match ask_presence(
+        conn,
+        &PresenceReq::RemoteQuotaControl { action },
+        Duration::from_secs(16),
+    )
+    .await?
+    {
+        None => Ok(None),
+        Some(PresenceResp::RemoteQuotaControl { result }) => {
+            Ok(Some(RemoteQuotaControlAnswer::Done(result)))
+        }
+        Some(PresenceResp::NotPaired) => Ok(Some(RemoteQuotaControlAnswer::NotTrusted)),
+        Some(other) => Err(anyhow!("对方回了意外的配额控制响应：{other:?}")),
     }
 }
 

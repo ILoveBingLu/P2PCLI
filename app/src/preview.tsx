@@ -7,6 +7,8 @@ import type {
   ModuleView,
   Overview,
   QuotaOverview,
+  RemoteQuotaControlAction,
+  RemoteQuotaControlResult,
   SettingsView,
   SystemPermission,
   TerminalSession,
@@ -888,7 +890,11 @@ const sample = [
 let previewScanCancel: (() => void) | null = null;
 let previewScanCount = 0;
 
-const previewQuotaModuleEnabled = s === "agent-quota" || s === "agent-quota-403";
+const previewSyncModuleEnabled = s === "external-sync";
+const previewQuotaModuleEnabled =
+  s === "agent-quota" ||
+  s === "agent-quota-403" ||
+  s === "agent-quota-empty-local";
 const previewModulesState: ModuleView[] = [
   {
     id: "external_sync",
@@ -900,15 +906,15 @@ const previewModulesState: ModuleView[] = [
     default_enabled: false,
     platforms: { desktop: true, mobile: true },
     capabilities: { background_tasks: true, network_access: true, local_file_read: true },
-    enabled: false,
-    risk_acknowledged: false,
-    state: "stopped",
-    active_tasks: 0,
-    started_at: null,
-    updated_at: null,
+    enabled: previewSyncModuleEnabled,
+    risk_acknowledged: previewSyncModuleEnabled,
+    state: previewSyncModuleEnabled ? "running" : "stopped",
+    active_tasks: previewSyncModuleEnabled ? 1 : 0,
+    started_at: previewSyncModuleEnabled ? Math.floor(Date.now() / 1000) : null,
+    updated_at: previewSyncModuleEnabled ? Math.floor(Date.now() / 1000) : null,
     last_error: null,
-    data_exists: false,
-    data_bytes: 0,
+    data_exists: previewSyncModuleEnabled,
+    data_bytes: previewSyncModuleEnabled ? 128_400 : 0,
     host_running: true,
   },
   {
@@ -935,13 +941,15 @@ const previewModulesState: ModuleView[] = [
 ];
 
 let previewQuotaConfig: AgentQuotaConfig = {
-  tier1_providers: { antigravity: { enabled: true } },
+  tier1_providers: { antigravity: { enabled: s !== "agent-quota-empty-local" } },
   auto_refresh_enabled: false,
   auto_refresh_interval_secs: 900,
   min_cooldown_secs: 900,
 };
 
 let previewBreakerTripped = s === "agent-quota-403";
+let previewRemoteEnabledYanchongwen = false;
+let previewRemoteTier1Yanchongwen = false;
 
 function buildPreviewQuotaOverview(): QuotaOverview {
   const now = Math.floor(Date.now() / 1000);
@@ -958,6 +966,220 @@ function buildPreviewQuotaOverview(): QuotaOverview {
     };
   }
   const agyAuthorized = previewQuotaConfig.tier1_providers.antigravity?.enabled ?? false;
+
+  if (s === "agent-quota-empty-local") {
+    const localId = ov.endpoint_id;
+    const localName = "DESKTOP-Zhan99";
+    const localPlatform = "windows";
+    const m2CanaryId = "m2canary-11112222333344445555666677778888";
+    const yanchongwenId = "yanchong-22223333444455556666777788889999";
+    const m2StableId = "m2stable-33334444555566667777888899990000";
+    const laptopId = "laptop00-44445555666677778888999900001111";
+
+    const snapshots: QuotaOverview["snapshots"] = [
+      // 本机 Win10 无活跃 AI（仅 342 天前 Codex 过期日志）
+      {
+        endpoint_id: localId,
+        device_name: localName,
+        platform: localPlatform,
+        agent_kind: "claude",
+        agent_name: "Claude Code",
+        windows: [],
+        source_tier: "passive_file",
+        availability: "no_snapshot",
+        collected_at: null,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: null,
+        is_local: true,
+      },
+      {
+        endpoint_id: localId,
+        device_name: localName,
+        platform: localPlatform,
+        agent_kind: "codex",
+        agent_name: "Codex",
+        windows: [
+          { group: null, label: "5 小时", minutes: 300, used_percent: 0.0, resets_at: now - 342 * 86400 },
+          { group: null, label: "7 天", minutes: 10080, used_percent: 2.0, resets_at: now - 340 * 86400 },
+        ],
+        source_tier: "passive_file",
+        availability: "expired",
+        collected_at: now - 342 * 86400,
+        stale: true,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: null,
+        is_local: true,
+      },
+      {
+        endpoint_id: localId,
+        device_name: localName,
+        platform: localPlatform,
+        agent_kind: "antigravity",
+        agent_name: "Antigravity CLI",
+        windows: [],
+        source_tier: "official_cli",
+        availability: agyAuthorized ? "cli_not_found" : "not_authorized",
+        collected_at: null,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: agyAuthorized,
+        last_error_code: null,
+        is_local: true,
+      },
+      {
+        endpoint_id: localId,
+        device_name: localName,
+        platform: localPlatform,
+        agent_kind: "gemini",
+        agent_name: "Gemini CLI",
+        windows: [],
+        source_tier: "passive_file",
+        availability: "unsupported_passive",
+        collected_at: null,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: "gemini_no_passive_file",
+        is_local: true,
+      },
+      // M2Canary 活跃配额（含 Antigravity 实时分模型窗口 + Claude Code）
+      {
+        endpoint_id: m2CanaryId,
+        device_name: "M2Canary",
+        platform: "macos",
+        agent_kind: "claude",
+        agent_name: "Claude Code",
+        windows: [
+          { group: null, label: "5 小时", minutes: 300, used_percent: 24.0, resets_at: now + 3 * 3600 },
+          { group: null, label: "7 天", minutes: 10080, used_percent: 41.5, resets_at: now + 4 * 86400 },
+        ],
+        source_tier: "passive_file",
+        availability: "ok",
+        collected_at: now - 95,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: null,
+        is_local: false,
+      },
+      {
+        endpoint_id: m2CanaryId,
+        device_name: "M2Canary",
+        platform: "macos",
+        agent_kind: "antigravity",
+        agent_name: "Antigravity CLI",
+        windows: [
+          { group: "Gemini Models", label: "5 小时", minutes: 300, used_percent: 11.5, resets_at: now + 4 * 3600 },
+          { group: "Gemini Models", label: "7 天", minutes: 10080, used_percent: 18.0, resets_at: now + 5 * 86400 },
+          { group: "Claude and GPT models", label: "5 小时", minutes: 300, used_percent: 6.0, resets_at: now + 4 * 3600 },
+          { group: "Claude and GPT models", label: "7 天", minutes: 10080, used_percent: 9.2, resets_at: now + 5 * 86400 },
+        ],
+        source_tier: "official_cli",
+        availability: "ok",
+        collected_at: now - 110,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: now + 790,
+        tier1_authorized: true,
+        last_error_code: null,
+        is_local: false,
+      },
+    ];
+
+    if (previewRemoteEnabledYanchongwen) {
+      snapshots.push({
+        endpoint_id: yanchongwenId,
+        device_name: "yanchongwen的Mac mini",
+        platform: "macos",
+        agent_kind: "codex",
+        agent_name: "Codex",
+        windows: [
+          { group: null, label: "5 小时", minutes: 300, used_percent: 19.0, resets_at: now + 2 * 3600 + 40 * 60 },
+          { group: null, label: "7 天", minutes: 10080, used_percent: 33.4, resets_at: now + 6 * 86400 },
+        ],
+        source_tier: "passive_file",
+        availability: "ok",
+        collected_at: now - 15,
+        stale: false,
+        breaker_state: { kind: "normal" },
+        cooldown_until: null,
+        tier1_authorized: false,
+        last_error_code: null,
+        is_local: false,
+      });
+    }
+
+    return {
+      module_enabled: true,
+      generated_at: now,
+      config: previewQuotaConfig,
+      refresh_outcome: { attempted: false, skipped_reasons: [] },
+      peers: [
+        {
+          endpoint_id: m2CanaryId,
+          device_name: "M2Canary",
+          platform: "macos",
+          state: "ok",
+          snapshot_count: 2,
+          collected_at: now - 95,
+          trusted: true,
+          can_remote_manage: true,
+          remote_version: "0.1.41-canary.23.hanshou101",
+          remote_channel: "canary",
+          tier1_antigravity_authorized: true,
+        },
+        {
+          endpoint_id: yanchongwenId,
+          device_name: "yanchongwen的Mac mini",
+          platform: "macos",
+          state: previewRemoteEnabledYanchongwen ? "ok" : "module_disabled",
+          snapshot_count: previewRemoteEnabledYanchongwen ? 1 : 0,
+          collected_at: now - 15,
+          trusted: true,
+          can_remote_manage: true,
+          remote_version: "0.1.41-canary.23.hanshou101",
+          remote_channel: "canary",
+          tier1_antigravity_authorized: previewRemoteTier1Yanchongwen,
+        },
+        {
+          endpoint_id: m2StableId,
+          device_name: "M2正式版",
+          platform: "macos",
+          state: "old_version_or_unsupported",
+          snapshot_count: 0,
+          collected_at: now - 30,
+          trusted: true,
+          can_remote_manage: false,
+          remote_version: null,
+          remote_channel: null,
+          tier1_antigravity_authorized: false,
+        },
+        {
+          endpoint_id: laptopId,
+          device_name: "LAPTOP-CSGODF0K",
+          platform: "windows",
+          state: "offline",
+          snapshot_count: 0,
+          collected_at: now - 30,
+          trusted: true,
+          can_remote_manage: false,
+          remote_version: "0.1.41-canary.22.hanshou101",
+          remote_channel: "canary",
+          tier1_antigravity_authorized: false,
+        },
+      ],
+      snapshots,
+    };
+  }
+
   return {
     module_enabled: true,
     generated_at: now,
@@ -974,6 +1196,11 @@ function buildPreviewQuotaOverview(): QuotaOverview {
         state: "ok",
         snapshot_count: 2,
         collected_at: now - 45,
+        trusted: true,
+        can_remote_manage: true,
+        remote_version: "0.1.41-canary.23.hanshou101",
+        remote_channel: "canary",
+        tier1_antigravity_authorized: false,
       },
       {
         endpoint_id: "y",
@@ -982,6 +1209,11 @@ function buildPreviewQuotaOverview(): QuotaOverview {
         state: "old_version_or_unsupported",
         snapshot_count: 0,
         collected_at: now - 45,
+        trusted: false,
+        can_remote_manage: false,
+        remote_version: null,
+        remote_channel: null,
+        tier1_antigravity_authorized: false,
       },
     ],
     snapshots: [
@@ -2160,42 +2392,168 @@ mockIPC(
           windows_command: "powershell -NoProfile -Command ...",
           collected_example_ts: Math.floor(Date.now() / 1000),
         };
+      case "agent_quota_remote_control": {
+        const { target, action } = args as {
+          target: string;
+          action: RemoteQuotaControlAction;
+        };
+        if (target.startsWith("yanchong") && action.op === "enable_module") {
+          previewRemoteEnabledYanchongwen = true;
+        } else if (target.startsWith("yanchong") && action.op === "set_tier1_provider") {
+          previewRemoteTier1Yanchongwen = action.enabled;
+        }
+        const ovNow = buildPreviewQuotaOverview();
+        const result: RemoteQuotaControlResult = {
+          ok: true,
+          module_enabled: true,
+          config: previewQuotaConfig,
+          snapshots: ovNow.snapshots.filter((sn) => sn.endpoint_id === target),
+          refresh_outcome: { attempted: action.op === "refresh_manual", skipped_reasons: [] },
+          error: null,
+        };
+        return result;
+      }
+      case "version_sync_notify": {
+        const target = (args as { target?: string })?.target ?? "peer";
+        return {
+          results: [
+            {
+              endpoint_id: target,
+              name: target,
+              outcome: "notified",
+              peer_version: "0.1.39",
+              peer_channel: "canary",
+              detail: null,
+            },
+          ],
+          status: {
+            local_version: "0.1.41",
+            local_channel: "canary",
+            local_mode: "gui",
+            portable: false,
+            release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/tag/canary",
+            receive_policy: "notify",
+            auto_notify_peers: false,
+            last_announced_version: null,
+            pending_notice: null,
+            queued_fleet_notice: null,
+            dismissed_versions: [],
+          },
+        };
+      }
       case "respond_relay_offer":
       case "respond_hop_request":
       case "friend_hop_register_standby":
         return null;
       case "external_sync_rpc": {
+        const now = Math.floor(Date.now() / 1000);
+        const configured = s === "external-sync";
         const previewStatus = {
           module_enabled: true,
           role: "anchor",
-          vault_initialized: false,
-          vault_unlocked: false,
-          two_fa_enrolled: false,
+          vault_initialized: configured,
+          vault_unlocked: configured,
+          two_fa_enrolled: configured,
           two_fa_pending: false,
-          totp_enabled: false,
-          vault_id: null,
+          totp_enabled: configured,
+          vault_id: configured ? "vlt-2a91f4c8" : null,
           local_endpoint_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
           local_fingerprint: "ABCD:1234:EF56",
-          revocation_epoch: 0,
-          local_seq: 0,
-          known_event_count: 0,
-          enrolled_count: 0,
+          revocation_epoch: configured ? 1 : 0,
+          local_seq: configured ? 18 : 0,
+          known_event_count: configured ? 24 : 0,
+          enrolled_count: configured ? 2 : 0,
           revoked_count: 0,
-          auto_allow_enrolled_peers: false,
+          auto_allow_enrolled_peers: true,
           allow_encrypted_cache: false,
           secret_store_kind: "macos_keychain",
-          backend: null,
-          backend_has_secrets: false,
+          backend: configured
+            ? {
+                kind: "s3",
+                endpoint: "https://example-account.r2.cloudflarestorage.com",
+                bucket: "p2pcli-sync-vault",
+                region: "auto",
+                prefix: "vault/",
+                path_style: true,
+              }
+            : null,
+          backend_has_secrets: configured,
           anchor_endpoint_id: null,
-          allowed_peers_count: 0,
+          allowed_peers_count: configured ? 2 : 0,
           pending_sas_count: 0,
-          last_sync_at: null,
+          last_sync_at: configured ? now - 120 : null,
           last_error: null,
         };
+        const previewPeers = configured
+          ? [
+              {
+                endpoint_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                name: "M2Canary",
+                platform: "macos",
+                trusted: true,
+                paired: true,
+                online: true,
+                allowed_for_p2p: true,
+                enrolled: true,
+                revoked: false,
+                fingerprint: "8F10:C3A2:449B",
+                app_version: "0.1.41-canary.23.hanshou101",
+                app_channel: "canary",
+                version_status: "up_to_date",
+              },
+              {
+                endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4f9bb5fbc3f0a1b2c3d4e5f60718293a4",
+                name: "LAPTOP-CSGODF0K",
+                platform: "windows",
+                trusted: true,
+                paired: true,
+                online: true,
+                allowed_for_p2p: true,
+                enrolled: true,
+                revoked: false,
+                fingerprint: "2B7E:91D0:AA41",
+                app_version: "0.1.41-canary.22.hanshou101",
+                app_channel: "canary",
+                version_status: "behind",
+              },
+            ]
+          : [];
+        const previewCerts = configured
+          ? [
+              {
+                cert_id: "cert-01",
+                vault_id: "vlt-2a91f4c8",
+                subject_endpoint_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                subject_name: "M2Canary",
+                subject_fingerprint: "8F10:C3A2:449B",
+                issuer_endpoint_id: previewStatus.local_endpoint_id,
+                issued_at: now - 7200,
+                expires_at: null,
+                method: "totp",
+              },
+              {
+                cert_id: "cert-02",
+                vault_id: "vlt-2a91f4c8",
+                subject_endpoint_id: "f9bb5fbc3f0a1b2c3d4e5f60718293a4f9bb5fbc3f0a1b2c3d4e5f60718293a4",
+                subject_name: "LAPTOP-CSGODF0K",
+                subject_fingerprint: "2B7E:91D0:AA41",
+                issuer_endpoint_id: previewStatus.local_endpoint_id,
+                issued_at: now - 3600,
+                expires_at: null,
+                method: "p2p_sas",
+              },
+            ]
+          : [];
         const req = (args as { request?: { op?: string } })?.request;
-        if (req?.op === "peers_list") return { res: "peers", peers: [] };
+        if (req?.op === "peers_list") return { res: "peers", peers: previewPeers };
         if (req?.op === "list_details") {
-          return { res: "details", status: previewStatus, enrolled_certs: [], revocations: [], pending_sas: [] };
+          return {
+            res: "details",
+            status: previewStatus,
+            enrolled_certs: previewCerts,
+            revocations: [],
+            pending_sas: [],
+          };
         }
         return { res: "status", status: previewStatus };
       }
@@ -2280,4 +2638,25 @@ if (s === "file-request") {
 }
 if (s === "request") {
   setTimeout(() => emit("host-request", { id: 9, remote: "f9bb5fbc3f0a1b2c3d4e5f60718293a4", name: "小王的 ThinkPad", platform: "windows" }), 300);
+}
+if (
+  s === "external-sync" ||
+  s === "agent-quota" ||
+  s === "agent-quota-403" ||
+  s === "agent-quota-empty-local"
+) {
+  const targetLabel =
+    s === "external-sync" ? "外置加密同步与二次验证" : "跨机 Agent 配额总览";
+  let tries = 0;
+  const openTimer = window.setInterval(() => {
+    tries += 1;
+    const buttons = Array.from(document.querySelectorAll("button"));
+    const match = buttons.find((b) => b.textContent?.includes(targetLabel));
+    if (match) {
+      match.click();
+      window.clearInterval(openTimer);
+    } else if (tries >= 30) {
+      window.clearInterval(openTimer);
+    }
+  }, 100);
 }

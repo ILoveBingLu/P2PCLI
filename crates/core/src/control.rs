@@ -217,6 +217,11 @@ pub enum Request {
     QuotaResetBreaker {
         provider: String,
     },
+    /// 对受信远端设备的 `agent_quota` 子模块发起受控操作（远程启用、授权、手动刷新或解除熔断）
+    QuotaRemoteControl {
+        target: String,
+        action: crate::agent_quota::RemoteQuotaControlAction,
+    },
     /// 外置加密同步与自托管二次验证指令（AME-1997）
     SyncCommand {
         request: crate::external_sync::SyncRpcRequest,
@@ -378,6 +383,9 @@ pub enum Reply {
     },
     QuotaConfig {
         config: crate::agent_quota::AgentQuotaConfig,
+    },
+    QuotaRemoteControl {
+        result: crate::agent_quota::RemoteQuotaControlResult,
     },
     SyncResult {
         response: crate::external_sync::SyncRpcResponse,
@@ -936,6 +944,13 @@ async fn handle_with_ctx<S: AsyncRead + AsyncWrite + Unpin>(stream: S, ctx: Serv
                 .agent_quota
                 .reset_breaker(&provider)
                 .map(|config| Reply::QuotaConfig { config });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::QuotaRemoteControl { target, action } => {
+            let reply = node
+                .remote_quota_control(&target, action)
+                .await
+                .map(|result| Reply::QuotaRemoteControl { result });
             send(&mut w, &reply_or_error(reply)).await?;
         }
         Request::SyncCommand { request } => {

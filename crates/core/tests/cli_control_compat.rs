@@ -361,6 +361,52 @@ fn agent_quota_control_messages_roundtrip() {
         serde_json::from_str::<Reply>(&serde_json::to_string(&ov_reply).unwrap()).unwrap(),
         Reply::QuotaOverview { overview } if !overview.module_enabled
     ));
+
+    use p2pcli_core::agent_quota::{RemoteQuotaControlAction, RemoteQuotaControlResult};
+    for req in [
+        Request::QuotaRemoteControl {
+            target: "M2Canary".into(),
+            action: RemoteQuotaControlAction::EnableModule,
+        },
+        Request::QuotaRemoteControl {
+            target: "M2Canary".into(),
+            action: RemoteQuotaControlAction::SetTier1Provider {
+                provider: "antigravity".into(),
+                enabled: true,
+            },
+        },
+        Request::QuotaRemoteControl {
+            target: "M2Canary".into(),
+            action: RemoteQuotaControlAction::RefreshManual { provider: None },
+        },
+        Request::QuotaRemoteControl {
+            target: "M2Canary".into(),
+            action: RemoteQuotaControlAction::ResetBreaker {
+                provider: "antigravity".into(),
+            },
+        },
+    ] {
+        let s = serde_json::to_string(&req).unwrap();
+        let back: Request = serde_json::from_str(&s).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    let rc_reply = Reply::QuotaRemoteControl {
+        result: RemoteQuotaControlResult {
+            ok: true,
+            module_enabled: true,
+            ..Default::default()
+        },
+    };
+    let rc_s = serde_json::to_string(&rc_reply).unwrap();
+    let rc_back: Reply = serde_json::from_str(&rc_s).unwrap();
+    assert_eq!(
+        serde_json::to_value(&rc_back).unwrap(),
+        serde_json::to_value(&rc_reply).unwrap()
+    );
 }
 
 #[test]

@@ -1042,7 +1042,7 @@ impl Node {
             return Ok(crate::agent_quota::QuotaOverview::disabled(config));
         }
 
-        let (mut snapshots, config, refresh_outcome) = self
+        let (mut snapshots, config, mut refresh_outcome) = self
             .host
             .agent_quota
             .local_snapshots(refresh, trigger, provider_filter)
@@ -1052,17 +1052,37 @@ impl Node {
         if include_remote {
             let candidates = self.collect_quota_peer_candidates();
             let filter_norm = provider_filter.map(crate::agent_quota::guard::normalize_provider_name);
+            let provider_owned = provider_filter.map(str::to_string);
             let results = futures_util::future::join_all(candidates.into_iter().map(
-                |(ep_id, name, platform, code)| async move {
-                    self.fetch_remote_peer_quota(ep_id, name, platform, code, refresh)
+                |(ep_id, name, platform, code)| {
+                    let pf = provider_owned.clone();
+                    async move {
+                        self.fetch_remote_peer_quota(
+                            ep_id,
+                            name,
+                            platform,
+                            code,
+                            refresh,
+                            trigger,
+                            pf.as_deref(),
+                        )
                         .await
+                    }
                 },
             ))
             .await;
 
-            for (status, mut peer_snaps) in results {
+            for (status, mut peer_snaps, peer_outcome) in results {
                 if let Some(ref f) = filter_norm {
                     peer_snaps.retain(|s| s.agent_kind == *f);
+                }
+                if peer_outcome.attempted {
+                    refresh_outcome.attempted = true;
+                }
+                for reason in peer_outcome.skipped_reasons {
+                    refresh_outcome
+                        .skipped_reasons
+                        .push(format!("{}:{reason}", status.device_name));
                 }
                 snapshots.extend(peer_snaps);
                 peers.push(status);
@@ -1144,6 +1164,9 @@ impl Node {
                     if existing.2.is_empty() && !code.is_empty() {
                         existing.2 = code.to_string();
                     }
+                    if existing.1.is_empty() && !platform.is_empty() {
+                        existing.1 = platform.to_string();
+                    }
                     if existing.0.is_empty() && !name.is_empty() {
                         existing.0 = name.to_string();
                     }
@@ -1178,6 +1201,112 @@ impl Node {
         out
     }
 
+    async fn connect_presence_for_quota(
+        &self,
+        ep_id: EndpointId,
+        code: &str,
+    ) -> Result<Connection, PresenceState> {
+        if let Some(conn) = self.prober.connection_for(&ep_id) {
+            return Ok(conn);
+        }
+        let ep_str = ep_id.to_string();
+        if let Some(addr) = self.external_sync.registered_peer_addr(&ep_str) {
+            return match tokio::time::timeout(
+                Duration::from_secs(8),
+                crate::presence::connect(&self.endpoint, addr),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => {
+                    self.prober.cache_connection(ep_id, conn.clone());
+                    Ok(conn)
+                }
+                Ok(Err(crate::presence::ProbeError::OldVersion)) => Err(PresenceState::OldVersion),
+                _ => Err(PresenceState::Offline),
+            };
+        }
+        if self.config.offline {
+            return Err(PresenceState::Offline);
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.prober.ensure_connection(ep_id, code),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(PresenceState::Offline),
+        }
+    }
+
+    /// 对受信远端设备的 `agent_quota` 子模块发起受控操作（启用模块、授权探针、手动刷新、解除熔断）。
+    pub async fn remote_quota_control(
+        &self,
+        target: &str,
+        action: crate::agent_quota::RemoteQuotaControlAction,
+    ) -> Result<crate::agent_quota::RemoteQuotaControlResult> {
+        use crate::agent_quota::sanitize_snapshots;
+        use crate::presence::{RemoteQuotaControlAnswer, send_remote_quota_control};
+
+        let dev = self.find_device(target)?;
+        let ep_id: EndpointId = dev
+            .endpoint_id
+            .parse()
+            .map_err(|_| anyhow!("设备公钥格式无效"))?;
+        if ep_id == self.id() {
+            bail!("请直接在本机操作，无需远程控制自己");
+        }
+        if !self.host.trust.contains(&ep_id) {
+            bail!(
+                "设备「{}」尚未加入互信名单（trust），仅受信设备允许远程管理配额模块",
+                dev.name
+            );
+        }
+        if self.external_sync.is_peer_revoked(&dev.endpoint_id) {
+            bail!("设备「{}」已在同步安全名单中被撤销", dev.name);
+        }
+
+        let conn = match self
+            .connect_presence_for_quota(ep_id, dev.code.as_deref().unwrap_or(""))
+            .await
+        {
+            Ok(c) => c,
+            Err(PresenceState::OldVersion) => {
+                bail!(
+                    "设备「{}」运行旧版 P2PCLI，暂不支持远程管理配额模块，请先更新至最新 Canary",
+                    dev.name
+                );
+            }
+            Err(_) => bail!("设备「{}」当前离线或不可达", dev.name),
+        };
+
+        match send_remote_quota_control(&conn, action).await? {
+            None => bail!(
+                "设备「{}」运行旧版 P2PCLI，暂不支持远程管理配额模块，请先更新至最新 Canary",
+                dev.name
+            ),
+            Some(RemoteQuotaControlAnswer::NotTrusted) => {
+                bail!(
+                    "对方设备「{}」未将本机加入互信名单（trust），已拒绝远程配额控制",
+                    dev.name
+                );
+            }
+            Some(RemoteQuotaControlAnswer::Done(mut res)) => {
+                res.snapshots =
+                    sanitize_snapshots(res.snapshots, &dev.endpoint_id, &dev.name, &dev.platform);
+                if !res.ok {
+                    bail!(
+                        "{}",
+                        res.error
+                            .unwrap_or_else(|| "远端配额操作执行失败".to_string())
+                    );
+                }
+                Ok(res)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_remote_peer_quota(
         &self,
         ep_id: EndpointId,
@@ -1185,45 +1314,142 @@ impl Node {
         platform: String,
         code: String,
         refresh_passive: bool,
+        trigger: crate::agent_quota::RefreshTrigger,
+        provider_filter: Option<&str>,
     ) -> (
         crate::agent_quota::RemotePeerQuotaStatus,
         Vec<crate::agent_quota::AgentQuotaSnapshot>,
+        crate::agent_quota::RefreshOutcome,
     ) {
         use crate::agent_quota::{
-            RemotePeerQuotaProbeState, RemotePeerQuotaStatus, sanitize_probe_response,
+            RefreshOutcome, RefreshTrigger, RemotePeerQuotaProbeState, RemotePeerQuotaStatus,
+            RemoteQuotaControlAction, sanitize_probe_response, sanitize_snapshots,
         };
-        use crate::presence::ModuleProbeAnswer;
+        use crate::presence::{ModuleProbeAnswer, RemoteQuotaControlAnswer};
 
         let ep_str = ep_id.to_string();
-        let conn = match self.prober.ensure_connection(ep_id, &code).await {
+        let trusted = self.host.trust.contains(&ep_id) && !self.external_sync.is_peer_revoked(&ep_str);
+        let cached_info = self.host.version_sync.cached_peer_info(&ep_str);
+        let mk_status = |state: RemotePeerQuotaProbeState,
+                         snapshot_count: usize,
+                         collected_at: u64,
+                         can_remote_manage: bool,
+                         remote_version: Option<String>,
+                         remote_channel: Option<String>,
+                         tier1_antigravity_authorized: bool| {
+            RemotePeerQuotaStatus {
+                endpoint_id: ep_str.clone(),
+                device_name: name.clone(),
+                platform: platform.clone(),
+                state,
+                snapshot_count,
+                collected_at,
+                trusted,
+                can_remote_manage,
+                remote_version,
+                remote_channel,
+                tier1_antigravity_authorized,
+            }
+        };
+
+        let conn = match self.connect_presence_for_quota(ep_id, &code).await {
             Ok(c) => c,
             Err(PresenceState::OldVersion) => {
                 return (
-                    RemotePeerQuotaStatus {
-                        endpoint_id: ep_str,
-                        device_name: name,
-                        platform,
-                        state: RemotePeerQuotaProbeState::OldVersionOrUnsupported,
-                        snapshot_count: 0,
-                        collected_at: now_secs(),
-                    },
+                    mk_status(
+                        RemotePeerQuotaProbeState::OldVersionOrUnsupported,
+                        0,
+                        now_secs(),
+                        false,
+                        cached_info.as_ref().map(|i| i.version.clone()),
+                        cached_info.as_ref().map(|i| i.channel.clone()),
+                        false,
+                    ),
                     Vec::new(),
+                    RefreshOutcome::default(),
                 );
             }
             Err(_) => {
                 return (
-                    RemotePeerQuotaStatus {
-                        endpoint_id: ep_str,
-                        device_name: name,
-                        platform,
-                        state: RemotePeerQuotaProbeState::Offline,
-                        snapshot_count: 0,
-                        collected_at: now_secs(),
-                    },
+                    mk_status(
+                        RemotePeerQuotaProbeState::Offline,
+                        0,
+                        now_secs(),
+                        false,
+                        cached_info.as_ref().map(|i| i.version.clone()),
+                        cached_info.as_ref().map(|i| i.channel.clone()),
+                        false,
+                    ),
                     Vec::new(),
+                    RefreshOutcome::default(),
                 );
             }
         };
+
+        let peer_info = match crate::presence::ask_version_info(&conn).await {
+            Ok(Some(info)) => {
+                self.host.version_sync.record_peer_info(&ep_str, info.clone());
+                Some(info)
+            }
+            _ => cached_info,
+        };
+        let remote_version = peer_info.as_ref().map(|i| i.version.clone());
+        let remote_channel = peer_info.as_ref().map(|i| i.channel.clone());
+
+        // 手动刷新且对方互信时，优先通过受控 RemoteQuotaControl 触发远端守护刷新（含 Tier-1 与 15m/403 护栏）
+        if refresh_passive && trigger == RefreshTrigger::Manual && trusted {
+            if let Ok(Some(RemoteQuotaControlAnswer::Done(res))) =
+                crate::presence::send_remote_quota_control(
+                    &conn,
+                    RemoteQuotaControlAction::RefreshManual {
+                        provider: provider_filter.map(str::to_string),
+                    },
+                )
+                .await
+            {
+                if res.ok && res.module_enabled {
+                    let snaps = sanitize_snapshots(res.snapshots, &ep_str, &name, &platform);
+                    let count = snaps.len();
+                    let agy_auth = res
+                        .config
+                        .as_ref()
+                        .map(|c| c.provider("antigravity").enabled)
+                        .unwrap_or_else(|| {
+                            snaps
+                                .iter()
+                                .any(|s| s.agent_kind == "antigravity" && s.tier1_authorized)
+                        });
+                    return (
+                        mk_status(
+                            RemotePeerQuotaProbeState::Ok,
+                            count,
+                            now_secs(),
+                            true,
+                            remote_version,
+                            remote_channel,
+                            agy_auth,
+                        ),
+                        snaps,
+                        res.refresh_outcome,
+                    );
+                }
+                if !res.module_enabled {
+                    return (
+                        mk_status(
+                            RemotePeerQuotaProbeState::ModuleDisabled,
+                            0,
+                            now_secs(),
+                            true,
+                            remote_version,
+                            remote_channel,
+                            false,
+                        ),
+                        Vec::new(),
+                        RefreshOutcome::default(),
+                    );
+                }
+            }
+        }
 
         let payload = match serde_json::to_value(crate::agent_quota::AgentQuotaProbeRequest {
             v: crate::agent_quota::QUOTA_PROBE_PROTOCOL_VERSION,
@@ -1233,15 +1459,17 @@ impl Node {
             Ok(v) => v,
             Err(_) => {
                 return (
-                    RemotePeerQuotaStatus {
-                        endpoint_id: ep_str,
-                        device_name: name,
-                        platform,
-                        state: RemotePeerQuotaProbeState::Error,
-                        snapshot_count: 0,
-                        collected_at: now_secs(),
-                    },
+                    mk_status(
+                        RemotePeerQuotaProbeState::Error,
+                        0,
+                        now_secs(),
+                        false,
+                        remote_version,
+                        remote_channel,
+                        false,
+                    ),
                     Vec::new(),
+                    RefreshOutcome::default(),
                 );
             }
         };
@@ -1254,95 +1482,111 @@ impl Node {
         .await
         {
             Ok(None) => (
-                RemotePeerQuotaStatus {
-                    endpoint_id: ep_str,
-                    device_name: name,
-                    platform,
-                    state: RemotePeerQuotaProbeState::OldVersionOrUnsupported,
-                    snapshot_count: 0,
-                    collected_at: now_secs(),
-                },
+                mk_status(
+                    RemotePeerQuotaProbeState::OldVersionOrUnsupported,
+                    0,
+                    now_secs(),
+                    false,
+                    remote_version,
+                    remote_channel,
+                    false,
+                ),
                 Vec::new(),
+                RefreshOutcome::default(),
             ),
             Ok(Some(ModuleProbeAnswer::Disabled)) => (
-                RemotePeerQuotaStatus {
-                    endpoint_id: ep_str,
-                    device_name: name,
-                    platform,
-                    state: RemotePeerQuotaProbeState::ModuleDisabled,
-                    snapshot_count: 0,
-                    collected_at: now_secs(),
-                },
+                mk_status(
+                    RemotePeerQuotaProbeState::ModuleDisabled,
+                    0,
+                    now_secs(),
+                    trusted,
+                    remote_version,
+                    remote_channel,
+                    false,
+                ),
                 Vec::new(),
+                RefreshOutcome::default(),
             ),
             Ok(Some(ModuleProbeAnswer::NotPaired)) => (
-                RemotePeerQuotaStatus {
-                    endpoint_id: ep_str,
-                    device_name: name,
-                    platform,
-                    state: RemotePeerQuotaProbeState::NotPaired,
-                    snapshot_count: 0,
-                    collected_at: now_secs(),
-                },
+                mk_status(
+                    RemotePeerQuotaProbeState::NotPaired,
+                    0,
+                    now_secs(),
+                    false,
+                    remote_version,
+                    remote_channel,
+                    false,
+                ),
                 Vec::new(),
+                RefreshOutcome::default(),
             ),
             Ok(Some(ModuleProbeAnswer::Available { payload: Some(val) })) => {
                 match serde_json::from_value::<crate::agent_quota::AgentQuotaProbeResponse>(val) {
                     Ok(parsed) => {
                         let generated_at = parsed.generated_at;
+                        let supports_remote = parsed.supports_remote_control;
+                        let agy_auth = parsed.tier1_antigravity_authorized;
                         let snaps = sanitize_probe_response(parsed, &ep_str, &name, &platform);
                         let count = snaps.len();
                         (
-                            RemotePeerQuotaStatus {
-                                endpoint_id: ep_str,
-                                device_name: name,
-                                platform,
-                                state: RemotePeerQuotaProbeState::Ok,
-                                snapshot_count: count,
-                                collected_at: generated_at,
-                            },
+                            mk_status(
+                                RemotePeerQuotaProbeState::Ok,
+                                count,
+                                generated_at,
+                                trusted && supports_remote,
+                                remote_version,
+                                remote_channel,
+                                agy_auth,
+                            ),
                             snaps,
+                            RefreshOutcome::default(),
                         )
                     }
                     Err(e) => {
                         debug!(id = %ep_id.fmt_short(), "远端配额响应解析失败：{e:#}");
                         (
-                            RemotePeerQuotaStatus {
-                                endpoint_id: ep_str,
-                                device_name: name,
-                                platform,
-                                state: RemotePeerQuotaProbeState::Error,
-                                snapshot_count: 0,
-                                collected_at: now_secs(),
-                            },
+                            mk_status(
+                                RemotePeerQuotaProbeState::Error,
+                                0,
+                                now_secs(),
+                                false,
+                                remote_version,
+                                remote_channel,
+                                false,
+                            ),
                             Vec::new(),
+                            RefreshOutcome::default(),
                         )
                     }
                 }
             }
             Ok(Some(ModuleProbeAnswer::Available { payload: None })) => (
-                RemotePeerQuotaStatus {
-                    endpoint_id: ep_str,
-                    device_name: name,
-                    platform,
-                    state: RemotePeerQuotaProbeState::ModuleDisabled,
-                    snapshot_count: 0,
-                    collected_at: now_secs(),
-                },
+                mk_status(
+                    RemotePeerQuotaProbeState::ModuleDisabled,
+                    0,
+                    now_secs(),
+                    trusted,
+                    remote_version,
+                    remote_channel,
+                    false,
+                ),
                 Vec::new(),
+                RefreshOutcome::default(),
             ),
             Err(e) => {
                 debug!(id = %ep_id.fmt_short(), "查询远端配额失败：{e:#}");
                 (
-                    RemotePeerQuotaStatus {
-                        endpoint_id: ep_str,
-                        device_name: name,
-                        platform,
-                        state: RemotePeerQuotaProbeState::Error,
-                        snapshot_count: 0,
-                        collected_at: now_secs(),
-                    },
+                    mk_status(
+                        RemotePeerQuotaProbeState::Error,
+                        0,
+                        now_secs(),
+                        false,
+                        remote_version,
+                        remote_channel,
+                        false,
+                    ),
                     Vec::new(),
+                    RefreshOutcome::default(),
                 )
             }
         }

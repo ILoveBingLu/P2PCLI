@@ -218,7 +218,7 @@ async fn optional_modules_zero_cost_default_probe_gate_hot_toggle_and_purge() {
     assert_eq!(sync_hook.probes.load(Ordering::Acquire), 0);
     drop(pconn_unpaired);
 
-    // 3. 配对后（但模块仍关闭）发送扩展探针 -> 静默关流返回 Ok(None)，不触碰 hook
+    // 3. 配对后（但模块仍关闭）发送扩展探针 -> 明确返回 Disabled，不触碰 hook
     host.host.trust.add(&guest.id(), "GuestBox", "test").unwrap();
 
     let pconn_paired = connect_presence(&guest.endpoint, host_addr.clone())
@@ -227,7 +227,7 @@ async fn optional_modules_zero_cost_default_probe_gate_hot_toggle_and_purge() {
     let ans_disabled = ask_module_probe(&pconn_paired, ModuleId::ExternalSync, None)
         .await
         .unwrap();
-    assert_eq!(ans_disabled, None);
+    assert_eq!(ans_disabled, Some(ModuleProbeAnswer::Disabled));
     assert_eq!(sync_hook.probes.load(Ordering::Acquire), 0);
 
     // 4. 仅开启 external_sync：热启动 + 派生受管任务；agent_quota 保持完全静止
@@ -268,7 +268,7 @@ async fn optional_modules_zero_cost_default_probe_gate_hot_toggle_and_purge() {
     let ans_quota = ask_module_probe(&pconn_paired, ModuleId::AgentQuota, None)
         .await
         .unwrap();
-    assert_eq!(ans_quota, None);
+    assert_eq!(ans_quota, Some(ModuleProbeAnswer::Disabled));
     assert_eq!(quota_hook.probes.load(Ordering::Acquire), 0);
 
     // 6. 热停用后立即取消任务并收紧探针入口
@@ -285,7 +285,7 @@ async fn optional_modules_zero_cost_default_probe_gate_hot_toggle_and_purge() {
     let ans_after_disable = ask_module_probe(&pconn_paired, ModuleId::ExternalSync, None)
         .await
         .unwrap();
-    assert_eq!(ans_after_disable, None);
+    assert_eq!(ans_after_disable, Some(ModuleProbeAnswer::Disabled));
     assert_eq!(sync_hook.probes.load(Ordering::Acquire), 1);
 
     // 7. 重启后再 purge：停止任务、回调 on_purge、删除模块数据目录并清空 risk_acknowledged

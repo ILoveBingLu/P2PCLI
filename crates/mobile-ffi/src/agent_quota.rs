@@ -216,6 +216,11 @@ pub struct RemotePeerQuotaStatusView {
     pub state: RemotePeerQuotaProbeStateView,
     pub snapshot_count: u32,
     pub collected_at: u64,
+    pub trusted: bool,
+    pub can_remote_manage: bool,
+    pub remote_version: Option<String>,
+    pub remote_channel: Option<String>,
+    pub tier1_antigravity_authorized: bool,
 }
 
 impl From<RemotePeerQuotaStatus> for RemotePeerQuotaStatusView {
@@ -227,6 +232,11 @@ impl From<RemotePeerQuotaStatus> for RemotePeerQuotaStatusView {
             state: p.state.into(),
             snapshot_count: u32::try_from(p.snapshot_count).unwrap_or(u32::MAX),
             collected_at: p.collected_at,
+            trusted: p.trusted,
+            can_remote_manage: p.can_remote_manage,
+            remote_version: p.remote_version,
+            remote_channel: p.remote_channel,
+            tier1_antigravity_authorized: p.tier1_antigravity_authorized,
         }
     }
 }

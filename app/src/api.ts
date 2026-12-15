@@ -462,6 +462,11 @@ export interface RemotePeerQuotaStatus {
   state: RemotePeerQuotaProbeState;
   snapshot_count: number;
   collected_at: number;
+  trusted?: boolean;
+  can_remote_manage?: boolean;
+  remote_version?: string | null;
+  remote_channel?: string | null;
+  tier1_antigravity_authorized?: boolean;
 }
 
 export interface QuotaOverview {
@@ -471,6 +476,21 @@ export interface QuotaOverview {
   snapshots: AgentQuotaSnapshot[];
   peers: RemotePeerQuotaStatus[];
   refresh_outcome: RefreshOutcome;
+}
+
+export type RemoteQuotaControlAction =
+  | { op: "enable_module" }
+  | { op: "set_tier1_provider"; provider: string; enabled: boolean }
+  | { op: "refresh_manual"; provider?: string | null }
+  | { op: "reset_breaker"; provider: string };
+
+export interface RemoteQuotaControlResult {
+  ok: boolean;
+  module_enabled: boolean;
+  config?: AgentQuotaConfig | null;
+  snapshots: AgentQuotaSnapshot[];
+  refresh_outcome: RefreshOutcome;
+  error?: string | null;
 }
 
 export interface ClaudeStatusLineGuide {
@@ -2563,6 +2583,11 @@ export const api = {
     invoke<AgentQuotaConfig>("agent_quota_reset_breaker", { provider }),
   agentQuotaClaudeGuide: () =>
     invoke<ClaudeStatusLineGuide>("agent_quota_claude_guide"),
+  agentQuotaRemoteControl: (target: string, action: RemoteQuotaControlAction) =>
+    invoke<RemoteQuotaControlResult>("agent_quota_remote_control", {
+      target,
+      action,
+    }),
   externalSyncRpc: (request: SyncRpcRequest) => invoke<SyncRpcResponse>("external_sync_rpc", { request }),
   versionSyncStatus: () => invoke<VersionSyncStatusView>("version_sync_status"),
   versionSyncFleet: (scope?: FleetNotifyScope | null) =>

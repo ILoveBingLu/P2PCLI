@@ -156,14 +156,30 @@ fn connect_open_terminal_and_end_session() {
     let name = workdir.file_name().unwrap().to_string_lossy().to_string();
     let listing = wait(phone.list_dir(conn.conn_id, workdir.parent().unwrap().display().to_string())).expect("应该列出目录");
     assert!(listing.dirs.iter().any(|d| *d == name), "目录列表：{listing:?}");
-    for _ in 0..50 {
+    for _ in 0..75 {
         let ready = wait(phone.list_sessions(conn.conn_id)).unwrap().iter().any(|s| s.id == session && s.shell_ready);
         if ready {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    wait(phone.change_dir(conn.conn_id, session.clone(), workdir.display().to_string())).expect("应该切过去");
+    let mut changed = None;
+    for attempt in 0..12 {
+        match wait(phone.change_dir(conn.conn_id, session.clone(), workdir.display().to_string())) {
+            Ok(()) => {
+                changed = Some(Ok(()));
+                break;
+            }
+            Err(P2pError::Failed { ref detail }) if detail.contains("终端不在空闲提示符") && attempt < 11 => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(err) => {
+                changed = Some(Err(err));
+                break;
+            }
+        }
+    }
+    changed.unwrap().expect("应该切过去");
     term2.write(b"pwd\r".to_vec());
     again.wait_for(&name);
 

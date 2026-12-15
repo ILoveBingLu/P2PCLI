@@ -235,6 +235,16 @@ pub struct RemotePeerQuotaStatus {
     pub state: RemotePeerQuotaProbeState,
     pub snapshot_count: usize,
     pub collected_at: u64,
+    #[serde(default)]
+    pub trusted: bool,
+    #[serde(default)]
+    pub can_remote_manage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_channel: Option<String>,
+    #[serde(default)]
+    pub tier1_antigravity_authorized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -311,6 +321,43 @@ pub struct AgentQuotaProbeResponse {
     pub generated_at: u64,
     #[serde(default)]
     pub snapshots: Vec<AgentQuotaSnapshot>,
+    #[serde(default)]
+    pub supports_remote_control: bool,
+    #[serde(default)]
+    pub tier1_antigravity_authorized: bool,
+}
+
+/// 受信任主控端通过 `ALPN_PRESENCE` 对远端配额子模块发送的受控操作请求（仅 `trust` 名单内设备允许）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RemoteQuotaControlAction {
+    EnableModule,
+    SetTier1Provider {
+        provider: String,
+        enabled: bool,
+    },
+    RefreshManual {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
+    ResetBreaker {
+        provider: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteQuotaControlResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub module_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<AgentQuotaConfig>,
+    #[serde(default)]
+    pub snapshots: Vec<AgentQuotaSnapshot>,
+    #[serde(default)]
+    pub refresh_outcome: RefreshOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// 挂载在 `ModuleHost` 上的 `agent_quota` 服务实例。
@@ -318,7 +365,7 @@ pub struct AgentQuotaService {
     data_dir: PathBuf,
     endpoint_id: String,
     device_info: RwLock<DeviceInfo>,
-    runner: Arc<dyn CliProbeRunner>,
+    runner: RwLock<Arc<dyn CliProbeRunner>>,
     home_override: RwLock<Option<PathBuf>>,
     active: AtomicBool,
     passive_cache: Mutex<Option<(Instant, Vec<AgentQuotaSnapshot>)>>,
@@ -331,7 +378,7 @@ impl AgentQuotaService {
             data_dir: data_dir.to_path_buf(),
             endpoint_id: endpoint_id.into(),
             device_info: RwLock::new(device_info),
-            runner: Arc::new(OfficialCliRunner),
+            runner: RwLock::new(Arc::new(OfficialCliRunner)),
             home_override: RwLock::new(None),
             active: AtomicBool::new(false),
             passive_cache: Mutex::new(None),
@@ -350,12 +397,16 @@ impl AgentQuotaService {
             data_dir: data_dir.to_path_buf(),
             endpoint_id: endpoint_id.into(),
             device_info: RwLock::new(device_info),
-            runner,
+            runner: RwLock::new(runner),
             home_override: RwLock::new(home_override),
             active: AtomicBool::new(false),
             passive_cache: Mutex::new(None),
             probe_mutex: AsyncMutex::new(()),
         })
+    }
+
+    pub fn set_runner_for_test(&self, runner: Arc<dyn CliProbeRunner>) {
+        *self.runner.write().unwrap() = runner;
     }
 
     pub fn set_home_override(&self, path: Option<PathBuf>) {
@@ -580,7 +631,8 @@ impl AgentQuotaService {
         for kind in to_probe {
             outcome.attempted = true;
             if kind == "antigravity" {
-                let raw = self.runner.run_agy_usage(TIER1_PROBE_TIMEOUT).await;
+                let runner = self.runner.read().unwrap().clone();
+                let raw = runner.run_agy_usage(TIER1_PROBE_TIMEOUT).await;
                 let parsed = parse_agy_usage_output(&raw, now);
 
                 let _file_lock = CrossProcessLock::acquire(&self.data_dir)?;
@@ -672,6 +724,7 @@ impl AgentQuotaService {
             ));
         }
 
+        let tier1_antigravity_authorized = persisted.config.provider("antigravity").enabled;
         AgentQuotaProbeResponse {
             v: QUOTA_PROBE_PROTOCOL_VERSION,
             endpoint_id: self.endpoint_id.clone(),
@@ -679,6 +732,8 @@ impl AgentQuotaService {
             platform: info.platform,
             generated_at: now,
             snapshots,
+            supports_remote_control: true,
+            tier1_antigravity_authorized,
         }
     }
 }
@@ -750,7 +805,39 @@ pub fn sanitize_probe_response(
         }
     };
 
-    resp.snapshots
+    sanitize_snapshots(
+        resp.snapshots,
+        authenticated_endpoint_id,
+        &device_name,
+        &platform,
+    )
+}
+
+/// 清洗并强制绑定来自已认证对端的配额快照列表。
+pub fn sanitize_snapshots(
+    snapshots: Vec<AgentQuotaSnapshot>,
+    authenticated_endpoint_id: &str,
+    fallback_name: &str,
+    fallback_platform: &str,
+) -> Vec<AgentQuotaSnapshot> {
+    let device_name = {
+        let clean = sanitize_text(fallback_name, 80);
+        if clean.is_empty() {
+            fallback_name.to_string()
+        } else {
+            clean
+        }
+    };
+    let platform = {
+        let clean = sanitize_text(fallback_platform, 32);
+        if clean.is_empty() {
+            fallback_platform.to_string()
+        } else {
+            clean
+        }
+    };
+
+    snapshots
         .into_iter()
         .take(MAX_REMOTE_SNAPSHOTS)
         .map(|mut s| {

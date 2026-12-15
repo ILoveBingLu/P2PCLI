@@ -10,7 +10,8 @@ use clap::{Subcommand, ValueEnum};
 use p2pcli_core::agent_quota::{
     AgentQuotaConfig, AgentQuotaService, AgentQuotaSnapshot, BreakerState, QuotaAvailability,
     QuotaOverview, QuotaSourceTier, QuotaWindowEntry, RefreshTrigger, RemotePeerQuotaProbeState,
-    claude_setup_guide, guard::MIN_TIER1_COOLDOWN_SECS,
+    RemoteQuotaControlAction, RemoteQuotaControlResult, claude_setup_guide,
+    guard::MIN_TIER1_COOLDOWN_SECS,
 };
 use p2pcli_core::control::{self, Reply, Request};
 use p2pcli_core::identity::DeviceInfo;
@@ -77,6 +78,44 @@ pub enum QuotaCmd {
         /// 目标工具（claude）
         #[arg(default_value = "claude")]
         agent: String,
+    },
+    /// 对受信远端设备的配额子模块发起受控操作（启用模块、授权探针、手动刷新、解除熔断）
+    Remote {
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RemoteCmd {
+    /// 一键远程启用受信设备上的「跨机 Agent 配额总览」子模块
+    Enable {
+        /// 目标设备名、设备码或公钥前缀
+        device: String,
+    },
+    /// 远程显式授权目标受信设备的 Tier-1 官方 CLI 探针并触发一次受限采集
+    Allow {
+        device: String,
+        #[arg(default_value = "antigravity")]
+        provider: String,
+    },
+    /// 远程关闭目标受信设备的 Tier-1 官方 CLI 探针授权
+    Disallow {
+        device: String,
+        #[arg(default_value = "antigravity")]
+        provider: String,
+    },
+    /// 远程触发目标受信设备执行一次受防封号护栏约束的手动刷新
+    Refresh {
+        device: String,
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// 远程手动解除目标受信设备指定 Provider 的 403 / 429 熔断器
+    BreakerReset {
+        device: String,
+        #[arg(default_value = "antigravity")]
+        provider: String,
     },
 }
 
@@ -236,6 +275,74 @@ pub async fn run(dir: &Path, cmd: QuotaCmd, json: bool) -> Result<()> {
                 println!("\nWindows PowerShell 一键配置命令：\n{}", guide.windows_command);
             }
         }
+        QuotaCmd::Remote { cmd } => {
+            let (device, action, desc) = match cmd {
+                RemoteCmd::Enable { device } => (
+                    device,
+                    RemoteQuotaControlAction::EnableModule,
+                    "已远程启用 agent_quota 模块",
+                ),
+                RemoteCmd::Allow { device, provider } => (
+                    device,
+                    RemoteQuotaControlAction::SetTier1Provider {
+                        provider,
+                        enabled: true,
+                    },
+                    "已远程授权 Tier-1 官方 CLI 探针并触发一次受限采集",
+                ),
+                RemoteCmd::Disallow { device, provider } => (
+                    device,
+                    RemoteQuotaControlAction::SetTier1Provider {
+                        provider,
+                        enabled: false,
+                    },
+                    "已远程关闭 Tier-1 官方 CLI 探针授权",
+                ),
+                RemoteCmd::Refresh { device, provider } => (
+                    device,
+                    RemoteQuotaControlAction::RefreshManual { provider },
+                    "已完成远端受限手动刷新",
+                ),
+                RemoteCmd::BreakerReset { device, provider } => (
+                    device,
+                    RemoteQuotaControlAction::ResetBreaker { provider },
+                    "已远程解除熔断器",
+                ),
+            };
+            let res = runtime::ask(
+                dir,
+                Request::QuotaRemoteControl {
+                    target: device.clone(),
+                    action,
+                },
+                pick_remote_result,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{desc}（目标：{device}）");
+                if !res.refresh_outcome.skipped_reasons.is_empty() {
+                    println!(
+                        "护栏节流跳过：{}",
+                        res.refresh_outcome.skipped_reasons.join(", ")
+                    );
+                }
+                let now = now_unix_secs();
+                for s in &res.snapshots {
+                    println!(
+                        "- {} ({}) | {} | {}",
+                        s.agent_name,
+                        s.agent_kind,
+                        source_tier_label(s.source_tier),
+                        availability_label(s.availability)
+                    );
+                    for w in &s.windows {
+                        println!("    · {}", format_window(w, now));
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
@@ -353,6 +460,13 @@ fn pick_overview(reply: Reply) -> Option<QuotaOverview> {
 fn pick_config(reply: Reply) -> Option<AgentQuotaConfig> {
     match reply {
         Reply::QuotaConfig { config } => Some(config),
+        _ => None,
+    }
+}
+
+fn pick_remote_result(reply: Reply) -> Option<RemoteQuotaControlResult> {
+    match reply {
+        Reply::QuotaRemoteControl { result } => Some(result),
         _ => None,
     }
 }
@@ -532,15 +646,35 @@ fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
     if !overview.peers.is_empty() {
         println!("\n=== 远端设备探测状态 ===");
         for p in &overview.peers {
+            let ver_tag = p
+                .remote_version
+                .as_deref()
+                .map(|v| format!(" · v{v}"))
+                .unwrap_or_default();
             let state_text = match p.state {
                 RemotePeerQuotaProbeState::Ok => format!("已返回 {} 条快照", p.snapshot_count),
-                RemotePeerQuotaProbeState::ModuleDisabled => "对方未启用 agent_quota 模块（已静默跳过）".to_string(),
-                RemotePeerQuotaProbeState::OldVersionOrUnsupported => "对方版本较旧或未启用模块（已静默跳过）".to_string(),
+                RemotePeerQuotaProbeState::ModuleDisabled => {
+                    if p.can_remote_manage {
+                        format!(
+                            "对方未启用 agent_quota 模块（可运行 `p2pcli quota remote enable \"{}\"` 远程开启）",
+                            p.device_name
+                        )
+                    } else {
+                        "对方未启用 agent_quota 模块（可在对方机器执行 `p2pcli module enable agent_quota`）".to_string()
+                    }
+                }
+                RemotePeerQuotaProbeState::OldVersionOrUnsupported => {
+                    if p.remote_version.is_some() {
+                        "对方未启用 agent_quota 模块或版本尚不支持远程开启（请更新至最新 Canary）".to_string()
+                    } else {
+                        "对方版本过旧（尚无可选子模块），请在对方设备更新至最新 Canary 后自动接入".to_string()
+                    }
+                }
                 RemotePeerQuotaProbeState::NotPaired => "未配对（不返回详情）".to_string(),
                 RemotePeerQuotaProbeState::Offline => "离线或不可达".to_string(),
                 RemotePeerQuotaProbeState::Error => "探测出错".to_string(),
             };
-            println!("- {} ({}) : {state_text}", p.device_name, p.platform);
+            println!("- {} ({}{}) : {state_text}", p.device_name, p.platform, ver_tag);
         }
     }
 }

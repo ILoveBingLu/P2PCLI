@@ -3541,6 +3541,7 @@ pub fn run() {
             agent_quota::agent_quota_set_auto_refresh,
             agent_quota::agent_quota_reset_breaker,
             agent_quota::agent_quota_claude_guide,
+            agent_quota::agent_quota_remote_control,
             external_sync::external_sync_rpc,
             version_sync::version_sync_status,
             version_sync::version_sync_fleet,

@@ -1,7 +1,8 @@
 //! Tauri 跨机 Agent 配额总览与防封号护栏命令（桌面端与手机端 WebView 共用）。
 
 use p2pcli_core::agent_quota::{
-    AgentQuotaConfig, ClaudeStatusLineGuide, QuotaOverview, RefreshTrigger, claude_setup_guide,
+    AgentQuotaConfig, ClaudeStatusLineGuide, QuotaOverview, RefreshTrigger,
+    RemoteQuotaControlAction, RemoteQuotaControlResult, claude_setup_guide,
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -89,4 +90,20 @@ pub(crate) async fn agent_quota_reset_breaker(
 #[tauri::command]
 pub(crate) fn agent_quota_claude_guide() -> ClaudeStatusLineGuide {
     claude_setup_guide()
+}
+
+#[tauri::command]
+pub(crate) async fn agent_quota_remote_control(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target: String,
+    action: RemoteQuotaControlAction,
+) -> Result<RemoteQuotaControlResult, String> {
+    let res = state
+        .node()
+        .remote_quota_control(&target, action)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let _ = app.emit("modules-changed", ());
+    Ok(res)
 }
