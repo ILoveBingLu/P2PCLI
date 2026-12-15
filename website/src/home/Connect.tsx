@@ -1,5 +1,6 @@
 import { forwardRef, useRef, type ReactNode } from "react";
-import { Laptop, Monitor, Route, Server, Wifi, Zap } from "lucide-react";
+import { Laptop, Lock, Monitor, Route, Server, Wifi, Zap } from "lucide-react";
+import { Globe } from "@/components/ui/globe";
 import { AnimatedBeam } from "@/components/ui/animated-beam";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { cn } from "@/lib/utils";
@@ -81,6 +82,58 @@ function Diagram() {
   );
 }
 
+/** 两个城市，地球上画一条弧线连起来（示意，不是谁的真实位置） */
+const SHANGHAI: [number, number] = [31.23, 121.47];
+const SAN_FRANCISCO: [number, number] = [37.77, -122.42];
+
+/** 地球那一块：隔着半个地球也是直连 */
+function FarAway() {
+  const facts = [
+    { icon: <Zap />, zh: "能直连就直连，数据不绕道谁的服务器", en: "Direct whenever possible; your data takes no detour through anyone's server" },
+    { icon: <Lock />, zh: "端到端加密，走中继时中继也只看得到密文", en: "End-to-end encrypted; even a relay sees only ciphertext" },
+    { icon: <Server />, zh: "牵线和中继都能自己搭，放在离你近的地方", en: "Host the rendezvous and relay yourself, close to you" },
+  ];
+  return (
+    <BlurFade inView className="mt-16">
+      <div id="globe" className="relative grid scroll-mt-24 grid-cols-[minmax(0,1fr)] items-center overflow-hidden rounded-3xl border border-border bg-card md:grid-cols-[1fr_1fr]">
+        <div className="relative z-10 p-8 sm:p-12">
+          <h3 className="text-balance text-2xl font-semibold tracking-tight sm:text-4xl">
+            <T zh="隔着半个地球，也是直连。" en="Half a world apart, still direct." />
+          </h3>
+          <p className="mt-4 text-pretty text-muted-foreground">
+            <T
+              zh="上海的笔记本连旧金山的工作站，打通了就是两台电脑之间的一根线。"
+              en="A laptop in Shanghai reaching a workstation in San Francisco: once the path is open, it's one wire between two computers."
+            />
+          </p>
+          <ul className="mt-8 grid gap-3">
+            {facts.map((f) => (
+              <li key={f.en} className="flex items-start gap-3 text-sm">
+                <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand/12 text-brand [&_svg]:size-4">{f.icon}</span>
+                <span className="pt-1 text-muted-foreground"><T zh={f.zh} en={f.en} /></span>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-6 text-xs text-muted-foreground/70"><T zh="地球上的两个点只是示意。" en="The two points on the globe are only an illustration." /></p>
+        </div>
+        <div className="relative h-[340px] sm:h-[440px] md:h-full md:min-h-[460px]">
+          <div aria-hidden="true" className="absolute inset-0 bg-[radial-gradient(circle_at_center,color-mix(in_oklab,var(--brand)_12%,transparent),transparent_65%)]" />
+          <Globe
+            className="absolute inset-x-0 top-6 max-w-[440px] md:top-1/2 md:-translate-y-1/2"
+            focus={[30, -178]}
+            sway={0.15}
+            markers={[
+              { location: SHANGHAI, size: 0.06 },
+              { location: SAN_FRANCISCO, size: 0.06 },
+            ]}
+            arcs={[{ from: SHANGHAI, to: SAN_FRANCISCO }]}
+          />
+        </div>
+      </div>
+    </BlurFade>
+  );
+}
+
 export function Connect() {
   return (
     <Section id="connect" className="bg-muted/30">
@@ -115,6 +168,7 @@ export function Connect() {
           <Diagram />
         </BlurFade>
       </div>
+      <FarAway />
     </Section>
   );
 }
