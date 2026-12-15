@@ -2,13 +2,60 @@
 //! 签名公钥写在 tauri.conf.json 里，只认用对应私钥签过的安装包，下载链路被人改了也装不上。
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, Url};
+use tauri::{AppHandle, Emitter, Manager, Url};
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 use tracing::{info, warn};
+
+/// 全局防止手动更新与远程自动更新并发重入的原子锁
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct UpdateBusyGuard;
+
+impl UpdateBusyGuard {
+    fn try_acquire() -> Result<Self, String> {
+        UPDATE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| "已有更新任务正在进行中，请稍候".to_string())
+    }
+}
+
+impl Drop for UpdateBusyGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RemoteUpdateStatusEvent {
+    Checking {
+        triggered_by: String,
+        target_version: String,
+    },
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installing {
+        version: String,
+    },
+    UpToDate {
+        version: String,
+    },
+    ManualRequired {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
 
 /// 查到了、还没装的新版本
 #[derive(Default)]
@@ -77,6 +124,7 @@ pub async fn install(app: &AppHandle, progress: Channel<UpdateProgress>) -> Resu
     if crate::portable() {
         return Err("便携版不能在软件里更新：请到发布页下载新的便携版 zip，解压覆盖原来的文件夹".into());
     }
+    let _guard = UpdateBusyGuard::try_acquire()?;
     let mut update = app
         .state::<PendingUpdate>()
         .0
@@ -109,6 +157,167 @@ pub async fn install(app: &AppHandle, progress: Channel<UpdateProgress>) -> Resu
     let node = app.state::<crate::AppState>().node();
     let _ = tokio::time::timeout(Duration::from_secs(2), node.shutdown()).await;
     crate::restart_show_window(app);
+}
+
+/// 收到授权主控／锚点机的远程更新指令后，在后台静默检查并安装官方签名更新包，不强制弹窗。
+pub async fn apply_official_update_headless(
+    app: AppHandle,
+    proxy: Option<String>,
+    triggered_by: String,
+    expected_channel: String,
+    target_version: String,
+) {
+    use p2pcli_core::channel;
+    use p2pcli_core::version_sync::{SemVer, infer_channel};
+
+    if cfg!(debug_assertions) {
+        let _ = app.emit(
+            "remote-update-status",
+            RemoteUpdateStatusEvent::ManualRequired {
+                reason: "开发调试构建不支持在线签名覆盖更新".into(),
+            },
+        );
+        return;
+    }
+    if crate::portable() {
+        let _ = app.emit(
+            "remote-update-status",
+            RemoteUpdateStatusEvent::ManualRequired {
+                reason: "便携版不支持自动覆盖更新，请手动下载新版 portable.zip 解压".into(),
+            },
+        );
+        return;
+    }
+    let Ok(_guard) = UpdateBusyGuard::try_acquire() else {
+        info!("已有更新任务在进行中，跳过重复的远程自动更新请求");
+        return;
+    };
+
+    let _ = app.emit(
+        "remote-update-status",
+        RemoteUpdateStatusEvent::Checking {
+            triggered_by: triggered_by.clone(),
+            target_version: target_version.clone(),
+        },
+    );
+
+    let builder = match updater(&app, proxy.as_deref()) {
+        Ok(u) => u,
+        Err(e) => {
+            warn!(%e, "远程自动更新初始化更新器失败");
+            let _ = app.emit(
+                "remote-update-status",
+                RemoteUpdateStatusEvent::Failed { reason: e },
+            );
+            return;
+        }
+    };
+
+    let mut update = match builder.check().await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            info!("远程更新检查：官方通道暂无更高版本");
+            let _ = app.emit(
+                "remote-update-status",
+                RemoteUpdateStatusEvent::UpToDate {
+                    version: channel::BUILD_VERSION.to_string(),
+                },
+            );
+            return;
+        }
+        Err(e) => {
+            let reason = format!("远程自动检查官方更新失败：{e}");
+            warn!("{reason}");
+            let _ = app.emit(
+                "remote-update-status",
+                RemoteUpdateStatusEvent::Failed { reason },
+            );
+            return;
+        }
+    };
+
+    let remote_ch = infer_channel(&update.version);
+    if remote_ch != expected_channel {
+        let reason = format!(
+            "拒绝跨通道自动更新：预期 {expected_channel}，官方清单为 {remote_ch} ({})",
+            update.version
+        );
+        warn!("{reason}");
+        let _ = app.emit(
+            "remote-update-status",
+            RemoteUpdateStatusEvent::ManualRequired { reason },
+        );
+        return;
+    }
+    if let (Ok(rem_sv), Ok(cur_sv)) = (
+        SemVer::parse(&update.version),
+        SemVer::parse(channel::BUILD_VERSION),
+    ) && rem_sv <= cur_sv
+    {
+        info!(
+            current = channel::BUILD_VERSION,
+            remote = %update.version,
+            "本机已运行最新或更高版本，无需重复更新"
+        );
+        let _ = app.emit(
+            "remote-update-status",
+            RemoteUpdateStatusEvent::UpToDate {
+                version: channel::BUILD_VERSION.to_string(),
+            },
+        );
+        return;
+    }
+
+    update.timeout = Some(DOWNLOAD_TIMEOUT);
+    let new_ver = update.version.clone();
+    info!(
+        version = %new_ver,
+        triggered_by = %triggered_by,
+        "开始执行远程触发的官方签名自动更新"
+    );
+    let mut downloaded = 0u64;
+    let app_dl = app.clone();
+    let ver_dl = new_ver.clone();
+    let app_inst = app.clone();
+    let ver_inst = new_ver.clone();
+    if let Err(e) = update
+        .download_and_install(
+            move |chunk, total| {
+                downloaded += chunk as u64;
+                let _ = app_dl.emit(
+                    "remote-update-status",
+                    RemoteUpdateStatusEvent::Downloading {
+                        version: ver_dl.clone(),
+                        downloaded,
+                        total,
+                    },
+                );
+            },
+            move || {
+                let _ = app_inst.emit(
+                    "remote-update-status",
+                    RemoteUpdateStatusEvent::Installing {
+                        version: ver_inst.clone(),
+                    },
+                );
+            },
+        )
+        .await
+    {
+        let reason = format!("官方签名更新下载或安装失败：{e}");
+        warn!(version = %new_ver, downloaded, "{reason}");
+        let _ = app.emit(
+            "remote-update-status",
+            RemoteUpdateStatusEvent::Failed { reason },
+        );
+        return;
+    }
+
+    info!(version = %new_ver, "远程触发的官方签名更新安装完成，安全关闭节点并无感重启");
+    crate::cleanup_before_exit(&app, crate::ExitReason::UpdateRestart);
+    let node = app.state::<crate::AppState>().node();
+    let _ = tokio::time::timeout(Duration::from_secs(2), node.shutdown()).await;
+    crate::restart_after_update(&app, crate::window_is_visible(&app));
 }
 
 /// 测试用：P2PCLI_UPDATE_AUTO 设了就启动后自己检查并安装，不用点界面。

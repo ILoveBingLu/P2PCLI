@@ -842,17 +842,33 @@ async fn remote_quota_control_trusted_enable_authorize_refresh_cooldown_and_reje
         .set_module_enabled_with_ack(ModuleId::AgentQuota, true, Some(true))
         .unwrap();
 
-    // 1. 未配对或仅配对（未加 trust）的设备调用 RemoteQuotaControl 必须被拒绝且不能启用模块
+    // 1. 完全未配对的陌生设备调用 RemoteQuotaControl 必须被拒绝，已配对设备（paired_only）允许远程管理
     let r_unpaired = send_remote_quota_control(&pconn_unpaired, RemoteQuotaControlAction::EnableModule)
         .await
         .unwrap();
     assert_eq!(r_unpaired, Some(RemoteQuotaControlAnswer::NotTrusted));
-    let r_paired_only =
-        send_remote_quota_control(&pconn_paired_only, RemoteQuotaControlAction::EnableModule)
-            .await
-            .unwrap();
-    assert_eq!(r_paired_only, Some(RemoteQuotaControlAnswer::NotTrusted));
     assert!(!host.modules().is_enabled(ModuleId::AgentQuota));
+
+    // paired_only 可以跨机管理并启用，即使 host.trust 尚未包含 paired_only
+    let paired_enabled = send_remote_quota_control(&pconn_paired_only, RemoteQuotaControlAction::EnableModule)
+        .await
+        .unwrap();
+    assert!(matches!(paired_enabled, Some(RemoteQuotaControlAnswer::Done(ref r)) if r.ok && r.module_enabled));
+    assert!(host.modules().is_enabled(ModuleId::AgentQuota));
+    // 复原 module 状态以继续验证 ctrl 通过 ctrl.quota_overview 识别 ModuleDisabled
+    host.modules().set_module_enabled(ModuleId::AgentQuota, false).unwrap();
+
+    // 验证即使 ctrl 本地未将 host 加进 trust，也可以远程管理已配对主控对象
+    ctrl.host.trust.remove(&host.id().to_string()).unwrap();
+    let ov_untrusted_local = ctrl
+        .quota_overview(true, false, RefreshTrigger::CachedOnly, None)
+        .await
+        .unwrap();
+    assert_eq!(ov_untrusted_local.peers.len(), 1);
+    assert_eq!(ov_untrusted_local.peers[0].state, RemotePeerQuotaProbeState::ModuleDisabled);
+    assert!(ov_untrusted_local.peers[0].can_remote_manage);
+    // 恢复互信，保留后续测试基准
+    ctrl.host.trust.add(&host.id(), "RemoteMac", "macos").unwrap();
 
     // 2. 互信主控读取总览：识别为 ModuleDisabled + can_remote_manage=true + 带版本信息
     let ov_disabled = ctrl

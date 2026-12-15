@@ -490,6 +490,71 @@ impl HostDelegate for UiDelegate {
                 .show();
             let _ = self.app.emit("version-sync-changed", ());
         }
+        if let HostEvent::RemoteUpdateRequested { notice } = &ev {
+            let role_label = if notice.notice.sender_role == "anchor" {
+                "锚点机"
+            } else {
+                "主控机"
+            };
+            let _ = self
+                .app
+                .notification()
+                .builder()
+                .title(format!(
+                    "正执行 {}（{role_label}）的官方更新指令",
+                    notice.notice.sender_name
+                ))
+                .body(format!(
+                    "正在从官方签名通道更新至 v{}，完成后自动重启…",
+                    notice.notice.target_version
+                ))
+                .show();
+            let _ = self.app.emit("version-sync-changed", ());
+            #[cfg(desktop)]
+            {
+                let app = self.app.clone();
+                let sender_name = notice.notice.sender_name.clone();
+                let target_ch = notice.notice.target_channel.clone();
+                let target_ver = notice.notice.target_version.clone();
+                let proxy = app
+                    .try_state::<AppState>()
+                    .and_then(|st| {
+                        let s = st.settings.lock().unwrap().clone();
+                        resolve_proxy_settings(&s).ok().and_then(|(p, _)| p)
+                    });
+                tauri::async_runtime::spawn(async move {
+                    update::apply_official_update_headless(
+                        app,
+                        proxy,
+                        sender_name,
+                        target_ch,
+                        target_ver,
+                    )
+                    .await;
+                });
+            }
+        }
+        if let HostEvent::ExternalSyncChanged {
+            reason,
+            peer_name,
+            sas_code,
+        } = &ev
+        {
+            if reason == "sas_request_received"
+                && let (Some(name), Some(code)) = (peer_name, sas_code)
+            {
+                let _ = self
+                    .app
+                    .notification()
+                    .builder()
+                    .title(format!("收到来自 {name} 的 2FA 入网申请"))
+                    .body(format!(
+                        "请回到 P2PCLI「外置加密同步」核对 6 位验证码 {code} 并决定是否核准。"
+                    ))
+                    .show();
+            }
+            let _ = self.app.emit("external-sync-changed", ());
+        }
         let _ = self.app.emit("host-event", &ev);
     }
 
@@ -3094,13 +3159,26 @@ pub(crate) fn cleanup_before_exit(app: &AppHandle, reason: ExitReason) {
 }
 
 #[cfg(desktop)]
+pub(crate) fn window_is_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
+}
+
+#[cfg(desktop)]
 pub(crate) fn restart_show_window(app: &AppHandle) -> ! {
+    restart_after_update(app, true);
+}
+
+#[cfg(desktop)]
+pub(crate) fn restart_after_update(app: &AppHandle, show_window: bool) -> ! {
     let state = app.state::<AppState>();
     let effective_reason = {
         let stored = ExitReason::from_u8(state.exit_reason.load(Ordering::Acquire));
         if stored != ExitReason::Unknown { stored } else { ExitReason::AppRestart }
     };
-    autostart::mark_restart_show_window(&state.data_dir);
+    if show_window {
+        autostart::mark_restart_show_window(&state.data_dir);
+    }
     cleanup_before_exit(app, effective_reason);
     #[cfg(target_os = "macos")]
     if !portable() {
@@ -3112,7 +3190,11 @@ pub(crate) fn restart_show_window(app: &AppHandle) -> ! {
         if let Ok(exe) = std::env::current_exe()
             && autostart::spawn_launchd_relaunch(&exe)
         {
-            info!(reason = effective_reason.as_str(), "已交由 LaunchAgent 重启新进程");
+            info!(
+                reason = effective_reason.as_str(),
+                show_window,
+                "已交由 LaunchAgent 重启新进程"
+            );
             std::process::exit(0);
         }
     }
@@ -3252,8 +3334,13 @@ pub fn run() {
                 if let Ok(dir) = outgoing_dir(app.handle()) { let _ = std::fs::remove_dir_all(dir); }
             }
             let _ = APP_VERSION.set(app.package_info().version.to_string());
-            info!(pid = std::process::id(), version = env!("CARGO_PKG_VERSION"),
-                development = cfg!(debug_assertions), executable = ?std::env::current_exe(), "应用进程启动（新一次运行）");
+            info!(
+                pid = std::process::id(),
+                version = p2pcli_core::channel::BUILD_VERSION,
+                development = cfg!(debug_assertions),
+                executable = ?std::env::current_exe(),
+                "应用进程启动（新一次运行）"
+            );
             let settings = load_settings(&data_dir);
             #[cfg(desktop)]
             {
@@ -3848,6 +3935,7 @@ pub fn run() {
             version_sync::version_sync_status,
             version_sync::version_sync_fleet,
             version_sync::version_sync_notify,
+            version_sync::version_sync_remote_update,
             version_sync::version_sync_dismiss,
             version_sync::version_sync_set_policy,
             version_sync::version_sync_set_auto_notify,

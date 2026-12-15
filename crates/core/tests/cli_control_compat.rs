@@ -433,11 +433,21 @@ fn version_sync_wire_and_control_roundtrip() {
             allow_channel_mismatch: false,
             queue_offline: true,
         },
+        Request::VersionRemoteUpdate {
+            target: Some("peer-1".into()),
+            scope: FleetNotifyScope::AllKnown,
+            message: Some("auto upgrade".into()),
+            force: true,
+            allow_channel_mismatch: false,
+            queue_offline: true,
+            allow_exec_fallback: true,
+            notify_only: false,
+        },
         Request::VersionDismiss {
             version: Some("0.1.42".into()),
         },
         Request::VersionSetPolicy {
-            policy: UpdateNoticePolicy::Ignore,
+            policy: UpdateNoticePolicy::AutoApply,
         },
         Request::VersionSetAutoNotify { enabled: true },
     ] {
@@ -490,6 +500,7 @@ fn version_sync_wire_and_control_roundtrip() {
         sent_at: 1_700_000_000,
         force: false,
         allow_channel_mismatch: false,
+        trigger_apply: true,
     };
     let sample_status = VersionSyncStatusView {
         local_version: "0.1.41".into(),

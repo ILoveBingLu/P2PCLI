@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowDownToLine, ArrowUpFromLine, BellRing, Check, LoaderCircle, RefreshCw, Send, ShieldCheck, Users } from "lucide-react";
+import { ArrowDownToLine, ArrowUpFromLine, Check, LoaderCircle, RefreshCw, Rocket, Send, ShieldCheck, Users } from "lucide-react";
 import { Switch } from "@heroui/react";
 import {
   api,
@@ -125,26 +125,30 @@ export function PeerWhitelistSection({
       setVersionNotifying(true);
     }
     try {
-      const res = await api.versionSyncNotify({
+      const res = await api.versionSyncRemoteUpdate({
         target: targetEp ?? null,
         scope: "anchor_peers",
         force: Boolean(targetEp),
         queueOffline: true,
+        allowExecFallback: true,
+        notifyOnly: false,
       });
+      const started = res.results.filter((r) => r.outcome === "update_started").length;
       const sent = res.results.filter((r) => r.outcome === "notified").length;
       const queued = res.results.filter((r) => r.outcome === "offline_queued").length;
       if (targetEp && res.results[0]) {
         const first = res.results[0];
-        toast.success(
-          first.outcome === "notified"
-            ? t("已向 {{name}} 推送版本更新提醒", { name: first.name })
-            : first.detail || first.outcome,
-        );
+        if (first.outcome === "failed" || first.outcome === "rejected_not_trusted") {
+          toast.error(first.detail || first.outcome);
+        } else {
+          toast.success(first.detail || t("已向 {{name}} 触发远程更新", { name: first.name }));
+        }
       } else if (res.results.length === 0) {
-        toast.notice(t("白名单中暂无可推送的成员设备"));
+        toast.notice(t("白名单中暂无可操作的成员设备"));
       } else {
         toast.success(
-          t("版本提醒已处理：已送达 {{sent}} 台，离线排队 {{queued}} 台", {
+          t("白名单远程更新已处理：已启动升级 {{started}} 台，提醒 {{sent}} 台，离线排队 {{queued}} 台", {
+            started,
             sent,
             queued,
           }),
@@ -222,26 +226,44 @@ export function PeerWhitelistSection({
         </div>
 
         {status.role === "peer" && (
-          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-muted-surface/40 p-3">
-            <Field className="min-w-[220px] flex-1">
-              <FieldLabel>{t("【可选】指定主 Anchor 锚点设备（设备名 / 设备码 / 公钥）")}</FieldLabel>
-              <Input
-                value={anchorInput}
-                onChange={(e) => setAnchorInput(e.target.value)}
-                placeholder={t("留空则从白名单内任一在线锚点/成员拉取")}
-              />
-              <FieldDescription>
-                {t("通过下拉设备核准 SAS 后会自动绑定锚点。")}
-              </FieldDescription>
-            </Field>
-            <Button
-              type="button"
-              size="sm"
-              isDisabled={busy}
-              onPress={() => void onSetRole("peer", anchorInput.trim() || null)}
-            >
-              {t("保存锚点绑定")}
-            </Button>
+          <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted-surface/40 p-3">
+            <div className="flex flex-wrap items-end gap-2">
+              <Field className="min-w-[220px] flex-1">
+                <FieldLabel>{t("【可选】指定主 Anchor 锚点设备（设备名 / 设备码 / 公钥）")}</FieldLabel>
+                <Input
+                  value={anchorInput}
+                  onChange={(e) => setAnchorInput(e.target.value)}
+                  placeholder={t("留空则从白名单内任一在线锚点/成员拉取")}
+                />
+                <FieldDescription>
+                  {t("核准 SAS 后会自动绑定锚点，也可点击下方已知设备快速选定。")}
+                </FieldDescription>
+              </Field>
+              <Button
+                type="button"
+                size="sm"
+                isDisabled={busy}
+                onPress={() => void onSetRole("peer", anchorInput.trim() || null)}
+              >
+                {t("保存锚点绑定")}
+              </Button>
+            </div>
+            {peers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs text-muted-foreground">{t("可选锚点设备：")}</span>
+                {peers.map((p) => (
+                  <Button
+                    key={p.endpoint_id}
+                    type="button"
+                    size="xs"
+                    variant={anchorInput.trim() === p.endpoint_id ? "secondary" : "outline"}
+                    onPress={() => setAnchorInput(p.endpoint_id)}
+                  >
+                    {p.name} ({p.fingerprint})
+                  </Button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -316,9 +338,9 @@ export function PeerWhitelistSection({
                 {versionNotifying ? (
                   <LoaderCircle data-icon="inline-start" className="animate-spin" />
                 ) : (
-                  <BellRing data-icon="inline-start" />
+                  <Rocket data-icon="inline-start" />
                 )}
-                {t("向落后白名单设备推送更新通知")}
+                {t("一键远程更新白名单落后设备")}
               </Button>
             </>
           )}
@@ -384,18 +406,21 @@ export function PeerWhitelistSection({
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
-                  {status.role === "anchor" && p.allowed_for_p2p && !p.revoked && peerStatus === "behind" && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      isDisabled={busy || notifyingTarget === p.endpoint_id}
-                      onPress={() => void notifyWhitelistVersions(p.endpoint_id)}
-                    >
-                      <BellRing data-icon="inline-start" />
-                      {t("提醒更新")}
-                    </Button>
-                  )}
+                  {status.role === "anchor" &&
+                    p.allowed_for_p2p &&
+                    !p.revoked &&
+                    (peerStatus === "behind" || peerStatus === "unsupported_legacy") && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        isDisabled={busy || notifyingTarget === p.endpoint_id}
+                        onPress={() => void notifyWhitelistVersions(p.endpoint_id)}
+                      >
+                        <Rocket data-icon="inline-start" />
+                        {t("一键远程更新")}
+                      </Button>
+                    )}
                   {!p.revoked && (
                     <Button
                       type="button"

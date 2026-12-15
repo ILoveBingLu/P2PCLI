@@ -64,11 +64,25 @@ pub struct HeadlessOverrides {
 /// 陌生无密码或反向免密请求按配置的策略决定（默认拒绝，守护进程可按需开启 allow / trust）。
 pub struct HeadlessDelegate {
     policy: ApprovePolicy,
+    on_event: Option<std::sync::Arc<dyn Fn(HostEvent) + Send + Sync>>,
 }
 
 impl HeadlessDelegate {
     pub fn new(policy: ApprovePolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            on_event: None,
+        }
+    }
+
+    pub fn with_event_handler(
+        policy: ApprovePolicy,
+        handler: std::sync::Arc<dyn Fn(HostEvent) + Send + Sync>,
+    ) -> Self {
+        Self {
+            policy,
+            on_event: Some(handler),
+        }
     }
 }
 
@@ -97,6 +111,9 @@ impl HostDelegate for HeadlessDelegate {
 
     fn event(&self, ev: HostEvent) {
         tracing::debug!(?ev, "无头宿主事件");
+        if let Some(handler) = &self.on_event {
+            handler(ev);
+        }
     }
 }
 

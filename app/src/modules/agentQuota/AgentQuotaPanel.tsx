@@ -320,28 +320,36 @@ export default function AgentQuotaPanel({
     }
   };
 
-  const handleNotifyUpdate = async (peer: RemotePeerQuotaStatus) => {
+  const handleRemoteUpdate = async (peer: RemotePeerQuotaStatus) => {
     setBusyPeerId(peer.endpoint_id);
     try {
-      const res = await api.versionSyncNotify({
+      const res = await api.versionSyncRemoteUpdate({
         target: peer.endpoint_id,
-        force: false,
+        force: true,
         allowChannelMismatch: false,
         queueOffline: true,
+        allowExecFallback: true,
+        notifyOnly: false,
       });
       const first = res.results[0];
       if (!first) {
-        toast.notice(t("未返回发送结果，请确认设备处于可连通状态"));
-      } else if (first.outcome === "notified") {
-        toast.success(t("已向 {{name}} 推送版本更新提醒", { name: peer.device_name }));
+        toast.notice(t("未返回执行结果，请确认设备处于可连通状态"));
+      } else if (first.outcome === "update_started" || first.outcome === "notified") {
+        toast.success(
+          first.detail ||
+            t("已在「{{name}}」启动官方远程更新", { name: peer.device_name }),
+        );
       } else if (first.outcome === "offline_queued") {
-        toast.notice(t("已排队等待「{{name}}」上线后补发更新提醒", { name: peer.device_name }));
+        toast.notice(t("已排队等待「{{name}}」上线后自动执行官方更新", { name: peer.device_name }));
+      } else if (first.outcome === "failed" || first.outcome === "rejected_not_trusted") {
+        toast.error(first.detail || t("远程更新失败：{{outcome}}", { outcome: first.outcome }));
       } else {
         toast.notice(
           first.detail ||
-            t("版本提醒结果：{{outcome}}", { outcome: first.outcome }),
+            t("版本更新结果：{{outcome}}", { outcome: first.outcome }),
         );
       }
+      await fetchOverview(false, "cached_only");
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -789,6 +797,10 @@ export default function AgentQuotaPanel({
                           <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                             {t("受信")}
                           </Badge>
+                        ) : peer.can_remote_manage ? (
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                            {t("已配对")}
+                          </Badge>
                         ) : (
                           <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                             {t("未加信任")}
@@ -836,16 +848,16 @@ export default function AgentQuotaPanel({
                             : t("已同步被动只读配额；若需查看 Antigravity，可授权官方 CLI 探针")
                           : peer.state === "module_disabled"
                             ? peer.can_remote_manage
-                              ? t("对方已升级且互为受信设备，支持直接一键远程开启「跨机 Agent 配额总览」。")
-                              : t("对方暂未启用此模块；请在对方设备的「设置 → 可选子模块」开启，或互加信任后远程开启。")
+                              ? t("对方已升级且与本机已配对／互信，支持直接一键远程开启「跨机 Agent 配额总览」。")
+                              : t("对方暂未启用此模块；请在对方设备的「设置 → 可选子模块」开启，或完成配对后远程开启。")
                             : peer.state === "old_version_or_unsupported"
                               ? peer.remote_version
-                                ? t("对方当前运行 v{{ver}}，尚未包含跨机配额能力，请先更新至最新 Canary。", {
+                                ? t("对方当前运行 v{{ver}}，尚未包含跨机配额能力，可直接点击一键远程更新至最新 Canary。", {
                                     ver: peer.remote_version,
                                   })
-                                : t("对方运行的旧版 P2PCLI 尚未包含版本探查与跨机配额，请先在对方更新至最新 Canary。")
+                                : t("对方运行的旧版 P2PCLI 尚未包含版本探查与跨机配额，可直接点击一键远程更新或复制升级指引。")
                               : peer.state === "not_paired"
-                                ? t("本机尚未在对方配对或已撤销信任，无法读取其配额。")
+                                ? t("本机尚未与对方完成配对或已被撤销，无法读取其配额。")
                                 : peer.state === "offline"
                                   ? t("设备当前离线或尚未建立连接，上线后点击「手动刷新」即可拉取。")
                                   : t("远端探针执行异常，可稍后点击「手动刷新」重试。")}
@@ -899,33 +911,33 @@ export default function AgentQuotaPanel({
                           )}
                         </>
                       )}
-                      {peer.state === "old_version_or_unsupported" &&
-                        (peer.remote_version ? (
+                      {peer.state === "old_version_or_unsupported" && (
+                        <>
                           <Button
                             type="button"
                             size="sm"
-                            variant="outline"
+                            variant="default"
                             disabled={peerBusy || mutating}
-                            onPress={() => void handleNotifyUpdate(peer)}
+                            onPress={() => void handleRemoteUpdate(peer)}
                           >
                             <ArrowUpCircle data-icon="inline-start" />
-                            {t("推送更新通知")}
+                            {t("一键远程更新")}
                           </Button>
-                        ) : (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onPress={() => void copyLegacyUpgradeGuide(peer)}
-                          >
-                            {copiedId === `upgrade-${peer.endpoint_id}` ? (
-                              <Check data-icon="inline-start" />
-                            ) : (
+                          {!peer.remote_version && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onPress={() => void copyLegacyUpgradeGuide(peer)}
+                            >
                               <Copy data-icon="inline-start" />
-                            )}
-                            {t("复制更新指引")}
-                          </Button>
-                        ))}
+                              {copiedId === `upgrade-${peer.endpoint_id}`
+                                ? t("已复制指引")
+                                : t("复制更新指引")}
+                            </Button>
+                          )}
+                        </>
+                      )}
                     </div>
                   </div>
                 );

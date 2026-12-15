@@ -58,6 +58,7 @@ export default function ExternalSyncPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
+  const [preferredSasTarget, setPreferredSasTarget] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setError(null);
@@ -227,7 +228,12 @@ export default function ExternalSyncPanel({
         <>
           <VaultAuthSection
             status={status}
+            peers={peers}
             busy={effectiveBusy}
+            onJoinAsPeer={(anchorEp) => {
+              if (anchorEp) setPreferredSasTarget(anchorEp);
+              setTab("twofa");
+            }}
             onInit={async (passphrase, enableTotp, rememberKey) => {
               const resp = await callRpc({
                 op: "init",
@@ -236,7 +242,9 @@ export default function ExternalSyncPanel({
                 remember_unlock_key: rememberKey,
               });
               if (resp?.res === "initialized") {
-                toast.success(t("加密 Vault 初始化完成"));
+                toast.success(
+                  resp.warning ? resp.warning : t("加密 Vault 初始化完成，已自动设为 Anchor 锚点机"),
+                );
                 if (resp.two_fa) {
                   setSetupOutput(resp.two_fa);
                   setTab("twofa");
@@ -380,6 +388,7 @@ export default function ExternalSyncPanel({
           revocations={revocations}
           pendingSas={pendingSas}
           setupOutput={setupOutput}
+          preferredSasTarget={preferredSasTarget}
           busy={effectiveBusy}
           onSetupTotp={async () => {
             const resp = await callRpc({ op: "setup2fa", regenerate_recovery: true });
@@ -431,6 +440,8 @@ export default function ExternalSyncPanel({
             });
             if (resp?.res === "sas_approved") {
               toast.success(t("已核准设备 {{name}} 入网", { name: resp.cert.subject_name }));
+            } else if (resp?.res === "sas_rejected") {
+              toast.notice(resp.reason);
             }
           }}
           onRevokeDevice={async (endpointId: string, reason?: string | null) => {

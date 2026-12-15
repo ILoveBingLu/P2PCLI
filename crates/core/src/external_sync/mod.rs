@@ -450,6 +450,8 @@ pub enum SyncRpcResponse {
         status: SyncStatusView,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         two_fa: Option<TwoFaSetupOutput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     BackendConfigured {
         status: SyncStatusView,
@@ -475,6 +477,11 @@ pub enum SyncRpcResponse {
     SasPending { pending: Vec<PendingSasRecord> },
     SasApproved {
         cert: DeviceEnrollmentCert,
+        status: SyncStatusView,
+    },
+    SasRejected {
+        request_id: String,
+        reason: String,
         status: SyncStatusView,
     },
     SasPollResult {

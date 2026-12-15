@@ -121,6 +121,29 @@ async fn run_agy_usage_platform(timeout: Duration) -> CliExecOutput {
         .env("BROWSER", "false")
         .kill_on_drop(true);
 
+    #[cfg(unix)]
+    {
+        // 从 macOS/Linux 桌面安装包启动时 PATH 极短，将常见用户/Homebrew/二进制目录追加到 PATH 尾部，
+        // 确保带 shebang 的官方 CLI wrapper 能定位 node 等解释器。
+        let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        if let Some(home) = std::env::home_dir() {
+            for extra in [
+                home.join(".local/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ] {
+                if !paths.contains(&extra) {
+                    paths.push(extra);
+                }
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

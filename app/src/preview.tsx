@@ -906,7 +906,7 @@ let previewSyncBackend: any = previewSyncConfigured
       path_style: true,
     }
   : null;
-let previewVersionPolicy: "notify" | "ignore" = "notify";
+let previewVersionPolicy: "auto_apply" | "notify" | "ignore" = "auto_apply";
 let previewVersionAutoNotify = false;
 
 const previewQuotaModuleEnabled =
@@ -2435,6 +2435,7 @@ mockIPC(
         };
         return result;
       }
+      case "version_sync_remote_update":
       case "version_sync_notify": {
         const target = (args as { target?: string })?.target ?? "peer";
         return {
@@ -2442,10 +2443,10 @@ mockIPC(
             {
               endpoint_id: target,
               name: target,
-              outcome: "notified",
+              outcome: "update_started",
               peer_version: "0.1.39",
               peer_channel: "canary",
-              detail: null,
+              detail: "已启动从官方签名通道自动更新",
             },
           ],
           status: {
@@ -2454,7 +2455,7 @@ mockIPC(
             local_mode: "gui",
             portable: false,
             release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/tag/canary",
-            receive_policy: "notify",
+            receive_policy: "auto_apply",
             auto_notify_peers: false,
             last_announced_version: null,
             pending_notice: null,
@@ -2660,7 +2661,11 @@ mockIPC(
           dismissed_versions: [],
         };
       case "version_sync_set_policy":
-        if (args?.policy === "notify" || args?.policy === "ignore") {
+        if (
+          args?.policy === "auto_apply" ||
+          args?.policy === "notify" ||
+          args?.policy === "ignore"
+        ) {
           previewVersionPolicy = args.policy;
         }
         return {

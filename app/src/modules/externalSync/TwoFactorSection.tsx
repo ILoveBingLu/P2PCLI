@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Check, Copy, KeySquare, QrCode, ShieldAlert, ShieldCheck, UserX, X } from "lucide-react";
 import { renderSVG } from "uqr";
 import type {
@@ -42,6 +42,7 @@ export function TwoFactorSection({
   revocations,
   pendingSas,
   setupOutput,
+  preferredSasTarget,
   busy,
   onSetupTotp,
   onVerifyTotp,
@@ -57,6 +58,7 @@ export function TwoFactorSection({
   revocations: SignedRevocation[];
   pendingSas: PendingSasRecord[];
   setupOutput: TwoFaSetupOutput | null;
+  preferredSasTarget?: string | null;
   busy: boolean;
   onSetupTotp: () => Promise<void>;
   onVerifyTotp: (code: string) => Promise<void>;
@@ -66,7 +68,15 @@ export function TwoFactorSection({
   onApproveSas: (requestIdOrDevice: string, approve: boolean) => Promise<void>;
   onRevokeDevice: (endpointId: string, reason?: string | null) => Promise<void>;
 }) {
-  const [sasTarget, setSasTarget] = useState(status.anchor_endpoint_id ?? "");
+  const [sasTarget, setSasTarget] = useState(
+    preferredSasTarget ?? status.anchor_endpoint_id ?? "",
+  );
+  useEffect(() => {
+    const next = preferredSasTarget ?? status.anchor_endpoint_id;
+    if (next) {
+      setSasTarget(next);
+    }
+  }, [preferredSasTarget, status.anchor_endpoint_id]);
   const [activeSas, setActiveSas] = useState<SasRequestCreated | null>(null);
   const [totpInput, setTotpInput] = useState("");
   const [recoveryInput, setRecoveryInput] = useState("");
@@ -181,10 +191,10 @@ export function TwoFactorSection({
                         key={p.endpoint_id}
                         type="button"
                         size="xs"
-                        variant={sasTarget.trim() === p.name ? "secondary" : "outline"}
-                        onPress={() => setSasTarget(p.name)}
+                        variant={sasTarget.trim() === p.endpoint_id ? "secondary" : "outline"}
+                        onPress={() => setSasTarget(p.endpoint_id)}
                       >
-                        {p.name}
+                        {p.name} ({p.fingerprint})
                       </Button>
                     ))}
                   </div>

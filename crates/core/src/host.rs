@@ -124,9 +124,21 @@ pub enum HostEvent {
         dir: String,
         paths: Vec<String>,
     },
-    /// 收到来自受信锚点机／主控机的版本更新提示（AME-2010）
+    /// 收到来自配对／受信锚点机／主控机的版本更新提示（AME-2010）
     VersionUpdateNotified {
         notice: crate::version_sync::ReceivedVersionNotice,
+    },
+    /// 收到来自配对／受信锚点机／主控机的官方源自动更新指令（AME-2015）
+    RemoteUpdateRequested {
+        notice: crate::version_sync::ReceivedVersionNotice,
+    },
+    /// 外置加密同步状态发生变化（例如收到 P2P 2FA SAS 入网申请或同步增量，AME-2015）
+    ExternalSyncChanged {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sas_code: Option<String>,
     },
 }
 
@@ -788,6 +800,14 @@ impl Host {
         self.trust.contains(ep) || self.paired.contains(ep) || self.connected.contains(ep)
     }
 
+    /// 校验发送方是否为本机已受信或已配对设备，且未被同步安全名单撤销。
+    pub fn is_authorized_peer_or_trusted(&self, ep: &EndpointId, owner: &str) -> bool {
+        (self.trust.contains(ep) || self.paired.contains(ep))
+            && !self
+                .node()
+                .is_some_and(|n| n.external_sync.is_peer_revoked(owner))
+    }
+
     pub fn notify(&self, ev: HostEvent) {
         self.delegate.event(ev);
     }
@@ -901,42 +921,46 @@ impl Host {
                         }
                     }
                     PresenceReq::RelayShare { .. } => PresenceResp::NotPaired,
-                    // 可选子模块探针：仅当对方已配对/受信时回应；已配对但未启用时返回 available=false 以便区分「未启用」与「旧版本」
+                    // 可选子模块探针：trust / paired / connected（我方曾连出过的节点）均可发起只读或内建鉴权探针；
+                    // 非外置同步模块的已撤销设备直接回绝，外置同步保留内部明确拒绝原因，未启用则返回 available=false
                     PresenceReq::ModuleProbe { module_id, payload }
-                        if host.trust.contains(&remote) || host.paired.contains(&remote) =>
+                        if host.is_hop_peer_trusted(&remote) =>
                     {
                         let Ok(id) = module_id.parse::<crate::modules::ModuleId>() else {
                             return;
                         };
-                        match host.modules.handle_probe(id, &owner, payload) {
-                            Some(resp_payload) => PresenceResp::ModuleProbe {
-                                module_id,
-                                available: true,
-                                payload: resp_payload,
-                            },
-                            None => PresenceResp::ModuleProbe {
-                                module_id,
-                                available: false,
-                                payload: None,
-                            },
+                        if id != crate::modules::ModuleId::ExternalSync
+                            && host
+                                .node()
+                                .is_some_and(|n| n.external_sync.is_peer_revoked(&owner))
+                        {
+                            PresenceResp::NotPaired
+                        } else {
+                            match host.modules.handle_probe(id, &owner, payload) {
+                                Some(resp_payload) => PresenceResp::ModuleProbe {
+                                    module_id,
+                                    available: true,
+                                    payload: resp_payload,
+                                },
+                                None => PresenceResp::ModuleProbe {
+                                    module_id,
+                                    available: false,
+                                    payload: None,
+                                },
+                            }
                         }
                     }
                     PresenceReq::ModuleProbe { .. } => PresenceResp::NotPaired,
-                    PresenceReq::RemoteQuotaControl { action } if host.trust.contains(&remote) => {
-                        let is_revoked = host
-                            .node()
-                            .is_some_and(|n| n.external_sync.is_peer_revoked(&owner));
-                        if is_revoked {
-                            PresenceResp::NotPaired
-                        } else {
-                            PresenceResp::RemoteQuotaControl {
-                                result: host.handle_remote_quota_control(action).await,
-                            }
+                    PresenceReq::RemoteQuotaControl { action }
+                        if host.is_authorized_peer_or_trusted(&remote, &owner) =>
+                    {
+                        PresenceResp::RemoteQuotaControl {
+                            result: host.handle_remote_quota_control(action).await,
                         }
                     }
                     PresenceReq::RemoteQuotaControl { .. } => PresenceResp::NotPaired,
                     PresenceReq::VersionInfo
-                        if host.trust.contains(&remote) || host.paired.contains(&remote) =>
+                        if host.is_hop_peer_trusted(&remote) =>
                     {
                         let sync_role = host
                             .node()
@@ -946,32 +970,42 @@ impl Host {
                         }
                     }
                     PresenceReq::VersionInfo => PresenceResp::NotPaired,
-                    PresenceReq::VersionUpdateNotice { notice } if host.trust.contains(&remote) => {
-                        let trusted_name = host.trust.get(&owner).map(|d| d.name);
+                    PresenceReq::VersionUpdateNotice { notice }
+                        if host.is_authorized_peer_or_trusted(&remote, &owner) =>
+                    {
+                        let known_name = host
+                            .trust
+                            .get(&owner)
+                            .or_else(|| host.paired.get(&owner))
+                            .map(|d| d.name);
                         let is_revoked = host
                             .node()
                             .is_some_and(|n| n.external_sync.is_peer_revoked(&owner));
                         let (ack, received) = host.version_sync.receive_notice(
                             &owner,
-                            trusted_name.as_deref(),
+                            known_name.as_deref(),
                             notice,
                             is_revoked,
                         );
                         if let Some(received) = received {
-                            host.delegate
-                                .event(HostEvent::VersionUpdateNotified { notice: received });
+                            if ack.status == crate::version_sync::VersionUpdateAckStatus::UpdateStarted {
+                                host.delegate
+                                    .event(HostEvent::RemoteUpdateRequested { notice: received });
+                            } else {
+                                host.delegate
+                                    .event(HostEvent::VersionUpdateNotified { notice: received });
+                            }
                         }
                         PresenceResp::VersionUpdateAck { ack }
                     }
-                    PresenceReq::VersionUpdateNotice { .. } if host.paired.contains(&remote) => {
+                    PresenceReq::VersionUpdateNotice { .. } => {
                         PresenceResp::VersionUpdateAck {
                             ack: crate::version_sync::VersionUpdateAck::rejected_not_trusted(
                                 &host.version_sync.local_info(None),
-                                "仅接受受信（trust）设备的版本更新通知，普通配对设备无权推送",
+                                "仅接受本机已配对或受信设备的版本更新指令，且发送方未被撤销",
                             ),
                         }
                     }
-                    PresenceReq::VersionUpdateNotice { .. } => PresenceResp::NotPaired,
                 };
                 if write_json(&mut send, &resp).await.is_ok() {
                     let _ = send.finish();

@@ -255,6 +255,26 @@ pnpm run build:rescue
 3. 在磁盘空间紧张的开发机上，收尾清理本地 `target`、`app/dist`、`app/dist-rescue` 等大体积编译中间产物（保留仓库已追踪文件）。
 4. 若新增或更新了测试规范、实机验收矩阵或里程碑文档，同步在项目索引与团队记忆中登记准确指针。
 
+### 4.6 双机真实局域网 E2E 与界面预览实测（`scripts/e2e-mac-fleet.sh`）
+
+针对涉及多机 P2P 配对、远程升级、`external_sync` 与 `agent_quota` 等跨机联动逻辑，使用仓库自带的隔离式双机脚本 [`scripts/e2e-mac-fleet.sh`](../scripts/e2e-mac-fleet.sh) 在双 Mac 实机（`macmini1` 主控 → `macmini2` 从机，独立 `--data-dir` 与本地 Mock HTTP 服务）上验证 5 大场景：
+
+1. **构建双版本隔离测试二进制**（`0.1.41-canary.98.e2e` 与 `99.e2e`），注意在 Apple Silicon macOS 上覆写可执行文件前务必先 `rm -f` 解除旧 vnode 绑定，避免 AMFI 代码签名缓存触发 `SIGKILL (137)`：
+   ```sh
+   mkdir -p /tmp/p2pcli-e2e-bin
+   P2PCLI_APP_VERSION=0.1.41-canary.98.e2e RUSTFLAGS="-C debuginfo=0" cargo build --release -p p2pcli-cli --bin p2pcli
+   rm -f /tmp/p2pcli-e2e-bin/p2pcli-v98 && cp target/release/p2pcli /tmp/p2pcli-e2e-bin/p2pcli-v98
+   P2PCLI_APP_VERSION=0.1.41-canary.99.e2e RUSTFLAGS="-C debuginfo=0" cargo build --release -p p2pcli-cli --bin p2pcli
+   rm -f /tmp/p2pcli-e2e-bin/p2pcli-v99 && cp target/release/p2pcli /tmp/p2pcli-e2e-bin/p2pcli-v99
+   bash scripts/e2e-mac-fleet.sh
+   ```
+2. **覆盖的 5 大真实场景**：① 非 `--mutual` 单向配对（`paired` 不加 `trust`）即可纳入默认 `update fleet` 与在线状态；② 跨机 `agent_quota` 远程启用、授权 `antigravity`、实时读取与未登录态收敛；③ `external_sync` 无头 Keychain 静默探针、E1 自动 Anchor、HTTP WebDAV + Folder 后端、E4 已知设备合并、E5 6 位 SAS 拒绝/核准、2FA/TOTP、备注分发与撤销隔离；④ 原生 P2P 机群 `ignore` / `notify` / `auto_apply` 三策略及真实 `SHA256SUMS` 自替换重连；⑤ 旧版 `exec` 官方源引导升级（`SHA256SUMS` 篡改拦截、防降级及沙盒 `.app` LaunchAgent 换包，绝不触碰 `/Applications/P2PCLI Canary.app`）。
+3. **双机实测与浏览器 UI 预览的关键避坑经验**：
+   - **macOS `sshd` 本地网络权限（`os error 65`）与 `identity.key` 竞态**：远端节点通过长驻 SSH 会话运行 `daemon run`，并先轮询 `p2pcli daemon status --json` 直到 `running: true`，再调用 `p2pcli info --json`，防止 CLI 独立节点回退机制抢先生成不一致的 `identity.key`。
+   - **单向出站连接（`connected.json` vs `paired.json`）不对称性**：必须使用非 `--mutual` 真实连接测试双向可发现与协议守门，不可只用双边互信 mock 代替；控制类操作（`RemoteQuotaControl`、`VersionUpdateNotice`）继续严格要求 `trust || paired` 且未撤销，只读探测与内建 SAS 鉴权探针允许已出站连接的 `connected` 节点回访。
+   - **剥离宿主机代理环境变量**：运行本机回环 Mock HTTP/WebDAV 与代理端到端测试时，必须先 `env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY`，防止 Clash/TUN 劫持 `127.0.0.1` 请求。
+   - **浏览器 UI 预览实测**：桌面前端无壳预览入口为 `/preview.html`（配合 `?s=agent-quota`、`?s=external-sync` 等场景参数），截图前需等待 `[aria-label="P2PCLI 启动屏"]` 完成消退，避免捕获纯黑启动屏。
+
 ---
 
 ## 五、一页速查清单（Quick Checklists）

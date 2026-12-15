@@ -603,7 +603,7 @@ export interface SyncPeerView {
   version_status?: VersionCompareStatus | null;
 }
 
-export type UpdateNoticePolicy = "notify" | "ignore";
+export type UpdateNoticePolicy = "auto_apply" | "notify" | "ignore";
 
 export type VersionCompareStatus =
   | "up_to_date"
@@ -617,6 +617,8 @@ export type VersionCompareStatus =
 export type FleetNotifyScope = "trusted" | "anchor_peers" | "all_known";
 
 export type NotifyDeliveryOutcome =
+  | "update_started"
+  | "manual_required"
   | "notified"
   | "already_up_to_date"
   | "ahead"
@@ -653,6 +655,7 @@ export interface VersionUpdateNotice {
   sent_at: number;
   force: boolean;
   allow_channel_mismatch: boolean;
+  trigger_apply?: boolean;
 }
 
 export interface ReceivedVersionNotice {
@@ -841,7 +844,7 @@ export type SyncRpcRequest =
 
 export type SyncRpcResponse =
   | { res: "status"; status: SyncStatusView }
-  | { res: "initialized"; status: SyncStatusView; two_fa?: TwoFaSetupOutput | null }
+  | { res: "initialized"; status: SyncStatusView; two_fa?: TwoFaSetupOutput | null; warning?: string | null }
   | { res: "backend_configured"; status: SyncStatusView; secret_store_kind: SecretStoreKind; warning?: string | null }
   | { res: "backend_tested"; report: BackendTestReport }
   | { res: "peers"; peers: SyncPeerView[] }
@@ -851,6 +854,7 @@ export type SyncRpcResponse =
   | { res: "sas_requested"; request: SasRequestCreated }
   | { res: "sas_pending"; pending: PendingSasRecord[] }
   | { res: "sas_approved"; cert: DeviceEnrollmentCert; status: SyncStatusView }
+  | { res: "sas_rejected"; request_id: string; reason: string; status: SyncStatusView }
   | { res: "sas_poll_result"; state: string; enrolled: boolean; status: SyncStatusView }
   | { res: "verified"; cert: DeviceEnrollmentCert; status: SyncStatusView }
   | { res: "revoked"; revocation: SignedRevocation; status: SyncStatusView }
@@ -1408,7 +1412,9 @@ export type HostEvent =
   | { type: "disconnected"; session: number }
   | { type: "terminal_opened"; session: number }
   | { type: "terminal_closed"; session: number }
-  | { type: "version_update_notified"; notice: ReceivedVersionNotice };
+  | { type: "version_update_notified"; notice: ReceivedVersionNotice }
+  | { type: "remote_update_requested"; notice: ReceivedVersionNotice }
+  | { type: "external_sync_changed"; reason: string; peer_name?: string | null; sas_code?: string | null };
 
 export type TermStatus = { type: "exited"; code: number | null } | { type: "closed"; reason: string | null };
 
@@ -2607,6 +2613,26 @@ export const api = {
       force: opts.force ?? false,
       allowChannelMismatch: opts.allowChannelMismatch ?? false,
       queueOffline: opts.queueOffline ?? true,
+    }),
+  versionSyncRemoteUpdate: (opts: {
+    target?: string | null;
+    scope?: FleetNotifyScope | null;
+    message?: string | null;
+    force?: boolean;
+    allowChannelMismatch?: boolean;
+    queueOffline?: boolean;
+    allowExecFallback?: boolean;
+    notifyOnly?: boolean;
+  }) =>
+    invoke<VersionNotifyPayload>("version_sync_remote_update", {
+      target: opts.target ?? null,
+      scope: opts.scope ?? null,
+      message: opts.message ?? null,
+      force: opts.force ?? false,
+      allowChannelMismatch: opts.allowChannelMismatch ?? false,
+      queueOffline: opts.queueOffline ?? true,
+      allowExecFallback: opts.allowExecFallback ?? true,
+      notifyOnly: opts.notifyOnly ?? false,
     }),
   versionSyncDismiss: (version?: string | null) =>
     invoke<VersionSyncStatusView>("version_sync_dismiss", { version: version ?? null }),

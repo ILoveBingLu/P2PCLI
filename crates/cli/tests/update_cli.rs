@@ -116,14 +116,18 @@ fn cli_reports_real_tauri_version_and_manages_offline_policy_lazily() {
     let dir = TempDirGuard::new("offline");
     let vs_file = dir.path().join(VERSION_SYNC_FILE_NAME);
 
-    // 1. status 只读查询不写盘
+    // 1. status 只读查询不写盘（默认策略为 auto_apply）
     let st0 = run_cli_json(dir.path(), &["update", "status"], &[]);
     assert_eq!(st0["local_version"], expected_ver);
-    assert_eq!(st0["receive_policy"], "notify");
+    assert_eq!(st0["receive_policy"], "auto_apply");
     assert_eq!(st0["auto_notify_peers"], false);
     assert!(!vs_file.exists(), "update status must stay lazy when unmutated");
 
     // 2. policy set / auto-notify / dismiss 离线可用并持久化
+    let st_notify = run_cli_json(dir.path(), &["update", "policy", "set", "notify"], &[]);
+    assert_eq!(st_notify["receive_policy"], "notify");
+    let st_auto = run_cli_json(dir.path(), &["update", "policy", "set", "auto-apply"], &[]);
+    assert_eq!(st_auto["receive_policy"], "auto_apply");
     let st1 = run_cli_json(dir.path(), &["update", "policy", "set", "ignore"], &[]);
     assert_eq!(st1["receive_policy"], "ignore");
     assert!(vs_file.exists());
@@ -184,6 +188,7 @@ fn daemon_ipc_fleet_notify_and_status_pending_notice_e2e() {
             sent_at: 1_700_000_000,
             force: false,
             allow_channel_mismatch: false,
+            trigger_apply: false,
         },
         false,
     );

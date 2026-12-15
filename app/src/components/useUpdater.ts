@@ -114,8 +114,36 @@ export function useUpdater() {
             if (!received.channel_mismatch) {
               void check();
             }
+          } else if (e.payload.type === "remote_update_requested") {
+            setDismissed(null);
+            setDismissedPeer(null);
+            setInstalling(true);
+            void refreshVersionSync();
           }
         }),
+        listen<{ state: string; version?: string; downloaded?: number; total?: number | null; reason?: string }>(
+          "remote-update-status",
+          (e) => {
+            if (cancelled) return;
+            const p = e.payload;
+            if (p.state === "downloading") {
+              setInstalling(true);
+              setProgress({
+                event: "downloading",
+                downloaded: p.downloaded ?? 0,
+                total: p.total ?? null,
+              });
+            } else if (p.state === "installing") {
+              setInstalling(true);
+              setProgress({ event: "installing" });
+            } else if (p.state === "failed" || p.state === "manual_required") {
+              setInstalling(false);
+              if (p.reason) setInstallError(p.reason);
+            } else if (p.state === "up_to_date") {
+              setInstalling(false);
+            }
+          },
+        ),
       );
     }
     return () => {

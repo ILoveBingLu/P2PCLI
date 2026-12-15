@@ -675,8 +675,15 @@ fn print_two_fa_setup(setup: &TwoFaSetupOutput) {
 fn print_human_response(resp: &SyncRpcResponse) {
     match resp {
         SyncRpcResponse::Status { status } => print_status(status),
-        SyncRpcResponse::Initialized { status, two_fa } => {
+        SyncRpcResponse::Initialized {
+            status,
+            two_fa,
+            warning,
+        } => {
             println!("Vault 初始化完成。");
+            if let Some(w) = warning {
+                println!("提示：{w}");
+            }
             print_status(status);
             if let Some(setup) = two_fa {
                 print_two_fa_setup(setup);
@@ -785,6 +792,9 @@ fn print_human_response(resp: &SyncRpcResponse) {
                 "已核准设备 {} 入网并签发证书 {}（方式：{:?}）",
                 cert.subject_name, cert.cert_id, cert.method
             );
+        }
+        SyncRpcResponse::SasRejected { reason, .. } => {
+            println!("{reason}");
         }
         SyncRpcResponse::SasPollResult {
             state,

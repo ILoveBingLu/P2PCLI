@@ -70,3 +70,22 @@ test("optional external_sync panel stays code-split out of main index bundle", (
     "PeerWhitelistSection strings must not bloat main index bundle",
   );
 });
+
+test("remote_update restricts exec fallback to official GitHub Releases and SHA256SUMS", () => {
+  const rs = readFileSync(path.join(root, "crates/core/src/remote_update.rs"), "utf8");
+  assert.match(rs, /OFFICIAL_RELEASE_PREFIX/);
+  assert.match(rs, /https:\/\/github\.com\/ILoveBingLu\/P2PCLI\/releases\/download\//);
+  assert.match(rs, /SHA256SUMS/);
+  assert.match(rs, /AbandonProcessGroup/);
+
+  const vsRs = readFileSync(path.join(root, "crates/core/src/version_sync.rs"), "utf8");
+  assert.match(vsRs, /AutoApply/);
+  assert.match(vsRs, /UpdateNoticePolicy/);
+
+  const fleetUi = readFileSync(
+    path.join(root, "app/src/components/FleetVersionSection.tsx"),
+    "utf8",
+  );
+  assert.match(fleetUi, /versionSyncRemoteUpdate/);
+  assert.match(fleetUi, /auto_apply/);
+});

@@ -340,7 +340,7 @@ impl Node {
                 let scope = if node.external_sync.is_anchor_active() {
                     crate::version_sync::FleetNotifyScope::AnchorPeers
                 } else {
-                    crate::version_sync::FleetNotifyScope::Trusted
+                    crate::version_sync::FleetNotifyScope::AllKnown
                 };
                 let _ = node
                     .push_version_update_notice(None, scope, None, false, false, true)
@@ -532,7 +532,7 @@ impl Node {
         views
     }
 
-    /// 由锚点机／主控机向目标设备或选定范围内的受信子设备推送版本更新通知。
+    /// 由锚点机／主控机向目标设备或选定范围内的已知／受信子设备推送版本更新提醒（仅通知，不自动安装）。
     pub async fn push_version_update_notice(
         &self,
         target: Option<String>,
@@ -541,6 +541,59 @@ impl Node {
         force: bool,
         allow_channel_mismatch: bool,
         queue_offline: bool,
+    ) -> Result<Vec<crate::version_sync::PeerNotifyDeliveryResult>> {
+        self.deliver_fleet_version_action(
+            target,
+            scope,
+            message,
+            force,
+            allow_channel_mismatch,
+            queue_offline,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// 由主控机／锚点机发起一键远程更新（先发送 `trigger_apply` 触发新版官方签名自动更新；
+    /// 若对端为旧版未支持自动响应，则经 P2P 通道执行「只认官方 Release + 校验 SHA256SUMS」的引导更新；
+    /// 若对端显式设置为 `notify`/`ignore`，严格尊重其本机策略）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remote_update_fleet(
+        &self,
+        target: Option<String>,
+        scope: crate::version_sync::FleetNotifyScope,
+        message: Option<String>,
+        force: bool,
+        allow_channel_mismatch: bool,
+        queue_offline: bool,
+        allow_exec_fallback: bool,
+        notify_only: bool,
+    ) -> Result<Vec<crate::version_sync::PeerNotifyDeliveryResult>> {
+        self.deliver_fleet_version_action(
+            target,
+            scope,
+            message,
+            force,
+            allow_channel_mismatch,
+            queue_offline,
+            !notify_only,
+            allow_exec_fallback && !notify_only,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_fleet_version_action(
+        &self,
+        target: Option<String>,
+        scope: crate::version_sync::FleetNotifyScope,
+        message: Option<String>,
+        force: bool,
+        allow_channel_mismatch: bool,
+        queue_offline: bool,
+        trigger_apply: bool,
+        allow_exec_fallback: bool,
     ) -> Result<Vec<crate::version_sync::PeerNotifyDeliveryResult>> {
         use std::collections::BTreeSet;
         use crate::presence::{ask_version_info, send_version_update_notice};
@@ -622,6 +675,7 @@ impl Node {
             sent_at: now_secs(),
             force,
             allow_channel_mismatch,
+            trigger_apply,
         };
 
         let results = futures_util::future::join_all(candidates.into_iter().map(
@@ -644,6 +698,23 @@ impl Node {
                     let conn = match self.connect_presence_for_version(ep_id, &code).await {
                         Ok(c) => c,
                         Err(PresenceState::OldVersion) => {
+                            if trigger_apply && allow_exec_fallback {
+                                return self
+                                    .fallback_remote_exec_update(
+                                        &ep_str,
+                                        &name,
+                                        &platform,
+                                        &code,
+                                        None,
+                                        false,
+                                        None,
+                                        &local_ch,
+                                        &local_ver,
+                                        true,
+                                        false,
+                                    )
+                                    .await;
+                            }
                             return PeerNotifyDeliveryResult {
                                 endpoint_id: ep_str,
                                 name,
@@ -673,7 +744,7 @@ impl Node {
                         }
                     };
 
-                    match ask_version_info(&conn).await {
+                    let peer_info = match ask_version_info(&conn).await {
                         Ok(Some(info)) => {
                             self.host.version_sync.record_peer_info(&ep_str, info.clone());
                             let cmp = compare_peer_version(
@@ -718,8 +789,26 @@ impl Node {
                                 }
                                 _ => {}
                             }
+                            Some(info)
                         }
                         Ok(None) => {
+                            if trigger_apply && allow_exec_fallback {
+                                return self
+                                    .fallback_remote_exec_update(
+                                        &ep_str,
+                                        &name,
+                                        &platform,
+                                        &code,
+                                        None,
+                                        false,
+                                        None,
+                                        &local_ch,
+                                        &local_ver,
+                                        true,
+                                        false,
+                                    )
+                                    .await;
+                            }
                             return PeerNotifyDeliveryResult {
                                 endpoint_id: ep_str,
                                 name,
@@ -739,19 +828,97 @@ impl Node {
                                 detail: Some(format!("{e:#}")),
                             };
                         }
-                    }
+                    };
 
                     match send_version_update_notice(&conn, notice).await {
-                        Ok(None) => PeerNotifyDeliveryResult {
-                            endpoint_id: ep_str,
-                            name,
-                            outcome: NotifyDeliveryOutcome::UnsupportedLegacy,
-                            peer_version: None,
-                            peer_channel: None,
-                            detail: Some(cli_update_hint_for(&platform, None, &local_ch, false)),
-                        },
+                        Ok(None) => {
+                            let eff_plat = peer_info
+                                .as_ref()
+                                .map(|i| i.platform.as_str())
+                                .unwrap_or(&platform);
+                            let eff_mode = peer_info.as_ref().map(|i| i.mode.as_str());
+                            let eff_portable = peer_info.as_ref().is_some_and(|i| i.portable);
+                            if trigger_apply
+                                && allow_exec_fallback
+                                && peer_info.as_ref().is_none_or(|i| i.channel == local_ch)
+                            {
+                                return self
+                                    .fallback_remote_exec_update(
+                                        &ep_str,
+                                        &name,
+                                        eff_plat,
+                                        &code,
+                                        eff_mode,
+                                        eff_portable,
+                                        peer_info.as_ref(),
+                                        &local_ch,
+                                        &local_ver,
+                                        true,
+                                        false,
+                                    )
+                                    .await;
+                            }
+                            PeerNotifyDeliveryResult {
+                                endpoint_id: ep_str,
+                                name,
+                                outcome: NotifyDeliveryOutcome::UnsupportedLegacy,
+                                peer_version: peer_info.as_ref().map(|i| i.version.clone()),
+                                peer_channel: peer_info.as_ref().map(|i| i.channel.clone()),
+                                detail: Some(cli_update_hint_for(&platform, None, &local_ch, false)),
+                            }
+                        }
                         Ok(Some(ack)) => {
+                            // 对端是旧版 canary（如 canary.27）：
+                            // - 要么能收到通知回 Notified，但不认识 trigger_apply；
+                            // - 要么对方只配对（paired）尚未加入 trusted.json 而回 RejectedNotTrusted（非撤销）。
+                            // 渠道一致且允许 exec 兼容路径时，尝试走官方源引导器触发升级。
+                            let peer_allows_legacy_fallback = !ack
+                                .detail
+                                .as_deref()
+                                .is_some_and(|d| d.contains("撤销"))
+                                && !peer_info.as_ref().is_some_and(|i| {
+                                    i.update_policy
+                                        == crate::version_sync::UpdateNoticePolicy::Ignore
+                                });
+                            let legacy_ack_without_apply = trigger_apply
+                                && allow_exec_fallback
+                                && peer_info.as_ref().is_none_or(|i| i.channel == local_ch)
+                                && (ack.status == VersionUpdateAckStatus::Notified
+                                    || (ack.status == VersionUpdateAckStatus::RejectedNotTrusted
+                                        && peer_allows_legacy_fallback));
+                            if legacy_ack_without_apply {
+                                let eff_plat = peer_info
+                                    .as_ref()
+                                    .map(|i| i.platform.as_str())
+                                    .unwrap_or(&platform);
+                                let eff_mode = peer_info.as_ref().map(|i| i.mode.as_str());
+                                let eff_portable = peer_info.as_ref().is_some_and(|i| i.portable)
+                                    || ack.portable;
+                                let preserve_rejected =
+                                    ack.status == VersionUpdateAckStatus::RejectedNotTrusted;
+                                return self
+                                    .fallback_remote_exec_update(
+                                        &ep_str,
+                                        &name,
+                                        eff_plat,
+                                        &code,
+                                        eff_mode,
+                                        eff_portable,
+                                        peer_info.as_ref(),
+                                        &local_ch,
+                                        &local_ver,
+                                        false,
+                                        preserve_rejected,
+                                    )
+                                    .await;
+                            }
                             let outcome = match ack.status {
+                                VersionUpdateAckStatus::UpdateStarted => {
+                                    NotifyDeliveryOutcome::UpdateStarted
+                                }
+                                VersionUpdateAckStatus::ManualRequired => {
+                                    NotifyDeliveryOutcome::ManualRequired
+                                }
                                 VersionUpdateAckStatus::Notified => NotifyDeliveryOutcome::Notified,
                                 VersionUpdateAckStatus::AlreadyUpToDate => {
                                     NotifyDeliveryOutcome::AlreadyUpToDate
@@ -805,7 +972,9 @@ impl Node {
                 NotifyDeliveryOutcome::OfflineQueued => {
                     pending_eps.insert(r.endpoint_id.clone());
                 }
-                NotifyDeliveryOutcome::Notified
+                NotifyDeliveryOutcome::UpdateStarted
+                | NotifyDeliveryOutcome::ManualRequired
+                | NotifyDeliveryOutcome::Notified
                 | NotifyDeliveryOutcome::AlreadyUpToDate
                 | NotifyDeliveryOutcome::Ahead
                 | NotifyDeliveryOutcome::Dismissed
@@ -822,12 +991,145 @@ impl Node {
                 sanitized_msg,
                 force,
                 allow_channel_mismatch,
+                trigger_apply,
                 pending_eps,
                 delivered_eps,
             );
         }
 
         Ok(results)
+    }
+
+    #[cfg(feature = "host")]
+    #[allow(clippy::too_many_arguments)]
+    async fn fallback_remote_exec_update(
+        &self,
+        ep_str: &str,
+        name: &str,
+        platform: &str,
+        code: &str,
+        mode_hint: Option<&str>,
+        portable: bool,
+        peer_info: Option<&crate::version_sync::PeerVersionInfo>,
+        local_ch: &str,
+        local_ver: &str,
+        is_legacy_proto: bool,
+        preserve_rejected_not_trusted: bool,
+    ) -> crate::version_sync::PeerNotifyDeliveryResult {
+        use crate::remote_update::{RemoteExecOutcome, run_remote_exec_updater};
+        use crate::version_sync::{NotifyDeliveryOutcome, PeerNotifyDeliveryResult};
+
+        let known = KnownDevice {
+            endpoint_id: ep_str.to_string(),
+            name: name.to_string(),
+            platform: platform.to_string(),
+            code: (!code.is_empty()).then(|| code.to_string()),
+            state: None,
+            path: None,
+            lan: false,
+            paired: Some(true),
+        };
+        let peer_version = peer_info.map(|i| i.version.clone());
+        let peer_channel = peer_info.map(|i| i.channel.clone());
+
+        let remote = match self.remote_for(&known).await {
+            Ok(r) => r,
+            Err(e) => {
+                return PeerNotifyDeliveryResult {
+                    endpoint_id: ep_str.to_string(),
+                    name: name.to_string(),
+                    outcome: if preserve_rejected_not_trusted {
+                        NotifyDeliveryOutcome::RejectedNotTrusted
+                    } else if is_legacy_proto {
+                        NotifyDeliveryOutcome::UnsupportedLegacy
+                    } else {
+                        NotifyDeliveryOutcome::Notified
+                    },
+                    peer_version,
+                    peer_channel,
+                    detail: Some(if preserve_rejected_not_trusted {
+                        format!("对端未将本机加入受信且远程执行通道不可用：{e:#}")
+                    } else {
+                        format!("远程自动升级通道连接失败（{e:#}）；已降级保留更新通知")
+                    }),
+                };
+            }
+        };
+
+        match run_remote_exec_updater(&remote, platform, mode_hint, local_ch, local_ver, portable)
+            .await
+        {
+            Ok(RemoteExecOutcome::Started { detail, .. }) => PeerNotifyDeliveryResult {
+                endpoint_id: ep_str.to_string(),
+                name: name.to_string(),
+                outcome: NotifyDeliveryOutcome::UpdateStarted,
+                peer_version,
+                peer_channel,
+                detail: Some(detail),
+            },
+            Ok(RemoteExecOutcome::AlreadyUpToDate { detail }) => PeerNotifyDeliveryResult {
+                endpoint_id: ep_str.to_string(),
+                name: name.to_string(),
+                outcome: NotifyDeliveryOutcome::AlreadyUpToDate,
+                peer_version,
+                peer_channel,
+                detail: Some(detail),
+            },
+            Ok(RemoteExecOutcome::ManualRequired { detail }) => PeerNotifyDeliveryResult {
+                endpoint_id: ep_str.to_string(),
+                name: name.to_string(),
+                outcome: NotifyDeliveryOutcome::ManualRequired,
+                peer_version,
+                peer_channel,
+                detail: Some(detail),
+            },
+            Err(e) => PeerNotifyDeliveryResult {
+                endpoint_id: ep_str.to_string(),
+                name: name.to_string(),
+                outcome: if preserve_rejected_not_trusted {
+                    NotifyDeliveryOutcome::RejectedNotTrusted
+                } else {
+                    NotifyDeliveryOutcome::Failed
+                },
+                peer_version,
+                peer_channel,
+                detail: Some(format!("{e:#}")),
+            },
+        }
+    }
+
+    #[cfg(not(feature = "host"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn fallback_remote_exec_update(
+        &self,
+        ep_str: &str,
+        name: &str,
+        platform: &str,
+        _code: &str,
+        mode_hint: Option<&str>,
+        portable: bool,
+        peer_info: Option<&crate::version_sync::PeerVersionInfo>,
+        local_ch: &str,
+        _local_ver: &str,
+        _is_legacy_proto: bool,
+        _preserve_rejected_not_trusted: bool,
+    ) -> crate::version_sync::PeerNotifyDeliveryResult {
+        use crate::version_sync::{
+            NotifyDeliveryOutcome, PeerNotifyDeliveryResult, cli_update_hint_for,
+        };
+        PeerNotifyDeliveryResult {
+            endpoint_id: ep_str.to_string(),
+            name: name.to_string(),
+            outcome: NotifyDeliveryOutcome::ManualRequired,
+            peer_version: peer_info.map(|i| i.version.clone()),
+            peer_channel: peer_info.map(|i| i.channel.clone()),
+            detail: Some(cli_update_hint_for(
+                platform,
+                mode_hint,
+                local_ch,
+                portable,
+            )),
+        }
     }
 
     async fn deliver_queued_notice_to_peer(&self, ep_id: EndpointId, conn: Connection) {
@@ -840,7 +1142,9 @@ impl Node {
         let Some(queued) = self.host.version_sync.take_due_offline_notice_for(&ep_str) else {
             return;
         };
-        if !self.host.trust.contains(&ep_id) || self.external_sync.is_peer_revoked(&ep_str) {
+        if !self.host.is_hop_peer_trusted(&ep_id)
+            || self.external_sync.is_peer_revoked(&ep_str)
+        {
             self.host.version_sync.mark_queued_delivered(&ep_str, true);
             return;
         }
@@ -874,11 +1178,14 @@ impl Node {
                     sent_at: now_secs(),
                     force: queued.force,
                     allow_channel_mismatch: queued.allow_channel_mismatch,
+                    trigger_apply: queued.trigger_apply,
                 };
                 if let Ok(Some(ack)) = send_version_update_notice(&conn, notice).await
                     && matches!(
                         ack.status,
-                        VersionUpdateAckStatus::Notified
+                        VersionUpdateAckStatus::UpdateStarted
+                            | VersionUpdateAckStatus::ManualRequired
+                            | VersionUpdateAckStatus::Notified
                             | VersionUpdateAckStatus::AlreadyUpToDate
                             | VersionUpdateAckStatus::Dismissed
                             | VersionUpdateAckStatus::PolicyIgnored
@@ -990,6 +1297,16 @@ impl Node {
         for (id, dev) in self.host.connected.list() {
             if !self.recent.is_forgotten(&id) {
                 upsert(&id, &dev.name, &dev.platform, "", false, false);
+            }
+        }
+        for (ep_id, _, _) in self.prober.live_connections() {
+            if !self.recent.is_forgotten(&ep_id.to_string()) {
+                upsert(&ep_id.to_string(), "", "", "", false, false);
+            }
+        }
+        for n in self.nearby() {
+            if !self.recent.is_forgotten(&n.endpoint_id) {
+                upsert(&n.endpoint_id, &n.name, &n.platform, "", false, false);
             }
         }
 
@@ -1256,12 +1573,6 @@ impl Node {
         if ep_id == self.id() {
             bail!("请直接在本机操作，无需远程控制自己");
         }
-        if !self.host.trust.contains(&ep_id) {
-            bail!(
-                "设备「{}」尚未加入互信名单（trust），仅受信设备允许远程管理配额模块",
-                dev.name
-            );
-        }
         if self.external_sync.is_peer_revoked(&dev.endpoint_id) {
             bail!("设备「{}」已在同步安全名单中被撤销", dev.name);
         }
@@ -1287,7 +1598,7 @@ impl Node {
             ),
             Some(RemoteQuotaControlAnswer::NotTrusted) => {
                 bail!(
-                    "对方设备「{}」未将本机加入互信名单（trust），已拒绝远程配额控制",
+                    "对方设备「{}」尚未与本机完成配对／互信（或运行旧版仅支持 trust），已拒绝远程配额控制",
                     dev.name
                 );
             }
@@ -1328,7 +1639,8 @@ impl Node {
         use crate::presence::{ModuleProbeAnswer, RemoteQuotaControlAnswer};
 
         let ep_str = ep_id.to_string();
-        let trusted = self.host.trust.contains(&ep_id) && !self.external_sync.is_peer_revoked(&ep_str);
+        let not_revoked = !self.external_sync.is_peer_revoked(&ep_str);
+        let trusted = self.host.trust.contains(&ep_id) && not_revoked;
         let cached_info = self.host.version_sync.cached_peer_info(&ep_str);
         let mk_status = |state: RemotePeerQuotaProbeState,
                          snapshot_count: usize,
@@ -1396,8 +1708,8 @@ impl Node {
         let remote_version = peer_info.as_ref().map(|i| i.version.clone());
         let remote_channel = peer_info.as_ref().map(|i| i.channel.clone());
 
-        // 手动刷新且对方互信时，优先通过受控 RemoteQuotaControl 触发远端守护刷新（含 Tier-1 与 15m/403 护栏）
-        if refresh_passive && trigger == RefreshTrigger::Manual && trusted {
+        // 手动刷新且未被撤销时，优先通过受控 RemoteQuotaControl 触发远端守护刷新（对方按 paired || trust 校验）
+        if refresh_passive && trigger == RefreshTrigger::Manual && not_revoked {
             if let Ok(Some(RemoteQuotaControlAnswer::Done(res))) =
                 crate::presence::send_remote_quota_control(
                     &conn,
@@ -1499,7 +1811,7 @@ impl Node {
                     RemotePeerQuotaProbeState::ModuleDisabled,
                     0,
                     now_secs(),
-                    trusted,
+                    not_revoked,
                     remote_version,
                     remote_channel,
                     false,
@@ -1533,7 +1845,7 @@ impl Node {
                                 RemotePeerQuotaProbeState::Ok,
                                 count,
                                 generated_at,
-                                trusted && supports_remote,
+                                not_revoked && supports_remote,
                                 remote_version,
                                 remote_channel,
                                 agy_auth,
@@ -1565,7 +1877,7 @@ impl Node {
                     RemotePeerQuotaProbeState::ModuleDisabled,
                     0,
                     now_secs(),
-                    trusted,
+                    not_revoked,
                     remote_version,
                     remote_channel,
                     false,
@@ -2306,7 +2618,12 @@ impl Node {
             match out.iter_mut().find(|d| d.endpoint_id == n.endpoint_id) {
                 Some(d) => {
                     d.lan = true;
-                    d.state = d.state.or(online);
+                    if n.online {
+                        d.state = match d.state {
+                            None | Some(PresenceState::Offline) => Some(PresenceState::Online),
+                            other => other,
+                        };
+                    }
                 }
                 None => out.push(KnownDevice {
                     endpoint_id: n.endpoint_id,

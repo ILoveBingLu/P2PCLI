@@ -113,6 +113,7 @@ fn version_sync_manager_lazy_disk_policy_dismiss_rate_limit_and_spoof_guard() {
         sent_at: 1_700_000_000,
         force,
         allow_channel_mismatch: false,
+        trigger_apply: false,
     };
 
     // 1. 接收受信主控端通知：强制覆盖 sender_endpoint_id 与受信显示名，且清洗控制字符/换行
@@ -188,10 +189,15 @@ mod host_and_p2p_tests {
     use iroh::endpoint::presets;
     use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
     use p2pcli_core::ALPN_PRESENCE;
+    use p2pcli_core::agent_quota::RemoteQuotaControlAction;
+    use p2pcli_core::external_sync::p2p::SyncProbeMsg;
     use p2pcli_core::host::{BoxFuture, Decision, HostDelegate, HostEvent, IncomingRequest};
+    use p2pcli_core::modules::ModuleId;
     use p2pcli_core::node::{Node, NodeConfig};
     use p2pcli_core::presence::{
-        PresenceResp, ask_version_info, connect as connect_presence, send_version_update_notice,
+        ModuleProbeAnswer, PresenceResp, RemoteQuotaControlAnswer, ask_module_probe,
+        ask_version_info, connect as connect_presence, send_remote_quota_control,
+        send_version_update_notice,
     };
     use p2pcli_core::version_sync::{
         FleetNotifyScope, NotifyDeliveryOutcome, UpdateNoticePolicy, VERSION_SYNC_FILE_NAME,
@@ -221,6 +227,15 @@ mod host_and_p2p_tests {
                 .unwrap()
                 .iter()
                 .filter(|ev| matches!(ev, HostEvent::VersionUpdateNotified { .. }))
+                .count()
+        }
+
+        fn remote_update_requests_count(&self) -> usize {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ev| matches!(ev, HostEvent::RemoteUpdateRequested { .. }))
                 .count()
         }
     }
@@ -296,7 +311,7 @@ mod host_and_p2p_tests {
         let outdated = start_offline_node_with_version(d_outdated.path(), "PeerOutdated", "0.1.40", del_outdated.clone()).await;
         let same = start_offline_node_with_version(d_same.path(), "PeerSame", "0.1.42", del_same).await;
         let ahead = start_offline_node_with_version(d_ahead.path(), "PeerAhead", "0.1.43", del_ahead.clone()).await;
-        let paired_only = start_offline_node_with_version(d_paired_only.path(), "PeerPairedOnly", "0.1.40", del_paired).await;
+        let paired_only = start_offline_node_with_version(d_paired_only.path(), "PeerPairedOnly", "0.1.40", del_paired.clone()).await;
         let canary = start_offline_node_with_version(
             d_canary.path(),
             "PeerCanary",
@@ -319,7 +334,7 @@ mod host_and_p2p_tests {
             anchor.external_sync.register_peer_addr(local_addr(peer));
         }
 
-        // paired-only：只在 peer 侧加入 paired（不在 trust）
+        // paired-only：只在 peer 侧加入 paired（不在 trust），新版也允许接收通知与自动更新
         anchor.host.trust.add(&paired_only.id(), "PeerPairedOnly", "linux").unwrap();
         paired_only.host.paired.add(&anchor.id(), "AnchorMain", "macos").unwrap();
         anchor.external_sync.register_peer_addr(local_addr(&paired_only));
@@ -341,7 +356,7 @@ mod host_and_p2p_tests {
         assert_eq!(by_id[&canary.id().to_string()].status, VersionCompareStatus::ChannelMismatch);
         assert_eq!(by_id[&offline_peer.id().to_string()].status, VersionCompareStatus::Offline);
 
-        // 批量推送：应当通知 PeerOutdated、跳过 Same/Ahead、拦截 Canary、拒绝 PairedOnly、为 Offline 排队
+        // 批量推送：应当通知 PeerOutdated 和 PairedOnly、跳过 Same/Ahead、拦截 Canary、为 Offline 排队
         let res = anchor
             .push_version_update_notice(
                 None,
@@ -363,12 +378,50 @@ mod host_and_p2p_tests {
         assert_eq!(outcomes[&canary.id().to_string()], NotifyDeliveryOutcome::ChannelMismatch);
         assert_eq!(
             outcomes[&paired_only.id().to_string()],
-            NotifyDeliveryOutcome::RejectedNotTrusted
+            NotifyDeliveryOutcome::Notified
         );
         assert_eq!(
             outcomes[&offline_peer.id().to_string()],
             NotifyDeliveryOutcome::OfflineQueued
         );
+
+        // 额外验证 trigger_apply=true 时（remote_update_fleet）：AutoApply 默认触发 UpdateStarted + RemoteUpdateRequested；Notify 返回 ManualRequired
+        assert_eq!(paired_only.host.version_sync.status().receive_policy, UpdateNoticePolicy::AutoApply);
+        let auto_res = anchor
+            .remote_update_fleet(
+                Some(paired_only.id().to_string()),
+                FleetNotifyScope::AllKnown,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_res[0].outcome, NotifyDeliveryOutcome::UpdateStarted);
+        assert_eq!(del_paired.remote_update_requests_count(), 1);
+
+        paired_only
+            .host
+            .version_sync
+            .set_receive_policy(UpdateNoticePolicy::Notify)
+            .unwrap();
+        let manual_res = anchor
+            .remote_update_fleet(
+                Some(paired_only.id().to_string()),
+                FleetNotifyScope::AllKnown,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(manual_res[0].outcome, NotifyDeliveryOutcome::ManualRequired);
 
         // 验证 PeerOutdated 状态、持久化文件与 HostEvent
         let out_st = outdated.host.version_sync.status();
@@ -413,6 +466,7 @@ mod host_and_p2p_tests {
                 sent_at: 1_700_000_001,
                 force: true,
                 allow_channel_mismatch: true,
+                trigger_apply: false,
             },
         )
         .await
@@ -602,6 +656,7 @@ mod host_and_p2p_tests {
                 sent_at: 1_700_000_002,
                 force: false,
                 allow_channel_mismatch: false,
+                trigger_apply: false,
             },
         )
         .await
@@ -624,6 +679,7 @@ mod host_and_p2p_tests {
                 sent_at: 1_700_000_003,
                 force: false,
                 allow_channel_mismatch: false,
+                trigger_apply: false,
             },
         )
         .await
@@ -949,5 +1005,103 @@ mod host_and_p2p_tests {
         assert_eq!(std::fs::read(&standalone_cli).unwrap(), new_bin_bytes);
 
         srv_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connected_only_asymmetry_allows_read_probes_and_sas_but_keeps_control_gated() {
+        let d_anchor = TempDirGuard::new("conn-asym-anchor");
+        let d_peer = TempDirGuard::new("conn-asym-peer");
+
+        let anchor = start_offline_node_with_version(
+            d_anchor.path(),
+            "AsymAnchor",
+            "0.1.42-canary.99.e2e",
+            EventSpyDelegate::new(),
+        )
+        .await;
+        let peer = start_offline_node_with_version(
+            d_peer.path(),
+            "AsymPeer",
+            "0.1.42-canary.98.e2e",
+            EventSpyDelegate::new(),
+        )
+        .await;
+
+        anchor
+            .modules()
+            .set_module_enabled(ModuleId::ExternalSync, true)
+            .unwrap();
+        anchor
+            .external_sync
+            .init_vault("asym-vault-pass".into(), true, false, true)
+            .await
+            .unwrap();
+        peer.modules()
+            .set_module_enabled(ModuleId::ExternalSync, true)
+            .unwrap();
+
+        // 模拟单向出站连接：Anchor 仅在 connected.json 登记 Peer；Peer 仅在 paired.json 登记 Anchor（双方均无 trust）
+        anchor
+            .host
+            .connected
+            .add(&peer.id(), "AsymPeer", "macos")
+            .unwrap();
+        peer.host
+            .paired
+            .add(&anchor.id(), "AsymAnchor", "macos")
+            .unwrap();
+        peer.external_sync.register_peer_addr(local_addr(&anchor));
+
+        let conn = connect_presence(&peer.endpoint, local_addr(&anchor))
+            .await
+            .unwrap();
+
+        // Read-only version info & ModuleProbe (Status + SAS) 对 connected-only 节点必须放行
+        let info = ask_version_info(&conn).await.unwrap().expect("VersionInfo should be visible");
+        assert_eq!(info.version, "0.1.42-canary.99.e2e");
+
+        let probe = ask_module_probe(
+            &conn,
+            ModuleId::ExternalSync,
+            Some(serde_json::to_value(SyncProbeMsg::Status).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(probe, Some(ModuleProbeAnswer::Available { .. })));
+
+        let sas_req = peer
+            .external_sync
+            .request_sas_enrollment(&anchor.id().to_string())
+            .await
+            .unwrap();
+        assert_eq!(sas_req.sas_code.len(), 7);
+        assert_eq!(sas_req.sas_code.chars().filter(|c| c.is_ascii_digit()).count(), 6);
+
+        // 控制类 RPC 对未经入站 paired / trust 的 connected-only 节点仍保持严格拒绝
+        let quota_ctrl = send_remote_quota_control(&conn, RemoteQuotaControlAction::EnableModule)
+            .await
+            .unwrap();
+        assert_eq!(quota_ctrl, Some(RemoteQuotaControlAnswer::NotTrusted));
+
+        let upd_ack = send_version_update_notice(
+            &conn,
+            VersionUpdateNotice {
+                notice_id: "untrusted-ctrl".into(),
+                sender_endpoint_id: peer.id().to_string(),
+                sender_name: "AsymPeer".into(),
+                sender_role: "peer".into(),
+                target_version: "0.1.49-canary.1.e2e".into(),
+                target_channel: "canary".into(),
+                message: None,
+                sent_at: 1_700_000_010,
+                force: true,
+                allow_channel_mismatch: true,
+                trigger_apply: true,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(upd_ack.status, VersionUpdateAckStatus::RejectedNotTrusted);
     }
 }

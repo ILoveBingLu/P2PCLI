@@ -107,6 +107,15 @@ impl InMemoryVault {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SasApproveResult {
+    Approved(DeviceEnrollmentCert),
+    Rejected {
+        request_id: String,
+        reason: String,
+    },
+}
+
 pub struct ExternalSyncService {
     root_data_dir: PathBuf,
     module_dir: PathBuf,
@@ -196,6 +205,12 @@ impl ExternalSyncService {
 
     pub fn attach_node(&self, node: Weak<Node>) {
         *self.node.write().unwrap() = node;
+    }
+
+    fn emit_host_event(&self, ev: crate::host::HostEvent) {
+        if let Some(node) = self.node.read().unwrap().upgrade() {
+            node.host.notify(ev);
+        }
     }
 
     pub fn set_os_keyring_disabled(&self, disabled: bool) {
@@ -964,6 +979,19 @@ impl ExternalSyncService {
         fast_kdf: bool,
         remember_unlock_key: bool,
     ) -> Result<(SyncStatusView, Option<TwoFaSetupOutput>)> {
+        let (status, two_fa, _warning) = self
+            .init_vault_with_warning(passphrase, enable_totp, fast_kdf, remember_unlock_key)
+            .await?;
+        Ok((status, two_fa))
+    }
+
+    pub async fn init_vault_with_warning(
+        &self,
+        passphrase: String,
+        enable_totp: bool,
+        fast_kdf: bool,
+        remember_unlock_key: bool,
+    ) -> Result<(SyncStatusView, Option<TwoFaSetupOutput>, Option<String>)> {
         let _guard = self.op_lock.lock().await;
         self.ensure_enabled_for_setup()?;
         if self.read_vault_meta().is_some() {
@@ -1016,17 +1044,29 @@ impl ExternalSyncService {
             v.certs.insert(self_ep.clone(), creator_cert.clone());
             v.revocations.clear();
         }
-        {
+        let allow_cache = {
             let mut st = self.state.lock().unwrap();
             st.local_cert = Some(creator_cert);
             st.totp_enabled_hint = enable_totp;
+            if st.role == SyncRole::Off {
+                st.role = SyncRole::Anchor;
+            }
             st.last_error = None;
             self.save_state(&st)?;
-        }
+            st.allow_encrypted_cache
+        };
         self.seal_certs_and_revocations(&master_key, &meta)?;
+        let mut warning = None;
         if remember_unlock_key {
-            let allow_cache = self.state.lock().unwrap().allow_encrypted_cache;
-            let _ = self.secrets.save_master_key(&master_key, allow_cache)?;
+            let save_res = self.secrets.save_master_key(&master_key, allow_cache)?;
+            if let Some(err) = save_res.os_keyring_error {
+                warn!("记住 Vault 解锁密钥写入系统凭据区失败：{err}");
+                if save_res.kind == SecretStoreKind::MemoryOnly {
+                    warning = Some(format!(
+                        "系统凭据区不可用（{err}），本次已仅在内存缓存；若需重启免输口令请在存储设置中开启加密缓存"
+                    ));
+                }
+            }
         }
 
         let two_fa = totp_secret.zip(recovery_plain).map(|(sec, codes)| TwoFaSetupOutput {
@@ -1035,7 +1075,7 @@ impl ExternalSyncService {
             totp_secret_b32: sec,
             recovery_codes: codes,
         });
-        Ok((self.status(), two_fa))
+        Ok((self.status(), two_fa, warning))
     }
 
     pub async fn unlock_vault(
@@ -1052,7 +1092,10 @@ impl ExternalSyncService {
         let enrolled = self.finish_unlock_with_key(&meta, key.clone())?;
         if remember_unlock_key {
             let allow_cache = self.state.lock().unwrap().allow_encrypted_cache;
-            let _ = self.secrets.save_master_key(&key, allow_cache)?;
+            let save_res = self.secrets.save_master_key(&key, allow_cache)?;
+            if let Some(err) = save_res.os_keyring_error {
+                warn!("记住 Vault 解锁密钥写入系统凭据区失败：{err}");
+            }
         }
         if enrolled {
             let _ = self.apply_local_events_if_ready()?;
@@ -1263,6 +1306,66 @@ impl ExternalSyncService {
                 app_channel: None,
                 version_status: None,
             });
+        }
+        for d in self.recent.list() {
+            if d.endpoint_id == self_ep || self.recent.is_forgotten(&d.endpoint_id) {
+                continue;
+            }
+            map.entry(d.endpoint_id.clone())
+                .and_modify(|p| {
+                    if p.name.is_empty() && !d.name.is_empty() {
+                        p.name = d.name.clone();
+                    }
+                    if p.platform == "unknown" && !d.platform.is_empty() {
+                        p.platform = d.platform.clone();
+                    }
+                })
+                .or_insert_with(|| SyncPeerView {
+                    fingerprint: device_fingerprint_short(&d.endpoint_id),
+                    endpoint_id: d.endpoint_id.clone(),
+                    name: d.name,
+                    platform: d.platform,
+                    trusted: false,
+                    paired: false,
+                    online: online_ids.contains(&d.endpoint_id),
+                    allowed_for_p2p: st.allowed_peers.contains(&d.endpoint_id),
+                    enrolled: v.certs.contains_key(&d.endpoint_id),
+                    revoked: v.revocations.contains_key(&d.endpoint_id),
+                    app_version: None,
+                    app_channel: None,
+                    version_status: None,
+                });
+        }
+        if let Some(ref node) = node_opt {
+            for (ep, dev) in node.host.connected.list() {
+                if ep == self_ep || self.recent.is_forgotten(&ep) {
+                    continue;
+                }
+                map.entry(ep.clone())
+                    .and_modify(|p| {
+                        if p.name.is_empty() && !dev.name.is_empty() {
+                            p.name = dev.name.clone();
+                        }
+                        if p.platform == "unknown" && !dev.platform.is_empty() {
+                            p.platform = dev.platform.clone();
+                        }
+                    })
+                    .or_insert_with(|| SyncPeerView {
+                        fingerprint: device_fingerprint_short(&ep),
+                        endpoint_id: ep.clone(),
+                        name: dev.name,
+                        platform: dev.platform,
+                        trusted: false,
+                        paired: false,
+                        online: online_ids.contains(&ep),
+                        allowed_for_p2p: st.allowed_peers.contains(&ep),
+                        enrolled: v.certs.contains_key(&ep),
+                        revoked: v.revocations.contains_key(&ep),
+                        app_version: None,
+                        app_channel: None,
+                        version_status: None,
+                    });
+            }
         }
         if let (Some(vs), Some(local)) = (version_sync, local_info) {
             for peer in map.values_mut() {
@@ -1552,6 +1655,22 @@ impl ExternalSyncService {
         if let Some(target) = peer_target.as_deref() {
             let ep = self.resolve_known_endpoint(target)?;
             downloaded += self.pull_from_peer_endpoint(&ep).await?;
+            let mut st = self.state.lock().unwrap();
+            let mut changed = false;
+            if st.role == SyncRole::Off {
+                st.role = SyncRole::Peer;
+                changed = true;
+            }
+            if st.anchor_endpoint_id.is_none() {
+                st.anchor_endpoint_id = Some(ep.clone());
+                changed = true;
+            }
+            if st.allowed_peers.insert(ep) {
+                changed = true;
+            }
+            if changed {
+                let _ = self.save_state(&st);
+            }
         } else if role == SyncRole::Anchor && has_backend {
             downloaded += self.pull_from_backend().await?;
         } else if role == SyncRole::Peer {
@@ -2114,6 +2233,17 @@ impl ExternalSyncService {
         request_id_or_device: &str,
         approve: bool,
     ) -> Result<DeviceEnrollmentCert> {
+        match self.decide_sas(request_id_or_device, approve).await? {
+            SasApproveResult::Approved(cert) => Ok(cert),
+            SasApproveResult::Rejected { reason, .. } => bail!("{reason}"),
+        }
+    }
+
+    pub async fn decide_sas(
+        &self,
+        request_id_or_device: &str,
+        approve: bool,
+    ) -> Result<SasApproveResult> {
         let _guard = self.op_lock.lock().await;
         let (key, meta, _) = self.ensure_unlocked_and_enrolled()?;
         let sk = self.local_secret_key_or_create()?;
@@ -2139,10 +2269,21 @@ impl ExternalSyncService {
         };
 
         if !approve {
-            let mut v = self.vault.lock().unwrap();
-            let rec = v.pending_sas.get_mut(&target_key).unwrap();
-            rec.state = SasRequestState::Rejected;
-            bail!("已拒绝设备 {} 的入网请求", rec.request.candidate_name);
+            let candidate_name = {
+                let mut v = self.vault.lock().unwrap();
+                let rec = v.pending_sas.get_mut(&target_key).unwrap();
+                rec.state = SasRequestState::Rejected;
+                rec.request.candidate_name.clone()
+            };
+            self.emit_host_event(crate::host::HostEvent::ExternalSyncChanged {
+                reason: "sas_rejected".into(),
+                peer_name: Some(candidate_name.clone()),
+                sas_code: None,
+            });
+            return Ok(SasApproveResult::Rejected {
+                request_id: target_key,
+                reason: format!("已拒绝设备 {candidate_name} 的入网请求"),
+            });
         }
 
         let req = {
@@ -2215,7 +2356,12 @@ impl ExternalSyncService {
                 .add(&ep_id, &req.candidate_name, &req.candidate_platform);
         }
         self.seal_certs_and_revocations(&key, &meta)?;
-        Ok(cert)
+        self.emit_host_event(crate::host::HostEvent::ExternalSyncChanged {
+            reason: "sas_approved".into(),
+            peer_name: Some(cert.subject_name.clone()),
+            sas_code: None,
+        });
+        Ok(SasApproveResult::Approved(cert))
     }
 
     pub async fn verify_totp(&self, code: &str) -> Result<DeviceEnrollmentCert> {
@@ -2267,6 +2413,9 @@ impl ExternalSyncService {
         {
             let mut st = self.state.lock().unwrap();
             st.local_cert = Some(cert.clone());
+            if st.role == SyncRole::Off {
+                st.role = SyncRole::Peer;
+            }
             self.save_state(&st)?;
         }
         self.seal_certs_and_revocations(&key, &meta)?;
@@ -2347,6 +2496,9 @@ impl ExternalSyncService {
         {
             let mut st = self.state.lock().unwrap();
             st.local_cert = Some(cert.clone());
+            if st.role == SyncRole::Off {
+                st.role = SyncRole::Peer;
+            }
             self.save_state(&st)?;
         }
         self.seal_certs_and_revocations(&key, &meta)?;
@@ -2514,10 +2666,14 @@ impl ExternalSyncService {
                 fast_kdf,
                 remember_unlock_key,
             } => {
-                let (status, two_fa) = self
-                    .init_vault(passphrase, enable_totp, fast_kdf, remember_unlock_key)
+                let (status, two_fa, warning) = self
+                    .init_vault_with_warning(passphrase, enable_totp, fast_kdf, remember_unlock_key)
                     .await?;
-                Ok(SyncRpcResponse::Initialized { status, two_fa })
+                Ok(SyncRpcResponse::Initialized {
+                    status,
+                    two_fa,
+                    warning,
+                })
             }
             SyncRpcRequest::Unlock {
                 passphrase,
@@ -2621,13 +2777,19 @@ impl ExternalSyncService {
             SyncRpcRequest::ApproveSas {
                 request_id_or_device,
                 approve,
-            } => {
-                let cert = self.approve_sas(&request_id_or_device, approve).await?;
-                Ok(SyncRpcResponse::SasApproved {
+            } => match self.decide_sas(&request_id_or_device, approve).await? {
+                SasApproveResult::Approved(cert) => Ok(SyncRpcResponse::SasApproved {
                     cert,
                     status: self.status(),
-                })
-            }
+                }),
+                SasApproveResult::Rejected { request_id, reason } => {
+                    Ok(SyncRpcResponse::SasRejected {
+                        request_id,
+                        reason,
+                        status: self.status(),
+                    })
+                }
+            },
             SyncRpcRequest::Verify2fa { code } => {
                 let cert = self.verify_totp(&code).await?;
                 Ok(SyncRpcResponse::Verified {
@@ -2733,6 +2895,7 @@ impl ExternalSyncService {
                 let sas_code = request.sas_code();
                 let candidate_fingerprint = request.fingerprint();
                 let request_id = request.request_id.clone();
+                let peer_name = request.candidate_name.clone();
                 let rec = PendingSasRecord {
                     request,
                     sas_code: sas_code.clone(),
@@ -2745,6 +2908,11 @@ impl ExternalSyncService {
                     .unwrap()
                     .pending_sas
                     .insert(request_id.clone(), rec);
+                self.emit_host_event(crate::host::HostEvent::ExternalSyncChanged {
+                    reason: "sas_request_received".into(),
+                    peer_name: Some(peer_name),
+                    sas_code: Some(sas_code.clone()),
+                });
                 SyncProbeReply::SasPending {
                     request_id,
                     sas_code,
@@ -2940,6 +3108,11 @@ impl ExternalSyncService {
                     if st.role == SyncRole::Anchor && st.backend.is_some() {
                         self.anchor_relay_notify.notify_one();
                     }
+                    self.emit_host_event(crate::host::HostEvent::ExternalSyncChanged {
+                        reason: "push_delta_received".into(),
+                        peer_name: None,
+                        sas_code: None,
+                    });
                 }
                 let updated_epoch = self.state.lock().unwrap().revocation_epoch;
                 SyncProbeReply::PushAck {

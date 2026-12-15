@@ -41,6 +41,8 @@ impl From<ScopeArg> for FleetNotifyScope {
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum PolicyArg {
+    #[value(name = "auto-apply", alias = "auto_apply", alias = "auto")]
+    AutoApply,
     Notify,
     Ignore,
 }
@@ -48,6 +50,7 @@ pub enum PolicyArg {
 impl From<PolicyArg> for UpdateNoticePolicy {
     fn from(v: PolicyArg) -> Self {
         match v {
+            PolicyArg::AutoApply => Self::AutoApply,
             PolicyArg::Notify => Self::Notify,
             PolicyArg::Ignore => Self::Ignore,
         }
@@ -75,19 +78,48 @@ pub enum UpdateCmd {
     Status,
     /// 巡检机群设备当前运行的版本与一致性状态
     Fleet {
-        /// 巡检范围：trusted（受信设备）、anchor-peers（同步白名单）或 all（全部已知设备）
-        #[arg(long, value_enum, default_value_t = ScopeArg::Trusted)]
+        /// 巡检范围：all（全部已知设备，默认）、trusted（受信设备）或 anchor-peers（同步白名单）
+        #[arg(long, value_enum, default_value_t = ScopeArg::All)]
         scope: ScopeArg,
     },
-    /// 向单台或一组受信子设备推送版本更新通知（仅传版本号与通道提示）
+    /// 一键触发单台或一组设备更新至官方最新签名版本（支持自动升级与旧版官方源引导兼容）
+    Remote {
+        /// 目标设备名、设备码或公钥前缀（与 `--all` 二选一）
+        device: Option<String>,
+        /// 更新选定范围内的全部落后设备
+        #[arg(long)]
+        all: bool,
+        /// 批量更新范围：all（全部已知，默认）/ trusted / anchor-peers
+        #[arg(long, value_enum, default_value_t = ScopeArg::All)]
+        scope: ScopeArg,
+        /// 可选：附带一句话更新说明（最多 240 字）
+        #[arg(long)]
+        message: Option<String>,
+        /// 即使同版本或曾忽略也强制检查触发（严禁降级）
+        #[arg(long)]
+        force: bool,
+        /// 允许跨发布通道（仅退回为人工提示，绝不跨通道自动替换）
+        #[arg(long)]
+        allow_channel_mismatch: bool,
+        /// 对当前离线设备不排队等待上线补发
+        #[arg(long)]
+        no_queue_offline: bool,
+        /// 仅推送提醒，不触发自动下载重启
+        #[arg(long)]
+        notify_only: bool,
+        /// 禁止对旧版从机降级使用 P2P 命令行官方源引导更新
+        #[arg(long)]
+        no_exec_fallback: bool,
+    },
+    /// 向单台或一组已知／受信子设备推送版本更新通知（仅提醒，不自动安装）
     Notify {
         /// 目标设备名、设备码或公钥前缀（与 `--all` 二选一）
         device: Option<String>,
         /// 向选定范围内的全部设备推送
         #[arg(long)]
         all: bool,
-        /// 批量推送范围：trusted / anchor-peers / all
-        #[arg(long, value_enum, default_value_t = ScopeArg::Trusted)]
+        /// 批量推送范围：all / trusted / anchor-peers
+        #[arg(long, value_enum, default_value_t = ScopeArg::All)]
         scope: ScopeArg,
         /// 可选：附带一句话更新说明（最多 240 字）
         #[arg(long)]
@@ -203,6 +235,32 @@ pub async fn run(dir: &Path, args: UpdateArgs, json: bool) -> Result<()> {
             } else {
                 print_fleet(&local, &peers);
             }
+        }
+        UpdateCmd::Remote {
+            device,
+            all,
+            scope,
+            message,
+            force,
+            allow_channel_mismatch,
+            no_queue_offline,
+            notify_only,
+            no_exec_fallback,
+        } => {
+            run_remote_update(
+                dir,
+                device,
+                all,
+                scope.into(),
+                message,
+                force,
+                allow_channel_mismatch,
+                no_queue_offline,
+                notify_only,
+                no_exec_fallback,
+                json,
+            )
+            .await?;
         }
         UpdateCmd::Notify {
             device,
@@ -406,6 +464,57 @@ pub async fn run_notify(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn run_remote_update(
+    dir: &Path,
+    device: Option<String>,
+    all: bool,
+    scope: FleetNotifyScope,
+    message: Option<String>,
+    force: bool,
+    allow_channel_mismatch: bool,
+    no_queue_offline: bool,
+    notify_only: bool,
+    no_exec_fallback: bool,
+    json: bool,
+) -> Result<()> {
+    let target = device.filter(|s| !s.trim().is_empty());
+    if target.is_none() && !all {
+        bail!("请指定目标设备名／设备码，或加上 `--all` 更新选定范围内的落后设备");
+    }
+    let auto_force = force || target.is_some();
+    let (results, status) = runtime::ask(
+        dir,
+        Request::VersionRemoteUpdate {
+            target,
+            scope,
+            message,
+            force: auto_force,
+            allow_channel_mismatch,
+            queue_offline: !no_queue_offline,
+            allow_exec_fallback: !no_exec_fallback,
+            notify_only,
+        },
+        |r| match r {
+            Reply::VersionNotifyResult { results, status } => Some((results, status)),
+            _ => None,
+        },
+    )
+    .await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "results": results,
+                "status": status,
+            }))?
+        );
+    } else {
+        print_notify_results(&results);
+    }
+    Ok(())
+}
+
 fn compare_label(st: VersionCompareStatus) -> &'static str {
     match st {
         VersionCompareStatus::UpToDate => "一致",
@@ -420,18 +529,20 @@ fn compare_label(st: VersionCompareStatus) -> &'static str {
 
 fn outcome_symbol(o: NotifyDeliveryOutcome) -> &'static str {
     match o {
+        NotifyDeliveryOutcome::UpdateStarted => "🚀 已启动官方自动更新并重启",
+        NotifyDeliveryOutcome::ManualRequired => "👉 需对端人工确认更新",
         NotifyDeliveryOutcome::Notified => "✔ 已推送提醒",
         NotifyDeliveryOutcome::AlreadyUpToDate => "= 已一致",
         NotifyDeliveryOutcome::Ahead => "^ 对方版本更高",
         NotifyDeliveryOutcome::Dismissed => "- 对方已忽略该版本",
-        NotifyDeliveryOutcome::PolicyIgnored => "- 对方已关闭更新提醒",
+        NotifyDeliveryOutcome::PolicyIgnored => "- 对方已关闭远程更新",
         NotifyDeliveryOutcome::ChannelMismatch => "⚠ 通道不一致",
-        NotifyDeliveryOutcome::RejectedNotTrusted => "✘ 对方未信任本机或已撤销",
+        NotifyDeliveryOutcome::RejectedNotTrusted => "✘ 对方未配对／未信任或已撤销",
         NotifyDeliveryOutcome::RateLimited => "⏳ 防抖限流",
-        NotifyDeliveryOutcome::UnsupportedLegacy => "⚠ 旧版不支持自动通知",
+        NotifyDeliveryOutcome::UnsupportedLegacy => "⚠ 旧版未支持且未触发兼容引导",
         NotifyDeliveryOutcome::OfflineQueued => "◷ 离线已排队（上线补发）",
         NotifyDeliveryOutcome::OfflineSkipped => "○ 离线已跳过",
-        NotifyDeliveryOutcome::Failed => "✘ 推送失败",
+        NotifyDeliveryOutcome::Failed => "✘ 推送／更新失败",
     }
 }
 

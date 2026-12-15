@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -13,8 +14,10 @@ use p2pcli_core::control::{self, ControlMode, LocalInfo, Reply, Request, ServerM
 use p2pcli_core::headless::{
     ApprovePolicy, HeadlessDelegate, HeadlessOverrides, load_node_config,
 };
+use p2pcli_core::host::HostEvent;
 use p2pcli_core::node::Node;
 use p2pcli_core::rendezvous::RdvStatus;
+use p2pcli_core::version_sync::apply_cli_self_update;
 use tokio::sync::Notify;
 
 #[derive(Args)]
@@ -86,25 +89,55 @@ async fn run_foreground(dir: &Path, opts: DaemonRunOpts, json: bool) -> Result<(
     }
     init_daemon_tracing();
     let policy = ApprovePolicy::from_str(&opts.approve)?;
+    let shutdown = Arc::new(Notify::new());
+    let update_running = Arc::new(AtomicBool::new(false));
+    let opts_for_ev = opts.clone();
+    let dir_for_ev = dir.to_path_buf();
+    let shutdown_for_ev = shutdown.clone();
+    let update_flag_ev = update_running.clone();
+    let rt_handle = tokio::runtime::Handle::current();
+
+    let delegate = Arc::new(HeadlessDelegate::with_event_handler(
+        policy,
+        Arc::new(move |ev| {
+            if let HostEvent::RemoteUpdateRequested { notice } = ev
+                && !update_flag_ev.swap(true, Ordering::AcqRel)
+            {
+                let d = dir_for_ev.clone();
+                let o = opts_for_ev.clone();
+                let sd = shutdown_for_ev.clone();
+                let flag = update_flag_ev.clone();
+                rt_handle.spawn(async move {
+                    let res = handle_daemon_remote_update(&d, &o, &notice).await;
+                    if !res {
+                        flag.store(false, Ordering::Release);
+                    } else {
+                        sd.notify_one();
+                    }
+                });
+            }
+        }),
+    ));
+
     let overrides = HeadlessOverrides {
-        device_name: opts.name,
-        server: opts.server,
+        device_name: opts.name.clone(),
+        server: opts.server.clone(),
         no_lan: opts.no_lan,
         lan_hidden: opts.lan_hidden,
         app_version: Some(p2pcli_core::channel::BUILD_VERSION.to_string()),
     };
     let mut cfg = load_node_config(dir, overrides)?;
     cfg.runtime_mode = Some("daemon".into());
-    let node = Node::start(cfg, Arc::new(HeadlessDelegate::new(policy))).await?;
+    let node = Node::start(cfg, delegate).await?;
     let password = opts
         .password
+        .clone()
         .or_else(|| std::env::var("P2PCLI_DAEMON_PASSWORD").ok());
     if let Some(pw) = password.as_deref()
         && !pw.trim().is_empty()
     {
         node.host.update_password(pw)?;
     }
-    let shutdown = Arc::new(Notify::new());
     let node_source = node.clone();
     control::serve_daemon(dir, Arc::new(move || node_source.clone()), shutdown.clone()).await?;
 
@@ -130,6 +163,141 @@ async fn run_foreground(dir: &Path, opts: DaemonRunOpts, json: bool) -> Result<(
     wait_for_shutdown(shutdown).await;
     node.shutdown().await;
     Ok(())
+}
+
+async fn handle_daemon_remote_update(
+    dir: &Path,
+    opts: &DaemonRunOpts,
+    notice: &p2pcli_core::version_sync::ReceivedVersionNotice,
+) -> bool {
+    let proxy = load_node_config(dir, Default::default())
+        .ok()
+        .and_then(|c| c.proxy);
+    let current_ver = p2pcli_core::channel::BUILD_VERSION;
+    let res = match apply_cli_self_update(
+        current_ver,
+        None,
+        Some(&notice.notice.target_channel),
+        None,
+        proxy.as_deref(),
+        None,
+        true,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                sender = %notice.notice.sender_name,
+                target = %notice.notice.target_version,
+                "守护进程自动更新失败：{e:#}"
+            );
+            return false;
+        }
+    };
+    if !res.updated {
+        tracing::info!(
+            current = %res.from_version,
+            remote = %res.to_version,
+            "守护进程官方最新版本无需更新"
+        );
+        return false;
+    }
+
+    tracing::info!(
+        from = %res.from_version,
+        to = %res.to_version,
+        path = %res.binary_path,
+        "守护进程已完成官方 SHA256 校验更新，即将拉起新版本并退出旧进程"
+    );
+
+    spawn_updated_daemon(Path::new(&res.binary_path), dir, opts)
+}
+
+fn spawn_updated_daemon(new_exe: &Path, dir: &Path, opts: &DaemonRunOpts) -> bool {
+    let mut restart_args: Vec<String> = vec![
+        "--data-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "daemon".into(),
+        "start".into(),
+        "--approve".into(),
+        opts.approve.clone(),
+    ];
+    if let Some(name) = &opts.name {
+        restart_args.push("--name".into());
+        restart_args.push(name.clone());
+    }
+    if let Some(server) = &opts.server {
+        restart_args.push("--server".into());
+        restart_args.push(server.clone());
+    }
+    if opts.no_lan {
+        restart_args.push("--no-lan".into());
+    }
+    if opts.lan_hidden {
+        restart_args.push("--lan-hidden".into());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let old_pid = std::process::id().to_string();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        let helper = r#"old_pid="$1"; exe="$2"; shift 2
+i=0
+while [ "$i" -lt 60 ] && kill -0 "$old_pid" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+exec "$exe" "$@" "#;
+        cmd.arg("-c")
+            .arg(helper)
+            .arg("p2pcli-daemon-relaunch")
+            .arg(&old_pid)
+            .arg(new_exe);
+        for a in restart_args {
+            cmd.arg(a);
+        }
+        let pw = opts
+            .password
+            .clone()
+            .or_else(|| std::env::var("P2PCLI_DAEMON_PASSWORD").ok());
+        if let Some(p) = pw.as_deref()
+            && !p.trim().is_empty()
+        {
+            cmd.env("P2PCLI_DAEMON_PASSWORD", p);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().is_ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let quote_ps = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let args_ps: Vec<String> = restart_args.iter().map(|a| quote_ps(a)).collect();
+        let script = format!(
+            "Start-Sleep -Seconds 1; & {} {}",
+            quote_ps(&new_exe.to_string_lossy()),
+            args_ps.join(" ")
+        );
+        std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+    }
 }
 
 async fn wait_for_shutdown(shutdown: Arc<Notify>) {

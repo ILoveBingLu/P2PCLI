@@ -9,15 +9,18 @@ import {
   ExternalLink,
   LoaderCircle,
   RefreshCw,
+  Rocket,
   Send,
 } from "lucide-react";
 import {
   api,
   platformLabel,
+  type FleetNotifyScope,
   type FleetPeerVersionView,
   type NotifyDeliveryOutcome,
   type PeerNotifyDeliveryResult,
   type PeerVersionInfo,
+  type UpdateNoticePolicy,
   type VersionCompareStatus,
   type VersionSyncStatusView,
 } from "../api";
@@ -51,6 +54,10 @@ function statusBadge(status: VersionCompareStatus) {
 
 function outcomeText(outcome: NotifyDeliveryOutcome): string {
   switch (outcome) {
+    case "update_started":
+      return t("已启动官方自动更新");
+    case "manual_required":
+      return t("需对端人工确认");
     case "notified":
       return t("已推送提醒");
     case "already_up_to_date":
@@ -60,13 +67,13 @@ function outcomeText(outcome: NotifyDeliveryOutcome): string {
     case "dismissed":
       return t("对方已忽略该版本");
     case "policy_ignored":
-      return t("对方已关闭更新提醒");
+      return t("对方已关闭远程更新");
     case "channel_mismatch":
       return t("通道不一致");
     case "rejected_not_trusted":
-      return t("对方未信任或已撤销");
+      return t("对方未配对／未信任或已撤销");
     case "rate_limited":
-      return t("30 秒内已提醒");
+      return t("30 秒内已触发过");
     case "unsupported_legacy":
       return t("旧版不支持自动通知");
     case "offline_queued":
@@ -74,8 +81,15 @@ function outcomeText(outcome: NotifyDeliveryOutcome): string {
     case "offline_skipped":
       return t("离线已跳过");
     case "failed":
-      return t("推送失败");
+      return t("更新／推送失败");
   }
+}
+
+function policyBadgeLabel(policy?: UpdateNoticePolicy | null): string | null {
+  if (!policy) return null;
+  if (policy === "auto_apply") return t("自动更新");
+  if (policy === "notify") return t("仅提醒");
+  return t("已忽略");
 }
 
 function modeLabel(mode?: string | null, portable?: boolean | null): string | null {
@@ -96,12 +110,13 @@ export function FleetVersionSection({
 }) {
   const [status, setStatus] = useState<VersionSyncStatusView | null>(updater.versionSync);
   const [localInfo, setLocalInfo] = useState<PeerVersionInfo | null>(null);
+  const [scope, setScope] = useState<FleetNotifyScope>("all_known");
   const [peers, setPeers] = useState<FleetPeerVersionView[]>([]);
   const [scanning, setScanning] = useState(false);
-  const [notifying, setNotifying] = useState(false);
+  const [updatingFleet, setUpdatingFleet] = useState(false);
   const [togglingPolicy, setTogglingPolicy] = useState(false);
   const [togglingAutoNotify, setTogglingAutoNotify] = useState(false);
-  const [notifyingId, setNotifyingId] = useState<string | null>(null);
+  const [busyPeerId, setBusyPeerId] = useState<string | null>(null);
   const [noteMessage, setNoteMessage] = useState("");
   const [lastResults, setLastResults] = useState<Record<string, PeerNotifyDeliveryResult>>({});
 
@@ -120,10 +135,11 @@ export function FleetVersionSection({
     }
   }, []);
 
-  const scanFleet = useCallback(async () => {
+  const scanFleet = useCallback(async (activeScope?: FleetNotifyScope) => {
+    const targetScope = activeScope ?? scope;
     setScanning(true);
     try {
-      const payload = await api.versionSyncFleet("trusted");
+      const payload = await api.versionSyncFleet(targetScope);
       setLocalInfo(payload.local);
       setPeers(payload.peers);
       await loadStatus();
@@ -132,10 +148,11 @@ export function FleetVersionSection({
     } finally {
       setScanning(false);
     }
-  }, [loadStatus]);
+  }, [loadStatus, scope]);
 
   useEffect(() => {
     void loadStatus();
+    void scanFleet("all_known");
     if (!isTauri()) return;
     let cancelled = false;
     const unsubPromise = listen("version-sync-changed", () => {
@@ -145,17 +162,26 @@ export function FleetVersionSection({
       cancelled = true;
       void unsubPromise.then((fn) => fn());
     };
-  }, [loadStatus]);
+  }, [loadStatus, scanFleet]);
 
-  const handleTogglePolicy = async (accept: boolean) => {
+  const handleScopeChange = (next: FleetNotifyScope) => {
+    setScope(next);
+    void scanFleet(next);
+  };
+
+  const handleSetPolicy = async (policy: UpdateNoticePolicy) => {
     setTogglingPolicy(true);
     try {
-      const next = await api.versionSyncSetPolicy(accept ? "notify" : "ignore");
+      const next = await api.versionSyncSetPolicy(policy);
       setStatus(next);
       void updater.refreshVersionSync();
-      toast.success(
-        accept ? t("已开启接收受信主控机／锚点机的更新提醒") : t("已暂停接收版本更新提醒"),
-      );
+      if (policy === "auto_apply") {
+        toast.success(t("已开启「收到已配对/受信主控更新指令时自动升级」（仅认官方签名源）"));
+      } else if (policy === "notify") {
+        toast.success(t("已切换为「仅弹窗提醒，本机手动点更新」"));
+      } else {
+        toast.success(t("已暂停接收远程更新指令与提醒"));
+      }
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -171,8 +197,8 @@ export function FleetVersionSection({
       void updater.refreshVersionSync();
       toast.success(
         enabled
-          ? t("已开启升版后自动提醒落后受信子设备")
-          : t("已关闭升版后自动提醒落后受信子设备"),
+          ? t("已开启升版后自动提醒落后子设备")
+          : t("已关闭升版后自动提醒落后子设备"),
       );
     } catch (e) {
       toast.error(String(e));
@@ -181,19 +207,24 @@ export function FleetVersionSection({
     }
   };
 
-  const handleNotify = async (targetEndpointId?: string | null) => {
+  const handleRemoteUpdate = async (
+    targetEndpointId?: string | null,
+    notifyOnly = false,
+  ) => {
     if (targetEndpointId) {
-      setNotifyingId(targetEndpointId);
+      setBusyPeerId(targetEndpointId);
     } else {
-      setNotifying(true);
+      setUpdatingFleet(true);
     }
     try {
-      const res = await api.versionSyncNotify({
+      const res = await api.versionSyncRemoteUpdate({
         target: targetEndpointId ?? null,
-        scope: "trusted",
+        scope,
         message: noteMessage.trim() || null,
         force: Boolean(targetEndpointId),
         queueOffline: true,
+        allowExecFallback: true,
+        notifyOnly,
       });
       setStatus(res.status);
       const map: Record<string, PeerNotifyDeliveryResult> = { ...lastResults };
@@ -201,31 +232,46 @@ export function FleetVersionSection({
         map[r.endpoint_id] = r;
       }
       setLastResults(map);
-      const sent = res.results.filter((r) => r.outcome === "notified").length;
+      const started = res.results.filter((r) => r.outcome === "update_started").length;
+      const notified = res.results.filter((r) => r.outcome === "notified").length;
       const queued = res.results.filter((r) => r.outcome === "offline_queued").length;
       if (targetEndpointId && res.results[0]) {
         const first = res.results[0];
-        if (first.outcome === "notified" || first.outcome === "offline_queued") {
-          toast.success(`${first.name}：${outcomeText(first.outcome)}`);
+        if (
+          first.outcome === "update_started" ||
+          first.outcome === "notified" ||
+          first.outcome === "offline_queued"
+        ) {
+          toast.success(`${first.name}：${first.detail || outcomeText(first.outcome)}`);
+        } else if (first.outcome === "failed" || first.outcome === "rejected_not_trusted") {
+          toast.error(`${first.name}：${first.detail || outcomeText(first.outcome)}`);
         } else {
-          toast.notice(`${first.name}：${outcomeText(first.outcome)}`);
+          toast.notice(`${first.name}：${first.detail || outcomeText(first.outcome)}`);
         }
       } else if (res.results.length === 0) {
-        toast.notice(t("当前暂无可推送的受信设备"));
-      } else {
+        toast.notice(t("当前范围内暂无可操作设备"));
+      } else if (notifyOnly) {
         toast.success(
           t("版本提醒已处理：已送达 {{sent}} 台，离线排队 {{queued}} 台", {
-            sent,
+            sent: notified,
+            queued,
+          }),
+        );
+      } else {
+        toast.success(
+          t("机群远程更新已处理：已触发升级 {{started}} 台，仅提醒 {{notified}} 台，离线排队 {{queued}} 台", {
+            started,
+            notified,
             queued,
           }),
         );
       }
-      await scanFleet();
+      await scanFleet(scope);
     } catch (e) {
       toast.error(String(e));
     } finally {
-      setNotifying(false);
-      setNotifyingId(null);
+      setUpdatingFleet(false);
+      setBusyPeerId(null);
     }
   };
 
@@ -239,8 +285,11 @@ export function FleetVersionSection({
   };
 
   const pending = status?.pending_notice;
-  const behindCount = peers.filter((p) => p.status === "behind").length;
+  const upgradableCount = peers.filter(
+    (p) => p.status === "behind" || p.status === "unsupported_legacy",
+  ).length;
   const offlineCount = peers.filter((p) => p.status === "offline").length;
+  const currentPolicy: UpdateNoticePolicy = status?.receive_policy ?? "auto_apply";
 
   return (
     <section className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
@@ -248,7 +297,7 @@ export function FleetVersionSection({
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex flex-wrap items-center gap-2">
             <BellRing className="size-4 text-primary" />
-            <span className="text-sm font-medium">{t("机群版本一致与推送通知")}</span>
+            <span className="text-sm font-medium">{t("机群版本一致与一键远程更新")}</span>
             {status && (
               <Badge variant="outline" className="font-mono">
                 v{status.local_version} · {status.local_channel}
@@ -257,7 +306,7 @@ export function FleetVersionSection({
           </div>
           <span className="text-xs leading-relaxed text-muted-foreground">
             {t(
-              "主控机或锚点机可巡检受信子设备的版本并推送更新提醒（仅传版本号，子设备仍通过各自官方签名通道更新）。",
+              "主控机或锚点机可巡检已配对与受信设备，并一键触发从机直接从官方签名 Release 通道升级重连（支持兼容旧版从机，严禁降级）。",
             )}
           </span>
         </div>
@@ -267,7 +316,7 @@ export function FleetVersionSection({
             variant="outline"
             size="sm"
             disabled={scanning}
-            onPress={() => void scanFleet()}
+            onPress={() => void scanFleet(scope)}
           >
             {scanning ? (
               <LoaderCircle data-icon="inline-start" className="animate-spin" />
@@ -279,19 +328,51 @@ export function FleetVersionSection({
           <Button
             type="button"
             size="sm"
-            disabled={notifying || scanning}
-            onPress={() => void handleNotify(null)}
+            disabled={updatingFleet || scanning}
+            onPress={() => void handleRemoteUpdate(null, false)}
           >
-            {notifying ? (
+            {updatingFleet ? (
               <LoaderCircle data-icon="inline-start" className="animate-spin" />
             ) : (
-              <Send data-icon="inline-start" />
+              <Rocket data-icon="inline-start" />
             )}
-            {behindCount > 0
-              ? t("提醒 {{count}} 台落后设备", { count: behindCount })
-              : t("向落后设备推送通知")}
+            {upgradableCount > 0
+              ? t("一键更新 {{count}} 台落后设备", { count: upgradableCount })
+              : t("一键远程更新全部")}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={updatingFleet || scanning}
+            onPress={() => void handleRemoteUpdate(null, true)}
+          >
+            <Send data-icon="inline-start" />
+            {t("仅发提醒")}
           </Button>
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[11px] text-muted-foreground">{t("巡检范围：")}</span>
+        {(
+          [
+            ["all_known", t("全部已知设备（默认）")],
+            ["trusted", t("仅受信（trust）")],
+            ["anchor_peers", t("同步白名单")],
+          ] as [FleetNotifyScope, string][]
+        ).map(([val, label]) => (
+          <Button
+            key={val}
+            type="button"
+            size="xs"
+            variant={scope === val ? "secondary" : "outline"}
+            disabled={scanning}
+            onPress={() => handleScopeChange(val)}
+          >
+            {label}
+          </Button>
+        ))}
       </div>
 
       {pending && (
@@ -367,31 +448,44 @@ export function FleetVersionSection({
       )}
 
       <div className="grid gap-2 sm:grid-cols-2">
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted-surface/40 p-2.5">
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-medium">{t("接收受信设备版本更新提醒")}</div>
-            <div className="text-[11px] text-muted-foreground">
-              {t("仅允许受信设备提醒，绝不绕过官方签名自动重启。")}
-            </div>
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted-surface/40 p-2.5">
+          <div className="text-xs font-medium">{t("本机被远程更新时的响应方式")}</div>
+          <div className="text-[11px] text-muted-foreground">
+            {currentPolicy === "auto_apply"
+              ? t("默认开启：仅从官方签名 Release 同通道升级并无感重连，不轻信第三方地址。")
+              : currentPolicy === "notify"
+                ? t("仅弹窗／灵动岛提醒，等你本机手动点更新后再安装。")
+                : t("静默忽略来自其他设备的远程更新与提醒。")}
           </div>
-          <Switch
-            isSelected={(status?.receive_policy ?? "notify") === "notify"}
-            onChange={(val) => {
-              if (!togglingPolicy) void handleTogglePolicy(val);
-            }}
-            aria-label={t("接收受信设备版本更新提醒")}
-          >
-            <Switch.Content>
-              <Switch.Control><Switch.Thumb /></Switch.Control>
-            </Switch.Content>
-          </Switch>
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ["auto_apply", t("自动官方更新（推荐）")],
+                ["notify", t("仅弹窗提醒")],
+                ["ignore", t("忽略")],
+              ] as [UpdateNoticePolicy, string][]
+            ).map(([pol, label]) => (
+              <Button
+                key={pol}
+                type="button"
+                size="xs"
+                variant={currentPolicy === pol ? "default" : "outline"}
+                disabled={togglingPolicy}
+                onPress={() => {
+                  if (currentPolicy !== pol) void handleSetPolicy(pol);
+                }}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
         </div>
 
         <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted-surface/40 p-2.5">
           <div className="min-w-0 flex-1">
             <div className="text-xs font-medium">{t("升版后自动提醒落后子设备")}</div>
             <div className="text-[11px] text-muted-foreground">
-              {t("本机升级到新版本启动时，自动巡检并通知落后且受信的设备。")}
+              {t("本机升级到新版本启动时，自动巡检并通知已知落后的配对／受信设备。")}
             </div>
           </div>
           <Switch
@@ -412,7 +506,7 @@ export function FleetVersionSection({
         <Input
           value={noteMessage}
           onChange={(e) => setNoteMessage(e.target.value)}
-          placeholder={t("【可选】推送附言（例如：已修好远程桌面延迟，建议同步升级）")}
+          placeholder={t("【可选】更新附言（例如：已修好远程桌面延迟，同步升级）")}
           className="min-w-[220px] flex-1 text-xs"
           maxLength={240}
         />
@@ -429,12 +523,12 @@ export function FleetVersionSection({
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
             <span>
-              {t("已检测 {{total}} 台受信设备（基准 v{{ver}}）", {
+              {t("已检测 {{total}} 台设备（本机基准 v{{ver}}）", {
                 total: peers.length,
                 ver: localInfo?.version ?? status?.local_version ?? "",
               })}
             </span>
-            {behindCount === 0 && offlineCount === 0 && (
+            {upgradableCount === 0 && offlineCount === 0 && (
               <span className="inline-flex items-center gap-1 text-emerald-500">
                 <CheckCircle2 className="size-3" />
                 {t("在线设备版本已全部一致")}
@@ -444,6 +538,11 @@ export function FleetVersionSection({
           {peers.map((p) => {
             const delivery = lastResults[p.endpoint_id];
             const mode = modeLabel(p.mode, p.portable);
+            const polLabel = policyBadgeLabel(p.update_policy);
+            const canRemoteUpgrade =
+              p.status === "behind" ||
+              p.status === "unsupported_legacy" ||
+              p.status === "offline";
             return (
               <div
                 key={p.endpoint_id}
@@ -454,12 +553,18 @@ export function FleetVersionSection({
                     <span className="text-xs font-medium">{p.name}</span>
                     <Badge variant="outline">{platformLabel(p.platform)}</Badge>
                     {mode && <Badge variant="outline">{mode}</Badge>}
+                    {p.trusted ? (
+                      <Badge variant="outline">{t("受信")}</Badge>
+                    ) : p.paired ? (
+                      <Badge variant="outline">{t("已配对")}</Badge>
+                    ) : null}
                     {p.version && (
                       <Badge variant="secondary" className="font-mono">
                         v{p.version}
                       </Badge>
                     )}
                     {statusBadge(p.status)}
+                    {polLabel && <Badge variant="outline">{polLabel}</Badge>}
                     {p.queued_for_delivery && (
                       <Badge variant="secondary">{t("已排队待上线补发")}</Badge>
                     )}
@@ -467,26 +572,31 @@ export function FleetVersionSection({
                       <Badge variant="outline">{outcomeText(delivery.outcome)}</Badge>
                     )}
                   </div>
-                  {p.manual_update_hint && (
-                    <div className="mt-1 truncate text-[11px] text-muted-foreground" title={p.manual_update_hint}>
-                      {p.manual_update_hint}
+                  {(delivery?.detail || p.manual_update_hint) && (
+                    <div
+                      className="mt-1 truncate text-[11px] text-muted-foreground"
+                      title={delivery?.detail ?? p.manual_update_hint ?? ""}
+                    >
+                      {delivery?.detail ?? p.manual_update_hint}
                     </div>
                   )}
                 </div>
                 <div className="flex items-center gap-1.5">
-                  {p.status === "behind" && (
+                  {canRemoteUpgrade && (
                     <Button
                       type="button"
                       size="xs"
-                      disabled={notifyingId === p.endpoint_id || notifying}
-                      onPress={() => void handleNotify(p.endpoint_id)}
+                      disabled={busyPeerId === p.endpoint_id || updatingFleet}
+                      onPress={() => void handleRemoteUpdate(p.endpoint_id, false)}
                     >
-                      {notifyingId === p.endpoint_id ? (
+                      {busyPeerId === p.endpoint_id ? (
                         <LoaderCircle data-icon="inline-start" className="animate-spin" />
                       ) : (
-                        <Send data-icon="inline-start" />
+                        <Rocket data-icon="inline-start" />
                       )}
-                      {t("提醒更新")}
+                      {p.status === "offline"
+                        ? t("上线自动升级")
+                        : t("一键远程更新")}
                     </Button>
                   )}
                   {p.manual_update_hint && (
@@ -497,7 +607,7 @@ export function FleetVersionSection({
                       onPress={() => void handleCopyHint(p.manual_update_hint!)}
                     >
                       <ClipboardCopy data-icon="inline-start" />
-                      {t("复制更新指令")}
+                      {t("复制指令")}
                     </Button>
                   )}
                 </div>
@@ -507,12 +617,14 @@ export function FleetVersionSection({
         </div>
       ) : (
         <div className="text-xs text-muted-foreground">
-          {t("点击「检测机群版本」即可并发探查在线受信子设备的当前版本与发布通道。")}
+          {scanning
+            ? t("正在并发探查已知设备版本…")
+            : t("暂无可显示设备，可点击「检测机群版本」或切换上方筛选范围。")}
         </div>
       )}
 
       <div className="rounded-md border border-border/60 bg-muted-surface/30 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
-        CLI: p2pcli update fleet · p2pcli update notify --all · p2pcli update apply
+        CLI: p2pcli update fleet · p2pcli update remote --all · p2pcli update policy set auto-apply
       </div>
     </section>
   );

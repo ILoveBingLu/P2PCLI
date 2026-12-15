@@ -248,6 +248,25 @@ pub enum Request {
         #[serde(default = "default_true")]
         queue_offline: bool,
     },
+    /// 向单台或一组设备推动版本更新（支持原生官方自动更新 + 旧版从机官方源引导兼容）
+    VersionRemoteUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default)]
+        scope: crate::version_sync::FleetNotifyScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_channel_mismatch: bool,
+        #[serde(default = "default_true")]
+        queue_offline: bool,
+        #[serde(default = "default_true")]
+        allow_exec_fallback: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notify_only: bool,
+    },
     /// 忽略当前待处理或指定版本的更新通知
     VersionDismiss {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -994,6 +1013,34 @@ async fn handle_with_ctx<S: AsyncRead + AsyncWrite + Unpin>(stream: S, ctx: Serv
                     force,
                     allow_channel_mismatch,
                     queue_offline,
+                )
+                .await
+                .map(|results| Reply::VersionNotifyResult {
+                    results,
+                    status: node.host.version_sync.status(),
+                });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::VersionRemoteUpdate {
+            target,
+            scope,
+            message,
+            force,
+            allow_channel_mismatch,
+            queue_offline,
+            allow_exec_fallback,
+            notify_only,
+        } => {
+            let reply = node
+                .remote_update_fleet(
+                    target,
+                    scope,
+                    message,
+                    force,
+                    allow_channel_mismatch,
+                    queue_offline,
+                    allow_exec_fallback,
+                    notify_only,
                 )
                 .await
                 .map(|results| Reply::VersionNotifyResult {

@@ -266,8 +266,12 @@ pub fn compare_peer_version(
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateNoticePolicy {
+    /// 收到已配对／受信主控或锚点机的同通道新版指令时，自动向官方签名通道拉取更新并重启（默认）
     #[default]
+    AutoApply,
+    /// 仅弹窗／灵动岛提醒，由本机人工确认点击更新
     Notify,
+    /// 静默忽略所有远端版本更新提醒与自动更新指令
     Ignore,
 }
 
@@ -276,9 +280,10 @@ impl std::str::FromStr for UpdateNoticePolicy {
 
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "notify" | "accept" | "allow" | "on" => Ok(Self::Notify),
+            "auto_apply" | "auto-apply" | "auto" | "apply" => Ok(Self::AutoApply),
+            "notify" | "prompt" | "manual" | "accept" | "allow" | "on" => Ok(Self::Notify),
             "ignore" | "deny" | "off" => Ok(Self::Ignore),
-            other => bail!("未知更新通知接收策略：{other}（可选：notify, ignore）"),
+            other => bail!("未知更新通知接收策略：{other}（可选：auto-apply, notify, ignore）"),
         }
     }
 }
@@ -319,11 +324,16 @@ pub struct VersionUpdateNotice {
     pub force: bool,
     #[serde(default)]
     pub allow_channel_mismatch: bool,
+    /// `true`: 请求从机按其策略从官方签名源自动更新并重启；`false`: 仅提醒。
+    #[serde(default)]
+    pub trigger_apply: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionUpdateAckStatus {
+    UpdateStarted,
+    ManualRequired,
     Notified,
     AlreadyUpToDate,
     Dismissed,
@@ -381,6 +391,8 @@ pub struct QueuedFleetNotice {
     pub force: bool,
     #[serde(default)]
     pub allow_channel_mismatch: bool,
+    #[serde(default)]
+    pub trigger_apply: bool,
     pub created_at: u64,
     pub expires_at: u64,
     #[serde(default)]
@@ -443,6 +455,8 @@ pub struct FleetPeerVersionView {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NotifyDeliveryOutcome {
+    UpdateStarted,
+    ManualRequired,
     Notified,
     AlreadyUpToDate,
     Ahead,
@@ -535,6 +549,9 @@ pub fn cli_update_hint_for(
 struct PersistedVersionSync {
     #[serde(default)]
     receive_policy: UpdateNoticePolicy,
+    /// 是否由用户手动设定过接收策略；旧版默认写盘的 `notify` 在未手动定制时自动迁移为 `auto_apply`。
+    #[serde(default)]
+    policy_customized: bool,
     #[serde(default)]
     auto_notify_peers: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,7 +579,7 @@ pub struct VersionSyncManager {
     data_dir: PathBuf,
     meta: Mutex<LocalRuntimeMeta>,
     state: Mutex<PersistedVersionSync>,
-    rate_limit: Mutex<HashMap<(String, String), Instant>>,
+    rate_limit: Mutex<HashMap<(String, String, bool), Instant>>,
     peer_cache: Mutex<HashMap<String, PeerVersionInfo>>,
 }
 
@@ -587,6 +604,9 @@ impl VersionSyncManager {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
             Err(_) => PersistedVersionSync::default(),
         };
+        if !persisted.policy_customized && persisted.receive_policy == UpdateNoticePolicy::Notify {
+            persisted.receive_policy = UpdateNoticePolicy::AutoApply;
+        }
         let _ = Self::prune_persisted(&mut persisted, &ver, &ch);
         Self {
             data_dir: data_dir.to_path_buf(),
@@ -682,8 +702,8 @@ impl VersionSyncManager {
         self.peer_cache.lock().unwrap().get(endpoint_id).cloned()
     }
 
-    /// 接收来自已完成 iroh 认证且属于 `trust` 名单对端的更新通知。
-    /// 调用方必须已校验 `conn.remote_id()` 在 `trust` 内；本函数强制覆盖 `sender_endpoint_id`。
+    /// 接收来自已完成 iroh 认证且属于已配对／受信对端的更新通知。
+    /// 调用方必须已校验 `conn.remote_id()` 已配对或受信；本函数强制覆盖 `sender_endpoint_id`。
     pub fn receive_notice(
         &self,
         remote_ep: &str,
@@ -740,7 +760,7 @@ impl VersionSyncManager {
             );
         }
 
-        // 强制绑定认证公钥与受信设备显示名，绝不轻信消息体内自报身份
+        // 强制绑定认证公钥与已知设备显示名，绝不轻信消息体内自报身份
         notice.sender_endpoint_id = remote_ep.to_string();
         let display_sender = trusted_name
             .filter(|s| !s.trim().is_empty())
@@ -762,7 +782,7 @@ impl VersionSyncManager {
             return (
                 ack_with(
                     VersionUpdateAckStatus::PolicyIgnored,
-                    Some("接收端已关闭版本更新提醒（policy=ignore）".into()),
+                    Some("接收端已关闭版本更新提醒与自动更新（policy=ignore）".into()),
                 ),
                 None,
             );
@@ -812,14 +832,18 @@ impl VersionSyncManager {
 
         if !notice.force {
             let mut rl = self.rate_limit.lock().unwrap();
-            let key = (remote_ep.to_string(), notice.target_version.clone());
+            let key = (
+                remote_ep.to_string(),
+                notice.target_version.clone(),
+                notice.trigger_apply,
+            );
             if let Some(last) = rl.get(&key)
                 && last.elapsed().as_secs() < RATE_LIMIT_SECS
             {
                 return (
                     ack_with(
                         VersionUpdateAckStatus::RateLimited,
-                        Some("30 秒内已收到过相同版本提醒，已防抖跳过".into()),
+                        Some("30 秒内已收到过相同版本指令，已防抖跳过".into()),
                     ),
                     None,
                 );
@@ -830,6 +854,45 @@ impl VersionSyncManager {
         if notice.force {
             st.dismissed_versions.retain(|v| v != &notice.target_version);
         }
+
+        let trigger_apply = notice.trigger_apply;
+        let is_mobile_platform =
+            matches!(local.platform.to_ascii_lowercase().as_str(), "android" | "ios" | "harmonyos");
+        let (ack_status, ack_detail) = if trigger_apply && !channel_mismatch {
+            match st.receive_policy {
+                UpdateNoticePolicy::AutoApply => {
+                    if local.portable {
+                        (
+                            VersionUpdateAckStatus::ManualRequired,
+                            Some("便携版不支持覆盖自更新，请下载新版 portable.zip 手动覆盖".into()),
+                        )
+                    } else if is_mobile_platform {
+                        (
+                            VersionUpdateAckStatus::ManualRequired,
+                            Some("手机端无法后台自更新，请在应用内／商店安装新版".into()),
+                        )
+                    } else {
+                        (
+                            VersionUpdateAckStatus::UpdateStarted,
+                            Some(format!(
+                                "已启动从官方签名通道自动更新至 v{}",
+                                notice.target_version
+                            )),
+                        )
+                    }
+                }
+                UpdateNoticePolicy::Notify => (
+                    VersionUpdateAckStatus::ManualRequired,
+                    Some("接收端当前策略为「仅弹窗提醒」（policy=notify），请在其界面确认更新".into()),
+                ),
+                UpdateNoticePolicy::Ignore => (
+                    VersionUpdateAckStatus::PolicyIgnored,
+                    Some("接收端已忽略远端更新".into()),
+                ),
+            }
+        } else {
+            (VersionUpdateAckStatus::Notified, None)
+        };
 
         let received = ReceivedVersionNotice {
             release_page_url: release_page_for_channel(target_ch).to_string(),
@@ -847,10 +910,7 @@ impl VersionSyncManager {
         st.pending_notice = Some(received.clone());
         let _ = self.save_locked(&st);
 
-        (
-            ack_with(VersionUpdateAckStatus::Notified, None),
-            Some(received),
-        )
+        (ack_with(ack_status, ack_detail), Some(received))
     }
 
     pub fn dismiss_pending(&self, version: Option<String>) -> Result<VersionSyncStatusView> {
@@ -893,6 +953,7 @@ impl VersionSyncManager {
         {
             let mut st = self.state.lock().unwrap();
             st.receive_policy = policy;
+            st.policy_customized = true;
             self.save_locked(&st)?;
         }
         Ok(self.status())
@@ -922,6 +983,7 @@ impl VersionSyncManager {
         self.save_locked(&st)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_queued_fleet_notice(
         &self,
         notice_id: String,
@@ -929,6 +991,7 @@ impl VersionSyncManager {
         message: Option<String>,
         force: bool,
         allow_channel_mismatch: bool,
+        trigger_apply: bool,
         pending_endpoints: BTreeSet<String>,
         delivered_endpoints: BTreeSet<String>,
     ) -> Result<()> {
@@ -986,6 +1049,7 @@ impl VersionSyncManager {
             message,
             force,
             allow_channel_mismatch,
+            trigger_apply,
             created_at: now,
             expires_at: now.saturating_add(OFFLINE_NOTICE_TTL_SECS),
             pending_endpoints: merged_pending,
@@ -1608,6 +1672,7 @@ mod tests {
             sent_at: now_secs(),
             force,
             allow_channel_mismatch: false,
+            trigger_apply: false,
         };
 
         // 1. 跨渠道拒绝

@@ -1749,3 +1749,154 @@ async fn tilde_paths_expand_and_peer_role_can_clear_pinned_anchor() {
     assert_eq!(cleared.role, SyncRole::Peer);
     assert_eq!(cleared.anchor_endpoint_id, None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e1_e5_auto_anchor_sas_reject_recent_merge_and_event() {
+    use p2pcli_core::external_sync::service::SasApproveResult;
+
+    struct SyncSpyDelegate {
+        events: Mutex<Vec<String>>,
+    }
+    impl HostDelegate for SyncSpyDelegate {
+        fn approve(&self, _req: IncomingRequest) -> BoxFuture<Decision> {
+            Box::pin(async move { Decision::Allow { trust: false } })
+        }
+        fn event(&self, ev: HostEvent) {
+            if let HostEvent::ExternalSyncChanged { reason, .. } = ev {
+                self.events.lock().unwrap().push(reason);
+            }
+        }
+    }
+
+    let d_anchor = TempDirGuard::new("sync-e1-anchor");
+    let d_peer = TempDirGuard::new("sync-e1-peer");
+    let anchor_spy = Arc::new(SyncSpyDelegate {
+        events: Mutex::new(Vec::new()),
+    });
+    let anchor = Node::start(
+        NodeConfig {
+            data_dir: d_anchor.path().to_path_buf(),
+            device_name: Some("AnchorAuto".into()),
+            offline: true,
+            lan: false,
+            lan_visible: false,
+            bind_ip: Some(Ipv4Addr::LOCALHOST.into()),
+            ..Default::default()
+        },
+        anchor_spy.clone(),
+    )
+    .await
+    .unwrap();
+    anchor.external_sync.set_os_keyring_disabled(true);
+
+    let peer = start_offline_node(d_peer.path(), "PeerRecentOnly").await;
+    // E4: peer 仅存在于 recent/paired，未加入 trusted.json，list_peers 仍须将其纳入可选锚点/成员列表
+    anchor
+        .recent
+        .upsert_endpoint(&peer.id().to_string(), "PeerRecentOnly", "macos")
+        .unwrap();
+    anchor.host.paired.add(&peer.id(), "PeerRecentOnly", "macos").unwrap();
+
+    anchor
+        .modules()
+        .set_module_enabled_with_ack(ModuleId::ExternalSync, true, Some(true))
+        .unwrap();
+    peer.modules()
+        .set_module_enabled_with_ack(ModuleId::ExternalSync, true, Some(true))
+        .unwrap();
+
+    // E1: 新建 Vault 且 OS Keychain 禁用时，返回 degraded warning 且自动由 Off 升为 Anchor
+    let (st, _two_fa, warning) = anchor
+        .external_sync
+        .init_vault_with_warning("auto-anchor-pass-99".into(), false, true, true)
+        .await
+        .unwrap();
+    assert_eq!(st.role, SyncRole::Anchor);
+    assert!(warning.is_some(), "disabled keyring must report fallback warning");
+
+    let peers_list = anchor.external_sync.list_peers();
+    assert!(
+        peers_list.iter().any(|p| p.endpoint_id == peer.id().to_string()),
+        "E4: recent/paired peer must appear in list_peers()"
+    );
+
+    // 锚点机与 peer 注册本地直连地址以发起真实 P2P SAS 请求
+    anchor.external_sync.register_peer_addr(local_addr(&peer));
+    peer.external_sync.register_peer_addr(local_addr(&anchor));
+    anchor.host.trust.add(&peer.id(), "PeerRecentOnly", "macos").unwrap();
+    peer.host.trust.add(&anchor.id(), "AnchorAuto", "macos").unwrap();
+
+    let anchor_id = anchor.id().to_string();
+    let created_rej = peer
+        .external_sync
+        .request_sas_enrollment(&anchor_id)
+        .await
+        .unwrap();
+    assert!(
+        anchor_spy
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "sas_request_received"),
+        "Anchor receiving SAS enrollment request must emit ExternalSyncChanged"
+    );
+
+    let pending = anchor.external_sync.list_pending_sas();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request.request_id, created_rej.request_id);
+
+    // E5: 拒绝 SAS 必须返回 SasApproveResult::Rejected，触发 sas_rejected 事件，并让从机轮询看到 Rejected
+    let rej = anchor
+        .external_sync
+        .decide_sas(&created_rej.request_id, false)
+        .await
+        .unwrap();
+    assert!(matches!(rej, SasApproveResult::Rejected { .. }));
+    assert!(
+        anchor_spy
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "sas_rejected")
+    );
+    let poll_err = peer
+        .external_sync
+        .poll_sas_enrollment(&anchor_id, &created_rej.request_id)
+        .await
+        .expect_err("peer polling rejected SAS request must surface explicit rejection error");
+    assert!(
+        poll_err.to_string().contains("拒绝"),
+        "unexpected error: {poll_err}"
+    );
+
+    // 二次申请并核准 -> Approved 且发出 sas_approved 事件，从机自动入网为 Peer
+    let created_ok = peer
+        .external_sync
+        .request_sas_enrollment(&anchor_id)
+        .await
+        .unwrap();
+    let ok = anchor
+        .external_sync
+        .decide_sas(&created_ok.request_id, true)
+        .await
+        .unwrap();
+    assert!(matches!(ok, SasApproveResult::Approved(_)));
+    assert!(
+        anchor_spy
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "sas_approved")
+    );
+    let (state_ok, enrolled_ok, _) = peer
+        .external_sync
+        .poll_sas_enrollment(&anchor_id, &created_ok.request_id)
+        .await
+        .unwrap();
+    assert_eq!(state_ok, SasRequestState::Approved);
+    assert!(enrolled_ok);
+    assert_eq!(peer.external_sync.status().role, SyncRole::Peer);
+}
