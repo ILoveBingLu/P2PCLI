@@ -235,11 +235,6 @@ private struct ControlPanel: View {
                                   on: screen.viewOnly || !screen.canControl, enabled: screen.canControl) {
                             screen.setViewOnly(!screen.viewOnly)
                         }
-                        PanelTile(title: t("小窗"), icon: "picture-in-picture-2", on: screen.pipActive,
-                                  enabled: screen.pipSupported && screen.hasVideo) {
-                            close()
-                            screen.startPiP()
-                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 4)
@@ -249,8 +244,6 @@ private struct ControlPanel: View {
             } footer: {
                 if !screen.audioAvailable {
                     Text(t("对方电脑传不了声音"))
-                } else if !screen.pipSupported {
-                    Text(t("这台设备不支持小窗"))
                 }
             }
 

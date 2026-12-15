@@ -1,5 +1,4 @@
 import AVFoundation
-import AVKit
 import CoreMedia
 import Observation
 import SwiftUI
@@ -66,15 +65,11 @@ final class RemoteScreen: Identifiable {
     var audioOn = false
     /// 点“旋转屏幕”锁到了横屏
     var forcedLandscape = false
-    /// 正在小窗（画中画）里放
-    var pipActive = false
 
     @ObservationIgnored let canvas = ScreenCanvas()
     @ObservationIgnored private var handle: ScreenView?
     @ObservationIgnored private var bridge: ScreenBridge?
     @ObservationIgnored private var audio: ScreenAudioPlayer?
-    @ObservationIgnored private var pip: AVPictureInPictureController?
-    @ObservationIgnored private var pipDelegate: PiPDelegate?
     /// 浮动鼠标键按下时带上的粘住的修饰键，松开按钮时再松开它们
     @ObservationIgnored private var buttonMods: [ScreenMouseButton: [String]] = [:]
     @ObservationIgnored private let opener: (ScreenQuality, [ScreenCodec], ScreenListener) async throws -> ScreenView
@@ -95,8 +90,6 @@ final class RemoteScreen: Identifiable {
     var canInput: Bool { canControl && !viewOnly }
     /// 对方电脑能传声音
     var audioAvailable: Bool { started?.audio ?? false }
-    /// 这台手机支持小窗
-    var pipSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
 
     func open() {
         phase = .opening
@@ -120,8 +113,6 @@ final class RemoteScreen: Identifiable {
                 display = s.display
                 phase = .live
                 UIApplication.shared.isIdleTimerDisabled = true
-                // 小窗要提前建好：系统要过一会儿才认为“能进小窗”，等点按钮时再建会进不去
-                setupPiP()
             } catch {
                 let text = errorText(error)
                 phase = .closed(text.hasPrefix("relay:") ? t("现在这条连接走的是中继，远程画面只走直连。终端照常能用；直连接通后再打开画面") : text)
@@ -131,7 +122,6 @@ final class RemoteScreen: Identifiable {
 
     func stop() {
         stopAudio()
-        stopPiP()
         handle?.stop()
         handle = nil
         bridge = nil
@@ -141,9 +131,10 @@ final class RemoteScreen: Identifiable {
         restoreOrientation()
     }
 
-    /// 回到前台：显示层在后台会失效，清掉重来，要一个关键帧
+    /// 回到前台：显示层和音频会话在后台会失效，清掉重来，要一个关键帧
     func resume() {
         canvas.decoder.reset()
+        audio?.resume()
     }
 
     func switchDisplay(_ id: String) {
@@ -219,43 +210,6 @@ final class RemoteScreen: Identifiable {
         audio?.stop()
         audio = nil
         audioOn = false
-    }
-
-    // MARK: 小窗
-
-    /// 画面层本来就是 AVSampleBufferDisplayLayer，直接拿它进小窗
-    private func setupPiP() {
-        guard pip == nil, pipSupported else { return }
-        // 小窗要求音频会话是“播放”类并且开着（混音：不打断别的 App 正在放的声音）
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setActive(true)
-        let d = PiPDelegate(owner: self)
-        let source = AVPictureInPictureController.ContentSource(
-            sampleBufferDisplayLayer: canvas.decoder.view.videoLayer, playbackDelegate: d)
-        let c = AVPictureInPictureController(contentSource: source)
-        c.delegate = d
-        // 直播画面：小窗上不要快进快退
-        c.requiresLinearPlayback = true
-        pip = c
-        pipDelegate = d
-    }
-
-    func startPiP() {
-        setupPiP()
-        guard let pip else { return }
-        if pip.isPictureInPicturePossible {
-            pip.startPictureInPicture()
-        } else {
-            Core.shared.notify(t("现在进不了小窗，等画面出来后再试"))
-        }
-    }
-
-    private func stopPiP() {
-        if pip?.isPictureInPictureActive == true { pip?.stopPictureInPicture() }
-        pip = nil
-        pipDelegate = nil
-        pipActive = false
     }
 
     // MARK: 输入
@@ -366,20 +320,12 @@ final class RemoteScreen: Identifiable {
         if let reason { Core.shared.notify(t("声音断了：{{reason}}", ["reason": tr(reason)])) }
     }
 
-    fileprivate func onPiP(active: Bool) { pipActive = active }
-
-    fileprivate func onPiPFailed(_ error: Error) {
-        pipActive = false
-        Core.shared.notify(t("进不了小窗：{{reason}}", ["reason": error.localizedDescription]))
-    }
-
     fileprivate func onClosed(_ reason: String?) {
         handle = nil
-        // 对方关了画面：声音跟着停，小窗也收起来
+        // 对方关了画面：声音跟着停
         audio?.stop()
         audio = nil
         audioOn = false
-        stopPiP()
         if case .closed = phase { return }
         phase = .closed(reason.map(tr))
         UIApplication.shared.isIdleTimerDisabled = false
@@ -479,6 +425,18 @@ final class ScreenAudioPlayer: ScreenAudioListener, @unchecked Sendable {
         engine.stop()
     }
 
+    func resume() {
+        lock.lock()
+        let done = stopped
+        lock.unlock()
+        guard !done else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(true)
+        if !engine.isRunning {
+            restart()
+        }
+    }
+
     private func restart() {
         lock.lock()
         let done = stopped
@@ -540,59 +498,6 @@ final class ScreenAudioPlayer: ScreenAudioListener, @unchecked Sendable {
                 self.owner?.onAudioClosed(reason, from: self)
             }
         }
-    }
-}
-
-// MARK: - 小窗
-
-/// 小窗的回调。远程画面是直播：没有进度、不能暂停、不能快进快退
-private final class PiPDelegate: NSObject, AVPictureInPictureControllerDelegate,
-    AVPictureInPictureSampleBufferPlaybackDelegate, @unchecked Sendable {
-    weak var owner: RemoteScreen?
-
-    init(owner: RemoteScreen) { self.owner = owner }
-
-    private func main(_ f: @escaping @MainActor (RemoteScreen) -> Void) {
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                if let o = self.owner { f(o) }
-            }
-        }
-    }
-
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {}
-
-    func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
-        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
-    }
-
-    func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool { false }
-
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
-                                    didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
-
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
-                                    skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
-        completionHandler()
-    }
-
-    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        main { $0.onPiP(active: true) }
-    }
-
-    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        main { $0.onPiP(active: false) }
-    }
-
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
-                                    failedToStartPictureInPictureWithError error: Error) {
-        main { $0.onPiPFailed(error) }
-    }
-
-    /// 在小窗上点“回到 App”：远程画面页一直在，直接回去就行
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
-                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-        completionHandler(true)
     }
 }
 
