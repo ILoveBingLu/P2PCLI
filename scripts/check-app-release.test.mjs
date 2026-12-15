@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildCanaryMatrix,
   buildCanaryVersion,
   cliArtifacts,
   compareSemver,
@@ -16,6 +17,7 @@ import {
   sanitizeCanaryPublisher,
   updateArtifacts,
 } from "./app-release.mjs";
+import { chooseMacRunner, parseMacProbeOutput } from "./dispatch-canary.mjs";
 
 const version = "0.1.5";
 const options = { version, tag: `v${version}`, repository: "ILoveBingLu/P2PCLI", notes: "Linux release\n\"notes\"" };
@@ -274,4 +276,91 @@ test("prepareRelease accepts publisher-attributed Canary versions and keeps webs
       /canary-v/,
     );
   }
+});
+
+test("fleet profile, custom targets, single-Mac sequential dual-arch, and self-hosted security guard", async (t) => {
+  assert.deepEqual(desktopTargets("fleet"), ["darwin-aarch64", "windows-x86_64", "linux-x86_64"]);
+  assert.deepEqual(desktopTargets("linux-x86_64,darwin-aarch64"), ["darwin-aarch64", "linux-x86_64"]);
+  assert.deepEqual(desktopTargets("windows-x86_64"), ["windows-x86_64"]);
+  assert.throws(() => desktopTargets("darwin-aarch64,bogus-os"), /Unknown desktop target/);
+
+  // 1. fleet 预设：3 目标 / 3 Job，不编 Mac Intel / Win ARM64 / Win 32 / Linux ARM64
+  const fleet = buildCanaryMatrix({ profile: "fleet", macRunner: "macmini1", allowSelfHosted: true });
+  assert.equal(fleet.targetsCsv, "darwin-aarch64,windows-x86_64,linux-x86_64");
+  assert.equal(fleet.effectiveMacRunner, "macmini1");
+  assert.equal(fleet.matrix.length, 3);
+  assert.deepEqual(fleet.matrix[0].runs_on, ["self-hosted", "macOS", "ARM64", "p2pcli-mac", "macmini1"]);
+  assert.equal(fleet.matrix[0].extra_target, "");
+
+  // 2. desktop 全量 7 平台：合并 ARM64 + Intel 到单台 Mac runner（共 6 Job），永不双开 Mac 互抢排队池
+  const desktop = buildCanaryMatrix({ profile: "desktop", macRunner: "github", allowSelfHosted: true });
+  assert.equal(desktop.targets.length, 7);
+  assert.equal(desktop.matrix.length, 6);
+  assert.equal(desktop.matrix[0].target, "aarch64-apple-darwin");
+  assert.equal(desktop.matrix[0].extra_target, "x86_64-apple-darwin");
+  assert.equal(desktop.matrix[0].runs_on, "macos-latest");
+
+  // 3. 安全护栏：非受信任触发（allowSelfHosted=false）强制回落云端 macos-latest
+  const untrusted = buildCanaryMatrix({ profile: "fleet", macRunner: "macmini2", allowSelfHosted: false });
+  assert.equal(untrusted.effectiveMacRunner, "github");
+  assert.equal(untrusted.matrix[0].runs_on, "macos-latest");
+
+  // 4. prepareRelease 原生支持逗号自定义子集（如 fleet 三平台）
+  const canaryVersion = "0.1.41-canary.36.hanshou101";
+  const canaryTag = `canary-v${canaryVersion}`;
+  const dir = await mkdtemp(path.join(os.tmpdir(), "p2pcli-canary-fleet-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const files = [
+    ...dmgArtifacts(canaryVersion, { prefix: "P2PCLI-Canary", targets: fleet.targets }),
+    ...Object.values(updateArtifacts(canaryVersion, { prefix: "P2PCLI-Canary", targets: fleet.targets })).flatMap((f) => [f, `${f}.sig`]),
+    ...portableArtifacts(canaryVersion, { prefix: "P2PCLI-Canary", targets: fleet.targets }),
+    ...cliArtifacts(canaryVersion, { targets: fleet.targets }),
+  ];
+  for (const file of files) await writeFile(path.join(dir, file), `fleet:${file}`);
+  const manifest = await prepareRelease({
+    dir,
+    version: canaryVersion,
+    tag: canaryTag,
+    repository: "ILoveBingLu/P2PCLI",
+    channel: "canary",
+    targets: fleet.targetsCsv,
+  });
+  assert.deepEqual(
+    Object.keys(manifest.platforms).sort(),
+    ["darwin-aarch64", "linux-x86_64-appimage", "linux-x86_64-deb", "linux-x86_64-rpm", "windows-x86_64"],
+  );
+});
+
+test("chooseMacRunner picks lighter idle Mac and falls back to GitHub cloud when both are heavy or unregistered", () => {
+  const m1Light = parseMacProbeOutput(
+    "macmini1",
+    "ncpu=10 load1=1.50 load5=1.20 avail_kb=62914560 mem_pressure=1 builds=0 installed=1 listener=1 worker=0",
+  );
+  const m2Medium = parseMacProbeOutput(
+    "macmini2",
+    "ncpu=10 load1=4.20 load5=3.80 avail_kb=67108864 mem_pressure=1 builds=0 installed=1 listener=1 worker=0",
+  );
+  // 两台都空闲在线 -> 选更轻的 macmini1
+  const d1 = chooseMacRunner([m2Medium, m1Light]);
+  assert.equal(d1.macRunner, "macmini1");
+  assert.equal(d1.fallbackToCloud, false);
+
+  // macmini1 正在编译，macmini2 空闲 -> 选 macmini2
+  const m1Busy = { ...m1Light, activeBuilds: 1 };
+  const d2 = chooseMacRunner([m1Busy, m2Medium]);
+  assert.equal(d2.macRunner, "macmini2");
+  assert.equal(d2.fallbackToCloud, false);
+
+  // 两台均高负载 -> 自动回落 GitHub 云端
+  const m2Heavy = { ...m2Medium, load1: 8.5, load1Ratio: 0.85 };
+  const d3 = chooseMacRunner([m1Busy, m2Heavy]);
+  assert.equal(d3.macRunner, "github");
+  assert.equal(d3.fallbackToCloud, true);
+
+  // 两台尚未注册 Runner -> 自动回落 GitHub 云端
+  const m1Unreg = { ...m1Light, runnerInstalled: false, runnerOnline: false };
+  const m2Unreg = { ...m2Medium, runnerInstalled: false, runnerOnline: false };
+  const d4 = chooseMacRunner([m1Unreg, m2Unreg]);
+  assert.equal(d4.macRunner, "github");
+  assert.equal(d4.fallbackToCloud, true);
 });

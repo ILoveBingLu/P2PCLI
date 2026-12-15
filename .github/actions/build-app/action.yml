@@ -110,6 +110,8 @@ runs:
         fi
         kc="$RUNNER_TEMP/p2pcli-signing.keychain-db"
         kc_pw="$(openssl rand -hex 16)"
+        security delete-keychain "$kc" 2>/dev/null || true
+        rm -f "$kc"
         echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
         security create-keychain -p "$kc_pw" "$kc"
         security set-keychain-settings -lut 21600 "$kc"
@@ -121,6 +123,7 @@ runs:
         security find-identity -p codesigning "$kc"
         # Tauri 按这个名字找证书签名，盖过 tauri.macos.conf.json 里的 "-"（本机打包照旧临时签名）
         echo "APPLE_SIGNING_IDENTITY=P2PCLI Self-Signed Code Signing" >> "$GITHUB_ENV"
+        echo "P2PCLI_TEMP_KEYCHAIN=$kc" >> "$GITHUB_ENV"
 
     - name: 打包
       shell: bash
@@ -175,6 +178,7 @@ runs:
           file_prefix="P2PCLI"
         fi
         b="target/${{ inputs.target }}/release/bundle"
+        rm -rf dist
         mkdir -p dist
         shopt -s nullglob
         if [ -d "$b/macos" ]; then
@@ -270,3 +274,12 @@ runs:
         name: ${{ inputs.target }}
         path: dist/*
         if-no-files-found: error
+
+    - name: 清理 Mac 临时签名钥匙串
+      if: always() && runner.os == 'macOS'
+      shell: bash
+      run: |
+        if [ -n "${P2PCLI_TEMP_KEYCHAIN:-}" ] && [ -f "$P2PCLI_TEMP_KEYCHAIN" ]; then
+          security delete-keychain "$P2PCLI_TEMP_KEYCHAIN" 2>/dev/null || rm -f "$P2PCLI_TEMP_KEYCHAIN"
+        fi
+        rm -f "$RUNNER_TEMP/signing.p12"

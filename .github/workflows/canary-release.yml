@@ -11,13 +11,29 @@ on:
   workflow_dispatch:
     inputs:
       matrix:
-        description: 构建矩阵（fast = Mac Apple 芯片 + Windows x64；desktop = 全桌面 7 平台）
+        description: 构建矩阵预设（fleet = Mac Apple 芯片 + Win x64 + Linux x64；fast = Mac Apple 芯片 + Win x64；desktop = 全桌面 7 平台，单 Mac 顺序编 ARM64+Intel）
         type: choice
         required: true
-        default: fast
+        default: fleet
         options:
+          - fleet
           - fast
           - desktop
+      targets:
+        description: 可选自定义目标平台子集（逗号分隔，覆盖 matrix，如 darwin-aarch64,windows-x86_64,linux-x86_64 或单端 windows-x86_64）
+        type: string
+        required: false
+        default: ""
+      mac_runner:
+        description: Mac 构建执行器（github = 云端 macos-latest；macmini1 / macmini2 / self-hosted-mac = 自托管 M4，仅维护者手动触发放行）
+        type: choice
+        required: false
+        default: github
+        options:
+          - github
+          - macmini1
+          - macmini2
+          - self-hosted-mac
       publisher:
         description: 可选发版人名称（仅英文/数字，留空自动取当前 GitHub 用户名并写入版本号）
         type: string
@@ -56,6 +72,8 @@ jobs:
       actor: ${{ steps.meta.outputs.actor }}
       ref_name: ${{ steps.meta.outputs.ref_name }}
       profile: ${{ steps.meta.outputs.profile }}
+      targets_csv: ${{ steps.meta.outputs.targets_csv }}
+      mac_runner: ${{ steps.meta.outputs.mac_runner }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
@@ -70,8 +88,11 @@ jobs:
         env:
           INPUT_PUBLISHER: ${{ inputs.publisher }}
           INPUT_MATRIX: ${{ inputs.matrix }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_MAC_RUNNER: ${{ inputs.mac_runner }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           ACTOR_LOGIN: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
           REF_NAME: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -79,12 +100,13 @@ jobs:
           node --input-type=module - <<'EOF'
           import { execSync } from "node:child_process";
           import { appendFileSync, readFileSync } from "node:fs";
-          import { buildCanaryVersion, compareSemver, sanitizeCanaryPublisher } from "./scripts/app-release.mjs";
+          import { buildCanaryMatrix, buildCanaryVersion, compareSemver, sanitizeCanaryPublisher } from "./scripts/app-release.mjs";
 
           const conf = JSON.parse(readFileSync("./app/src-tauri/tauri.conf.json", "utf8"));
           const base = String(conf.version).split("-")[0];
 
           const actor = (process.env.ACTOR_LOGIN || "").trim() || "unknown";
+          const owner = (process.env.REPO_OWNER || "").trim();
           const rawPub = (process.env.INPUT_PUBLISHER || "").trim();
           let publisher = "";
           if (rawPub) {
@@ -103,8 +125,14 @@ jobs:
           const refName = (process.env.REF_NAME || "").replace(/[\r\n]+/g, " ").trim();
 
           const isPush = process.env.EVENT_NAME === "push";
-          const profile = isPush ? "desktop" : (process.env.INPUT_MATRIX || "fast");
+          const profile = isPush ? "desktop" : (process.env.INPUT_MATRIX || "fleet");
+          const customTargets = isPush ? "" : (process.env.INPUT_TARGETS || "").trim();
           const dryRun = isPush ? "true" : (process.env.INPUT_DRY_RUN === "true" ? "true" : "false");
+
+          // 公开仓库安全护栏：仅允许受信任维护者在手动 workflow_dispatch 时使用自托管 Mac Runner
+          const trustedActors = new Set([owner.toLowerCase(), "ilovebinglu", "hanshou101"].filter(Boolean));
+          const allowSelfHosted = !isPush && trustedActors.has(actor.toLowerCase());
+          const requestedMacRunner = isPush ? "github" : (process.env.INPUT_MAC_RUNNER || "github");
 
           try {
             const mainConfRaw = execSync("git show origin/main:app/src-tauri/tauri.conf.json", {
@@ -121,20 +149,13 @@ jobs:
             // origin/main 不可用时不阻断 dry-run 或独立分支校验
           }
 
-          const matrix = profile === "fast"
-            ? [
-                { name: "Mac（Apple 芯片）", os: "macos-latest", target: "aarch64-apple-darwin", bundles: "app,dmg", arch: "aarch64" },
-                { name: "Windows（x64）", os: "windows-latest", target: "x86_64-pc-windows-msvc", bundles: "nsis", arch: "x64" },
-              ]
-            : [
-                { name: "Mac（Apple 芯片）", os: "macos-latest", target: "aarch64-apple-darwin", bundles: "app,dmg", arch: "aarch64" },
-                { name: "Mac（Intel）", os: "macos-latest", target: "x86_64-apple-darwin", bundles: "app,dmg", arch: "x64" },
-                { name: "Windows（x64）", os: "windows-latest", target: "x86_64-pc-windows-msvc", bundles: "nsis", arch: "x64" },
-                { name: "Windows（ARM64）", os: "windows-latest", target: "aarch64-pc-windows-msvc", bundles: "nsis", arch: "arm64" },
-                { name: "Windows（32 位）", os: "windows-latest", target: "i686-pc-windows-msvc", bundles: "nsis", arch: "x86" },
-                { name: "Linux（x64）", os: "ubuntu-22.04", target: "x86_64-unknown-linux-gnu", bundles: "appimage,deb,rpm", arch: "x64" },
-                { name: "Linux（ARM64）", os: "ubuntu-22.04-arm", target: "aarch64-unknown-linux-gnu", bundles: "appimage,deb,rpm", arch: "arm64" },
-              ];
+          const built = buildCanaryMatrix({
+            profile,
+            customTargets,
+            macRunner: requestedMacRunner,
+            allowSelfHosted,
+          });
+          const profileLabel = customTargets ? `custom(${built.targetsCsv})` : profile;
 
           const outputs = [
             `version=${version}`,
@@ -143,9 +164,11 @@ jobs:
             `publisher=${publisher}`,
             `actor=${actor}`,
             `ref_name=${refName}`,
-            `profile=${profile}`,
+            `profile=${profileLabel}`,
+            `targets_csv=${built.targetsCsv}`,
+            `mac_runner=${built.effectiveMacRunner}`,
             `dry_run=${dryRun}`,
-            `matrix=${JSON.stringify(matrix)}`,
+            `matrix=${JSON.stringify(built.matrix)}`,
           ].join("\n") + "\n";
           appendFileSync(process.env.GITHUB_OUTPUT, outputs, "utf8");
 
@@ -160,7 +183,8 @@ jobs:
               `| 发版人 | \`@${actor}\`${publisher ? `（版本标识 \`${publisher}\`）` : ""} |`,
               `| 源分支 | \`${refName || "HEAD"}\` |`,
               `| 提交 SHA | \`${shortSha}\` |`,
-              `| 构建矩阵 | \`${profile}\`（${matrix.length} 平台） |`,
+              `| 目标平台 | \`${built.targetsCsv}\`（${built.targets.length} 目标 / ${built.matrix.length} Job） |`,
+              `| Mac 执行器 | \`${built.effectiveMacRunner}\` |`,
               `| 仅试编 (dry_run) | \`${dryRun}\` |`,
               "",
             ].join("\n");
@@ -171,7 +195,7 @@ jobs:
   build:
     name: Canary · ${{ matrix.name }}
     needs: prepare
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
@@ -183,6 +207,18 @@ jobs:
           target: ${{ matrix.target }}
           bundles: ${{ matrix.bundles }}
           arch: ${{ matrix.arch }}
+          signing-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          macos-certificate: ${{ secrets.MACOS_CERTIFICATE }}
+          macos-certificate-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          channel: canary
+          version-override: ${{ needs.prepare.outputs.version }}
+      - name: 顺序补编第二个 Mac 架构（单机防抢池）
+        if: ${{ matrix.extra_target != '' }}
+        uses: ./.github/actions/build-app
+        with:
+          target: ${{ matrix.extra_target }}
+          bundles: ${{ matrix.extra_bundles }}
+          arch: ${{ matrix.extra_arch }}
           signing-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           macos-certificate: ${{ secrets.MACOS_CERTIFICATE }}
           macos-certificate-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -214,7 +250,7 @@ jobs:
       - name: 生成 Canary 更新清单
         env:
           RELEASE_CHANNEL: canary
-          RELEASE_TARGETS: ${{ needs.prepare.outputs.profile }}
+          RELEASE_TARGETS: ${{ needs.prepare.outputs.targets_csv }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}

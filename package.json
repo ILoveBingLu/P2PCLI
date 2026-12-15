@@ -16,7 +16,8 @@
     "build:rescue": "tsc --project app/tsconfig.json --noEmit && vite build --config app/vite.rescue.config.ts",
     "check:session-tools": "node scripts/check-session-tools.mjs",
     "prepare:session-tools": "node scripts/prepare-session-tools.mjs",
-    "prepare:cli": "node scripts/prepare-cli.mjs"
+    "prepare:cli": "node scripts/prepare-cli.mjs",
+    "canary:dispatch": "node scripts/dispatch-canary.mjs"
   },
   "dependencies": {
     "@heroui/react": "^3.2.6",

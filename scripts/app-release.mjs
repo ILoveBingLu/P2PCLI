@@ -14,11 +14,123 @@ const ALL_DESKTOP_TARGETS = [
 ];
 
 const FAST_DESKTOP_TARGETS = ["darwin-aarch64", "windows-x86_64"];
+const FLEET_DESKTOP_TARGETS = ["darwin-aarch64", "windows-x86_64", "linux-x86_64"];
+const ALL_DESKTOP_SET = new Set(ALL_DESKTOP_TARGETS);
 
 export function desktopTargets(profile = "desktop") {
-  if (profile === "fast") return [...FAST_DESKTOP_TARGETS];
-  if (profile === "desktop") return [...ALL_DESKTOP_TARGETS];
+  const raw = String(profile ?? "desktop").trim();
+  if (!raw || raw === "desktop") return [...ALL_DESKTOP_TARGETS];
+  if (raw === "fast") return [...FAST_DESKTOP_TARGETS];
+  if (raw === "fleet") return [...FLEET_DESKTOP_TARGETS];
+  if (raw.includes(",") || ALL_DESKTOP_SET.has(raw)) {
+    const picked = new Set();
+    for (const part of raw.split(",")) {
+      const key = part.trim();
+      if (!key) continue;
+      if (!ALL_DESKTOP_SET.has(key)) {
+        throw new Error(`Unknown desktop target: ${key}`);
+      }
+      picked.add(key);
+    }
+    if (picked.size === 0) {
+      throw new Error(`Empty desktop target list: ${profile}`);
+    }
+    return ALL_DESKTOP_TARGETS.filter((t) => picked.has(t));
+  }
   throw new Error(`Unknown desktop build profile: ${profile}`);
+}
+
+const TARGET_MATRIX_SPECS = {
+  "darwin-aarch64": { name: "Mac（Apple 芯片）", os: "macos-latest", target: "aarch64-apple-darwin", bundles: "app,dmg", arch: "aarch64" },
+  "darwin-x86_64": { name: "Mac（Intel）", os: "macos-latest", target: "x86_64-apple-darwin", bundles: "app,dmg", arch: "x64" },
+  "windows-x86_64": { name: "Windows（x64）", os: "windows-latest", target: "x86_64-pc-windows-msvc", bundles: "nsis", arch: "x64" },
+  "windows-aarch64": { name: "Windows（ARM64）", os: "windows-latest", target: "aarch64-pc-windows-msvc", bundles: "nsis", arch: "arm64" },
+  "windows-i686": { name: "Windows（32 位）", os: "windows-latest", target: "i686-pc-windows-msvc", bundles: "nsis", arch: "x86" },
+  "linux-x86_64": { name: "Linux（x64）", os: "ubuntu-22.04", target: "x86_64-unknown-linux-gnu", bundles: "appimage,deb,rpm", arch: "x64" },
+  "linux-aarch64": { name: "Linux（ARM64）", os: "ubuntu-22.04-arm", target: "aarch64-unknown-linux-gnu", bundles: "appimage,deb,rpm", arch: "arm64" },
+};
+
+const SELF_HOSTED_MAC_RUNNERS = {
+  macmini1: ["self-hosted", "macOS", "ARM64", "p2pcli-mac", "macmini1"],
+  macmini2: ["self-hosted", "macOS", "ARM64", "p2pcli-mac", "macmini2"],
+  "self-hosted-mac": ["self-hosted", "macOS", "ARM64", "p2pcli-mac"],
+};
+
+/**
+ * 构建 Canary GitHub Actions 矩阵：
+ * - 支持 fleet（Mac M4 + Win x64 + Linux x64）、fast（Mac M4 + Win x64）、desktop（全 7 平台）及自定义逗号子集；
+ * - 若同时包含 darwin-aarch64 与 darwin-x86_64，合并到单台 Mac runner 顺序编译，彻底根除双 Mac 任务互抢配额超时；
+ * - 仅在 allowSelfHosted=true（受信任维护者手动 workflow_dispatch）时放行自托管 Mac runner 标签，其余强制回落 macos-latest。
+ */
+export function buildCanaryMatrix({
+  profile = "fleet",
+  customTargets = "",
+  macRunner = "github",
+  allowSelfHosted = false,
+} = {}) {
+  const targetSpec = String(customTargets ?? "").trim() || String(profile ?? "fleet").trim() || "fleet";
+  const selectedTargets = desktopTargets(targetSpec);
+  const reqRunner = String(macRunner ?? "github").trim().toLowerCase() || "github";
+  const effectiveMacRunner =
+    allowSelfHosted && Object.prototype.hasOwnProperty.call(SELF_HOSTED_MAC_RUNNERS, reqRunner)
+      ? reqRunner
+      : "github";
+  const macRunsOn =
+    effectiveMacRunner === "github" ? "macos-latest" : [...SELF_HOSTED_MAC_RUNNERS[effectiveMacRunner]];
+
+  const hasMacArm = selectedTargets.includes("darwin-aarch64");
+  const hasMacIntel = selectedTargets.includes("darwin-x86_64");
+  const matrix = [];
+
+  for (const key of selectedTargets) {
+    if (key === "darwin-x86_64" && hasMacArm) {
+      // 与 darwin-aarch64 合并至同一台 Mac runner 顺序构建，避免两个 Mac runner 并行互抢排队配额
+      continue;
+    }
+    const spec = TARGET_MATRIX_SPECS[key];
+    if (key === "darwin-aarch64" && hasMacIntel) {
+      const intel = TARGET_MATRIX_SPECS["darwin-x86_64"];
+      matrix.push({
+        name: "Mac（Apple 芯片 + Intel）",
+        runs_on: macRunsOn,
+        target: spec.target,
+        bundles: spec.bundles,
+        arch: spec.arch,
+        extra_target: intel.target,
+        extra_bundles: intel.bundles,
+        extra_arch: intel.arch,
+      });
+    } else if (key === "darwin-aarch64" || key === "darwin-x86_64") {
+      matrix.push({
+        name: spec.name,
+        runs_on: macRunsOn,
+        target: spec.target,
+        bundles: spec.bundles,
+        arch: spec.arch,
+        extra_target: "",
+        extra_bundles: "",
+        extra_arch: "",
+      });
+    } else {
+      matrix.push({
+        name: spec.name,
+        runs_on: spec.os,
+        target: spec.target,
+        bundles: spec.bundles,
+        arch: spec.arch,
+        extra_target: "",
+        extra_bundles: "",
+        extra_arch: "",
+      });
+    }
+  }
+
+  return {
+    targets: selectedTargets,
+    targetsCsv: selectedTargets.join(","),
+    effectiveMacRunner,
+    matrix,
+  };
 }
 
 export function updateArtifacts(version, { prefix = "P2PCLI", targets } = {}) {
