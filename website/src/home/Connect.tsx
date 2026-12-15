@@ -1,5 +1,5 @@
 import { forwardRef, useRef, type ReactNode } from "react";
-import { Laptop, Lock, Monitor, Route, Server, Wifi, Zap } from "lucide-react";
+import { Laptop, Monitor, Route, Server, Wifi, Zap } from "lucide-react";
 import { Globe } from "@/components/ui/globe";
 import { AnimatedBeam } from "@/components/ui/animated-beam";
 import { BlurFade } from "@/components/ui/blur-fade";
@@ -82,51 +82,92 @@ function Diagram() {
   );
 }
 
-/** 两个城市，地球上画一条弧线连起来（示意，不是谁的真实位置） */
-const SHANGHAI: [number, number] = [31.23, 121.47];
-const SAN_FRANCISCO: [number, number] = [37.77, -122.42];
+/** 地球上的城市和连线，只是示意，不是谁的真实位置 */
+const CITY = {
+  shanghai: [31.23, 121.47], sanFrancisco: [37.77, -122.42], beijing: [39.9, 116.4], london: [51.51, -0.13],
+  shenzhen: [22.54, 114.06], singapore: [1.35, 103.82], tokyo: [35.68, 139.69], sydney: [-33.87, 151.21],
+  hongKong: [22.32, 114.17], newYork: [40.71, -74.01], chengdu: [30.57, 104.07], frankfurt: [50.11, 8.68],
+  seoul: [37.57, 126.98], losAngeles: [34.05, -118.24], hangzhou: [30.27, 120.16], seattle: [47.61, -122.33],
+  dubai: [25.2, 55.27], toronto: [43.65, -79.38],
+} satisfies Record<string, [number, number]>;
 
-/** 地球那一块：隔着半个地球也是直连 */
+type Kind = "direct" | "punch" | "relay";
+const KIND_COLOR: Record<Kind, [number, number, number]> = {
+  direct: [0.2, 0.83, 0.6],
+  punch: [0.38, 0.65, 0.98],
+  relay: [0.98, 0.75, 0.25],
+};
+
+/** 直连、打洞各几条；中继拆成两段，中间经过中继所在的城市 */
+const GLOBE_LINES: { kind: Kind; from: keyof typeof CITY; to: keyof typeof CITY }[] = [
+  { kind: "direct", from: "shanghai", to: "sanFrancisco" },
+  { kind: "direct", from: "beijing", to: "london" },
+  { kind: "direct", from: "shenzhen", to: "singapore" },
+  { kind: "direct", from: "tokyo", to: "sydney" },
+  { kind: "punch", from: "hongKong", to: "newYork" },
+  { kind: "punch", from: "chengdu", to: "frankfurt" },
+  { kind: "punch", from: "seoul", to: "losAngeles" },
+  { kind: "relay", from: "hangzhou", to: "tokyo" },
+  { kind: "relay", from: "tokyo", to: "seattle" },
+  { kind: "relay", from: "dubai", to: "frankfurt" },
+  { kind: "relay", from: "frankfurt", to: "toronto" },
+];
+const RELAY_CITIES = new Set<keyof typeof CITY>(["tokyo", "frankfurt"]);
+
+const GLOBE_ROUTES = GLOBE_LINES.map((r, i) => ({
+  from: CITY[r.from],
+  to: CITY[r.to],
+  color: KIND_COLOR[r.kind],
+  // 中继的两段接着跑：第二段比第一段晚一点
+  phase: r.kind === "relay" ? (i % 2 === 0 ? 0.62 : 0.32) : (i * 0.37) % 1,
+}));
+const GLOBE_MARKERS = (Object.keys(CITY) as (keyof typeof CITY)[]).map((c) => ({
+  location: CITY[c],
+  size: RELAY_CITIES.has(c) ? 0.07 : 0.04,
+  color: RELAY_CITIES.has(c) ? KIND_COLOR.relay : undefined,
+}));
+
+const LEGEND: { kind: Kind; dot: string; zh: [string, string]; en: [string, string] }[] = [
+  { kind: "direct", dot: "bg-emerald-400", zh: ["直连", "两边都能直接对上，最快"], en: ["Direct", "The two ends reach each other directly. Fastest."] },
+  { kind: "punch", dot: "bg-sky-400", zh: ["打洞", "在两边的路由器上同时开一条缝"], en: ["Hole punching", "Both routers open a gap at the same moment."] },
+  { kind: "relay", dot: "bg-amber-400", zh: ["中继", "实在没路才绕一下，中继只看得到密文"], en: ["Relay", "Only when nothing else works; the relay sees ciphertext only."] },
+];
+
+/** 地球那一块：满世界都是这么连的 */
 function FarAway() {
-  const facts = [
-    { icon: <Zap />, zh: "能直连就直连，数据不绕道谁的服务器", en: "Direct whenever possible; your data takes no detour through anyone's server" },
-    { icon: <Lock />, zh: "端到端加密，走中继时中继也只看得到密文", en: "End-to-end encrypted; even a relay sees only ciphertext" },
-    { icon: <Server />, zh: "牵线和中继都能自己搭，放在离你近的地方", en: "Host the rendezvous and relay yourself, close to you" },
-  ];
   return (
     <BlurFade inView className="mt-16">
       <div id="globe" className="relative grid scroll-mt-24 grid-cols-[minmax(0,1fr)] items-center overflow-hidden rounded-3xl border border-border bg-card md:grid-cols-[1fr_1fr]">
         <div className="relative z-10 p-8 sm:p-12">
           <h3 className="text-balance text-2xl font-semibold tracking-tight sm:text-4xl">
-            <T zh="隔着半个地球，也是直连。" en="Half a world apart, still direct." />
+            <T zh="隔着半个地球，也连得上。" en="Half a world apart, still connected." />
           </h3>
           <p className="mt-4 text-pretty text-muted-foreground">
             <T
-              zh="上海的笔记本连旧金山的工作站，打通了就是两台电脑之间的一根线。"
-              en="A laptop in Shanghai reaching a workstation in San Francisco: once the path is open, it's one wire between two computers."
+              zh="能直连就直连，打不通就打洞，实在没路才走中继。不管走哪条，都是端到端加密。"
+              en="Direct when possible, hole punching when not, and a relay only as a last resort. Every path is end-to-end encrypted."
             />
           </p>
-          <ul className="mt-8 grid gap-3">
-            {facts.map((f) => (
-              <li key={f.en} className="flex items-start gap-3 text-sm">
-                <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand/12 text-brand [&_svg]:size-4">{f.icon}</span>
-                <span className="pt-1 text-muted-foreground"><T zh={f.zh} en={f.en} /></span>
+          <ul className="mt-8 grid gap-4">
+            {LEGEND.map((l) => (
+              <li key={l.kind} className="flex items-start gap-3 text-sm">
+                <span className={`mt-1.5 h-1 w-6 shrink-0 rounded-full ${l.dot}`} />
+                <span>
+                  <b className="font-semibold"><T zh={l.zh[0]} en={l.en[0]} /></b>
+                  <span className="text-muted-foreground"> · <T zh={l.zh[1]} en={l.en[1]} /></span>
+                </span>
               </li>
             ))}
           </ul>
-          <p className="mt-6 text-xs text-muted-foreground/70"><T zh="地球上的两个点只是示意。" en="The two points on the globe are only an illustration." /></p>
+          <p className="mt-6 text-xs text-muted-foreground/70"><T zh="地球上的城市和连线只是示意。" en="The cities and lines on the globe are only an illustration." /></p>
         </div>
         <div className="relative h-[340px] sm:h-[440px] md:h-full md:min-h-[460px]">
           <div aria-hidden="true" className="absolute inset-0 bg-[radial-gradient(circle_at_center,color-mix(in_oklab,var(--brand)_12%,transparent),transparent_65%)]" />
           <Globe
             className="absolute inset-x-0 top-6 max-w-[440px] md:top-1/2 md:-translate-y-1/2"
-            focus={[30, -178]}
-            sway={0.15}
-            markers={[
-              { location: SHANGHAI, size: 0.06 },
-              { location: SAN_FRANCISCO, size: 0.06 },
-            ]}
-            arcs={[{ from: SHANGHAI, to: SAN_FRANCISCO }]}
+            focus={[28, 135]}
+            markers={GLOBE_MARKERS}
+            routes={GLOBE_ROUTES}
           />
         </div>
       </div>

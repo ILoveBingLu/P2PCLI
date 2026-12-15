@@ -3,7 +3,8 @@
 /**
  * Magic UI 的 Globe（magicui.design/docs/components/globe）改到 cobe 2 上：cobe 2 能画两点之间的弧线，
  * 但不再自己转圈，每一帧要自己调 globe.update()。拖动转地球照 Magic UI 的写法。
- * 官网加的：arcs 的弧线一遍遍画出来；看不见（滚走了、切到别的标签页）时停下；跟着浅色深色换颜色。
+ * 官网加的：一组连线，每条先画一道淡的轨迹，上面有一小段亮光沿着跑，各条错开；地球一直慢慢转；
+ * 看不见（滚走了、切到别的标签页）时停下；跟着浅色深色换颜色；减少动态效果时不动、线画满。
  */
 import { useEffect, useRef } from "react"
 import createGlobe, { type Arc, type COBEOptions, type Marker } from "cobe"
@@ -13,12 +14,22 @@ import { cn } from "@/lib/utils"
 
 const MOVEMENT_DAMPING = 1400
 
+type Rgb = [number, number, number]
+
+/** 一条连线：从哪到哪、什么颜色；phase 是亮光错开多少（0 到 1） */
+export interface GlobeRoute {
+  from: [number, number]
+  to: [number, number]
+  color: Rgb
+  phase?: number
+}
+
 /** 让某个经纬度正对着看的 phi、theta（cobe 的写法） */
 export function anglesFor(lat: number, lng: number): [number, number] {
   return [Math.PI - ((lng * Math.PI) / 180 - Math.PI / 2), (lat * Math.PI) / 180]
 }
 
-type Colors = Pick<COBEOptions, "dark" | "baseColor" | "markerColor" | "glowColor" | "arcColor" | "mapBrightness" | "diffuse">
+type Colors = Pick<COBEOptions, "dark" | "baseColor" | "markerColor" | "glowColor" | "mapBrightness" | "diffuse">
 
 const LIGHT: Colors = {
   dark: 0,
@@ -27,7 +38,6 @@ const LIGHT: Colors = {
   baseColor: [1, 1, 1],
   glowColor: [1, 1, 1],
   markerColor: [0.2, 0.75, 0.55],
-  arcColor: [0.2, 0.75, 0.55],
 }
 
 const DARK: Colors = {
@@ -37,26 +47,30 @@ const DARK: Colors = {
   baseColor: [0.35, 0.37, 0.42],
   glowColor: [0.15, 0.2, 0.25],
   markerColor: [0.2, 0.83, 0.6],
-  arcColor: [0.2, 0.83, 0.6],
+}
+
+/** 淡的轨迹：深色下把颜色压暗，浅色下往白里调 */
+function faint([r, g, b]: Rgb, dark: boolean): Rgb {
+  return dark ? [r * 0.38, g * 0.38, b * 0.38] : [r * 0.35 + 0.65, g * 0.35 + 0.65, b * 0.35 + 0.65]
 }
 
 export function Globe({
   className,
   markers = [],
-  arcs = [],
-  focus = [30, 180],
-  sway = 0.35,
-  arcSeconds = 2.4,
+  routes = [],
+  focus = [25, 140],
+  speed = 0.06,
+  pulseSeconds = 3.2,
 }: {
   className?: string
   markers?: Marker[]
-  arcs?: Arc[]
-  /** 正对着看的经纬度，地球在它左右慢慢来回转 */
+  routes?: GlobeRoute[]
+  /** 一开始正对着看的经纬度 */
   focus?: [number, number]
-  /** 来回转多大角度（弧度） */
-  sway?: number
-  /** 弧线画一遍用几秒 */
-  arcSeconds?: number
+  /** 每秒转多少（弧度） */
+  speed?: number
+  /** 亮光跑完一条线用几秒 */
+  pulseSeconds?: number
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const pointerInteracting = useRef<number | null>(null)
@@ -70,6 +84,23 @@ export function Globe({
     const isDark = () => document.documentElement.classList.contains("dark")
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches
     let width = canvas.offsetWidth
+    let dark = isDark()
+
+    // 每条线两道：淡的完整轨迹，和沿着跑的亮光
+    const arcsAt = (t: number): Arc[] =>
+      routes.flatMap((route, i) => {
+        const trail: Arc = { from: route.from, to: route.to, color: faint(route.color, dark), id: `t${i}` }
+        if (reduce) return [{ ...trail, color: route.color }]
+        const head = ((t / pulseSeconds + (route.phase ?? i / routes.length)) % 1) * 1.4
+        const pulse: Arc = {
+          from: route.from,
+          to: route.to,
+          color: route.color,
+          id: `p${i}`,
+          progress: [Math.max(0, head - 0.4), Math.min(1, head)],
+        }
+        return head > 0 && head - 0.4 < 1 ? [trail, pulse] : [trail]
+      })
 
     const globe = createGlobe(canvas, {
       width: width * 2,
@@ -79,15 +110,18 @@ export function Globe({
       theta,
       mapSamples: 16000,
       markers,
-      arcs,
-      arcWidth: 0.8,
-      arcHeight: 0.35,
+      arcs: arcsAt(0),
+      arcWidth: 0.7,
+      arcHeight: 0.3,
       markerElevation: 0.01,
-      ...(isDark() ? DARK : LIGHT),
+      ...(dark ? DARK : LIGHT),
     })
 
     // 换主题时换颜色
-    const themeObserver = new MutationObserver(() => globe.update(isDark() ? DARK : LIGHT))
+    const themeObserver = new MutationObserver(() => {
+      dark = isDark()
+      globe.update(dark ? DARK : LIGHT)
+    })
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
     const onResize = () => {
       width = canvas.offsetWidth
@@ -95,22 +129,21 @@ export function Globe({
     }
     window.addEventListener("resize", onResize)
 
-    // 只在看得见时转
+    // 只在看得见时动
     let visible = true
     const io = new IntersectionObserver(([e]) => (visible = e.isIntersecting))
     io.observe(canvas)
 
     let frame = 0
-    const start = performance.now()
+    let last = performance.now()
+    let t = 0
     const tick = (now: number) => {
       frame = requestAnimationFrame(tick)
+      const dt = Math.min((now - last) / 1000, 0.1)
+      last = now
       if (!visible || document.hidden) return
-      const t = (now - start) / 1000
-      const phi = phi0 + (reduce ? 0 : Math.sin(t * 0.25) * sway) + rs.get()
-      // 弧线从起点画到终点，停一会儿，再从头画
-      const cycle = (t % (arcSeconds + 1.6)) / arcSeconds
-      const progress = reduce ? 1 : Math.min(cycle, 1)
-      globe.update({ phi, arcs: arcs.map((a) => ({ ...a, progress })) })
+      if (!reduce) t += dt
+      globe.update({ phi: phi0 + t * speed + rs.get(), arcs: arcsAt(t) })
     }
     frame = requestAnimationFrame(tick)
     requestAnimationFrame(() => (canvas.style.opacity = "1"))
@@ -122,7 +155,7 @@ export function Globe({
       window.removeEventListener("resize", onResize)
       globe.destroy()
     }
-    // 标记和弧线只在建的时候读一次
+    // 标记和连线只在建的时候读一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rs])
 
