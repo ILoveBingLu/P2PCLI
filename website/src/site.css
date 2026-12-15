@@ -36,7 +36,6 @@
 
   /* Magic UI 组件要的动画 */
   --animate-shiny-text: shiny-text 8s infinite;
-  --animate-aurora: aurora 8s ease-in-out infinite alternate;
   --animate-marquee: marquee var(--duration) infinite linear;
   --animate-marquee-vertical: marquee-vertical var(--duration) linear infinite;
   --animate-shimmer-slide: shimmer-slide var(--speed) ease-in-out infinite alternate;
@@ -159,13 +158,6 @@ html[lang="en"] .zh { display: none !important; }
   0%, 90%, 100% { background-position: calc(-100% - var(--shiny-width)) 0; }
   30%, 60% { background-position: calc(100% + var(--shiny-width)) 0; }
 }
-@keyframes aurora {
-  0% { background-position: 0% 50%; transform: rotate(-5deg) scale(0.9); }
-  25% { background-position: 50% 100%; transform: rotate(5deg) scale(1.1); }
-  50% { background-position: 100% 50%; transform: rotate(-3deg) scale(0.95); }
-  75% { background-position: 50% 0%; transform: rotate(3deg) scale(1.05); }
-  100% { background-position: 0% 50%; transform: rotate(-5deg) scale(0.9); }
-}
 @keyframes marquee {
   from { transform: translateX(0); }
   to { transform: translateX(calc(-100% - var(--gap))); }
@@ -195,7 +187,7 @@ html[lang="en"] .zh { display: none !important; }
 
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  .animate-marquee, .animate-marquee-vertical, .animate-aurora, .animate-shiny-text { animation: none !important; }
+  .animate-marquee, .animate-marquee-vertical, .animate-shiny-text { animation: none !important; }
 }
 
 /* 命令行那段代码里的高亮（home/cli.ts 里的 class） */

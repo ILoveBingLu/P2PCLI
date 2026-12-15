@@ -8,10 +8,11 @@ import { Connect } from "./Connect";
 import { Download } from "./Download";
 import { Features } from "./Features";
 import { Hero } from "./Hero";
+import { Mobile } from "./Mobile";
 import { OpenSource } from "./OpenSource";
 import { bakedStable, buildFromRelease, detectPlatform, type Build, type Platform } from "./downloads";
 
-/** 官网首页：首屏 → 认得的 AI → 功能 → 怎么连 → 命令行 → 下载 → 开源 */
+/** 官网首页：首屏 → 认得的 AI → 功能 → 手机 → 怎么连 → 命令行 → 下载 → 开源 */
 export function Home() {
   const [stars, setStars] = useState<string | null>(null);
   const [starN, setStarN] = useState<number | null>(null);
@@ -40,6 +41,7 @@ export function Home() {
         <Hero stable={stable} platform={platform} />
         <AiMarquee />
         <Features />
+        <Mobile />
         <Connect />
         <Cli />
         <Download stable={stable} platform={platform} />

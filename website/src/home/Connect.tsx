@@ -84,7 +84,7 @@ function Diagram() {
 export function Connect() {
   return (
     <Section id="connect" className="bg-muted/30">
-      <div className="grid items-center gap-14 lg:grid-cols-[1fr_1.15fr]">
+      <div className="grid grid-cols-[minmax(0,1fr)] items-center gap-14 lg:grid-cols-[1fr_1.15fr]">
         <div>
           <SectionHead
             center={false}

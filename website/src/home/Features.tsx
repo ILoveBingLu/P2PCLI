@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ArrowLeftRight, Bot, Clipboard, Code2, Cpu, FileUp, Globe2, Monitor, Smartphone, Terminal as TerminalIcon, Wifi, WifiOff } from "lucide-react";
+import { ArrowLeftRight, Bot, Clipboard, Code2, Cpu, FileUp, Globe2, Monitor, Terminal as TerminalIcon, Wifi, WifiOff } from "lucide-react";
 import { AnimatedList } from "@/components/ui/animated-list";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { MagicCard } from "@/components/ui/magic-card";
@@ -185,23 +185,6 @@ function Ports() {
   );
 }
 
-function Phone() {
-  return (
-    <div className="absolute left-1/2 top-6 h-72 w-40 -translate-x-1/2 rounded-[2rem] border-[6px] border-zinc-800 bg-[var(--term-bg)] p-3 shadow-xl dark:border-zinc-700">
-      <div className="mx-auto mb-3 h-4 w-14 rounded-full bg-black" />
-      <div className="font-mono text-[10px] leading-5 text-zinc-300">
-        <div className="text-zinc-500">#1 Claude Code</div>
-        <div>⏺ <T zh="要改 3 个文件" en="3 files to edit" /></div>
-        <div className="text-amber-300"><T zh="允许吗？" en="Allow?" /></div>
-        <div className="mt-2 flex gap-1">
-          <span className="rounded bg-emerald-500/80 px-2 py-0.5 text-white"><T zh="允许" en="Yes" /></span>
-          <span className="rounded bg-zinc-700 px-2 py-0.5"><T zh="拒绝" en="No" /></span>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function Features() {
   return (
     <Section id="features">
@@ -246,18 +229,12 @@ export function Features() {
           visual={<Editor />}
         />
         <Card
+          className="md:col-span-2 lg:col-span-2"
           delay={0.05}
           icon={<Cpu />}
           title={<T zh="端口转发，借网" en="Ports and proxy lending" />}
           desc={<T zh="正反向端口转发，把那台电脑上的服务接到本机；一键把本机代理借给对方。" en="Forward ports either way, or lend your local proxy to the other machine in one click." />}
           visual={<Ports />}
-        />
-        <Card
-          delay={0.1}
-          icon={<Smartphone />}
-          title={<T zh="手机也是一端" en="Your phone is an end too" />}
-          desc={<T zh="iOS、Android、鸿蒙原生客户端，扫码就连；AI 等你确认时，在 iPhone、Android 上就能点允许。" en="Native iOS, Android and HarmonyOS apps with QR pairing. When an AI waits for approval, tap Allow on iPhone or Android." />}
-          visual={<Phone />}
         />
       </div>
     </Section>

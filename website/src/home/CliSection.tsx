@@ -30,7 +30,7 @@ export function Cli() {
   ];
   return (
     <Section id="cli">
-      <div className="grid items-center gap-14 lg:grid-cols-[1fr_1.2fr]">
+      <div className="grid grid-cols-[minmax(0,1fr)] items-center gap-14 lg:grid-cols-[1fr_1.2fr]">
         <div>
           <SectionHead
             center={false}

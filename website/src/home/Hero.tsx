@@ -1,6 +1,6 @@
 import { ArrowRight, ChevronRight, Download, Lock } from "lucide-react";
 import { AnimatedShinyText } from "@/components/ui/animated-shiny-text";
-import { AuroraText } from "@/components/ui/aurora-text";
+import { MorphingText } from "@/components/ui/morphing-text";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { Dither } from "@/components/ui/dither";
@@ -14,7 +14,29 @@ import { RawSvg } from "./Ais";
 import { T, useLang } from "../lib/lang";
 import type { Build, Platform } from "./downloads";
 
-const BRAND_AURORA = ["#34d399", "#22d3ee", "#60a5fa", "#34d399"];
+/** 首屏大标题轮着说的几句 */
+const TITLES = {
+  zh: ["两台电脑，一根线", "那台的终端，在这里", "直连优先，全程加密", "你的 AI，也能过去"],
+  en: ["Two computers. One wire.", "Their terminal, right here.", "Direct first. Encrypted.", "Your AI goes there too."],
+};
+
+function HeroTitle() {
+  const zh = useLang() === "zh-CN";
+  return (
+    // 不能用渐变字（bg-clip-text）：渐变会裁到两句话的字形上，不管哪句正在淡出，两句会一直叠着
+    <div aria-hidden="true" className="text-foreground">
+      <MorphingText
+        key={zh ? "zh" : "en"}
+        texts={zh ? TITLES.zh : TITLES.en}
+        className={
+          zh
+            ? "h-12 max-w-5xl whitespace-nowrap text-[2rem] tracking-tight sm:h-20 sm:text-6xl lg:h-28 lg:text-[5.5rem]"
+            : "h-10 max-w-5xl whitespace-nowrap text-[1.4rem] tracking-tight sm:h-16 sm:text-5xl lg:h-24 lg:text-7xl"
+        }
+      />
+    </div>
+  );
+}
 
 /** 首屏：一句话说清楚是什么、一个下载按钮、一个终端在演示 */
 export function Hero({ stable, platform }: { stable: Build; platform: Platform | null }) {
@@ -51,13 +73,12 @@ export function Hero({ stable, platform }: { stable: Build; platform: Platform |
           </a>
         </BlurFade>
 
-        <BlurFade delay={0.12}>
-          <h1 className="mt-8 text-balance text-5xl font-semibold leading-[1.05] tracking-tighter sm:text-7xl lg:text-8xl">
-            <T
-              zh={<>两台电脑，<br /><AuroraText colors={BRAND_AURORA}>一根线。</AuroraText></>}
-              en={<>Two computers.<br /><AuroraText colors={BRAND_AURORA}>One wire.</AuroraText></>}
-            />
+        <BlurFade delay={0.12} className="mt-8 w-full">
+          {/* 搜索引擎和读屏读这一句；看得见的大标题在几句话之间变形切换 */}
+          <h1 className="sr-only">
+            <T zh="P2PCLI：两台电脑，一根线。开源点对点远程终端" en="P2PCLI: Two computers. One wire. Open-source peer-to-peer remote terminal" />
           </h1>
+          <HeroTitle />
         </BlurFade>
 
         <BlurFade delay={0.2}>
