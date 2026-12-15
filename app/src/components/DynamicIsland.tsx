@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, CircleAlert, Download, LoaderCircle, X } from "lucide-react";
-import { formatSize, type Transfer } from "../api";
+import { api, formatSize, type Transfer } from "../api";
 import type { useUpdater } from "./useUpdater";
 import { TransferRow } from "./TransferPanel";
 import { cn } from "@/lib/utils";
@@ -265,6 +265,69 @@ function useTransferActivity(transfers: Transfer[], hover: boolean): Activity | 
 function useUpdateActivity(updater: ReturnType<typeof useUpdater>): Activity | null {
   const speed = useDownloadSpeed(updater.installing ? updater.progress : null);
   const update = updater.notify ? updater.update : null;
+  const peerNotice = updater.notify ? updater.peerNotice : null;
+  if (!update && peerNotice) {
+    const roleLabel = peerNotice.notice.sender_role === "anchor" ? t("锚点机") : t("主控机");
+    const detailTitle = [
+      `${peerNotice.notice.sender_name}（${roleLabel}）`,
+      `v${peerNotice.notice.target_version} (${peerNotice.notice.target_channel})`,
+      peerNotice.notice.message ?? "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    return {
+      id: "update",
+      announce: t("{{name}} 提醒更新至 v{{version}}", {
+        name: peerNotice.notice.sender_name,
+        version: peerNotice.notice.target_version,
+      }),
+      beat: `peer-notice:${peerNotice.notice.target_version}`,
+      compact: (
+        <>
+          <Download className="island-icon text-accent" />
+          <span title={detailTitle}>
+            {t("{{name}} 提醒 v{{version}}", {
+              name: peerNotice.notice.sender_name,
+              version: peerNotice.notice.target_version,
+            })}
+          </span>
+          {peerNotice.channel_mismatch ? (
+            <button
+              type="button"
+              className="island-pill-button"
+              title={t("通道与本机不同，点击前往发布页查看")}
+              onClick={() => void api.openUrl(peerNotice.release_page_url).catch(() => {})}
+            >
+              {t("查看")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="island-pill-button"
+              disabled={updater.checking}
+              onClick={() => void updater.check()}
+            >
+              {updater.checking ? t("检查中") : t("检查更新")}
+            </button>
+          )}
+          <button
+            type="button"
+            className="island-close"
+            aria-label={t("忽略此版本")}
+            title={t("忽略此版本")}
+            onClick={updater.dismiss}
+          >
+            <X />
+          </button>
+        </>
+      ),
+      bubble: <Download className="island-icon text-accent" />,
+      bubbleLabel: t("{{name}} 提醒更新至 v{{version}}", {
+        name: peerNotice.notice.sender_name,
+        version: peerNotice.notice.target_version,
+      }),
+    };
+  }
   if (!update) return null;
   const phase = updater.installing
     ? updater.progress?.event === "installing" ? "installing" : "downloading"
@@ -275,12 +338,25 @@ function useUpdateActivity(updater: ReturnType<typeof useUpdater>): Activity | n
   const announce = { available: t("发现新版本 {{version}}", { version: update.version }), downloading: t("正在下载更新"), installing: t("正在安装更新，马上重启"), failed: t("更新失败") }[phase];
 
   if (phase === "available") {
+    const matchedPeer = peerNotice && peerNotice.notice.target_version === update.version ? peerNotice : null;
+    const compactLabel = matchedPeer
+      ? t("{{name}} 提醒 v{{version}}", { name: matchedPeer.notice.sender_name, version: update.version })
+      : `${t("新版本 v")}${update.version}`;
+    const noteTip = [
+      matchedPeer
+        ? t("来自 {{name}} 的版本一致性更新提醒", { name: matchedPeer.notice.sender_name })
+        : "",
+      matchedPeer?.notice.message ?? "",
+      update.notes ? t("更新内容：\n{{notes}}", { notes: update.notes }) : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     return {
       id: "update", announce, beat: "available",
       compact: (
         <>
           <Download className="island-icon text-accent" />
-          <span title={update.notes ? t("更新内容：\n{{notes}}", { notes: update.notes }) : undefined}>{t("新版本 v")}{update.version}</span>
+          <span title={noteTip || undefined}>{compactLabel}</span>
           <button type="button" className="island-pill-button"
             title={update.portable ? t("便携版：打开发布页下载新的便携版 zip，解压覆盖原来的文件夹，data 文件夹里的设备和设置不用动") : t("下载并安装，完成后自动重启")}
             onClick={updater.install}>{update.portable ? t("去下载") : t("更新")}</button>

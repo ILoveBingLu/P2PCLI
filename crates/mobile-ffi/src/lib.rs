@@ -164,6 +164,7 @@ impl P2p {
                 lan: true,
                 inbox_dir: config.inbox_dir.map(PathBuf::from),
                 app_version: config.app_version,
+                runtime_mode: Some("mobile".into()),
                 platform: config.platform,
                 ..Default::default()
             },

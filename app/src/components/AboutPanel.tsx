@@ -14,6 +14,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { isCanaryVersion } from "./useAppVersion";
+import { FleetVersionSection } from "./FleetVersionSection";
 import { progressText, type useUpdater } from "./useUpdater";
 import { t } from "@/i18n";
 import { isMobile } from "@/lib/platform";
@@ -146,6 +147,8 @@ export function AboutPanel({ updater }: { updater: ReturnType<typeof useUpdater>
           <p className="whitespace-pre-line border-t border-border pt-2 text-xs text-muted-foreground">{updater.update.notes}</p>
         )}
       </section>}
+
+      {!isMobile && <FleetVersionSection updater={updater} />}
 
       {/* 版权上面两行：软件框架、服务端，各自用乘号连接并居中 */}
       <div className="flex flex-col items-center gap-2.5 text-center">

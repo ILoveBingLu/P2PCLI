@@ -68,6 +68,10 @@ pub struct NodeConfig {
     pub inbox_dir: Option<PathBuf>,
     /// 软件版本，连接时告诉对方，对方的连接信息里显示
     pub app_version: Option<String>,
+    /// 当前构建是否为 Windows 便携版（portable.zip）
+    pub portable: bool,
+    /// 运行形态标识（`"gui"` / `"daemon"` / `"cli"` / `"mobile"` / `"service"`）
+    pub runtime_mode: Option<String>,
     /// 告诉对方的系统名；不写用编译目标的系统（macos、windows、linux、android、ios）。
     /// 鸿蒙手机跑的是安卓包，编译目标是 android，由 App 识别出来后填 harmonyos
     pub platform: Option<String>,
@@ -308,6 +312,715 @@ impl Node {
             self.external_sync.hook(),
         );
         self.host.modules.start_enabled();
+        self.host.set_runtime_identity(
+            self.config.app_version.clone(),
+            &self.me.platform,
+            &self.effective_runtime_mode(),
+            self.config.portable,
+        );
+        let weak_node = Arc::downgrade(self);
+        self.prober.set_on_peer_online(Some(Arc::new(move |ep_id, conn| {
+            let Some(node) = weak_node.upgrade() else { return };
+            tokio::spawn(async move {
+                node.deliver_queued_notice_to_peer(ep_id, conn).await;
+            });
+        })));
+        if !self.config.offline && self.host.version_sync.should_auto_announce_on_startup() {
+            let weak_node = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                let Some(node) = weak_node.upgrade() else { return };
+                if !node.host.version_sync.should_auto_announce_on_startup() {
+                    return;
+                }
+                let local = node
+                    .host
+                    .version_sync
+                    .local_info(node.external_sync.role_string_if_enabled());
+                let scope = if node.external_sync.is_anchor_active() {
+                    crate::version_sync::FleetNotifyScope::AnchorPeers
+                } else {
+                    crate::version_sync::FleetNotifyScope::Trusted
+                };
+                let _ = node
+                    .push_version_update_notice(None, scope, None, false, false, true)
+                    .await;
+                let _ = node
+                    .host
+                    .version_sync
+                    .mark_last_announced_version(&local.version);
+            });
+        }
+    }
+
+    fn effective_runtime_mode(&self) -> String {
+        self.config
+            .runtime_mode
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(feature = "host") {
+                    "host".to_string()
+                } else {
+                    "mobile".to_string()
+                }
+            })
+    }
+
+    /// 巡检机群中在线／离线设备的版本与一致性状态（AME-2010）。
+    pub async fn fleet_versions(
+        &self,
+        scope: crate::version_sync::FleetNotifyScope,
+    ) -> Vec<crate::version_sync::FleetPeerVersionView> {
+        use crate::presence::ask_version_info;
+        use crate::version_sync::{
+            FleetPeerVersionView, VersionCompareStatus, cli_update_hint_for, compare_peer_version,
+        };
+
+        let local = self
+            .host
+            .version_sync
+            .local_info(self.external_sync.role_string_if_enabled());
+        let queued = self.host.version_sync.queued_endpoint_set();
+        let candidates = self.collect_version_candidates(scope);
+        let mut views = futures_util::future::join_all(candidates.into_iter().map(
+            |(ep_id, name, platform, code, trusted, paired, in_sync_whitelist)| {
+                let local_ver = local.version.clone();
+                let local_ch = local.channel.clone();
+                let queued_for_delivery = queued.contains(&ep_id.to_string());
+                async move {
+                    let ep_str = ep_id.to_string();
+                    match self.connect_presence_for_version(ep_id, &code).await {
+                        Ok(conn) => match ask_version_info(&conn).await {
+                            Ok(Some(info)) => {
+                                self.host.version_sync.record_peer_info(&ep_str, info.clone());
+                                let status = compare_peer_version(
+                                    &local_ver,
+                                    &local_ch,
+                                    &info.version,
+                                    &info.channel,
+                                );
+                                let manual_update_hint = if matches!(
+                                    status,
+                                    VersionCompareStatus::Behind
+                                        | VersionCompareStatus::ChannelMismatch
+                                ) || info.portable
+                                    || matches!(info.mode.as_str(), "daemon" | "cli")
+                                {
+                                    Some(cli_update_hint_for(
+                                        &info.platform,
+                                        Some(&info.mode),
+                                        &local_ch,
+                                        info.portable,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                FleetPeerVersionView {
+                                    endpoint_id: ep_str,
+                                    name,
+                                    platform: info.platform,
+                                    trusted,
+                                    paired,
+                                    online: true,
+                                    in_sync_whitelist,
+                                    version: Some(info.version),
+                                    channel: Some(info.channel),
+                                    arch: Some(info.arch),
+                                    mode: Some(info.mode),
+                                    portable: Some(info.portable),
+                                    sync_role: info.sync_role,
+                                    update_policy: Some(info.update_policy),
+                                    status,
+                                    queued_for_delivery,
+                                    manual_update_hint,
+                                }
+                            }
+                            Ok(None) => FleetPeerVersionView {
+                                endpoint_id: ep_str,
+                                name,
+                                platform: platform.clone(),
+                                trusted,
+                                paired,
+                                online: true,
+                                in_sync_whitelist,
+                                version: None,
+                                channel: None,
+                                arch: None,
+                                mode: None,
+                                portable: None,
+                                sync_role: None,
+                                update_policy: None,
+                                status: VersionCompareStatus::UnsupportedLegacy,
+                                queued_for_delivery,
+                                manual_update_hint: Some(cli_update_hint_for(
+                                    &platform,
+                                    None,
+                                    &local_ch,
+                                    false,
+                                )),
+                            },
+                            Err(_) => FleetPeerVersionView {
+                                endpoint_id: ep_str,
+                                name,
+                                platform,
+                                trusted,
+                                paired,
+                                online: false,
+                                in_sync_whitelist,
+                                version: None,
+                                channel: None,
+                                arch: None,
+                                mode: None,
+                                portable: None,
+                                sync_role: None,
+                                update_policy: None,
+                                status: VersionCompareStatus::Offline,
+                                queued_for_delivery,
+                                manual_update_hint: None,
+                            },
+                        },
+                        Err(PresenceState::OldVersion) => FleetPeerVersionView {
+                            endpoint_id: ep_str,
+                            name,
+                            platform: platform.clone(),
+                            trusted,
+                            paired,
+                            online: true,
+                            in_sync_whitelist,
+                            version: None,
+                            channel: None,
+                            arch: None,
+                            mode: None,
+                            portable: None,
+                            sync_role: None,
+                            update_policy: None,
+                            status: VersionCompareStatus::UnsupportedLegacy,
+                            queued_for_delivery,
+                            manual_update_hint: Some(cli_update_hint_for(
+                                &platform,
+                                None,
+                                &local_ch,
+                                false,
+                            )),
+                        },
+                        Err(_) => FleetPeerVersionView {
+                            endpoint_id: ep_str,
+                            name,
+                            platform,
+                            trusted,
+                            paired,
+                            online: false,
+                            in_sync_whitelist,
+                            version: None,
+                            channel: None,
+                            arch: None,
+                            mode: None,
+                            portable: None,
+                            sync_role: None,
+                            update_policy: None,
+                            status: VersionCompareStatus::Offline,
+                            queued_for_delivery,
+                            manual_update_hint: None,
+                        },
+                    }
+                }
+            },
+        ))
+        .await;
+        views.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.endpoint_id.cmp(&b.endpoint_id)));
+        views
+    }
+
+    /// 由锚点机／主控机向目标设备或选定范围内的受信子设备推送版本更新通知。
+    pub async fn push_version_update_notice(
+        &self,
+        target: Option<String>,
+        scope: crate::version_sync::FleetNotifyScope,
+        message: Option<String>,
+        force: bool,
+        allow_channel_mismatch: bool,
+        queue_offline: bool,
+    ) -> Result<Vec<crate::version_sync::PeerNotifyDeliveryResult>> {
+        use std::collections::BTreeSet;
+        use crate::presence::{ask_version_info, send_version_update_notice};
+        use crate::version_sync::{
+            NotifyDeliveryOutcome, PeerNotifyDeliveryResult, VersionCompareStatus,
+            VersionUpdateAckStatus, VersionUpdateNotice, cli_update_hint_for, compare_peer_version,
+            sanitize_notice_message,
+        };
+
+        let local = self
+            .host
+            .version_sync
+            .local_info(self.external_sync.role_string_if_enabled());
+        if crate::version_sync::SemVer::parse(&local.version).is_err() {
+            bail!("本机当前版本号无效（{}），无法发起版本更新推送", local.version);
+        }
+
+        let candidates: Vec<(EndpointId, String, String, String)> = match target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(q) => {
+                let dev = match self.find_device(q) {
+                    Ok(dev) => dev,
+                    Err(err) => {
+                        if let Ok(ep_id) = q.parse::<EndpointId>()
+                            && self.external_sync.is_peer_revoked(&ep_id.to_string())
+                        {
+                            return Ok(vec![PeerNotifyDeliveryResult {
+                                endpoint_id: ep_id.to_string(),
+                                name: ep_id.fmt_short().to_string(),
+                                outcome: NotifyDeliveryOutcome::RejectedNotTrusted,
+                                peer_version: None,
+                                peer_channel: None,
+                                detail: Some("设备已在同步安全名单中被撤销，已跳过推送".into()),
+                            }]);
+                        }
+                        return Err(err);
+                    }
+                };
+                let ep_id: EndpointId = dev.endpoint_id.parse().map_err(|_| anyhow!("设备公钥格式无效"))?;
+                if ep_id == self.id() {
+                    bail!("不能向本机自己推送版本更新通知");
+                }
+                vec![(
+                    ep_id,
+                    dev.name,
+                    dev.platform,
+                    dev.code.unwrap_or_default(),
+                )]
+            }
+            None => self
+                .collect_version_candidates(scope)
+                .into_iter()
+                .map(|(id, name, platform, code, ..)| (id, name, platform, code))
+                .collect(),
+        };
+
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sender_role = if self.external_sync.is_anchor_active() {
+            "anchor".to_string()
+        } else {
+            "controller".to_string()
+        };
+        let sanitized_msg = sanitize_notice_message(message.as_deref());
+        let notice_id = format!("vn-{}-{:08x}", now_secs(), rand::random::<u32>());
+        let template_notice = VersionUpdateNotice {
+            notice_id: notice_id.clone(),
+            sender_endpoint_id: self.id().to_string(),
+            sender_name: self.me.name.clone(),
+            sender_role: sender_role.clone(),
+            target_version: local.version.clone(),
+            target_channel: local.channel.clone(),
+            message: sanitized_msg.clone(),
+            sent_at: now_secs(),
+            force,
+            allow_channel_mismatch,
+        };
+
+        let results = futures_util::future::join_all(candidates.into_iter().map(
+            |(ep_id, name, platform, code)| {
+                let notice = template_notice.clone();
+                let local_ver = local.version.clone();
+                let local_ch = local.channel.clone();
+                async move {
+                    let ep_str = ep_id.to_string();
+                    if self.external_sync.is_peer_revoked(&ep_str) {
+                        return PeerNotifyDeliveryResult {
+                            endpoint_id: ep_str,
+                            name,
+                            outcome: NotifyDeliveryOutcome::RejectedNotTrusted,
+                            peer_version: None,
+                            peer_channel: None,
+                            detail: Some("设备已在同步安全名单中被撤销，已跳过推送".into()),
+                        };
+                    }
+                    let conn = match self.connect_presence_for_version(ep_id, &code).await {
+                        Ok(c) => c,
+                        Err(PresenceState::OldVersion) => {
+                            return PeerNotifyDeliveryResult {
+                                endpoint_id: ep_str,
+                                name,
+                                outcome: NotifyDeliveryOutcome::UnsupportedLegacy,
+                                peer_version: None,
+                                peer_channel: None,
+                                detail: Some(cli_update_hint_for(&platform, None, &local_ch, false)),
+                            };
+                        }
+                        Err(_) => {
+                            return PeerNotifyDeliveryResult {
+                                endpoint_id: ep_str,
+                                name,
+                                outcome: if queue_offline {
+                                    NotifyDeliveryOutcome::OfflineQueued
+                                } else {
+                                    NotifyDeliveryOutcome::OfflineSkipped
+                                },
+                                peer_version: None,
+                                peer_channel: None,
+                                detail: if queue_offline {
+                                    Some("设备当前离线，已排队将在上线探测时自动补发".into())
+                                } else {
+                                    Some("设备当前离线".into())
+                                },
+                            };
+                        }
+                    };
+
+                    match ask_version_info(&conn).await {
+                        Ok(Some(info)) => {
+                            self.host.version_sync.record_peer_info(&ep_str, info.clone());
+                            let cmp = compare_peer_version(
+                                &local_ver,
+                                &local_ch,
+                                &info.version,
+                                &info.channel,
+                            );
+                            match cmp {
+                                VersionCompareStatus::UpToDate if !force => {
+                                    return PeerNotifyDeliveryResult {
+                                        endpoint_id: ep_str,
+                                        name,
+                                        outcome: NotifyDeliveryOutcome::AlreadyUpToDate,
+                                        peer_version: Some(info.version),
+                                        peer_channel: Some(info.channel),
+                                        detail: Some("版本已与本机一致".into()),
+                                    };
+                                }
+                                VersionCompareStatus::Ahead => {
+                                    return PeerNotifyDeliveryResult {
+                                        endpoint_id: ep_str,
+                                        name,
+                                        outcome: NotifyDeliveryOutcome::Ahead,
+                                        peer_version: Some(info.version),
+                                        peer_channel: Some(info.channel),
+                                        detail: Some("对端版本高于本机，严禁降级".into()),
+                                    };
+                                }
+                                VersionCompareStatus::ChannelMismatch if !allow_channel_mismatch => {
+                                    return PeerNotifyDeliveryResult {
+                                        endpoint_id: ep_str,
+                                        name,
+                                        outcome: NotifyDeliveryOutcome::ChannelMismatch,
+                                        peer_version: Some(info.version.clone()),
+                                        peer_channel: Some(info.channel.clone()),
+                                        detail: Some(format!(
+                                            "通道不一致（本机 {local_ch}，对端 {}）；可改用对应通道版本或传 --allow-channel-mismatch 仅作提醒",
+                                            info.channel
+                                        )),
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(None) => {
+                            return PeerNotifyDeliveryResult {
+                                endpoint_id: ep_str,
+                                name,
+                                outcome: NotifyDeliveryOutcome::UnsupportedLegacy,
+                                peer_version: None,
+                                peer_channel: None,
+                                detail: Some(cli_update_hint_for(&platform, None, &local_ch, false)),
+                            };
+                        }
+                        Err(e) => {
+                            return PeerNotifyDeliveryResult {
+                                endpoint_id: ep_str,
+                                name,
+                                outcome: NotifyDeliveryOutcome::Failed,
+                                peer_version: None,
+                                peer_channel: None,
+                                detail: Some(format!("{e:#}")),
+                            };
+                        }
+                    }
+
+                    match send_version_update_notice(&conn, notice).await {
+                        Ok(None) => PeerNotifyDeliveryResult {
+                            endpoint_id: ep_str,
+                            name,
+                            outcome: NotifyDeliveryOutcome::UnsupportedLegacy,
+                            peer_version: None,
+                            peer_channel: None,
+                            detail: Some(cli_update_hint_for(&platform, None, &local_ch, false)),
+                        },
+                        Ok(Some(ack)) => {
+                            let outcome = match ack.status {
+                                VersionUpdateAckStatus::Notified => NotifyDeliveryOutcome::Notified,
+                                VersionUpdateAckStatus::AlreadyUpToDate => {
+                                    NotifyDeliveryOutcome::AlreadyUpToDate
+                                }
+                                VersionUpdateAckStatus::Dismissed => NotifyDeliveryOutcome::Dismissed,
+                                VersionUpdateAckStatus::PolicyIgnored => {
+                                    NotifyDeliveryOutcome::PolicyIgnored
+                                }
+                                VersionUpdateAckStatus::ChannelMismatch => {
+                                    NotifyDeliveryOutcome::ChannelMismatch
+                                }
+                                VersionUpdateAckStatus::RejectedNotTrusted => {
+                                    NotifyDeliveryOutcome::RejectedNotTrusted
+                                }
+                                VersionUpdateAckStatus::RateLimited => {
+                                    NotifyDeliveryOutcome::RateLimited
+                                }
+                                VersionUpdateAckStatus::RejectedInvalid => {
+                                    NotifyDeliveryOutcome::Failed
+                                }
+                            };
+                            PeerNotifyDeliveryResult {
+                                endpoint_id: ep_str,
+                                name,
+                                outcome,
+                                peer_version: (!ack.current_version.is_empty())
+                                    .then_some(ack.current_version),
+                                peer_channel: (!ack.current_channel.is_empty())
+                                    .then_some(ack.current_channel),
+                                detail: ack.detail,
+                            }
+                        }
+                        Err(e) => PeerNotifyDeliveryResult {
+                            endpoint_id: ep_str,
+                            name,
+                            outcome: NotifyDeliveryOutcome::Failed,
+                            peer_version: None,
+                            peer_channel: None,
+                            detail: Some(format!("{e:#}")),
+                        },
+                    }
+                }
+            },
+        ))
+        .await;
+
+        let mut pending_eps = BTreeSet::new();
+        let mut delivered_eps = BTreeSet::new();
+        for r in &results {
+            match r.outcome {
+                NotifyDeliveryOutcome::OfflineQueued => {
+                    pending_eps.insert(r.endpoint_id.clone());
+                }
+                NotifyDeliveryOutcome::Notified
+                | NotifyDeliveryOutcome::AlreadyUpToDate
+                | NotifyDeliveryOutcome::Ahead
+                | NotifyDeliveryOutcome::Dismissed
+                | NotifyDeliveryOutcome::PolicyIgnored => {
+                    delivered_eps.insert(r.endpoint_id.clone());
+                }
+                _ => {}
+            }
+        }
+        if queue_offline || !delivered_eps.is_empty() {
+            let _ = self.host.version_sync.record_queued_fleet_notice(
+                notice_id,
+                sender_role,
+                sanitized_msg,
+                force,
+                allow_channel_mismatch,
+                pending_eps,
+                delivered_eps,
+            );
+        }
+
+        Ok(results)
+    }
+
+    async fn deliver_queued_notice_to_peer(&self, ep_id: EndpointId, conn: Connection) {
+        use crate::presence::{ask_version_info, send_version_update_notice};
+        use crate::version_sync::{
+            VersionCompareStatus, VersionUpdateAckStatus, VersionUpdateNotice, compare_peer_version,
+        };
+
+        let ep_str = ep_id.to_string();
+        let Some(queued) = self.host.version_sync.take_due_offline_notice_for(&ep_str) else {
+            return;
+        };
+        if !self.host.trust.contains(&ep_id) || self.external_sync.is_peer_revoked(&ep_str) {
+            self.host.version_sync.mark_queued_delivered(&ep_str, true);
+            return;
+        }
+        match ask_version_info(&conn).await {
+            Ok(Some(info)) => {
+                self.host.version_sync.record_peer_info(&ep_str, info.clone());
+                let cmp = compare_peer_version(
+                    &queued.target_version,
+                    &queued.target_channel,
+                    &info.version,
+                    &info.channel,
+                );
+                if cmp == VersionCompareStatus::Ahead
+                    || (cmp == VersionCompareStatus::UpToDate && !queued.force)
+                {
+                    self.host.version_sync.mark_queued_delivered(&ep_str, false);
+                    return;
+                }
+                if cmp == VersionCompareStatus::ChannelMismatch && !queued.allow_channel_mismatch {
+                    self.host.version_sync.mark_queued_delivered(&ep_str, true);
+                    return;
+                }
+                let notice = VersionUpdateNotice {
+                    notice_id: queued.notice_id,
+                    sender_endpoint_id: self.id().to_string(),
+                    sender_name: self.me.name.clone(),
+                    sender_role: queued.sender_role,
+                    target_version: queued.target_version,
+                    target_channel: queued.target_channel,
+                    message: queued.message,
+                    sent_at: now_secs(),
+                    force: queued.force,
+                    allow_channel_mismatch: queued.allow_channel_mismatch,
+                };
+                if let Ok(Some(ack)) = send_version_update_notice(&conn, notice).await
+                    && matches!(
+                        ack.status,
+                        VersionUpdateAckStatus::Notified
+                            | VersionUpdateAckStatus::AlreadyUpToDate
+                            | VersionUpdateAckStatus::Dismissed
+                            | VersionUpdateAckStatus::PolicyIgnored
+                            | VersionUpdateAckStatus::ChannelMismatch
+                    )
+                {
+                    self.host.version_sync.mark_queued_delivered(&ep_str, false);
+                }
+            }
+            Ok(None) => {
+                self.host.version_sync.mark_queued_delivered(&ep_str, true);
+            }
+            Err(_) => {}
+        }
+    }
+
+    async fn connect_presence_for_version(
+        &self,
+        ep_id: EndpointId,
+        code: &str,
+    ) -> Result<Connection, PresenceState> {
+        if let Some(conn) = self.prober.connection_for(&ep_id) {
+            return Ok(conn);
+        }
+        let ep_str = ep_id.to_string();
+        if let Some(addr) = self.external_sync.registered_peer_addr(&ep_str) {
+            return match tokio::time::timeout(
+                Duration::from_secs(6),
+                crate::presence::connect(&self.endpoint, addr),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => {
+                    self.prober.cache_connection(ep_id, conn.clone());
+                    Ok(conn)
+                }
+                Ok(Err(crate::presence::ProbeError::OldVersion)) => Err(PresenceState::OldVersion),
+                _ => Err(PresenceState::Offline),
+            };
+        }
+        if self.config.offline {
+            return Err(PresenceState::Offline);
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(6),
+            self.prober.ensure_connection(ep_id, code),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(PresenceState::Offline),
+        }
+    }
+
+    fn collect_version_candidates(
+        &self,
+        scope: crate::version_sync::FleetNotifyScope,
+    ) -> Vec<(EndpointId, String, String, String, bool, bool, bool)> {
+        use std::collections::BTreeSet;
+        let self_id = self.id();
+        let allowed_set: BTreeSet<String> =
+            self.external_sync.allowed_peer_ids().into_iter().collect();
+
+        let mut by_id: HashMap<EndpointId, (String, String, String, bool, bool)> = HashMap::new();
+        let mut upsert = |raw_id: &str, name: &str, platform: &str, code: &str, trusted: bool, paired: bool| {
+            let Ok(ep_id) = raw_id.parse::<EndpointId>() else {
+                return;
+            };
+            if ep_id == self_id {
+                return;
+            }
+            by_id
+                .entry(ep_id)
+                .and_modify(|e| {
+                    if e.0.is_empty() && !name.is_empty() {
+                        e.0 = name.to_string();
+                    }
+                    if e.1.is_empty() && !platform.is_empty() {
+                        e.1 = platform.to_string();
+                    }
+                    if e.2.is_empty() && !code.is_empty() {
+                        e.2 = code.to_string();
+                    }
+                    e.3 |= trusted;
+                    e.4 |= paired;
+                })
+                .or_insert_with(|| {
+                    (
+                        name.to_string(),
+                        platform.to_string(),
+                        code.to_string(),
+                        trusted,
+                        paired,
+                    )
+                });
+        };
+
+        for (id, dev) in self.host.trust.list() {
+            upsert(&id, &dev.name, &dev.platform, "", true, false);
+        }
+        for (id, dev) in self.host.paired.list() {
+            upsert(&id, &dev.name, &dev.platform, "", false, true);
+        }
+        for d in self.recent.list() {
+            if !self.recent.is_forgotten(&d.endpoint_id) {
+                upsert(&d.endpoint_id, &d.name, &d.platform, &d.code, false, false);
+            }
+        }
+        for (id, dev) in self.host.connected.list() {
+            if !self.recent.is_forgotten(&id) {
+                upsert(&id, &dev.name, &dev.platform, "", false, false);
+            }
+        }
+
+        let mut out = Vec::new();
+        for (ep_id, (name, platform, code, trusted, paired)) in by_id {
+            let ep_str = ep_id.to_string();
+            let in_whitelist = allowed_set.contains(&ep_str);
+            let revoked = self.external_sync.is_peer_revoked(&ep_str);
+            let keep = match scope {
+                crate::version_sync::FleetNotifyScope::Trusted => trusted && !revoked,
+                crate::version_sync::FleetNotifyScope::AnchorPeers => in_whitelist && !revoked,
+                crate::version_sync::FleetNotifyScope::AllKnown => !revoked,
+            };
+            if keep {
+                out.push((
+                    ep_id,
+                    if name.is_empty() {
+                        ep_id.fmt_short().to_string()
+                    } else {
+                        name
+                    },
+                    platform,
+                    code,
+                    trusted,
+                    paired,
+                    in_whitelist,
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
     }
 
     /// 可选子模块宿主入口
@@ -970,6 +1683,23 @@ impl Node {
             });
             host
         });
+        let runtime_mode = cfg
+            .runtime_mode
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(feature = "host") {
+                    "host".to_string()
+                } else {
+                    "mobile".to_string()
+                }
+            });
+        host.set_runtime_identity(
+            cfg.app_version.clone(),
+            &me.platform,
+            &runtime_mode,
+            cfg.portable,
+        );
         let recent = recent.unwrap_or_else(|| Arc::new(RecentStore::open(&cfg.data_dir)));
         // 老版本只有连接历史，没有“连过的设备”这份记录：把历史里的设备补进去，升级后它们反过来连本机也认得
         for d in recent.list() {

@@ -21,6 +21,7 @@ mod logging;
 mod modules;
 mod external_sync;
 mod net_fix;
+mod version_sync;
 mod web_ide;
 mod web_window;
 mod win_service;
@@ -466,6 +467,24 @@ impl HostDelegate for UiDelegate {
                 .title(format!("收到 {from_name} 发来的文件"))
                 .body(format!("{files} 个文件，{}，放在 {dir}", human_size(*total)))
                 .show();
+        }
+        if let HostEvent::VersionUpdateNotified { notice } = &ev {
+            let role_label = if notice.notice.sender_role == "anchor" {
+                "锚点机"
+            } else {
+                "主控机"
+            };
+            let _ = self
+                .app
+                .notification()
+                .builder()
+                .title(format!("{}（{role_label}）提醒更新 P2PCLI", notice.notice.sender_name))
+                .body(format!(
+                    "建议更新至 v{}（当前 v{}）。请回到 P2PCLI 确认检查更新。",
+                    notice.notice.target_version, notice.current_version_when_received
+                ))
+                .show();
+            let _ = self.app.emit("version-sync-changed", ());
         }
         let _ = self.app.emit("host-event", &ev);
     }
@@ -1015,6 +1034,8 @@ pub(crate) async fn persist_and_apply_settings(
         lan_visible: cfg!(desktop) && !s.lan_hidden,
         agent_commands: s.agent_commands.clone(),
         app_version: APP_VERSION.get().cloned(),
+        portable: portable(),
+        runtime_mode: Some(if cfg!(mobile) { "mobile" } else { "gui" }.into()),
         inbox_dir: s.inbox_dir.as_ref().map(PathBuf::from),
         ..Default::default()
     };
@@ -3046,6 +3067,8 @@ pub fn run() {
                 lan_visible: cfg!(desktop) && !settings.lan_hidden,
                 agent_commands: settings.agent_commands.clone(),
                 app_version: APP_VERSION.get().cloned(),
+                portable: portable(),
+                runtime_mode: Some(if cfg!(mobile) { "mobile" } else { "gui" }.into()),
                 inbox_dir: settings.inbox_dir.as_ref().map(PathBuf::from),
                 ..Default::default()
             };
@@ -3519,6 +3542,12 @@ pub fn run() {
             agent_quota::agent_quota_reset_breaker,
             agent_quota::agent_quota_claude_guide,
             external_sync::external_sync_rpc,
+            version_sync::version_sync_status,
+            version_sync::version_sync_fleet,
+            version_sync::version_sync_notify,
+            version_sync::version_sync_dismiss,
+            version_sync::version_sync_set_policy,
+            version_sync::version_sync_set_auto_notify,
             detect_system_proxy,
             set_autostart,
             win_service_status,

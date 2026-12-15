@@ -79,7 +79,7 @@ pub async fn run(dir: &Path) -> Result<()> {
                 let _ = out_tx.send(result(id, json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "p2pcli", "title": "P2PCLI", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": { "name": "p2pcli", "title": "P2PCLI", "version": p2pcli_core::channel::BUILD_VERSION },
                     "instructions": INSTRUCTIONS,
                 })));
             }

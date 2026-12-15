@@ -91,9 +91,10 @@ async fn run_foreground(dir: &Path, opts: DaemonRunOpts, json: bool) -> Result<(
         server: opts.server,
         no_lan: opts.no_lan,
         lan_hidden: opts.lan_hidden,
-        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        app_version: Some(p2pcli_core::channel::BUILD_VERSION.to_string()),
     };
-    let cfg = load_node_config(dir, overrides)?;
+    let mut cfg = load_node_config(dir, overrides)?;
+    cfg.runtime_mode = Some("daemon".into());
     let node = Node::start(cfg, Arc::new(HeadlessDelegate::new(policy))).await?;
     let password = opts
         .password
@@ -452,6 +453,13 @@ async fn status(dir: &Path, json: bool) -> Result<()> {
     }
 
     let (meta, info, legacy_gui) = ping_and_info(dir).await;
+    let local_ver = meta
+        .as_ref()
+        .map(|m| m.version.as_str())
+        .unwrap_or(p2pcli_core::channel::BUILD_VERSION);
+    let local_ch = p2pcli_core::version_sync::infer_channel(local_ver);
+    let pending_notice =
+        p2pcli_core::version_sync::read_pending_notice_from_disk(dir, local_ver, local_ch);
     let mode_str = if legacy_gui {
         "gui_legacy"
     } else {
@@ -469,6 +477,7 @@ async fn status(dir: &Path, json: bool) -> Result<()> {
                 "mode": mode_str,
                 "meta": meta,
                 "info": info,
+                "pending_update_notice": pending_notice,
                 "data_dir": dir.display().to_string(),
                 "log_path": log.display().to_string(),
             })
@@ -486,6 +495,12 @@ async fn status(dir: &Path, json: bool) -> Result<()> {
         println!("  数据目录：{}", dir.display());
         if mode_str == "daemon" {
             println!("  日志：{}", log.display());
+        }
+        if let Some(n) = pending_notice {
+            println!(
+                "  ⚠ 版本更新提醒：{}（{}）建议升级到 v{}（运行 `p2pcli update status` 或 `p2pcli update apply`）",
+                n.notice.sender_name, n.notice.sender_role, n.notice.target_version
+            );
         }
     }
     Ok(())

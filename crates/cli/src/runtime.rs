@@ -145,10 +145,11 @@ pub async fn get_or_start_standalone_node(data_dir: &Path) -> Result<Arc<Node>> 
         old.shutdown().await;
     }
     let overrides = HeadlessOverrides {
-        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        app_version: Some(p2pcli_core::channel::BUILD_VERSION.to_string()),
         ..Default::default()
     };
-    let cfg = load_node_config(data_dir, overrides)?;
+    let mut cfg = load_node_config(data_dir, overrides)?;
+    cfg.runtime_mode = Some("cli".into());
     let delegate = Arc::new(HeadlessDelegate::new(ApprovePolicy::Deny));
     let node = Node::start(cfg, delegate).await?;
     *guard = Some((data_dir.to_path_buf(), node.clone()));

@@ -124,6 +124,10 @@ pub enum HostEvent {
         dir: String,
         paths: Vec<String>,
     },
+    /// 收到来自受信锚点机／主控机的版本更新提示（AME-2010）
+    VersionUpdateNotified {
+        notice: crate::version_sync::ReceivedVersionNotice,
+    },
 }
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -365,6 +369,8 @@ pub struct Host {
     pub modules: Arc<crate::modules::ModuleHost>,
     /// 跨机 Agent 配额总览服务（仅在 `ModuleId::AgentQuota` 启用后工作）
     pub agent_quota: Arc<crate::agent_quota::AgentQuotaService>,
+    /// 机群版本一致性与更新通知管理器（AME-2010）
+    pub version_sync: Arc<crate::version_sync::VersionSyncManager>,
 }
 
 impl Host {
@@ -385,6 +391,14 @@ impl Host {
         let modules = Arc::new(crate::modules::ModuleHost::open(data_dir));
         let agent_quota = crate::agent_quota::AgentQuotaService::new(data_dir, local_key, me.clone());
         modules.register_hook(crate::modules::ModuleId::AgentQuota, agent_quota.clone());
+        let default_mode = if cfg!(feature = "host") { "host" } else { "mobile" };
+        let version_sync = Arc::new(crate::version_sync::VersionSyncManager::open(
+            data_dir,
+            me.version.clone(),
+            &me.platform,
+            default_mode,
+            false,
+        ));
         #[cfg(feature = "host")]
         let friend_relay = {
             let local_ep: EndpointId = local_key
@@ -431,7 +445,19 @@ impl Host {
             friend_relay,
             modules,
             agent_quota,
+            version_sync,
         }
+    }
+
+    pub fn set_runtime_identity(
+        &self,
+        version: Option<String>,
+        platform: &str,
+        mode: &str,
+        portable: bool,
+    ) {
+        self.version_sync
+            .set_runtime_identity(version, platform, mode, portable);
     }
 
     /// 挂上远程画面的平台实现
@@ -874,6 +900,43 @@ impl Host {
                         }
                     }
                     PresenceReq::ModuleProbe { .. } => PresenceResp::NotPaired,
+                    PresenceReq::VersionInfo
+                        if host.trust.contains(&remote) || host.paired.contains(&remote) =>
+                    {
+                        let sync_role = host
+                            .node()
+                            .and_then(|n| n.external_sync.role_string_if_enabled());
+                        PresenceResp::VersionInfo {
+                            info: host.version_sync.local_info(sync_role),
+                        }
+                    }
+                    PresenceReq::VersionInfo => PresenceResp::NotPaired,
+                    PresenceReq::VersionUpdateNotice { notice } if host.trust.contains(&remote) => {
+                        let trusted_name = host.trust.get(&owner).map(|d| d.name);
+                        let is_revoked = host
+                            .node()
+                            .is_some_and(|n| n.external_sync.is_peer_revoked(&owner));
+                        let (ack, received) = host.version_sync.receive_notice(
+                            &owner,
+                            trusted_name.as_deref(),
+                            notice,
+                            is_revoked,
+                        );
+                        if let Some(received) = received {
+                            host.delegate
+                                .event(HostEvent::VersionUpdateNotified { notice: received });
+                        }
+                        PresenceResp::VersionUpdateAck { ack }
+                    }
+                    PresenceReq::VersionUpdateNotice { .. } if host.paired.contains(&remote) => {
+                        PresenceResp::VersionUpdateAck {
+                            ack: crate::version_sync::VersionUpdateAck::rejected_not_trusted(
+                                &host.version_sync.local_info(None),
+                                "仅接受受信（trust）设备的版本更新通知，普通配对设备无权推送",
+                            ),
+                        }
+                    }
+                    PresenceReq::VersionUpdateNotice { .. } => PresenceResp::NotPaired,
                 };
                 if write_json(&mut send, &resp).await.is_ok() {
                     let _ = send.finish();

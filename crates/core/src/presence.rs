@@ -71,6 +71,13 @@ pub enum PresenceReq {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<serde_json::Value>,
     },
+    /// 查询对方正在运行的 P2PCLI 版本、发布通道与更新通知策略（AME-2010）。
+    /// 旧版本不认此请求会直接关流，问的一方视为旧版未支持。
+    VersionInfo,
+    /// 锚点机／主控机向受信子设备推送版本更新通知（仅传版本号与通道等提示信息）。
+    VersionUpdateNotice {
+        notice: crate::version_sync::VersionUpdateNotice,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -114,6 +121,14 @@ pub enum PresenceResp {
         available: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<serde_json::Value>,
+    },
+    /// 回 [`PresenceReq::VersionInfo`]：对端版本与通道详情
+    VersionInfo {
+        info: crate::version_sync::PeerVersionInfo,
+    },
+    /// 回 [`PresenceReq::VersionUpdateNotice`]：接收端回执
+    VersionUpdateAck {
+        ack: crate::version_sync::VersionUpdateAck,
     },
 }
 
@@ -358,6 +373,43 @@ pub async fn ask_module_probe(
     )
 }
 
+/// 在探测连接上查询对方软件版本与发布通道；旧版本不认该请求时返回 `Ok(None)`，未配对返回 `Ok(None)`。
+pub async fn ask_version_info(
+    conn: &Connection,
+) -> Result<Option<crate::version_sync::PeerVersionInfo>> {
+    match ask_presence(conn, &PresenceReq::VersionInfo, REQUEST_TIMEOUT).await? {
+        None | Some(PresenceResp::NotPaired) => Ok(None),
+        Some(PresenceResp::VersionInfo { info }) => Ok(Some(info)),
+        Some(other) => Err(anyhow!("对方回了意外的版本响应：{other:?}")),
+    }
+}
+
+/// 向受信子设备发送纯通告型版本更新通知；旧版本不认该请求时返回 `Ok(None)`。
+pub async fn send_version_update_notice(
+    conn: &Connection,
+    notice: crate::version_sync::VersionUpdateNotice,
+) -> Result<Option<crate::version_sync::VersionUpdateAck>> {
+    match ask_presence(
+        conn,
+        &PresenceReq::VersionUpdateNotice { notice },
+        REQUEST_TIMEOUT,
+    )
+    .await?
+    {
+        None => Ok(None),
+        Some(PresenceResp::VersionUpdateAck { ack }) => Ok(Some(ack)),
+        Some(PresenceResp::NotPaired) => Ok(Some(crate::version_sync::VersionUpdateAck {
+            status: crate::version_sync::VersionUpdateAckStatus::RejectedNotTrusted,
+            current_version: String::new(),
+            current_channel: String::new(),
+            portable: false,
+            mode: String::new(),
+            detail: Some("对方未将本机加入配对或受信名单".into()),
+        })),
+        Some(other) => Err(anyhow!("对方回了意外的通知回执：{other:?}")),
+    }
+}
+
 /// 线路上对方的地址是不是局域网地址（私有 IPv4、链路本地、IPv6 唯一本地）：同一局域网里测本机的外网地址不算数，
 /// 路由器可能直接绕回来放行，外面的人照样进不来
 fn remote_is_local(remote: &str) -> bool {
@@ -420,6 +472,8 @@ pub struct Prober {
     /// 用户手动刷新过、下一轮要请对方重新截壁纸的设备
     wallpaper_fresh: Mutex<std::collections::HashSet<EndpointId>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// 当设备在线探测成功时回调（供离线排队的版本通知自动补发）
+    on_peer_online: Mutex<Option<Arc<dyn Fn(EndpointId, Connection) + Send + Sync>>>,
     /// 建的时候所在的 tokio 运行时。界面上点“刷新状态”是同步命令，跑在主线程上，
     /// 那里没有运行时，直接 tokio::spawn 会 panic，Windows 上整个软件闪退
     runtime: tokio::runtime::Handle,
@@ -446,8 +500,16 @@ impl Prober {
             wallpaper_checked: Default::default(),
             wallpaper_fresh: Default::default(),
             tasks: Mutex::new(Vec::new()),
+            on_peer_online: Mutex::new(None),
             runtime: tokio::runtime::Handle::current(),
         })
+    }
+
+    pub fn set_on_peer_online(
+        &self,
+        cb: Option<Arc<dyn Fn(EndpointId, Connection) + Send + Sync>>,
+    ) {
+        *self.on_peer_online.lock().unwrap() = cb;
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -615,6 +677,7 @@ impl Prober {
         }
 
         let mut wallpaper_conn = None;
+        let mut online_conn = None;
         let seen = match self.connection(id, &code).await {
             Ok(conn) => match ask_sessions(&conn).await {
                 Ok(sessions) => {
@@ -626,6 +689,7 @@ impl Prober {
                     if sessions.is_some() {
                         wallpaper_conn = Some(conn.clone());
                     }
+                    online_conn = Some(conn.clone());
                     Seen {
                         state: PresenceState::Online,
                         path: Some(path::current(&conn)),
@@ -653,6 +717,11 @@ impl Prober {
             }
         }
         self.record(id, seen);
+        if let Some(conn) = online_conn
+            && let Some(cb) = self.on_peer_online.lock().unwrap().as_ref().cloned()
+        {
+            cb(id, conn);
+        }
         if let Some(conn) = wallpaper_conn {
             self.refresh_wallpaper(id, &conn).await;
         }

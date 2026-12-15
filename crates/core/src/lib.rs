@@ -71,6 +71,7 @@ pub mod skill;
 pub mod ticket;
 pub mod v6;
 pub mod vdd;
+pub mod version_sync;
 pub mod web_ide;
 pub mod web_window;
 

@@ -39,6 +39,20 @@ pub const fn is_canary() -> bool {
     matches!(current(), ReleaseChannel::Canary)
 }
 
+/// 稳定的小写通道名称（`"stable"` / `"canary"`）。
+pub const fn channel_name(channel: ReleaseChannel) -> &'static str {
+    match channel {
+        ReleaseChannel::Stable => "stable",
+        ReleaseChannel::Canary => "canary",
+    }
+}
+
+/// 当前构建通道名称（`"stable"` / `"canary"`）。
+pub const CHANNEL_NAME: &str = channel_name(current());
+
+/// 当前构建注入的应用真实版本号（来自 `P2PCLI_APP_VERSION` / `CANARY_VERSION_OVERRIDE` / `tauri.conf.json`）。
+pub const BUILD_VERSION: &str = env!("P2PCLI_BUILD_VERSION");
+
 /// 应用显示名称（窗口标题、托盘提示与桌面启动项名称）。
 pub const fn app_name(channel: ReleaseChannel) -> &'static str {
     match channel {
@@ -272,5 +286,14 @@ mod tests {
         assert!(!default_ai_hint_auto(ReleaseChannel::Canary));
         assert!(!should_auto_install_global_entries(ReleaseChannel::Canary, false));
         assert!(!should_auto_install_global_entries(ReleaseChannel::Canary, true));
+    }
+
+    #[test]
+    fn build_version_and_channel_name_are_valid() {
+        assert!(!BUILD_VERSION.trim().is_empty());
+        assert_ne!(BUILD_VERSION, "0.1.0");
+        assert!(crate::version_sync::SemVer::parse(BUILD_VERSION).is_ok());
+        assert_eq!(channel_name(ReleaseChannel::Stable), "stable");
+        assert_eq!(channel_name(ReleaseChannel::Canary), "canary");
     }
 }

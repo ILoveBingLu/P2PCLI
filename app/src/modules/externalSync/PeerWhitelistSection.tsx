@@ -1,14 +1,70 @@
 import { useEffect, useState } from "react";
-import { ArrowDownToLine, ArrowUpFromLine, Check, RefreshCw, Send, ShieldCheck, Users } from "lucide-react";
+import { ArrowDownToLine, ArrowUpFromLine, BellRing, Check, LoaderCircle, RefreshCw, Send, ShieldCheck, Users } from "lucide-react";
 import { Switch } from "@heroui/react";
-import type { PeerDistributeResult, SyncPeerView, SyncRole, SyncStatusView } from "@/api";
+import {
+  api,
+  type FleetPeerVersionView,
+  type PeerDistributeResult,
+  type SyncPeerView,
+  type SyncRole,
+  type SyncStatusView,
+  type VersionCompareStatus,
+} from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { toast } from "@/components/ui/toast";
 import { t } from "@/i18n";
+
+function versionBadge(status?: VersionCompareStatus | null, version?: string | null) {
+  if (!status && !version) return null;
+  if (status === "up_to_date") {
+    return (
+      <Badge variant="success" className="font-mono">
+        {version ? `v${version} · ` : ""}
+        {t("版本一致")}
+      </Badge>
+    );
+  }
+  if (status === "behind") {
+    return (
+      <Badge variant="warning" className="font-mono">
+        {version ? `v${version} · ` : ""}
+        {t("版本落后")}
+      </Badge>
+    );
+  }
+  if (status === "ahead") {
+    return (
+      <Badge variant="secondary" className="font-mono">
+        {version ? `v${version} · ` : ""}
+        {t("版本更高")}
+      </Badge>
+    );
+  }
+  if (status === "channel_mismatch") {
+    return (
+      <Badge variant="warning" className="font-mono">
+        {version ? `v${version} · ` : ""}
+        {t("通道不同")}
+      </Badge>
+    );
+  }
+  if (status === "unsupported_legacy") {
+    return <Badge variant="warning">{t("旧版未支持")}</Badge>;
+  }
+  if (version) {
+    return (
+      <Badge variant="outline" className="font-mono">
+        v{version}
+      </Badge>
+    );
+  }
+  return null;
+}
 
 export function PeerWhitelistSection({
   status,
@@ -36,10 +92,72 @@ export function PeerWhitelistSection({
   onRefreshPeers: () => Promise<void>;
 }) {
   const [anchorInput, setAnchorInput] = useState(status.anchor_endpoint_id ?? "");
+  const [fleetVersions, setFleetVersions] = useState<Record<string, FleetPeerVersionView>>({});
+  const [versionScanning, setVersionScanning] = useState(false);
+  const [versionNotifying, setVersionNotifying] = useState(false);
+  const [notifyingTarget, setNotifyingTarget] = useState<string | null>(null);
 
   useEffect(() => {
     setAnchorInput(status.anchor_endpoint_id ?? "");
   }, [status.anchor_endpoint_id]);
+
+  const checkWhitelistVersions = async () => {
+    setVersionScanning(true);
+    try {
+      const payload = await api.versionSyncFleet("anchor_peers");
+      const next: Record<string, FleetPeerVersionView> = {};
+      for (const p of payload.peers) {
+        next[p.endpoint_id] = p;
+      }
+      setFleetVersions(next);
+      await onRefreshPeers();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setVersionScanning(false);
+    }
+  };
+
+  const notifyWhitelistVersions = async (targetEp?: string | null) => {
+    if (targetEp) {
+      setNotifyingTarget(targetEp);
+    } else {
+      setVersionNotifying(true);
+    }
+    try {
+      const res = await api.versionSyncNotify({
+        target: targetEp ?? null,
+        scope: "anchor_peers",
+        force: Boolean(targetEp),
+        queueOffline: true,
+      });
+      const sent = res.results.filter((r) => r.outcome === "notified").length;
+      const queued = res.results.filter((r) => r.outcome === "offline_queued").length;
+      if (targetEp && res.results[0]) {
+        const first = res.results[0];
+        toast.success(
+          first.outcome === "notified"
+            ? t("已向 {{name}} 推送版本更新提醒", { name: first.name })
+            : first.detail || first.outcome,
+        );
+      } else if (res.results.length === 0) {
+        toast.notice(t("白名单中暂无可推送的成员设备"));
+      } else {
+        toast.success(
+          t("版本提醒已处理：已送达 {{sent}} 台，离线排队 {{queued}} 台", {
+            sent,
+            queued,
+          }),
+        );
+      }
+      await checkWhitelistVersions();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setVersionNotifying(false);
+      setNotifyingTarget(null);
+    }
+  };
 
   const roleCard = (
     role: SyncRole,
@@ -164,6 +282,38 @@ export function PeerWhitelistSection({
             <Send data-icon="inline-start" />
             {t("分发至全部白名单设备 (distribute)")}
           </Button>
+          {status.role === "anchor" && (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                isDisabled={busy || versionScanning}
+                onPress={() => void checkWhitelistVersions()}
+              >
+                {versionScanning ? (
+                  <LoaderCircle data-icon="inline-start" className="animate-spin" />
+                ) : (
+                  <RefreshCw data-icon="inline-start" />
+                )}
+                {t("检测白名单版本")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                isDisabled={busy || versionNotifying || versionScanning}
+                onPress={() => void notifyWhitelistVersions(null)}
+              >
+                {versionNotifying ? (
+                  <LoaderCircle data-icon="inline-start" className="animate-spin" />
+                ) : (
+                  <BellRing data-icon="inline-start" />
+                )}
+                {t("向落后白名单设备推送更新通知")}
+              </Button>
+            </>
+          )}
         </div>
 
         {lastDistribute.length > 0 && (
@@ -196,16 +346,21 @@ export function PeerWhitelistSection({
               {t("暂无已配对或受信设备；先通过 P2PCLI 配对连接设备后，可在此精确勾选允许同步的成员。")}
             </p>
           ) : (
-            peers.map((p) => (
+            peers.map((p) => {
+              const liveVer = fleetVersions[p.endpoint_id];
+              const peerVer = liveVer?.version ?? p.app_version;
+              const peerStatus = liveVer?.status ?? p.version_status;
+              return (
               <div
                 key={p.endpoint_id}
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted-surface/30 p-3"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-row flex-wrap items-center gap-1.5">
                     <span className="text-xs font-medium">{p.name}</span>
                     <Badge variant="outline">{p.platform}</Badge>
                     {p.online && <Badge variant="success">{t("在线")}</Badge>}
+                    {versionBadge(peerStatus, peerVer)}
                     {p.enrolled ? (
                       <Badge variant="secondary">
                         <ShieldCheck className="mr-1 size-3" />
@@ -221,6 +376,18 @@ export function PeerWhitelistSection({
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
+                  {status.role === "anchor" && p.allowed_for_p2p && !p.revoked && peerStatus === "behind" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      isDisabled={busy || notifyingTarget === p.endpoint_id}
+                      onPress={() => void notifyWhitelistVersions(p.endpoint_id)}
+                    >
+                      <BellRing data-icon="inline-start" />
+                      {t("提醒更新")}
+                    </Button>
+                  )}
                   {!p.revoked && (
                     <Button
                       type="button"
@@ -234,7 +401,8 @@ export function PeerWhitelistSection({
                   )}
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </CardContent>

@@ -578,6 +578,137 @@ export interface SyncPeerView {
   enrolled: boolean;
   revoked: boolean;
   fingerprint: string;
+  app_version?: string | null;
+  app_channel?: string | null;
+  version_status?: VersionCompareStatus | null;
+}
+
+export type UpdateNoticePolicy = "notify" | "ignore";
+
+export type VersionCompareStatus =
+  | "up_to_date"
+  | "behind"
+  | "ahead"
+  | "channel_mismatch"
+  | "unsupported_legacy"
+  | "offline"
+  | "unknown";
+
+export type FleetNotifyScope = "trusted" | "anchor_peers" | "all_known";
+
+export type NotifyDeliveryOutcome =
+  | "notified"
+  | "already_up_to_date"
+  | "ahead"
+  | "dismissed"
+  | "policy_ignored"
+  | "channel_mismatch"
+  | "rejected_not_trusted"
+  | "rate_limited"
+  | "unsupported_legacy"
+  | "offline_queued"
+  | "offline_skipped"
+  | "failed";
+
+export interface PeerVersionInfo {
+  version: string;
+  channel: string;
+  platform: string;
+  arch: string;
+  mode: string;
+  portable: boolean;
+  proto_version: number;
+  update_policy: UpdateNoticePolicy;
+  sync_role?: string | null;
+}
+
+export interface VersionUpdateNotice {
+  notice_id: string;
+  sender_endpoint_id: string;
+  sender_name: string;
+  sender_role: string;
+  target_version: string;
+  target_channel: string;
+  message?: string | null;
+  sent_at: number;
+  force: boolean;
+  allow_channel_mismatch: boolean;
+}
+
+export interface ReceivedVersionNotice {
+  notice: VersionUpdateNotice;
+  received_at: number;
+  current_version_when_received: string;
+  channel_mismatch: boolean;
+  release_page_url: string;
+  cli_install_hint: string;
+}
+
+export interface QueuedFleetNotice {
+  notice_id: string;
+  target_version: string;
+  target_channel: string;
+  sender_role: string;
+  message?: string | null;
+  force: boolean;
+  allow_channel_mismatch: boolean;
+  created_at: number;
+  expires_at: number;
+  pending_endpoints: string[];
+  delivered_endpoints: string[];
+}
+
+export interface FleetPeerVersionView {
+  endpoint_id: string;
+  name: string;
+  platform: string;
+  trusted: boolean;
+  paired: boolean;
+  online: boolean;
+  in_sync_whitelist: boolean;
+  version?: string | null;
+  channel?: string | null;
+  arch?: string | null;
+  mode?: string | null;
+  portable?: boolean | null;
+  sync_role?: string | null;
+  update_policy?: UpdateNoticePolicy | null;
+  status: VersionCompareStatus;
+  queued_for_delivery: boolean;
+  manual_update_hint?: string | null;
+}
+
+export interface PeerNotifyDeliveryResult {
+  endpoint_id: string;
+  name: string;
+  outcome: NotifyDeliveryOutcome;
+  peer_version?: string | null;
+  peer_channel?: string | null;
+  detail?: string | null;
+}
+
+export interface VersionSyncStatusView {
+  local_version: string;
+  local_channel: string;
+  local_mode: string;
+  portable: boolean;
+  release_page_url: string;
+  receive_policy: UpdateNoticePolicy;
+  auto_notify_peers: boolean;
+  last_announced_version?: string | null;
+  pending_notice?: ReceivedVersionNotice | null;
+  queued_fleet_notice?: QueuedFleetNotice | null;
+  dismissed_versions: string[];
+}
+
+export interface FleetVersionsPayload {
+  local: PeerVersionInfo;
+  peers: FleetPeerVersionView[];
+}
+
+export interface VersionNotifyPayload {
+  results: PeerNotifyDeliveryResult[];
+  status: VersionSyncStatusView;
 }
 
 export interface PeerDistributeResult {
@@ -1256,7 +1387,8 @@ export type HostEvent =
   | { type: "connected"; session: number; remote: string; name: string; platform: string; trusted: boolean }
   | { type: "disconnected"; session: number }
   | { type: "terminal_opened"; session: number }
-  | { type: "terminal_closed"; session: number };
+  | { type: "terminal_closed"; session: number }
+  | { type: "version_update_notified"; notice: ReceivedVersionNotice };
 
 export type TermStatus = { type: "exited"; code: number | null } | { type: "closed"; reason: string | null };
 
@@ -2432,6 +2564,31 @@ export const api = {
   agentQuotaClaudeGuide: () =>
     invoke<ClaudeStatusLineGuide>("agent_quota_claude_guide"),
   externalSyncRpc: (request: SyncRpcRequest) => invoke<SyncRpcResponse>("external_sync_rpc", { request }),
+  versionSyncStatus: () => invoke<VersionSyncStatusView>("version_sync_status"),
+  versionSyncFleet: (scope?: FleetNotifyScope | null) =>
+    invoke<FleetVersionsPayload>("version_sync_fleet", { scope: scope ?? null }),
+  versionSyncNotify: (opts: {
+    target?: string | null;
+    scope?: FleetNotifyScope | null;
+    message?: string | null;
+    force?: boolean;
+    allowChannelMismatch?: boolean;
+    queueOffline?: boolean;
+  }) =>
+    invoke<VersionNotifyPayload>("version_sync_notify", {
+      target: opts.target ?? null,
+      scope: opts.scope ?? null,
+      message: opts.message ?? null,
+      force: opts.force ?? false,
+      allowChannelMismatch: opts.allowChannelMismatch ?? false,
+      queueOffline: opts.queueOffline ?? true,
+    }),
+  versionSyncDismiss: (version?: string | null) =>
+    invoke<VersionSyncStatusView>("version_sync_dismiss", { version: version ?? null }),
+  versionSyncSetPolicy: (policy: UpdateNoticePolicy) =>
+    invoke<VersionSyncStatusView>("version_sync_set_policy", { policy }),
+  versionSyncSetAutoNotify: (enabled: boolean) =>
+    invoke<VersionSyncStatusView>("version_sync_set_auto_notify", { enabled }),
   restart: () => invoke("restart"),
 };
 

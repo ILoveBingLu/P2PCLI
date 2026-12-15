@@ -94,6 +94,10 @@ pub enum ShellClientMsg {
     Close,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -216,6 +220,41 @@ pub enum Request {
     /// 外置加密同步与自托管二次验证指令（AME-1997）
     SyncCommand {
         request: crate::external_sync::SyncRpcRequest,
+    },
+    /// 查询本机与机群版本更新状态（AME-2010）
+    VersionStatus,
+    /// 巡检机群设备当前运行的版本与一致性状态
+    VersionFleet {
+        #[serde(default)]
+        scope: crate::version_sync::FleetNotifyScope,
+    },
+    /// 向单台或一组受信子设备推送版本更新通知
+    VersionNotify {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default)]
+        scope: crate::version_sync::FleetNotifyScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_channel_mismatch: bool,
+        #[serde(default = "default_true")]
+        queue_offline: bool,
+    },
+    /// 忽略当前待处理或指定版本的更新通知
+    VersionDismiss {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+    /// 设置本机接收更新通知的策略（notify / ignore）
+    VersionSetPolicy {
+        policy: crate::version_sync::UpdateNoticePolicy,
+    },
+    /// 设置本机升版后是否自动通知落后子设备
+    VersionSetAutoNotify {
+        enabled: bool,
     },
     /// 列出对方（或本机）已安装的 CLI AI
     Agents {
@@ -342,6 +381,17 @@ pub enum Reply {
     },
     SyncResult {
         response: crate::external_sync::SyncRpcResponse,
+    },
+    VersionStatus {
+        status: crate::version_sync::VersionSyncStatusView,
+    },
+    VersionFleet {
+        local: crate::version_sync::PeerVersionInfo,
+        peers: Vec<crate::version_sync::FleetPeerVersionView>,
+    },
+    VersionNotifyResult {
+        results: Vec<crate::version_sync::PeerNotifyDeliveryResult>,
+        status: crate::version_sync::VersionSyncStatusView,
     },
     Agents { agents: Vec<crate::launchers::InstalledAgent> },
     Diagnose { diagnosis: serde_json::Value },
@@ -528,7 +578,7 @@ impl ServerContext {
                 .me
                 .version
                 .clone()
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                .unwrap_or_else(|| crate::channel::BUILD_VERSION.to_string()),
             data_dir: node.config().data_dir.display().to_string(),
         }
     }
@@ -894,6 +944,71 @@ async fn handle_with_ctx<S: AsyncRead + AsyncWrite + Unpin>(stream: S, ctx: Serv
                 .handle_rpc(request)
                 .await
                 .map(|response| Reply::SyncResult { response });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::VersionStatus => {
+            send(
+                &mut w,
+                &Reply::VersionStatus {
+                    status: node.host.version_sync.status(),
+                },
+            )
+            .await?;
+        }
+        Request::VersionFleet { scope } => {
+            let local = node
+                .host
+                .version_sync
+                .local_info(node.external_sync.role_string_if_enabled());
+            let peers = node.fleet_versions(scope).await;
+            send(&mut w, &Reply::VersionFleet { local, peers }).await?;
+        }
+        Request::VersionNotify {
+            target,
+            scope,
+            message,
+            force,
+            allow_channel_mismatch,
+            queue_offline,
+        } => {
+            let reply = node
+                .push_version_update_notice(
+                    target,
+                    scope,
+                    message,
+                    force,
+                    allow_channel_mismatch,
+                    queue_offline,
+                )
+                .await
+                .map(|results| Reply::VersionNotifyResult {
+                    results,
+                    status: node.host.version_sync.status(),
+                });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::VersionDismiss { version } => {
+            let reply = node
+                .host
+                .version_sync
+                .dismiss_pending(version)
+                .map(|status| Reply::VersionStatus { status });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::VersionSetPolicy { policy } => {
+            let reply = node
+                .host
+                .version_sync
+                .set_receive_policy(policy)
+                .map(|status| Reply::VersionStatus { status });
+            send(&mut w, &reply_or_error(reply)).await?;
+        }
+        Request::VersionSetAutoNotify { enabled } => {
+            let reply = node
+                .host
+                .version_sync
+                .set_auto_notify_peers(enabled)
+                .map(|status| Reply::VersionStatus { status });
             send(&mut w, &reply_or_error(reply)).await?;
         }
         Request::Agents { target, refresh } => {

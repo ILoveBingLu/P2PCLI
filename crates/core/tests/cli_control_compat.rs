@@ -362,3 +362,202 @@ fn agent_quota_control_messages_roundtrip() {
         Reply::QuotaOverview { overview } if !overview.module_enabled
     ));
 }
+
+#[test]
+fn version_sync_wire_and_control_roundtrip() {
+    use p2pcli_core::external_sync::SyncPeerView;
+    use p2pcli_core::presence::{PresenceReq, PresenceResp};
+    use p2pcli_core::version_sync::{
+        FleetNotifyScope, FleetPeerVersionView, NotifyDeliveryOutcome, PeerNotifyDeliveryResult,
+        PeerVersionInfo, ReceivedVersionNotice, UpdateNoticePolicy, VersionCompareStatus,
+        VersionSyncStatusView, VersionUpdateAck, VersionUpdateAckStatus, VersionUpdateNotice,
+    };
+
+    // 1. Control socket Request roundtrip + legacy default values
+    for req in [
+        Request::VersionStatus,
+        Request::VersionFleet {
+            scope: FleetNotifyScope::AnchorPeers,
+        },
+        Request::VersionNotify {
+            target: Some("peer-1".into()),
+            scope: FleetNotifyScope::Trusted,
+            message: Some("upgrade now".into()),
+            force: true,
+            allow_channel_mismatch: false,
+            queue_offline: true,
+        },
+        Request::VersionDismiss {
+            version: Some("0.1.42".into()),
+        },
+        Request::VersionSetPolicy {
+            policy: UpdateNoticePolicy::Ignore,
+        },
+        Request::VersionSetAutoNotify { enabled: true },
+    ] {
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: Request = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), serde_json::to_value(&req).unwrap());
+    }
+
+    let legacy_fleet: Request = serde_json::from_str(r#"{"cmd":"version_fleet"}"#).unwrap();
+    assert!(matches!(
+        legacy_fleet,
+        Request::VersionFleet {
+            scope: FleetNotifyScope::Trusted
+        }
+    ));
+
+    let legacy_notify: Request = serde_json::from_str(r#"{"cmd":"version_notify"}"#).unwrap();
+    assert!(matches!(
+        legacy_notify,
+        Request::VersionNotify {
+            target: None,
+            scope: FleetNotifyScope::Trusted,
+            message: None,
+            force: false,
+            allow_channel_mismatch: false,
+            queue_offline: true,
+        }
+    ));
+
+    // 2. Control socket Reply roundtrip
+    let local_peer = PeerVersionInfo {
+        version: "0.1.42".into(),
+        channel: "stable".into(),
+        platform: "macos".into(),
+        arch: "aarch64".into(),
+        mode: "daemon".into(),
+        portable: false,
+        proto_version: p2pcli_core::PROTO_VERSION,
+        update_policy: UpdateNoticePolicy::Notify,
+        sync_role: Some("anchor".into()),
+    };
+    let sample_notice = VersionUpdateNotice {
+        notice_id: "vn-1".into(),
+        sender_endpoint_id: "ep-anchor".into(),
+        sender_name: "Anchor".into(),
+        sender_role: "anchor".into(),
+        target_version: "0.1.42".into(),
+        target_channel: "stable".into(),
+        message: Some("security fix".into()),
+        sent_at: 1_700_000_000,
+        force: false,
+        allow_channel_mismatch: false,
+    };
+    let sample_status = VersionSyncStatusView {
+        local_version: "0.1.41".into(),
+        local_channel: "stable".into(),
+        local_mode: "daemon".into(),
+        portable: false,
+        release_page_url: "https://example.invalid/releases".into(),
+        receive_policy: UpdateNoticePolicy::Notify,
+        auto_notify_peers: true,
+        last_announced_version: Some("0.1.41".into()),
+        pending_notice: Some(ReceivedVersionNotice {
+            notice: sample_notice.clone(),
+            received_at: 1_700_000_005,
+            current_version_when_received: "0.1.41".into(),
+            channel_mismatch: false,
+            release_page_url: "https://example.invalid/releases".into(),
+            cli_install_hint: "p2pcli update apply".into(),
+        }),
+        queued_fleet_notice: None,
+        dismissed_versions: vec!["0.1.40".into()],
+    };
+
+    for reply in [
+        Reply::VersionStatus {
+            status: sample_status.clone(),
+        },
+        Reply::VersionFleet {
+            local: local_peer.clone(),
+            peers: vec![FleetPeerVersionView {
+                endpoint_id: "ep-peer".into(),
+                name: "LinuxBox".into(),
+                platform: "linux".into(),
+                trusted: true,
+                paired: false,
+                online: true,
+                in_sync_whitelist: true,
+                version: Some("0.1.40".into()),
+                channel: Some("stable".into()),
+                arch: Some("x86_64".into()),
+                mode: Some("daemon".into()),
+                portable: Some(false),
+                sync_role: Some("peer".into()),
+                update_policy: Some(UpdateNoticePolicy::Notify),
+                status: VersionCompareStatus::Behind,
+                queued_for_delivery: false,
+                manual_update_hint: Some("p2pcli update apply".into()),
+            }],
+        },
+        Reply::VersionNotifyResult {
+            results: vec![PeerNotifyDeliveryResult {
+                endpoint_id: "ep-peer".into(),
+                name: "LinuxBox".into(),
+                outcome: NotifyDeliveryOutcome::Notified,
+                peer_version: Some("0.1.40".into()),
+                peer_channel: Some("stable".into()),
+                detail: None,
+            }],
+            status: sample_status,
+        },
+    ] {
+        let encoded = serde_json::to_string(&reply).unwrap();
+        let decoded: Reply = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), serde_json::to_value(&reply).unwrap());
+    }
+
+    // 3. ALPN_PRESENCE wire variants roundtrip
+    let p_reqs = [
+        PresenceReq::VersionInfo,
+        PresenceReq::VersionUpdateNotice {
+            notice: sample_notice,
+        },
+    ];
+    for req in p_reqs {
+        let json_str = serde_json::to_string(&req).unwrap();
+        let back: PresenceReq = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&req).unwrap());
+    }
+
+    let p_resps = [
+        PresenceResp::VersionInfo { info: local_peer },
+        PresenceResp::VersionUpdateAck {
+            ack: VersionUpdateAck {
+                status: VersionUpdateAckStatus::Notified,
+                current_version: "0.1.41".into(),
+                current_channel: "stable".into(),
+                portable: false,
+                mode: "cli".into(),
+                detail: None,
+            },
+        },
+    ];
+    for resp in p_resps {
+        let json_str = serde_json::to_string(&resp).unwrap();
+        let back: PresenceResp = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&resp).unwrap());
+    }
+
+    // 4. SyncPeerView 向后兼容（缺省新增可选版本字段时正常反序列化为 None）
+    let legacy_sync_peer: SyncPeerView = serde_json::from_str(
+        r#"{
+            "endpoint_id": "ep-legacy",
+            "name": "OldNode",
+            "platform": "linux",
+            "trusted": true,
+            "paired": true,
+            "online": true,
+            "allowed_for_p2p": true,
+            "enrolled": true,
+            "revoked": false,
+            "fingerprint": "FP1234"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_sync_peer.app_version, None);
+    assert_eq!(legacy_sync_peer.app_channel, None);
+    assert_eq!(legacy_sync_peer.version_status, None);
+}

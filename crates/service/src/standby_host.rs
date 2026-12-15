@@ -168,7 +168,8 @@ impl StandbyHost {
             lan: true,
             lan_visible: !settings.lan_hidden,
             agent_commands: settings.agent_commands,
-            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            app_version: Some(p2pcli_core::channel::BUILD_VERSION.to_string()),
+            runtime_mode: Some("service".into()),
             inbox_dir: settings.inbox_dir.map(PathBuf::from),
             ..Default::default()
         };

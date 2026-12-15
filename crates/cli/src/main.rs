@@ -25,6 +25,7 @@ mod quota;
 mod runtime;
 mod shell;
 mod sync;
+mod update;
 mod worker;
 
 /// 等对方同意超过这么久才提示，配对过的设备一般马上就收
@@ -33,7 +34,7 @@ const WAITING_HINT_AFTER: Duration = Duration::from_millis(1500);
 #[derive(Parser)]
 #[command(
     name = "p2pcli",
-    version,
+    version = p2pcli_core::channel::BUILD_VERSION,
     about = "纯命令行优先的 P2P 远控与开发协作工具：直接配对连接、管理无头守护进程、交互式终端、端口转发、远端命令执行与文件编辑"
 )]
 struct Cli {
@@ -265,6 +266,8 @@ enum Cmd {
     },
     /// 外置加密同步与自托管二次验证（S3 / GitHub PAT / WebDAV / 本地同步盘 + 单锚点 P2P 分发 + 2FA）
     Sync(sync::SyncArgs),
+    /// 锚点机／主控机机群版本一致性巡检、更新通知推送与独立 CLI 自更新
+    Update(update::UpdateArgs),
     /// 为本机检测到的命令行 AI（Claude Code / Codex / Gemini CLI / Antigravity / Qwen）管理 p2pcli 技能说明
     Skill {
         #[command(subcommand)]
@@ -357,6 +360,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Module { cmd } => module::run(&dir, cmd, cli.json).await?,
         Cmd::Quota { cmd } => quota::run(&dir, cmd, cli.json).await?,
         Cmd::Sync(args) => sync::run(&dir, args, cli.json).await?,
+        Cmd::Update(args) => update::run(&dir, args, cli.json).await?,
         Cmd::Skill { cmd } => manage::skill_cmd(cmd, cli.json)?,
         Cmd::Ssh { cmd } => manage::ssh(&dir, cmd, cli.json).await?,
         Cmd::Fs(cmd) => return fs::run(cmd, &dir, cli.json).await,

@@ -97,6 +97,18 @@ pub enum SyncCmd {
         #[command(subcommand)]
         cmd: RecoveryCmd,
     },
+    /// 向外置同步白名单中的落后子设备推送版本更新通知（AME-2010）
+    NotifyVersion {
+        /// 可选：仅推送给指定白名单成员（不填则推送全部落后成员）
+        #[arg(long)]
+        target: Option<String>,
+        /// 可选：附带一句话更新说明
+        #[arg(long)]
+        message: Option<String>,
+        /// 强制重新提醒已忽略过该版本的设备
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -353,6 +365,25 @@ async fn execute_rpc(dir: &Path, req: SyncRpcRequest) -> Result<SyncRpcResponse>
 }
 
 pub async fn run(dir: &Path, args: SyncArgs, json: bool) -> Result<()> {
+    if let SyncCmd::NotifyVersion {
+        target,
+        message,
+        force,
+    } = args.cmd
+    {
+        return crate::update::run_notify(
+            dir,
+            target,
+            true,
+            p2pcli_core::version_sync::FleetNotifyScope::AnchorPeers,
+            message,
+            force,
+            false,
+            false,
+            json,
+        )
+        .await;
+    }
     let req = match args.cmd {
         SyncCmd::Init {
             passphrase,
@@ -566,6 +597,7 @@ pub async fn run(dir: &Path, args: SyncArgs, json: bool) -> Result<()> {
         SyncCmd::Recovery { cmd } => match cmd {
             RecoveryCmd::Verify { code } => SyncRpcRequest::VerifyRecovery { code },
         },
+        SyncCmd::NotifyVersion { .. } => unreachable!(),
     };
 
     let resp = execute_rpc(dir, req).await?;

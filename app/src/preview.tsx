@@ -2199,6 +2199,68 @@ mockIPC(
         }
         return { res: "status", status: previewStatus };
       }
+      case "version_sync_status":
+        return {
+          local_version: "0.1.41",
+          local_channel: "stable",
+          local_mode: "gui",
+          portable: false,
+          release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
+          receive_policy: "notify",
+          auto_notify_peers: false,
+          last_announced_version: null,
+          pending_notice: null,
+          queued_fleet_notice: null,
+          dismissed_versions: [],
+        };
+      case "version_sync_fleet":
+        return {
+          local: {
+            version: "0.1.41",
+            channel: "stable",
+            platform: "macos",
+            arch: "aarch64",
+            mode: "gui",
+            portable: false,
+            proto_version: 2,
+            update_policy: "notify",
+            sync_role: null,
+          },
+          peers: [],
+        };
+      case "version_sync_notify":
+        return {
+          results: [],
+          status: {
+            local_version: "0.1.41",
+            local_channel: "stable",
+            local_mode: "gui",
+            portable: false,
+            release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
+            receive_policy: "notify",
+            auto_notify_peers: false,
+            last_announced_version: null,
+            pending_notice: null,
+            queued_fleet_notice: null,
+            dismissed_versions: [],
+          },
+        };
+      case "version_sync_dismiss":
+      case "version_sync_set_policy":
+      case "version_sync_set_auto_notify":
+        return {
+          local_version: "0.1.41",
+          local_channel: "stable",
+          local_mode: "gui",
+          portable: false,
+          release_page_url: "https://github.com/ILoveBingLu/P2PCLI/releases/latest",
+          receive_policy: args?.policy ?? "notify",
+          auto_notify_peers: !!args?.enabled,
+          last_announced_version: null,
+          pending_notice: null,
+          queued_fleet_notice: null,
+          dismissed_versions: [],
+        };
       default:
         return null;
     }

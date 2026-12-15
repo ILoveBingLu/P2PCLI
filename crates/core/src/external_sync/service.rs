@@ -215,6 +215,37 @@ impl ExternalSyncService {
             .insert(addr.id.to_string(), addr);
     }
 
+    pub fn registered_peer_addr(&self, endpoint_id: &str) -> Option<EndpointAddr> {
+        self.peer_addrs.lock().unwrap().get(endpoint_id).cloned()
+    }
+
+    pub fn is_anchor_active(&self) -> bool {
+        self.modules.is_enabled(EXTERNAL_SYNC_MODULE_ID)
+            && self.state.lock().unwrap().role == SyncRole::Anchor
+    }
+
+    pub fn role_string_if_enabled(&self) -> Option<String> {
+        if !self.modules.is_enabled(EXTERNAL_SYNC_MODULE_ID) {
+            return None;
+        }
+        Some(self.state.lock().unwrap().role.as_str().to_string())
+    }
+
+    pub fn is_peer_revoked(&self, endpoint_id: &str) -> bool {
+        self.modules.is_enabled(EXTERNAL_SYNC_MODULE_ID) && self.is_device_revoked(endpoint_id)
+    }
+
+    pub fn allowed_peer_ids(&self) -> Vec<String> {
+        if !self.modules.is_enabled(EXTERNAL_SYNC_MODULE_ID) {
+            return Vec::new();
+        }
+        let allowed: Vec<String> = self.state.lock().unwrap().allowed_peers.iter().cloned().collect();
+        allowed
+            .into_iter()
+            .filter(|ep| !self.is_device_revoked(ep))
+            .collect()
+    }
+
     fn require_enabled(&self) -> Result<()> {
         if !self.modules.is_enabled(EXTERNAL_SYNC_MODULE_ID) {
             bail!("可选子模块「外置加密同步与二次验证」尚未启用，请先执行 `p2pcli module enable external_sync` 或在设置页启用");
@@ -1157,11 +1188,9 @@ impl ExternalSyncService {
         let st = self.state.lock().unwrap().clone();
         let v = self.vault.lock().unwrap();
         let self_ep = self.local_endpoint_id_opt().unwrap_or_default();
-        let online_ids: BTreeSet<String> = self
-            .node
-            .read()
-            .unwrap()
-            .upgrade()
+        let node_opt = self.node.read().unwrap().upgrade();
+        let online_ids: BTreeSet<String> = node_opt
+            .as_ref()
             .map(|n| {
                 n.prober
                     .live_connections()
@@ -1170,6 +1199,8 @@ impl ExternalSyncService {
                     .collect()
             })
             .unwrap_or_default();
+        let version_sync = node_opt.as_ref().map(|n| n.host.version_sync.clone());
+        let local_info = version_sync.as_ref().map(|vs| vs.local_info(None));
 
         let mut map = BTreeMap::<String, SyncPeerView>::new();
         for (ep, dev) in self.trust.list() {
@@ -1189,6 +1220,9 @@ impl ExternalSyncService {
                     allowed_for_p2p: st.allowed_peers.contains(&ep),
                     enrolled: v.certs.contains_key(&ep),
                     revoked: v.revocations.contains_key(&ep),
+                    app_version: None,
+                    app_channel: None,
+                    version_status: None,
                 },
             );
         }
@@ -1207,6 +1241,9 @@ impl ExternalSyncService {
                 allowed_for_p2p: st.allowed_peers.contains(&ep),
                 enrolled: v.certs.contains_key(&ep),
                 revoked: v.revocations.contains_key(&ep),
+                app_version: None,
+                app_channel: None,
+                version_status: None,
             });
         }
         for (ep, cert) in &v.certs {
@@ -1224,7 +1261,24 @@ impl ExternalSyncService {
                 allowed_for_p2p: st.allowed_peers.contains(ep),
                 enrolled: true,
                 revoked: v.revocations.contains_key(ep),
+                app_version: None,
+                app_channel: None,
+                version_status: None,
             });
+        }
+        if let (Some(vs), Some(local)) = (version_sync, local_info) {
+            for peer in map.values_mut() {
+                if let Some(cached) = vs.cached_peer_info(&peer.endpoint_id) {
+                    peer.version_status = Some(crate::version_sync::compare_peer_version(
+                        &local.version,
+                        &local.channel,
+                        &cached.version,
+                        &cached.channel,
+                    ));
+                    peer.app_version = Some(cached.version);
+                    peer.app_channel = Some(cached.channel);
+                }
+            }
         }
         map.into_values().collect()
     }

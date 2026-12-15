@@ -181,6 +181,12 @@ pub struct SyncPeerView {
     pub enrolled: bool,
     pub revoked: bool,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_status: Option<crate::version_sync::VersionCompareStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { api, type UpdateProgress, type UpdateView } from "../api";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  api,
+  type HostEvent,
+  type ReceivedVersionNotice,
+  type UpdateProgress,
+  type UpdateView,
+  type VersionSyncStatusView,
+} from "../api";
 import { t } from "@/i18n";
 import { isMobile } from "@/lib/platform";
 
@@ -20,7 +29,19 @@ export function useUpdater() {
   const [installError, setInstallError] = useState<string | null>(null);
   /** 点了“稍后”的版本，这次运行里不再提示；有更新的版本照样提示 */
   const [dismissed, setDismissed] = useState<string | null>(null);
+  const [versionSync, setVersionSync] = useState<VersionSyncStatusView | null>(null);
+  const [dismissedPeer, setDismissedPeer] = useState<string | null>(null);
   const busy = useRef(false);
+
+  const refreshVersionSync = useCallback(async () => {
+    if (isMobile) return;
+    try {
+      const st = await api.versionSyncStatus();
+      setVersionSync(st);
+    } catch {
+      // 忽略预览或尚未就绪时的短暂错误
+    }
+  }, []);
 
   const check = useCallback(async () => {
     if (busy.current) return;
@@ -57,17 +78,70 @@ export function useUpdater() {
     }
   }, [update]);
 
+  const dismissPeerNotice = useCallback(async (targetVersion?: string | null) => {
+    try {
+      const next = await api.versionSyncDismiss(targetVersion ?? null);
+      setVersionSync(next);
+    } catch {
+      // 忽略
+    }
+    if (targetVersion) {
+      setDismissedPeer(targetVersion);
+    }
+  }, []);
+
   useEffect(() => {
     getVersion().then(setVersion).catch(() => {});
     // 手机上的更新走应用商店，不查
     if (isMobile) return;
+    void refreshVersionSync();
     const first = window.setTimeout(() => void check(), FIRST_CHECK_DELAY);
     const timer = window.setInterval(() => void check(), CHECK_EVERY);
+    let cancelled = false;
+    const unsubs: Promise<() => void>[] = [];
+    if (isTauri()) {
+      unsubs.push(
+        listen("version-sync-changed", () => {
+          if (!cancelled) void refreshVersionSync();
+        }),
+        listen<HostEvent>("host-event", (e) => {
+          if (cancelled) return;
+          if (e.payload.type === "version_update_notified") {
+            const received = e.payload.notice;
+            setDismissed(null);
+            setDismissedPeer(null);
+            void refreshVersionSync();
+            if (!received.channel_mismatch) {
+              void check();
+            }
+          }
+        }),
+      );
+    }
     return () => {
+      cancelled = true;
       window.clearTimeout(first);
       window.clearInterval(timer);
+      for (const p of unsubs) {
+        void p.then((fn) => fn());
+      }
     };
-  }, [check]);
+  }, [check, refreshVersionSync]);
+
+  const peerNotice: ReceivedVersionNotice | null =
+    versionSync?.pending_notice &&
+    dismissedPeer !== versionSync.pending_notice.notice.target_version
+      ? versionSync.pending_notice
+      : null;
+
+  const dismiss = useCallback(() => {
+    if (update) {
+      setDismissed(update.version);
+    }
+    if (peerNotice) {
+      void dismissPeerNotice(peerNotice.notice.target_version);
+    }
+  }, [update, peerNotice, dismissPeerNotice]);
 
   return {
     version,
@@ -80,9 +154,13 @@ export function useUpdater() {
     progress,
     check,
     install,
+    versionSync,
+    peerNotice,
+    refreshVersionSync,
+    dismissPeerNotice,
     /** 主界面要不要提示新版本 */
-    notify: !!update && (installing || dismissed !== update.version),
-    dismiss: () => update && setDismissed(update.version),
+    notify: (!!update && (installing || dismissed !== update.version)) || !!peerNotice,
+    dismiss,
   };
 }
 
