@@ -8,6 +8,8 @@ use std::path::PathBuf;
 pub(crate) const AUTOSTART_ARG: &str = "--autostart";
 const RESTART_SHOW_MARKER: &str = ".restart-show-window";
 const RESTART_SHOW_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const USER_QUIT_MARKER: &str = ".user-quit";
 
 pub(crate) fn is_autostart_arg_present<S: AsRef<str>>(args: &[S]) -> bool {
     args.iter().any(|a| a.as_ref() == AUTOSTART_ARG)
@@ -35,6 +37,21 @@ pub(crate) fn consume_restart_show_window(data_dir: &std::path::Path) -> bool {
     };
     let _ = std::fs::remove_file(&path);
     fresh
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn user_quit_marker_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join(USER_QUIT_MARKER)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mark_user_quit(data_dir: &std::path::Path) {
+    let _ = std::fs::write(user_quit_marker_path(data_dir), b"1");
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn clear_user_quit(data_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(user_quit_marker_path(data_dir));
 }
 
 /// 当 Windows 可选系统服务接管开机自启与锁屏待命时，不再写入登录用户注册表自启，避免双开冲突。
@@ -85,7 +102,16 @@ pub(crate) fn build_macos_plist_for(label: &str, exe_path: &str, silent: bool) -
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <false/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>15</integer>
+    <key>ExitTimeOut</key>
+    <integer>10</integer>
+    <key>AbandonProcessGroup</key>
+    <true/>
     <key>ProcessType</key>
     <string>Interactive</string>
 </dict>
@@ -163,6 +189,197 @@ fn launch_agent_path() -> Result<PathBuf, String> {
         .join(p2pcli_core::channel::MACOS_LAUNCH_AGENT_FILENAME))
 }
 
+#[cfg(target_os = "macos")]
+fn current_uid() -> u32 {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_managed_by_launchd() -> bool {
+    std::env::var("XPC_SERVICE_NAME").ok().as_deref()
+        == Some(p2pcli_core::channel::MACOS_LAUNCH_AGENT_LABEL)
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_job_running(uid: u32, label: &str) -> bool {
+    use std::process::Stdio;
+    let target = format!("gui/{uid}/{label}");
+    std::process::Command::new("launchctl")
+        .args(["print", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("state = running"))
+}
+
+#[cfg(target_os = "macos")]
+fn run_launchctl_quiet(args: &[&str]) {
+    use std::process::Stdio;
+    let _ = std::process::Command::new("launchctl")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn aborted_quit_recovery_script() -> &'static str {
+    r#"uid="$1"; label="$2"; plist="$3"; pid="$4"; quit_marker="$5"; delays="$6"
+child=""
+trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+i=0
+while [ "$i" -lt 50 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+for delay in $delays; do
+  sleep "$delay" &
+  child=$!
+  wait "$child" || exit 0
+  child=""
+  [ -f "$quit_marker" ] && exit 0
+  [ -f "$plist" ] || exit 0
+  if ! launchctl print "gui/$uid/$label" 2>/dev/null | grep -q "state = running"; then
+    launchctl enable "gui/$uid/$label" 2>/dev/null || true
+    launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null || true
+    launchctl kickstart "gui/$uid/$label" 2>/dev/null || true
+  fi
+done"#
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_macos_plist_if_registered(enabled: bool, silent: bool) {
+    if !enabled || cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(path) = launch_agent_path() else {
+        return;
+    };
+    if !path.is_file() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if is_ephemeral_macos_path(&exe) {
+        return;
+    }
+    let plist = build_macos_plist(&exe.to_string_lossy(), silent);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(plist.as_str()) {
+        let _ = std::fs::write(&path, plist);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_launchd_relaunch(fallback_exe: &std::path::Path) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    let Ok(plist) = launch_agent_path() else {
+        return false;
+    };
+    if !plist.is_file() {
+        return false;
+    }
+    let uid = current_uid().to_string();
+    let label = p2pcli_core::channel::MACOS_LAUNCH_AGENT_LABEL;
+    let pid = std::process::id().to_string();
+    let script = r#"uid="$1"; label="$2"; plist="$3"; pid="$4"; exe="$5"
+i=0
+while [ "$i" -lt 50 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+if [ -f "$plist" ]; then
+  launchctl bootout "gui/$uid/$label" 2>/dev/null || true
+  sleep 0.2
+  launchctl enable "gui/$uid/$label" 2>/dev/null || true
+  if launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null; then
+    launchctl kickstart "gui/$uid/$label" 2>/dev/null || true
+    exit 0
+  fi
+fi
+exec "$exe""#;
+
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        script,
+        "p2pcli-relaunch",
+        &uid,
+        label,
+        &plist.to_string_lossy(),
+        &pid,
+        &fallback_exe.to_string_lossy(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc_setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().is_ok()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_aborted_quit_recovery(data_dir: &std::path::Path) -> bool {
+    use std::process::Stdio;
+
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    let Ok(plist) = launch_agent_path() else {
+        return false;
+    };
+    if !plist.is_file() {
+        return false;
+    }
+    let quit_marker = user_quit_marker_path(data_dir);
+    if quit_marker.is_file() {
+        return false;
+    }
+    let uid = current_uid().to_string();
+    let label = p2pcli_core::channel::MACOS_LAUNCH_AGENT_LABEL;
+    let pid = std::process::id().to_string();
+
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        aborted_quit_recovery_script(),
+        "p2pcli-recover",
+        &uid,
+        label,
+        &plist.to_string_lossy(),
+        &pid,
+        &quit_marker.to_string_lossy(),
+        "25 45",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc_setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn libc_setsid() -> i32 {
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    unsafe { setsid() }
+}
+
 #[cfg(target_os = "linux")]
 fn desktop_entry_path() -> Result<PathBuf, String> {
     let cfg = std::env::var_os("XDG_CONFIG_HOME")
@@ -197,19 +414,34 @@ pub(crate) fn apply(enabled: bool, silent: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let path = launch_agent_path()?;
+        let uid = current_uid();
+        let label = p2pcli_core::channel::MACOS_LAUNCH_AGENT_LABEL;
+        let domain_target = format!("gui/{uid}/{label}");
         if !enabled {
-            match std::fs::remove_file(&path) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(format!("移除开机自启项失败：{e}")),
+            let res = match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("移除开机自启项失败：{e}")),
+            };
+            run_launchctl_quiet(&["disable", &domain_target]);
+            if !is_managed_by_launchd() {
+                run_launchctl_quiet(&["bootout", &domain_target]);
             }
+            return res;
         }
         let exe = std::env::current_exe().map_err(|e| format!("读取程序路径失败：{e}"))?;
         let plist = build_macos_plist(&exe.to_string_lossy(), silent);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建 LaunchAgents 目录失败：{e}"))?;
+        let changed = std::fs::read_to_string(&path).ok().as_deref() != Some(plist.as_str());
+        if changed {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("创建 LaunchAgents 目录失败：{e}"))?;
+            }
+            std::fs::write(&path, plist).map_err(|e| format!("写入开机自启配置失败：{e}"))?;
         }
-        std::fs::write(&path, plist).map_err(|e| format!("写入开机自启配置失败：{e}"))?;
+        run_launchctl_quiet(&["enable", &domain_target]);
+        if changed && !is_managed_by_launchd() && !launchd_job_running(uid, label) {
+            run_launchctl_quiet(&["bootout", &domain_target]);
+        }
         return Ok(());
     }
 
@@ -351,9 +583,35 @@ mod tests {
         assert!(plist.contains("<string>/Applications/P2P&amp;CLI.app/Contents/MacOS/p2pcli</string>"));
         assert!(plist.contains("<string>--autostart</string>"));
         assert!(plist.contains(&format!("<string>{}</string>", p2pcli_core::channel::MACOS_LAUNCH_AGENT_LABEL)));
+        assert!(plist.contains("<key>KeepAlive</key>\n    <dict>\n        <key>SuccessfulExit</key>\n        <false/>\n    </dict>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>\n    <integer>15</integer>"));
+        assert!(plist.contains("<key>ExitTimeOut</key>\n    <integer>10</integer>"));
+        assert!(plist.contains("<key>AbandonProcessGroup</key>\n    <true/>"));
 
         let no_silent = build_macos_plist("/Applications/P2PCLI.app/Contents/MacOS/p2pcli", false);
         assert!(!no_silent.contains("--autostart"));
+    }
+
+    #[test]
+    fn user_quit_marker_lifecycle_and_recovery_script_contract() {
+        let dir = std::env::temp_dir().join(format!(
+            "p2pcli-user-quit-marker-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!user_quit_marker_path(&dir).is_file());
+        mark_user_quit(&dir);
+        assert!(user_quit_marker_path(&dir).is_file());
+        clear_user_quit(&dir);
+        assert!(!user_quit_marker_path(&dir).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let script = aborted_quit_recovery_script();
+        assert!(script.contains("trap "));
+        assert!(script.contains("TERM INT HUP"));
+        assert!(script.contains("launchctl bootstrap"));
+        assert!(script.contains("quit_marker"));
     }
 
     #[test]

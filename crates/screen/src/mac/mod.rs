@@ -1,12 +1,16 @@
 //! macOS：ScreenCaptureKit → VideoToolbox 硬件编码；CGEvent 注入键鼠
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
-use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-use p2pcli_core::screen::{CaptureOptions, DisplayInfo, InputEvent, LockKeys, ScreenBackend, ScreenCapture};
+use objc2_core_graphics::{
+    CGDisplayIsAsleep, CGDisplayIsInMirrorSet, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+};
+use p2pcli_core::screen::{CaptureOptions, DisplayInfo, InputEvent, LockKeys, ScreenBackend, ScreenCapture, ScreenShutdownReport};
 use p2pcli_core::screen_keys::FrontmostScene;
+use tracing::{info, warn};
 
 mod audio;
 pub(crate) mod blackout;
@@ -119,18 +123,134 @@ fn classify_bundle(bundle: &str) -> FrontmostScene {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadlessDecision {
+    UseExistingActive,
+    WakeOnlineFirst,
+    CreateHeadless,
+}
+
+pub(crate) fn decide_headless(
+    active_non_p2pcli: usize,
+    online_non_p2pcli: usize,
+    forced: bool,
+) -> HeadlessDecision {
+    if forced {
+        return HeadlessDecision::CreateHeadless;
+    }
+    if active_non_p2pcli > 0 {
+        return HeadlessDecision::UseExistingActive;
+    }
+    if online_non_p2pcli > 0 {
+        return HeadlessDecision::WakeOnlineFirst;
+    }
+    HeadlessDecision::CreateHeadless
+}
+
+pub(crate) fn wake_and_wait_active(
+    timeout: Duration,
+    poll_interval: Duration,
+    re_wake_after: Duration,
+    mut wake_fn: impl FnMut(),
+    mut check_active_fn: impl FnMut() -> bool,
+) -> bool {
+    let start = Instant::now();
+    let mut re_woken = false;
+    loop {
+        if check_active_fn() {
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return false;
+        }
+        if !re_woken && elapsed >= re_wake_after {
+            re_woken = true;
+            wake_fn();
+        }
+        let sleep_for = poll_interval.min(timeout - elapsed);
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+}
+
 impl ScreenBackend for MacBackend {
     fn displays(&self) -> Result<Vec<DisplayInfo>> {
         let mut list = capture::displays()?;
-        let virtual_id = |d: &DisplayInfo| d.id.parse().ok().filter(|&id| self.virtuals.is_virtual(id));
-        let real = list.iter().filter(|d| virtual_id(d).is_none()).count();
-        // 无头模式：一块屏幕都没有时自己建一块虚拟的，远程画面照样能看、能操作
-        if real == 0 || std::env::var_os("P2PCLI_VIRTUAL_DISPLAY").is_some() {
-            self.virtuals.ensure_headless(real);
-            list = capture::displays()?;
+        let is_p2pcli = |d: &DisplayInfo| {
+            d.id.parse::<u32>()
+                .ok()
+                .is_some_and(|id| self.virtuals.is_virtual(id) || capture::is_p2pcli_virtual_display(id))
+        };
+        let mut real = list.iter().filter(|d| !is_p2pcli(d)).count();
+        let forced = std::env::var_os("P2PCLI_VIRTUAL_DISPLAY").is_some();
+        let online_non_p2pcli = capture::non_p2pcli_online_displays();
+
+        match decide_headless(real, online_non_p2pcli.len(), forced) {
+            HeadlessDecision::UseExistingActive => {}
+            HeadlessDecision::WakeOnlineFirst => {
+                let asleep_ids = capture::asleep_display_ids(&online_non_p2pcli);
+                info!(
+                    online = ?online_non_p2pcli,
+                    asleep = ?asleep_ids,
+                    "检测到休眠中的在线显示器，先唤醒并等待活跃，不创建临时虚拟屏"
+                );
+                let wake_started = Instant::now();
+                let mut wake = crate::awake::WakeAssertion::new("P2PCLI 唤醒休眠显示器");
+                let mut refreshed: Option<Vec<DisplayInfo>> = None;
+                let woke = wake_and_wait_active(
+                    Duration::from_millis(2500),
+                    Duration::from_millis(100),
+                    Duration::from_millis(1000),
+                    || wake.pulse("P2PCLI 再次唤醒休眠显示器"),
+                    || {
+                        let Ok(cur) = capture::displays() else {
+                            return false;
+                        };
+                        let ready = cur.iter().any(|d| {
+                            !is_p2pcli(d)
+                                && d.id.parse::<u32>().ok().is_some_and(|id| !CGDisplayIsAsleep(id))
+                        });
+                        if ready {
+                            refreshed = Some(cur);
+                        }
+                        ready
+                    },
+                );
+                drop(wake);
+                list = match refreshed {
+                    Some(cur) => cur,
+                    None => capture::displays()?,
+                };
+                real = list.iter().filter(|d| !is_p2pcli(d)).count();
+                let online_after = capture::non_p2pcli_online_displays();
+                let elapsed_ms = wake_started.elapsed().as_millis() as u64;
+                if woke && real > 0 {
+                    info!(real, elapsed_ms, "既有显示器已唤醒并进入活跃列表，跳过创建临时虚拟屏");
+                } else if !online_after.is_empty() {
+                    warn!(
+                        online = ?online_after,
+                        asleep = ?capture::asleep_display_ids(&online_after),
+                        elapsed_ms,
+                        "唤醒等待后既有显示器仍在线但未激活，为避免双虚拟屏镜像冲突不创建临时虚拟屏"
+                    );
+                } else {
+                    self.virtuals.ensure_headless(0);
+                    list = capture::displays()?;
+                    real = list.iter().filter(|d| !is_p2pcli(d)).count();
+                }
+            }
+            HeadlessDecision::CreateHeadless => {
+                // 无头模式：一块屏幕都没有时自己建一块虚拟的，远程画面照样能看、能操作
+                self.virtuals.ensure_headless(real);
+                list = capture::displays()?;
+                real = list.iter().filter(|d| !is_p2pcli(d)).count();
+            }
         }
+
         for d in list.iter_mut() {
-            if let Some(id) = virtual_id(d) {
+            if let Some(id) = d.id.parse::<u32>().ok().filter(|&id| self.virtuals.is_virtual(id)) {
                 d.is_virtual = true;
                 d.name = self.virtuals.name(id).unwrap_or_else(|| "虚拟屏".into());
                 d.primary |= real == 0;
@@ -307,6 +427,45 @@ impl ScreenBackend for MacBackend {
     fn lock_screen(&self) -> Result<()> {
         lock_mac_screen()
     }
+
+    fn virtual_display_count(&self) -> usize {
+        self.virtuals.count()
+    }
+
+    fn shutdown(&self) -> ScreenShutdownReport {
+        let started = Instant::now();
+        let active_captures = capture::stop_all_streams_sync();
+        let virtual_displays = self.virtuals.shutdown_all();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        info!(active_captures, virtual_displays, elapsed_ms, "MacBackend 同步清理完成");
+        ScreenShutdownReport { active_captures, virtual_displays, elapsed_ms }
+    }
+
+    fn recover_zero_frame_capture(&self, display: &str) -> Option<String> {
+        let _wake = crate::awake::WakeAssertion::new("P2PCLI 0帧自愈唤醒显示器");
+        let Ok(id) = display.parse::<u32>() else {
+            return Some(format!("invalid_display={display}"));
+        };
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        while Instant::now() < deadline {
+            if capture::active_display_ids().contains(&id) && !CGDisplayIsAsleep(id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let online = capture::online_display_ids();
+        let active = capture::active_display_ids().contains(&id);
+        let asleep = CGDisplayIsAsleep(id);
+        let mut mirror = CGDisplayIsInMirrorSet(id);
+        if mirror && online.iter().any(|&oid| capture::is_p2pcli_virtual_display(oid)) {
+            if let Err(e) = modes::unmirror_related(id) {
+                warn!(display = id, "0 帧自愈解除虚拟屏镜像失败：{e:#}");
+            } else {
+                mirror = CGDisplayIsInMirrorSet(id);
+            }
+        }
+        Some(format!("display={id}, active={active}, asleep={asleep}, mirror={mirror}, online={online:?}"))
+    }
 }
 
 fn lock_mac_screen() -> Result<()> {
@@ -422,6 +581,44 @@ mod tests {
         std::fs::write("/tmp/p2pcli-lock-probe.png", &shot.png).unwrap();
         println!("截到 {}×{}，存在 /tmp/p2pcli-lock-probe.png", shot.width, shot.height);
     }
+    #[test]
+    fn headless_decision_wakes_sleeping_online_display_instead_of_creating_virtual() {
+        assert_eq!(decide_headless(1, 1, false), HeadlessDecision::UseExistingActive);
+        assert_eq!(decide_headless(0, 1, false), HeadlessDecision::WakeOnlineFirst);
+        assert_eq!(decide_headless(0, 0, false), HeadlessDecision::CreateHeadless);
+        assert_eq!(decide_headless(1, 1, true), HeadlessDecision::CreateHeadless);
+        assert_eq!(decide_headless(0, 1, true), HeadlessDecision::CreateHeadless);
+    }
+
+    #[test]
+    fn wake_and_wait_active_retries_wake_and_stops_immediately_once_active() {
+        let mut wakes = 0usize;
+        let mut checks = 0usize;
+        let woke = wake_and_wait_active(
+            Duration::from_millis(300),
+            Duration::from_millis(10),
+            Duration::from_millis(25),
+            || wakes += 1,
+            || {
+                checks += 1;
+                checks >= 5
+            },
+        );
+        assert!(woke);
+        assert_eq!(wakes, 1);
+
+        let mut timed_out_wakes = 0usize;
+        let timed_out = wake_and_wait_active(
+            Duration::from_millis(60),
+            Duration::from_millis(15),
+            Duration::from_millis(20),
+            || timed_out_wakes += 1,
+            || false,
+        );
+        assert!(!timed_out);
+        assert_eq!(timed_out_wakes, 1);
+    }
+
     /// 能读出前台程序的包名（快捷键转换靠它判断是不是终端）。要有前台程序，默认不跑：
     /// cargo test -p p2pcli-screen --lib -- --ignored frontmost
     #[test]

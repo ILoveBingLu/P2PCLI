@@ -512,7 +512,7 @@ function ToolsMenu({ items, active, onClosed }: { items: ToolItem[]; active: boo
 
 /** 后端的错误文字带着“relay:”“denied:”这样的前缀，给人看时去掉 */
 function readable(message: string) {
-  return message.replace(/^(relay|denied|permission):\s*/, "");
+  return message.replace(/^(relay|denied|permission|capture_zero_frame):\s*/, "");
 }
 
 /** 远程控制时和对方互通剪贴板，默认开；关掉的人记在本机 */

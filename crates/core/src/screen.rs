@@ -24,7 +24,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[cfg(test)]
 use crate::path::PathKind;
@@ -362,6 +362,14 @@ pub struct CursorInfo {
     pub shape: Option<Arc<CursorShape>>,
 }
 
+/// 同步关闭桌面端抓屏与虚拟屏资源的结果统计（用于退出诊断日志）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScreenShutdownReport {
+    pub active_captures: usize,
+    pub virtual_displays: usize,
+    pub elapsed_ms: u64,
+}
+
 /// 平台实现：桌面端在 macOS、Windows 上各接一个
 pub trait ScreenBackend: Send + Sync + 'static {
     fn displays(&self) -> Result<Vec<DisplayInfo>>;
@@ -499,6 +507,18 @@ pub trait ScreenBackend: Send + Sync + 'static {
     /// 弹出被控端本机提权窗口引导安装系统服务
     fn prompt_service_install(&self) -> Result<()> {
         bail!("这台电脑不支持一键安装系统服务")
+    }
+    /// 当前由本后端托管且仍存活的临时/远程虚拟屏数量（退出观测与排查用）
+    fn virtual_display_count(&self) -> usize {
+        0
+    }
+    /// 同步停止所有活跃抓屏并安全回收临时虚拟屏（进程退出、更新重启或信号终止前调用）
+    fn shutdown(&self) -> ScreenShutdownReport {
+        ScreenShutdownReport::default()
+    }
+    /// 抓屏持续 0 帧时尝试唤醒显示器、检查活跃与镜像状态，返回供日志/观看端使用的简短诊断
+    fn recover_zero_frame_capture(&self, _display: &str) -> Option<String> {
+        None
     }
 }
 
@@ -2117,6 +2137,78 @@ struct Running {
     fps: u32,
 }
 
+/// 抓屏启动后持续 0 帧触发一次自动唤醒+重连的阈值
+const ZERO_FRAME_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// 自动唤醒+重建抓屏后仍持续 0 帧，判定为采集异常并推送故障提示的阈值
+const ZERO_FRAME_FAIL_AFTER: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroFrameAction {
+    None,
+    RecoverAndRestart,
+    ReportFailure,
+}
+
+#[derive(Debug, Clone)]
+struct ZeroFrameWatchdog {
+    started_at: Instant,
+    retry_after: Duration,
+    fail_after: Duration,
+    healthy: bool,
+    retried: bool,
+    failed: bool,
+}
+
+impl ZeroFrameWatchdog {
+    fn with_timeouts(now: Instant, retry_after: Duration, fail_after: Duration) -> Self {
+        Self {
+            started_at: now,
+            retry_after,
+            fail_after,
+            healthy: false,
+            retried: false,
+            failed: false,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.started_at = now;
+        self.healthy = false;
+        self.retried = false;
+        self.failed = false;
+    }
+
+    fn on_frame_received(&mut self) {
+        self.healthy = true;
+    }
+
+    fn poll(&mut self, now: Instant, paused: bool, source_frames: u64) -> ZeroFrameAction {
+        if self.healthy || self.failed {
+            return ZeroFrameAction::None;
+        }
+        if source_frames > 0 {
+            self.healthy = true;
+            return ZeroFrameAction::None;
+        }
+        if paused {
+            self.started_at = now;
+            return ZeroFrameAction::None;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if !self.retried {
+            if elapsed >= self.retry_after {
+                self.retried = true;
+                self.started_at = now;
+                return ZeroFrameAction::RecoverAndRestart;
+            }
+        } else if elapsed >= self.fail_after {
+            self.failed = true;
+            return ZeroFrameAction::ReportFailure;
+        }
+        ZeroFrameAction::None
+    }
+}
+
 impl Running {
     /// 开抓屏要等系统回应（最多几秒），放到阻塞线程上，不占异步运行时
     async fn start(backend: &Arc<dyn ScreenBackend>, display: &str, quality: Quality, max_long_edge: u32, bitrate: u32, show_cursor: bool, format: Format) -> Result<Self> {
@@ -2159,7 +2251,8 @@ impl Running {
         format: Format,
     ) -> Result<()> {
         let next = Self::start(backend, display, quality, max_long_edge, rate.bitrate, show_cursor, format).await?;
-        drop(std::mem::replace(self, next));
+        let old = std::mem::replace(self, next);
+        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
         rate.set_fps(self.fps);
         self.capture.set_expected_fps(rate.effective_fps);
         Ok(())
@@ -2235,24 +2328,61 @@ async fn apply_adaptive_scale(
     still_crisp: &mut StillCrispController,
     need_key: &mut bool,
     last_config: &mut Option<VideoConfig>,
-) -> Result<()> {
+) -> Result<bool> {
     let next_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
     if next_edge == *current_max_long_edge {
-        return Ok(());
+        return Ok(false);
     }
     *current_max_long_edge = next_edge;
+    let mut restarted = false;
     if !running.capture.set_max_long_edge(next_edge) {
         running.restart(backend, display, quality, next_edge, rate, show_cursor, format).await?;
         *last_capture = None;
         inflight.clear();
         still_crisp.reset();
+        restarted = true;
     }
     *need_key = true;
     *last_config = None;
-    Ok(())
+    Ok(restarted)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve<S, R>(
+    conn: iroh::endpoint::Connection,
+    backend: Arc<dyn ScreenBackend>,
+    open: ScreenOpen,
+    control: bool,
+    control_note: Option<String>,
+    privacy: Option<PrivacyStyle>,
+    send: S,
+    recv: R,
+    stop: Arc<Notify>,
+    policy: Arc<std::sync::RwLock<ScreenRelayPolicy>>,
+) -> Result<()>
+where
+    S: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    serve_with_watchdog(
+        conn,
+        backend,
+        open,
+        control,
+        control_note,
+        privacy,
+        send,
+        recv,
+        stop,
+        policy,
+        ZERO_FRAME_RETRY_AFTER,
+        ZERO_FRAME_FAIL_AFTER,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_watchdog<S, R>(
     conn: iroh::endpoint::Connection,
     backend: Arc<dyn ScreenBackend>,
     open: ScreenOpen,
@@ -2263,6 +2393,8 @@ pub async fn serve<S, R>(
     mut recv: R,
     stop: Arc<Notify>,
     policy: Arc<std::sync::RwLock<ScreenRelayPolicy>>,
+    zero_frame_retry_after: Duration,
+    zero_frame_fail_after: Duration,
 ) -> Result<()>
 where
     S: AsyncWrite + Unpin + Send + 'static,
@@ -2760,6 +2892,8 @@ where
         .map(|p| (p.uipi_blocked, p.secure_desktop, p.blocked_process.clone()));
     let mut last_priv_check = Instant::now();
     let mut next_demand_at: Option<Instant> = None;
+    let mut zero_frame = ZeroFrameWatchdog::with_timeouts(Instant::now(), zero_frame_retry_after, zero_frame_fail_after);
+    let mut last_zero_frame_diag: Option<String> = None;
 
     let result: Result<()> = loop {
         // 若 writer 在两次 250ms tick 之间因瞬时路径切换丢过视频帧，立刻补关键帧并清理在途队列
@@ -2859,6 +2993,7 @@ where
                     Some(Err(e)) => break Err(e.context("抓屏或编码失败")),
                     None => break Err(anyhow!("抓屏停止了")),
                 };
+                zero_frame.on_frame_received();
                 if writer_dropped_video.swap(false, Ordering::AcqRel) {
                     need_key = true;
                     inflight.clear();
@@ -2942,7 +3077,9 @@ where
                     };
                     let mut released_matched = false;
                     if matched_vdd_display.as_deref() != Some(want.as_str()) && matched_vdd_guard.is_some() {
-                        let _ = running.take();
+                        if let Some(old) = running.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                        }
                         matched_vdd_display = None;
                         if let Some(guard) = matched_vdd_guard.take() {
                             let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
@@ -2965,6 +3102,7 @@ where
                         next.capture.set_expected_fps(rate.effective_fps);
                         running = Some(next);
                     }
+                    zero_frame.reset(Instant::now());
                     last_capture = None;
                     display = want;
                     *current_display.lock().unwrap() = display.clone();
@@ -2984,10 +3122,11 @@ where
                     rate.set_quality(q);
                     adaptive_scale.reset_to_full(Instant::now());
                     current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
-                    if let Some(r) = running.as_mut()
-                        && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
-                    {
-                        break Err(e);
+                    if let Some(r) = running.as_mut() {
+                        if let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await {
+                            break Err(e);
+                        }
+                        zero_frame.reset(Instant::now());
                     }
                     last_capture = None;
                     inflight.clear();
@@ -3014,10 +3153,11 @@ where
                         host_long_edge = displays.iter().find(|d| d.id == display).map_or(host_long_edge, |d| d.width.max(d.height));
                         current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
                         // 尺寸变了：重新开抓屏，观看方按新的解码配置解
-                        if let Some(r) = running.as_mut()
-                            && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
-                        {
-                            break Err(e);
+                        if let Some(r) = running.as_mut() {
+                            if let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await {
+                                break Err(e);
+                            }
+                            zero_frame.reset(Instant::now());
                         }
                         last_capture = None;
                         inflight.clear();
@@ -3045,6 +3185,7 @@ where
                                         rate.set_fps(r.fps);
                                         r.capture.set_expected_fps(rate.effective_fps);
                                         running = Some(r);
+                                        zero_frame.reset(Instant::now());
                                         Ok(())
                                     }
                                     Err(e) => Err(e),
@@ -3053,6 +3194,7 @@ where
                             match res {
                                 Err(e) => Some(format!("虚拟屏建好了，但抓不了它的画面：{e:#}")),
                                 Ok(()) => {
+                                    zero_frame.reset(Instant::now());
                                     host_long_edge = next_host_edge;
                                     adaptive_scale = next_adaptive;
                                     current_max_long_edge = next_edge;
@@ -3111,6 +3253,7 @@ where
                                 match res {
                                     Err(e) => note = Some(format!("切不到别的屏幕，先不删：{e:#}")),
                                     Ok(()) => {
+                                        zero_frame.reset(Instant::now());
                                         host_long_edge = to_edge;
                                         adaptive_scale = next_adaptive;
                                         current_max_long_edge = next_max_edge;
@@ -3156,10 +3299,11 @@ where
                                 adaptive_scale.reset_to_full(Instant::now());
                                 host_long_edge = next_edge;
                                 current_max_long_edge = adaptive_scale.effective_long_edge(quality, format.codec, host_long_edge);
-                                if let Some(r) = running.as_mut()
-                                    && let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await
-                                {
-                                    break Err(e);
+                                if let Some(r) = running.as_mut() {
+                                    if let Err(e) = r.restart(&backend, &display, quality, current_max_long_edge, &mut rate, !separate_cursor, format).await {
+                                        break Err(e);
+                                    }
+                                    zero_frame.reset(Instant::now());
                                 }
                                 last_capture = None;
                                 inflight.clear();
@@ -3170,7 +3314,9 @@ where
                             }
                         }
                     } else {
-                        let _ = running.take();
+                        if let Some(old) = running.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                        }
                         matched_vdd_display = None;
                         if let Some(guard) = matched_vdd_guard.take() {
                             let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
@@ -3208,6 +3354,7 @@ where
                                         rate.set_fps(r.fps);
                                         r.capture.set_expected_fps(rate.effective_fps);
                                         running = Some(r);
+                                        zero_frame.reset(Instant::now());
                                         host_long_edge = next_edge;
                                         adaptive_scale = next_adaptive;
                                         current_max_long_edge = next_max_edge;
@@ -3234,7 +3381,9 @@ where
                 Some(ViewerMsg::DisableMatchedVirtualDisplay) => {
                     if !control || matched_vdd_guard.is_none() { continue; }
                     let prev_vdd = matched_vdd_display.take();
-                    let _ = running.take();
+                    if let Some(old) = running.take() {
+                        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                    }
                     if let Some(guard) = matched_vdd_guard.take() {
                         let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
                     }
@@ -3258,6 +3407,7 @@ where
                                     rate.set_fps(r.fps);
                                     r.capture.set_expected_fps(rate.effective_fps);
                                     running = Some(r);
+                                    zero_frame.reset(Instant::now());
                                     host_long_edge = to_edge;
                                     adaptive_scale = next_adaptive;
                                     current_max_long_edge = next_max_edge;
@@ -3474,7 +3624,7 @@ where
                     )
                 {
                     info!(percent = new_tier.percent(), bitrate = rate.bitrate, "弱网自适应调整捕获分辨率");
-                    if let Err(e) = apply_adaptive_scale(
+                    match apply_adaptive_scale(
                         r,
                         &backend,
                         &display,
@@ -3493,7 +3643,92 @@ where
                     )
                     .await
                     {
-                        break Err(e);
+                        Ok(restarted) => {
+                            if restarted {
+                                zero_frame.reset(Instant::now());
+                            }
+                        }
+                        Err(e) => break Err(e),
+                    }
+                }
+                if running.is_some() {
+                    let source_frames = running
+                        .as_ref()
+                        .and_then(|r| r.capture.stats())
+                        .map_or(0, |s| s.source_frames);
+                    match zero_frame.poll(
+                        Instant::now(),
+                        paused.is_some() || debouncer.is_holding_video(),
+                        source_frames,
+                    ) {
+                        ZeroFrameAction::None => {}
+                        ZeroFrameAction::RecoverAndRestart => {
+                            let disp = display.as_str();
+                            warn!(
+                                display = %disp,
+                                "抓屏启动后持续 0 帧，尝试唤醒显示器并重建抓屏会话"
+                            );
+                            let d = display.clone();
+                            let recover_diag = blocking(&backend, move |b| Ok(b.recover_zero_frame_capture(&d)))
+                                .await
+                                .ok()
+                                .flatten();
+                            let disp = display.as_str();
+                            info!(
+                                display = %disp,
+                                diag = ?recover_diag,
+                                "0 帧自愈唤醒完成，开始重建抓屏"
+                            );
+                            if let Some(old) = running.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+                            }
+                            match Running::start(
+                                &backend,
+                                &display,
+                                quality,
+                                current_max_long_edge,
+                                rate.bitrate,
+                                !separate_cursor,
+                                format,
+                            )
+                            .await
+                            {
+                                Ok(next) => {
+                                    rate.set_fps(next.fps);
+                                    next.capture.set_expected_fps(rate.effective_fps);
+                                    running = Some(next);
+                                    last_capture = None;
+                                    inflight.clear();
+                                    still_crisp.reset();
+                                    need_key = true;
+                                    last_config = None;
+                                    last_zero_frame_diag = recover_diag;
+                                }
+                                Err(e) => {
+                                    break Err(anyhow!(
+                                        "capture_zero_frame: 被控端抓屏持续 0 帧，尝试唤醒并重建抓屏失败：{e:#}"
+                                    ));
+                                }
+                            }
+                        }
+                        ZeroFrameAction::ReportFailure => {
+                            let d = display.clone();
+                            let diag = blocking(&backend, move |b| Ok(b.recover_zero_frame_capture(&d)))
+                                .await
+                                .ok()
+                                .flatten()
+                                .or(last_zero_frame_diag.take());
+                            let disp = display.as_str();
+                            error!(
+                                display = %disp,
+                                diag = ?diag,
+                                "抓屏重建后仍持续 0 帧：疑似显示服务或虚拟屏异常，向观看端推送诊断错误"
+                            );
+                            let detail = diag.map(|d| format!("（诊断：{d}）")).unwrap_or_default();
+                            break Err(anyhow!(
+                                "capture_zero_frame: 被控端屏幕采集持续 0 帧，自动唤醒并重建一次后仍无画面（macOS ScreenCaptureKit / WindowServer 或虚拟显示器可能处于异常状态，请检查被控端显示器状态或重启显示/虚拟屏服务后重试）{detail}"
+                            ));
+                        }
                     }
                 }
                 if last_stats.elapsed() >= Duration::from_secs(1) {
@@ -3551,7 +3786,9 @@ where
         warn!("远程画面出错：{e:#}");
         let _ = out_tx.send(json(&Wire::Host { msg: HostMsg::Error { message: format!("{e:#}") } })).await;
     }
-    drop(running);
+    if let Some(old) = running.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+    }
     drop(host_mic);
     if let Some(t) = rtc_sig_task {
         t.abort();
@@ -4716,5 +4953,255 @@ mod tests {
             d_relay.update(t0 + Duration::from_millis(500), Ok(ScreenPathAllowance::Relay { max_bitrate_bps: 8_000_000 })).action,
             PauseAction::Resume
         );
+    }
+
+    #[test]
+    fn zero_frame_watchdog_retries_once_then_fails_and_ignores_paused_or_healthy() {
+        let t0 = Instant::now();
+        let mut wd = ZeroFrameWatchdog::with_timeouts(t0, Duration::from_secs(5), Duration::from_secs(5));
+        assert_eq!(wd.poll(t0 + Duration::from_secs(4), false, 0), ZeroFrameAction::None);
+        // 暂停期间重置倒计时
+        assert_eq!(wd.poll(t0 + Duration::from_secs(6), true, 0), ZeroFrameAction::None);
+        assert_eq!(wd.poll(t0 + Duration::from_secs(10), false, 0), ZeroFrameAction::None);
+        // 超过 retry_after 触发一次重建
+        assert_eq!(wd.poll(t0 + Duration::from_secs(11), false, 0), ZeroFrameAction::RecoverAndRestart);
+        assert_eq!(wd.poll(t0 + Duration::from_secs(15), false, 0), ZeroFrameAction::None);
+        // 重建后仍持续 0 帧超过 fail_after -> 上报故障
+        assert_eq!(wd.poll(t0 + Duration::from_secs(16), false, 0), ZeroFrameAction::ReportFailure);
+        assert_eq!(wd.poll(t0 + Duration::from_secs(20), false, 0), ZeroFrameAction::None);
+
+        // 只要出现任意 source_frames > 0 即标健康，不再误报
+        wd.reset(t0);
+        assert_eq!(wd.poll(t0 + Duration::from_secs(2), false, 1), ZeroFrameAction::None);
+        assert_eq!(wd.poll(t0 + Duration::from_secs(30), false, 1), ZeroFrameAction::None);
+    }
+
+    struct ZeroFrameTestCapture {
+        emit_frame: bool,
+    }
+
+    impl ScreenCapture for ZeroFrameTestCapture {
+        fn next_frame(&self) -> crate::host::BoxFuture<Result<EncodedFrame>> {
+            if self.emit_frame {
+                Box::pin(async {
+                    Ok(EncodedFrame {
+                        ts_us: 1000,
+                        key: true,
+                        data: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80],
+                        config: Some(VideoConfig {
+                            codec: "avc1.42001e".to_string(),
+                            width: 1280,
+                            height: 720,
+                            description: "AAAA".to_string(),
+                            full_range: false,
+                            primaries: Primaries::Bt709,
+                            chroma444: false,
+                        }),
+                    })
+                })
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+        fn request_keyframe(&self) {}
+        fn set_bitrate(&self, _bps: u32) {}
+        fn stats(&self) -> Option<CaptureStats> {
+            Some(CaptureStats {
+                source_frames: u64::from(self.emit_frame),
+                encoded_frames: u64::from(self.emit_frame),
+                ..Default::default()
+            })
+        }
+    }
+
+    struct ZeroFrameTestBackend {
+        succeed_on_attempt: usize,
+        starts: std::sync::atomic::AtomicUsize,
+        recovers: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScreenBackend for ZeroFrameTestBackend {
+        fn displays(&self) -> Result<Vec<DisplayInfo>> {
+            Ok(vec![DisplayInfo {
+                id: "1".to_string(),
+                name: "主屏".to_string(),
+                width: 1280,
+                height: 720,
+                primary: true,
+                refresh_hz: 60,
+                ..Default::default()
+            }])
+        }
+        fn check_capture(&self) -> Result<()> {
+            Ok(())
+        }
+        fn check_control(&self) -> Result<()> {
+            Ok(())
+        }
+        fn start(&self, _opts: CaptureOptions) -> Result<Arc<dyn ScreenCapture>> {
+            let n = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Arc::new(ZeroFrameTestCapture {
+                emit_frame: n >= self.succeed_on_attempt,
+            }))
+        }
+        fn inject(&self, _display: &str, _ev: &InputEvent) -> Result<()> {
+            Ok(())
+        }
+        fn recover_zero_frame_capture(&self, display: &str) -> Option<String> {
+            self.recovers.fetch_add(1, Ordering::SeqCst);
+            Some(format!("display={display}, active=true, asleep=false, mirror=false"))
+        }
+    }
+
+    async fn loopback_conn_pair() -> (iroh::Endpoint, iroh::Endpoint, iroh::endpoint::Connection, iroh::endpoint::Connection) {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use iroh::{EndpointAddr, SecretKey, TransportAddr};
+        let ep1 = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&[11u8; 32]))
+            .alpns(vec![b"test/zero-frame".to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let ep2 = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&[22u8; 32]))
+            .bind()
+            .await
+            .unwrap();
+        let addrs: Vec<TransportAddr> = ep1
+            .addr()
+            .ip_addrs()
+            .filter(|s| s.is_ipv4())
+            .map(|s| TransportAddr::Ip(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), s.port())))
+            .collect();
+        let target = EndpointAddr::from_parts(ep1.id(), addrs);
+        let accept = tokio::spawn({
+            let ep1 = ep1.clone();
+            async move {
+                let inc = ep1.accept().await.unwrap();
+                inc.accept().unwrap().await.unwrap()
+            }
+        });
+        let c2 = ep2.connect(target, b"test/zero-frame").await.unwrap();
+        let c1 = accept.await.unwrap();
+        (ep1, ep2, c1, c2)
+    }
+
+    #[tokio::test]
+    async fn serve_zero_frame_watchdog_recovers_and_reports_clear_error() {
+        // Case 1: 第 1 次抓屏 0 帧，看门狗唤醒并重建第 2 次后成功出帧
+        let (ep1, ep2, c1, c2) = loopback_conn_pair().await;
+        let backend_ok = Arc::new(ZeroFrameTestBackend {
+            succeed_on_attempt: 2,
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            recovers: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (host_send, mut viewer_recv) = tokio::io::duplex(65536);
+        let (_viewer_send, host_recv) = tokio::io::duplex(4096);
+        let stop = Arc::new(Notify::new());
+        let policy = Arc::new(std::sync::RwLock::new(ScreenRelayPolicy::default()));
+        let task = tokio::spawn({
+            let backend: Arc<dyn ScreenBackend> = backend_ok.clone();
+            let stop = stop.clone();
+            async move {
+                serve_with_watchdog(
+                    c1,
+                    backend,
+                    ScreenOpen::default(),
+                    false,
+                    None,
+                    None,
+                    host_send,
+                    host_recv,
+                    stop,
+                    policy,
+                    Duration::from_millis(80),
+                    Duration::from_millis(80),
+                )
+                .await
+            }
+        });
+        // 读过 ScreenStarted
+        let _ = crate::proto::read_msg(&mut viewer_recv).await.unwrap();
+        let mut out = ScreenOutput::new(&mut viewer_recv);
+        let mut saw_frame = false;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl {
+            match tokio::time::timeout(Duration::from_secs(3), out.next()).await {
+                Ok(Ok(Some(ScreenEvent::Frame { .. }))) => {
+                    saw_frame = true;
+                    break;
+                }
+                Ok(Ok(Some(ScreenEvent::Host(HostMsg::Error { message })))) => {
+                    panic!("恢复成功场景不应收到错误：{message}");
+                }
+                Ok(Ok(Some(_))) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_frame, "唤醒重建后应成功收到画面帧");
+        assert_eq!(backend_ok.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(backend_ok.recovers.load(Ordering::SeqCst), 1);
+        stop.notify_one();
+        let _ = task.await;
+        drop(c2);
+        ep1.close().await;
+        ep2.close().await;
+
+        // Case 2: 两次都持续 0 帧 -> 唤醒重拉一次后仍失败，必须向观看端发出明确可读故障提示
+        let (ep1, ep2, c1, c2) = loopback_conn_pair().await;
+        let backend_fail = Arc::new(ZeroFrameTestBackend {
+            succeed_on_attempt: 99,
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            recovers: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (host_send, mut viewer_recv) = tokio::io::duplex(65536);
+        let (_viewer_send, host_recv) = tokio::io::duplex(4096);
+        let stop = Arc::new(Notify::new());
+        let policy = Arc::new(std::sync::RwLock::new(ScreenRelayPolicy::default()));
+        let task = tokio::spawn({
+            let backend: Arc<dyn ScreenBackend> = backend_fail.clone();
+            let stop = stop.clone();
+            async move {
+                serve_with_watchdog(
+                    c1,
+                    backend,
+                    ScreenOpen::default(),
+                    false,
+                    None,
+                    None,
+                    host_send,
+                    host_recv,
+                    stop,
+                    policy,
+                    Duration::from_millis(80),
+                    Duration::from_millis(80),
+                )
+                .await
+            }
+        });
+        let _ = crate::proto::read_msg(&mut viewer_recv).await.unwrap();
+        let mut out = ScreenOutput::new(&mut viewer_recv);
+        let mut err_msg = None;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl {
+            match tokio::time::timeout(Duration::from_secs(3), out.next()).await {
+                Ok(Ok(Some(ScreenEvent::Host(HostMsg::Error { message })))) => {
+                    err_msg = Some(message);
+                    break;
+                }
+                Ok(Ok(Some(_))) => continue,
+                _ => break,
+            }
+        }
+        let msg = err_msg.expect("持续 0 帧后必须向观看端推送 Error 诊断提示");
+        assert!(msg.starts_with("capture_zero_frame:"), "got: {msg}");
+        assert!(msg.contains("持续 0 帧"), "got: {msg}");
+        assert!(msg.contains("active=true"), "got: {msg}");
+        assert_eq!(backend_fail.starts.load(Ordering::SeqCst), 2);
+        assert!(backend_fail.recovers.load(Ordering::SeqCst) >= 1);
+        let _ = task.await;
+        drop(c2);
+        ep1.close().await;
+        ep2.close().await;
     }
 }

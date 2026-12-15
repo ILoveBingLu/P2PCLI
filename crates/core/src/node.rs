@@ -2798,6 +2798,10 @@ impl Node {
         #[cfg(feature = "host")]
         self.host.friend_relay.stop().await;
         self.hop.shutdown();
+        if self.host.screen_backend().is_some() {
+            let host = self.host.clone();
+            let _ = tokio::task::spawn_blocking(move || host.shutdown_screen_sync()).await;
+        }
         self.host.kick_all();
         v6::invalidate_nat66_cache(self.id());
         self.endpoint.close().await;

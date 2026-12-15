@@ -142,10 +142,17 @@ impl Frames {
         self.ready.notify_one();
     }
 
-    /// 不抓了：编码线程编完手上的就退出
+    /// 不抓了：释放缓存的 IOSurface 引用，编码线程退出并唤醒等待方
     pub(super) fn close(&self) {
-        self.state.lock().unwrap().closed = true;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.closed = true;
+            s.latest = None;
+            s.last = None;
+            s.ready.clear();
+        }
         self.wake.notify_one();
+        self.ready.notify_one();
     }
 
     pub(super) fn next_frame(self: &Arc<Self>) -> BoxFuture<Result<EncodedFrame>> {
@@ -164,6 +171,9 @@ impl Frames {
                     }
                     if let Some(message) = &s.stopped {
                         bail!("抓屏停止了：{message}");
+                    }
+                    if s.closed {
+                        bail!("抓屏已停止");
                     }
                     if !s.waiting {
                         s.waiting = true;

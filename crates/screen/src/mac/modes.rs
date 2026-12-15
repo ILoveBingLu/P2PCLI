@@ -10,12 +10,14 @@ use anyhow::{Result, anyhow, bail};
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFString};
 use objc2::rc::autoreleasepool;
 use objc2_core_graphics::{
-    CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration, CGConfigureDisplayOrigin,
-    CGConfigureDisplayWithDisplayMode, CGConfigureOption, CGDirectDisplayID, CGDisplayBounds, CGDisplayConfigRef, CGDisplayCopyAllDisplayModes,
-    CGDisplayCopyDisplayMode, CGDisplayMode, kCGDisplayShowDuplicateLowResolutionModes,
+    CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration, CGConfigureDisplayMirrorOfDisplay,
+    CGConfigureDisplayOrigin, CGConfigureDisplayWithDisplayMode, CGConfigureOption, CGDirectDisplayID, CGDisplayBounds,
+    CGDisplayConfigRef, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode, CGDisplayIsInMirrorSet,
+    CGDisplayMirrorsDisplay, CGDisplayMode, CGDisplayPrimaryDisplay, kCGDisplayShowDuplicateLowResolutionModes,
+    kCGNullDirectDisplay,
 };
 use p2pcli_core::screen::DisplayMode;
-use tracing::info;
+use tracing::{info, warn};
 
 /// 列表里不要太小的（菜单里一长串没用的）
 const MIN_WIDTH: u32 = 1024;
@@ -120,5 +122,118 @@ pub fn keep_main(main: CGDirectDisplayID, side: CGDirectDisplayID) -> Result<()>
         }
         Ok(())
     })
+}
+
+/// 一块在线显示器在 CoreGraphics 里的镜像拓扑快照
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisplayMirrorState {
+    pub id: u32,
+    pub in_mirror_set: bool,
+    pub mirrors: u32,
+    pub primary: u32,
+}
+
+/// 找出所有与 `target` 处于同一镜像集合中、需要解除镜像关系的从属显示器 ID。
+pub(crate) fn mirror_slaves_related_to(target: u32, states: &[DisplayMirrorState]) -> Vec<u32> {
+    let target_state = states.iter().find(|s| s.id == target).copied();
+    let target_group_primary = target_state
+        .filter(|s| s.in_mirror_set && s.primary != kCGNullDirectDisplay)
+        .map(|s| s.primary);
+    let mut slaves = Vec::new();
+    for s in states {
+        if s.mirrors == kCGNullDirectDisplay {
+            continue;
+        }
+        let related = s.id == target
+            || s.mirrors == target
+            || s.primary == target
+            || target_group_primary.is_some_and(|p| s.primary == p || s.mirrors == p);
+        if related && !slaves.contains(&s.id) {
+            slaves.push(s.id);
+        }
+    }
+    slaves
+}
+
+/// 显式解除与 `target` 相关的任何镜像拓扑，并等待 CoreGraphics 确认解除生效（返回解除的从屏数）。
+pub(crate) fn unmirror_related(target: CGDirectDisplayID) -> Result<usize> {
+    autoreleasepool(|_| unmirror_related_inner(target))
+}
+
+fn unmirror_related_inner(target: CGDirectDisplayID) -> Result<usize> {
+    let online = super::capture::online_display_ids();
+    let states: Vec<DisplayMirrorState> = online
+        .iter()
+        .map(|&id| DisplayMirrorState {
+            id,
+            in_mirror_set: CGDisplayIsInMirrorSet(id),
+            mirrors: CGDisplayMirrorsDisplay(id),
+            primary: CGDisplayPrimaryDisplay(id),
+        })
+        .collect();
+    let slaves = mirror_slaves_related_to(target, &states);
+    if slaves.is_empty() {
+        return Ok(0);
+    }
+
+    let started = Instant::now();
+    let mut config: CGDisplayConfigRef = std::ptr::null_mut();
+    let err = unsafe { CGBeginDisplayConfiguration(&mut config) };
+    if err.0 != 0 {
+        bail!("解除镜像前开启显示配置失败（{}）", err.0);
+    }
+    for &slave in &slaves {
+        let err = unsafe { CGConfigureDisplayMirrorOfDisplay(config, slave, kCGNullDirectDisplay) };
+        if err.0 != 0 {
+            unsafe { CGCancelDisplayConfiguration(config) };
+            bail!("解除显示器 {slave} 的镜像失败（{}）", err.0);
+        }
+    }
+    let err = unsafe { CGCompleteDisplayConfiguration(config, CGConfigureOption::ForSession) };
+    if err.0 != 0 {
+        bail!("提交解除镜像配置失败（{}）", err.0);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut settled = false;
+    while Instant::now() < deadline {
+        let target_clear = !CGDisplayIsInMirrorSet(target);
+        let slaves_clear = slaves.iter().all(|&s| CGDisplayMirrorsDisplay(s) == kCGNullDirectDisplay);
+        if target_clear && slaves_clear {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if settled {
+        info!(target, slaves = ?slaves, elapsed_ms, "已解除虚拟屏相关镜像拓扑");
+    } else {
+        warn!(target, slaves = ?slaves, elapsed_ms, "解除虚拟屏镜像拓扑等待超时");
+    }
+    Ok(slaves.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_slaves_finds_direct_and_group_slaves_only() {
+        let states = [
+            DisplayMirrorState { id: 5, in_mirror_set: true, mirrors: 6, primary: 6 },
+            DisplayMirrorState { id: 6, in_mirror_set: true, mirrors: 0, primary: 6 },
+            DisplayMirrorState { id: 7, in_mirror_set: true, mirrors: 6, primary: 6 },
+            DisplayMirrorState { id: 10, in_mirror_set: true, mirrors: 11, primary: 11 },
+            DisplayMirrorState { id: 11, in_mirror_set: true, mirrors: 0, primary: 11 },
+            DisplayMirrorState { id: 20, in_mirror_set: false, mirrors: 0, primary: 20 },
+        ];
+        // 目标是主屏 6：找出镜像到 6 的 5 与 7，不碰 10/11/20
+        assert_eq!(mirror_slaves_related_to(6, &states), vec![5, 7]);
+        // 目标是从屏 5：同样找出同组的 5 与 7
+        assert_eq!(mirror_slaves_related_to(5, &states), vec![5, 7]);
+        // 目标无镜像关系
+        assert!(mirror_slaves_related_to(20, &states).is_empty());
+    }
 }
 

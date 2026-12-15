@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -404,9 +405,14 @@ test("screenReconnect classifies transient disconnects, applies monotonic backof
   assert.equal(isTransientDisconnect("denied: 对方没有允许查看画面"), false);
   assert.equal(isTransientDisconnect("permission: 需要授权"), false);
   assert.equal(isTransientDisconnect("relay: 当前连接走中继"), false);
+  assert.equal(isTransientDisconnect("capture_zero_frame: 被控端屏幕采集持续 0 帧，自动唤醒并重建一次后仍无画面"), false);
+  assert.equal(isTransientDisconnect("被控端屏幕采集持续 0 帧"), false);
   assert.equal(isTransientDisconnect("本机的人点了断开"), false);
   assert.equal(isTransientDisconnect("连接断开了：timed out"), true);
   assert.equal(isTransientDisconnect("和这台设备的连接断开了，重新连上后会自动接着看"), true);
+
+  const screenWinSrc = readFileSync(new URL("../app/src/components/ScreenWindow.tsx", import.meta.url), "utf8");
+  assert.match(screenWinSrc, /replace\(\/\^\(relay\|denied\|permission\|capture_zero_frame\):\\s\*\/,\s*""\)/);
 
   assert.equal(computeReconnectDelayMs(0), 1000);
   assert.equal(computeReconnectDelayMs(1), 2000);

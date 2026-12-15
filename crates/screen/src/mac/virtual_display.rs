@@ -13,6 +13,7 @@
 //!
 //! 只在需要时建：看画面时它在，画面都关了 30 秒没人再看就收掉，不在系统里常驻看不见的屏幕。
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use objc2::msg_send;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_core_foundation::CGSize;
-use objc2_core_graphics::{CGDirectDisplayID, CGGetActiveDisplayList};
+use objc2_core_graphics::{CGDirectDisplayID, CGDisplayIsAsleep, CGDisplayIsInMirrorSet, CGGetActiveDisplayList};
 use objc2_foundation::{NSArray, NSString};
 use p2pcli_core::screen::DisplayMode;
 use tracing::{info, warn};
@@ -39,11 +40,16 @@ const MAX_ADDED: usize = 4;
 const IDLE: Duration = Duration::from_secs(30);
 /// 厂商号：认出是自己建的
 pub const VENDOR: u32 = 0x5032;
+static NEXT_SERIAL: AtomicU32 = AtomicU32::new(1);
 
-/// 一块虚拟屏。丢掉就从系统里消失
-pub struct VirtualDisplay {
+struct VirtualDisplayInner {
     _display: Retained<AnyObject>,
     _queue: DispatchRetained<DispatchQueue>,
+}
+
+/// 一块虚拟屏。丢掉或主动 `teardown` 后，先唤醒并解除镜像再从系统里摘除
+pub struct VirtualDisplay {
+    inner: Mutex<Option<VirtualDisplayInner>>,
     pub id: CGDirectDisplayID,
 }
 
@@ -104,9 +110,14 @@ impl VirtualDisplay {
         if !supported_modes().contains(mode) {
             bail!("虚拟屏不支持 {}×{}{}", mode.width, mode.height, if mode.hidpi { "（HiDPI）" } else { "" });
         }
+        let _wake = crate::awake::WakeAssertion::new("P2PCLI 创建虚拟屏");
         let main = objc2_core_graphics::CGMainDisplayID();
         // 建的过程里系统会自动释放一些对象，有的引用着这块显示器：不在池子里清掉，丢掉它以后它也不会消失
         let d = objc2::rc::autoreleasepool(|_| Self::create_inner(name))?;
+        // 严防系统自动将既有屏幕与新建虚拟屏绑定成镜像组
+        if let Err(e) = super::modes::unmirror_related(d.id) {
+            warn!(id = d.id, "新建虚拟屏解除隐式镜像失败：{e:#}");
+        }
         // 有真屏幕时，主屏不能被它抢走（菜单栏、程序坞会跑到看不见的屏幕上）
         if main != d.id && objc2_core_graphics::CGMainDisplayID() == d.id && active_displays().contains(&main) {
             match super::modes::keep_main(main, d.id) {
@@ -135,7 +146,8 @@ impl VirtualDisplay {
             let _: () = msg_send![&desc, setVendorID: VENDOR];
             let _: () = msg_send![&desc, setProductID: 0x0001u32];
             // 序列号每块不一样：上一块还没被系统摘干净（屏幕睡着时会晚一点）就再建，用同一个号会被拒
-            let serial = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() | 1);
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let serial = (nanos ^ NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)).max(1);
             let _: () = msg_send![&desc, setSerialNum: serial];
             let alloc: Allocated<AnyObject> = msg_send![class(c"CGVirtualDisplay")?, alloc];
             let display: Option<Retained<AnyObject>> = msg_send![alloc, initWithDescriptor: &*desc];
@@ -150,39 +162,108 @@ impl VirtualDisplay {
         if id == 0 {
             bail!("虚拟屏没有编号");
         }
-        // 系统挂上它要一点时间：等它出现在屏幕列表里、有了大小
+        // 系统挂上它要一点时间：等它出现在屏幕列表里、有了大小；若中途被自动镜像为从屏先解镜像
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut unmirrored_during_wait = false;
         loop {
+            let online = super::capture::online_display_ids();
+            if online.contains(&id) && CGDisplayIsInMirrorSet(id) && !unmirrored_during_wait {
+                unmirrored_during_wait = true;
+                if let Err(e) = super::modes::unmirror_related(id) {
+                    warn!(id, "新建虚拟屏等待就绪期间解除隐式镜像失败：{e:#}");
+                }
+            }
             let b = objc2_core_graphics::CGDisplayBounds(id);
             if active_displays().contains(&id) && b.size.width > 0.0 && b.size.height > 0.0 {
                 break;
             }
             if Instant::now() > deadline {
-                bail!("虚拟屏建好了，但系统没把它当成屏幕（在列表里 {}，范围 {:?}）", active_displays().contains(&id), b);
+                bail!(
+                    "虚拟屏建好了，但系统没把它当成屏幕（在列表里 {}，在线 {}，范围 {:?}）",
+                    active_displays().contains(&id),
+                    online.contains(&id),
+                    b
+                );
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Ok(VirtualDisplay { _display: display, _queue: queue, id })
+        Ok(VirtualDisplay { inner: Mutex::new(Some(VirtualDisplayInner { _display: display, _queue: queue })), id })
+    }
+
+    /// 幂等、确定顺序同步销毁虚拟屏：
+    /// 1) 唤醒显示器（避免 WindowServer 处于非唤醒态报 Deferred hotplugs）；
+    /// 2) 扫描并解除所有关联镜像关系；
+    /// 3) 在 autoreleasepool 中释放 CGVirtualDisplay 对象；
+    /// 4) 轮询 CGGetOnlineDisplayList 确认已从系统摘除。
+    pub fn teardown(&self) -> bool {
+        let Some(inner) = self.inner.lock().unwrap().take() else {
+            return false;
+        };
+        let started = Instant::now();
+
+        // Phase A: 唤醒并短暂确认屏幕不在休眠态
+        let _wake = crate::awake::WakeAssertion::new("P2PCLI 回收虚拟屏");
+        let wake_deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < wake_deadline {
+            let online = super::capture::online_display_ids();
+            if !CGDisplayIsAsleep(self.id) && super::capture::asleep_display_ids(&online).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Phase B: 解除任何与该虚拟屏相关的镜像拓扑
+        let unmirrored = match super::modes::unmirror_related(self.id) {
+            Ok(n) => {
+                if n > 0 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                n
+            }
+            Err(e) => {
+                warn!(id = self.id, "收掉虚拟屏前解除镜像失败：{e:#}");
+                0
+            }
+        };
+
+        // Phase C: 在独立 autoreleasepool 中释放 CGVirtualDisplay 对象
+        objc2::rc::autoreleasepool(|_| {
+            drop(inner);
+        });
+
+        // Phase D: 等待 CGGetOnlineDisplayList 与 CGGetActiveDisplayList 完整摘除
+        let gone = wait_gone_online(self.id, Duration::from_secs(3));
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if gone.is_some() {
+            info!(id = self.id, unmirrored, elapsed_ms, "收掉虚拟屏并已从在线显示器列表摘除");
+        } else {
+            warn!(id = self.id, unmirrored, elapsed_ms, "收掉虚拟屏后等待从在线显示器列表摘除超时");
+        }
+        true
     }
 }
 
 impl Drop for VirtualDisplay {
     fn drop(&mut self) {
-        info!(id = self.id, "收掉虚拟屏");
+        self.teardown();
     }
 }
 
-/// 等虚拟屏从屏幕列表里消失，最多等 timeout；返回等了多久（没等到是空）
-#[cfg(test)]
-fn wait_gone(id: CGDirectDisplayID, timeout: Duration) -> Option<Duration> {
+/// 等虚拟屏从在线与活跃屏幕列表里彻底消失，最多等 timeout；返回等了多久（没等到是空）
+fn wait_gone_online(id: CGDirectDisplayID, timeout: Duration) -> Option<Duration> {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if !active_displays().contains(&id) {
+        if !super::capture::online_display_ids().contains(&id) && !super::capture::active_display_ids().contains(&id) {
             return Some(start.elapsed());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     None
+}
+
+#[cfg(test)]
+fn wait_gone(id: CGDirectDisplayID, timeout: Duration) -> Option<Duration> {
+    wait_gone_online(id, timeout)
 }
 
 /// 一块虚拟屏和它的来历
@@ -241,13 +322,42 @@ impl Virtuals {
 
     /// 删掉一块（还有人在抓它时，等他们停了才真正消失）
     pub fn remove(&self, id: CGDirectDisplayID) -> Result<()> {
-        let mut slots = self.slots.lock().unwrap();
-        let before = slots.len();
-        slots.retain(|e| e.display.id != id);
-        if slots.len() == before {
+        let removed = {
+            let mut slots = self.slots.lock().unwrap();
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(slots.len());
+            for e in slots.drain(..) {
+                if e.display.id == id {
+                    removed.push(e);
+                } else {
+                    kept.push(e);
+                }
+            }
+            *slots = kept;
+            removed
+        };
+        if removed.is_empty() {
             bail!("这不是 P2PCLI 建的虚拟屏");
         }
+        drop(removed);
         Ok(())
+    }
+
+    pub fn count(&self) -> usize {
+        self.slots.lock().unwrap().len()
+    }
+
+    /// 进程退出/重启前同步回收所有由本后端管理的虚拟屏（在互斥锁外逐块有序释放）
+    pub fn shutdown_all(&self) -> usize {
+        let entries = {
+            let mut slots = self.slots.lock().unwrap();
+            std::mem::take(&mut *slots)
+        };
+        let total = entries.len();
+        for e in entries {
+            e.display.teardown();
+        }
+        total
     }
 
     /// 是不是虚拟屏；是就给一份，抓屏期间拿着，它就不会被收掉
@@ -298,16 +408,27 @@ impl Virtuals {
             let mut idle: std::collections::HashMap<CGDirectDisplayID, Instant> = Default::default();
             loop {
                 std::thread::sleep(Duration::from_secs(5));
-                let mut guard = slots.lock().unwrap();
-                guard.retain(|e| {
-                    if Arc::strong_count(&e.display) > 1 {
-                        idle.remove(&e.display.id);
-                        return true;
+                let (evicted, empty) = {
+                    let mut guard = slots.lock().unwrap();
+                    let mut evicted = Vec::new();
+                    let mut kept = Vec::with_capacity(guard.len());
+                    for e in guard.drain(..) {
+                        if Arc::strong_count(&e.display) > 1 {
+                            idle.remove(&e.display.id);
+                            kept.push(e);
+                        } else if idle.entry(e.display.id).or_insert_with(Instant::now).elapsed() < IDLE {
+                            kept.push(e);
+                        } else {
+                            evicted.push(e);
+                        }
                     }
-                    idle.entry(e.display.id).or_insert_with(Instant::now).elapsed() < IDLE
-                });
-                idle.retain(|id, _| guard.iter().any(|e| e.display.id == *id));
-                if guard.is_empty() {
+                    *guard = kept;
+                    idle.retain(|id, _| guard.iter().any(|e| e.display.id == *id));
+                    (evicted, guard.is_empty())
+                };
+                // 在互斥锁之外触发虚拟屏 teardown，避免阻塞后续 displays()/hold() 调用
+                drop(evicted);
+                if empty {
                     *reaper.lock().unwrap() = false;
                     return;
                 }

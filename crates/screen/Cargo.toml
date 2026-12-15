@@ -121,3 +121,8 @@ tracing-subscriber.workspace = true
 [[test]]
 name = "clip_mac"
 harness = false
+
+# 实机虚拟屏同步销毁与 SCStream 健康检查（需 NSApplication 主事件循环）
+[[test]]
+name = "virtual_display_teardown_mac"
+harness = false

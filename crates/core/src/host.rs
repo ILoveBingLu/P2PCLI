@@ -553,6 +553,24 @@ impl Host {
         }
     }
 
+    /// 当前活跃的远程画面观看会话数
+    pub fn active_screen_count(&self) -> usize {
+        self.screens.lock().unwrap().len()
+    }
+
+    /// 同步停止所有活跃远程画面并安全清理底层抓屏与临时虚拟屏（进程退出、重启或信号终止前调用）
+    pub fn shutdown_screen_sync(&self) -> crate::screen::ScreenShutdownReport {
+        let sessions = self.active_screen_count();
+        if sessions > 0 {
+            self.stop_screen(None);
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline && !self.screens.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        self.screen_backend().map(|b| b.shutdown()).unwrap_or_default()
+    }
+
     pub(crate) async fn collaborate(&self, actor: String, request: Request) -> Result<Reply> {
         let store = self.collaboration.clone();
         tokio::task::spawn_blocking(move || store.process(&actor, &request))
@@ -1881,5 +1899,69 @@ mod tests {
         assert!(!same("abc", "abc234"));
         assert_eq!(clean_name("a\u{1b}[31mb"), "a[31mb");
         assert_eq!(clean_name("  "), "未命名设备");
+    }
+
+    #[test]
+    fn shutdown_screen_sync_invokes_backend_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TestDelegate;
+        impl HostDelegate for TestDelegate {
+            fn approve(&self, _req: IncomingRequest) -> BoxFuture<Decision> {
+                Box::pin(async { Decision::Deny })
+            }
+            fn event(&self, _ev: HostEvent) {}
+        }
+
+        struct ShutdownTestBackend(AtomicUsize);
+        impl ScreenBackend for ShutdownTestBackend {
+            fn displays(&self) -> Result<Vec<crate::screen::DisplayInfo>> {
+                Ok(Vec::new())
+            }
+            fn check_capture(&self) -> Result<()> {
+                Ok(())
+            }
+            fn check_control(&self) -> Result<()> {
+                Ok(())
+            }
+            fn start(&self, _opts: crate::screen::CaptureOptions) -> Result<Arc<dyn crate::screen::ScreenCapture>> {
+                anyhow::bail!("unused")
+            }
+            fn inject(&self, _display: &str, _ev: &crate::screen::InputEvent) -> Result<()> {
+                Ok(())
+            }
+            fn virtual_display_count(&self) -> usize {
+                2
+            }
+            fn shutdown(&self) -> crate::screen::ScreenShutdownReport {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::screen::ScreenShutdownReport {
+                    active_captures: 1,
+                    virtual_displays: 2,
+                    elapsed_ms: 5,
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("p2pcli-host-shutdown-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = SecretKey::generate().public().to_string();
+        let me = DeviceInfo {
+            name: "test".into(),
+            platform: "macos".into(),
+            user: "tester".into(),
+            version: None,
+            os: None,
+        };
+        let store = Arc::new(Store::open(&dir, &key).unwrap());
+        let host = Host::new(me, &dir, &key, None, Arc::new(TestDelegate), store);
+        let backend = Arc::new(ShutdownTestBackend(AtomicUsize::new(0)));
+        host.set_screen_backend(backend.clone());
+        let report = host.shutdown_screen_sync();
+        assert_eq!(backend.0.load(Ordering::SeqCst), 1);
+        assert_eq!(report.active_captures, 1);
+        assert_eq!(report.virtual_displays, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

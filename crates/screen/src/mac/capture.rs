@@ -6,9 +6,9 @@
 //!
 //! 抓到的画面交给 [`super::flow`]：单独的编码线程边排边编，不等上一帧编完。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use dispatch2::{DispatchQueue, DispatchRetained};
@@ -16,8 +16,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayCopyColorSpace, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGGetActiveDisplayList,
-    CGMainDisplayID, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
+    CGDirectDisplayID, CGDisplayCopyColorSpace, CGDisplayCopyDisplayMode, CGDisplayIsAsleep, CGDisplayIsBuiltin,
+    CGDisplayMode, CGDisplayVendorNumber, CGGetActiveDisplayList, CGGetOnlineDisplayList, CGMainDisplayID,
+    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
@@ -105,8 +106,40 @@ pub(crate) fn pixel_size(id: CGDirectDisplayID) -> (u32, u32) {
     (b.size.width.max(0.0) as u32, b.size.height.max(0.0) as u32)
 }
 
+pub(crate) fn online_display_ids() -> Vec<CGDirectDisplayID> {
+    let mut ids = [0u32; 32];
+    let mut count = 0u32;
+    let err = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if err.0 != 0 {
+        return Vec::new();
+    }
+    ids[..count as usize].to_vec()
+}
+
+pub(crate) fn active_display_ids() -> Vec<CGDirectDisplayID> {
+    let mut ids = [0u32; 32];
+    let mut count = 0u32;
+    let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if err.0 != 0 {
+        return Vec::new();
+    }
+    ids[..count as usize].to_vec()
+}
+
+pub(crate) fn is_p2pcli_virtual_display(id: CGDirectDisplayID) -> bool {
+    CGDisplayVendorNumber(id) == super::virtual_display::VENDOR
+}
+
+pub(crate) fn non_p2pcli_online_displays() -> Vec<CGDirectDisplayID> {
+    online_display_ids().into_iter().filter(|&id| !is_p2pcli_virtual_display(id)).collect()
+}
+
+pub(crate) fn asleep_display_ids(ids: &[CGDirectDisplayID]) -> Vec<CGDirectDisplayID> {
+    ids.iter().copied().filter(|&id| CGDisplayIsAsleep(id)).collect()
+}
+
 pub fn displays() -> Result<Vec<DisplayInfo>> {
-    let mut ids = [0u32; 16];
+    let mut ids = [0u32; 32];
     let mut count = 0u32;
     let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
     if err.0 != 0 {
@@ -171,35 +204,53 @@ fn find_in(content: &SCShareableContent, id: CGDirectDisplayID) -> Result<Retain
 
 /// 抓屏时排除掉的窗口（隐私屏的遮挡窗口）：远程画面和截图里没有它们，看到的是底下的桌面
 static EXCLUDED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-/// 正在跑的抓屏：排除的窗口变了要更新它们的过滤
-/// 一路正在跑的抓屏：编号、抓哪块屏幕、系统的抓屏对象
-type LiveStream = (u64, CGDirectDisplayID, SendRetained<Retained<SCStream>>);
+/// 正在跑的抓屏底层句柄：退出或同步停止时通过取走 Option<StreamResources> 立刻释放 SCStream/Sink/DispatchQueue
+struct StreamResources {
+    stream: Retained<SCStream>,
+    _sink: Retained<Sink>,
+    _queue: DispatchRetained<DispatchQueue>,
+}
+
+unsafe impl Send for StreamResources {}
+
+/// 正在跑的抓屏：排除的窗口变了要更新它们的过滤，退出时也要同步停掉并立刻释放底层句柄
+struct LiveStream {
+    key: u64,
+    display_id: CGDirectDisplayID,
+    resources: Arc<Mutex<Option<StreamResources>>>,
+    frames: Arc<Frames>,
+    stopped: Arc<AtomicBool>,
+}
 static STREAMS: Mutex<Vec<LiveStream>> = Mutex::new(Vec::new());
 static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 
 /// 抓这块屏幕、排除掉隐私屏窗口的过滤
 /// 抓屏框架眼里这块屏幕的像素：范围（点）× 每点几个像素（macOS 14 起才有，老系统是空）
 pub(crate) fn screen_pixel_size(id: CGDirectDisplayID) -> Option<(u32, u32)> {
-    let filter = content_filter(id).ok()?;
-    if !filter.respondsToSelector(objc2::sel!(pointPixelScale)) {
-        return None;
-    }
-    let (rect, scale) = unsafe { (filter.contentRect(), filter.pointPixelScale() as f64) };
-    let size = ((rect.size.width * scale).round() as u32, (rect.size.height * scale).round() as u32);
-    (size.0 > 0 && size.1 > 0).then_some(size)
+    objc2::rc::autoreleasepool(|_| {
+        let filter = content_filter(id).ok()?;
+        if !filter.respondsToSelector(objc2::sel!(pointPixelScale)) {
+            return None;
+        }
+        let (rect, scale) = unsafe { (filter.contentRect(), filter.pointPixelScale() as f64) };
+        let size = ((rect.size.width * scale).round() as u32, (rect.size.height * scale).round() as u32);
+        (size.0 > 0 && size.1 > 0).then_some(size)
+    })
 }
 
 pub(crate) fn content_filter(id: CGDirectDisplayID) -> Result<Retained<SCContentFilter>> {
-    let content = shareable_content()?;
-    let display = find_in(&content, id)?;
-    let excluded = EXCLUDED.lock().unwrap().clone();
-    let windows: Vec<Retained<SCWindow>> = if excluded.is_empty() {
-        Vec::new()
-    } else {
-        unsafe { content.windows() }.iter().filter(|w| excluded.contains(&unsafe { w.windowID() })).collect()
-    };
-    let windows = NSArray::from_retained_slice(&windows);
-    Ok(unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &windows) })
+    objc2::rc::autoreleasepool(|_| {
+        let content = shareable_content()?;
+        let display = find_in(&content, id)?;
+        let excluded = EXCLUDED.lock().unwrap().clone();
+        let windows: Vec<Retained<SCWindow>> = if excluded.is_empty() {
+            Vec::new()
+        } else {
+            unsafe { content.windows() }.iter().filter(|w| excluded.contains(&unsafe { w.windowID() })).collect()
+        };
+        let windows = NSArray::from_retained_slice(&windows);
+        Ok(unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &windows) })
+    })
 }
 
 /// 抓屏时多排除、少排除一些窗口，正在跑的抓屏都换上新的过滤（等它们换好再返回）。
@@ -210,8 +261,15 @@ pub(crate) fn set_excluded(add: &[u32], remove: &[u32]) {
         ex.retain(|id| !remove.contains(id));
         ex.extend(add.iter().filter(|id| !remove.contains(id)));
     }
-    let streams: Vec<(CGDirectDisplayID, SendRetained<Retained<SCStream>>)> =
-        STREAMS.lock().unwrap().iter().map(|(_, id, s)| (*id, SendRetained(s.0.clone()))).collect();
+    let streams: Vec<(CGDirectDisplayID, SendRetained<Retained<SCStream>>)> = STREAMS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            let guard = e.resources.lock().unwrap();
+            guard.as_ref().map(|r| (e.display_id, SendRetained(r.stream.clone())))
+        })
+        .collect();
     for (id, stream) in streams {
         let filter = match content_filter(id) {
             Ok(f) => f,
@@ -255,10 +313,10 @@ fn fit(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
 pub struct MacCapture {
     /// 在 [`STREAMS`] 里的编号
     key: u64,
-    stream: Retained<SCStream>,
-    _sink: Retained<Sink>,
-    _queue: DispatchRetained<DispatchQueue>,
+    display_id: CGDirectDisplayID,
+    resources: Arc<Mutex<Option<StreamResources>>>,
     frames: Arc<Frames>,
+    stopped: Arc<AtomicBool>,
 }
 
 // SCStream 等对象只在创建和停止时碰，系统允许跨线程调用
@@ -342,17 +400,79 @@ impl MacCapture {
         }
         info!(display = id, width, height, fps = opts.fps, p3, full_range = opts.full_range, "开始抓屏");
         let key = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
-        STREAMS.lock().unwrap().push((key, id, SendRetained(stream.clone())));
-        Ok(MacCapture { key, stream, _sink: sink, _queue: queue, frames })
+        let stopped = Arc::new(AtomicBool::new(false));
+        let resources = Arc::new(Mutex::new(Some(StreamResources {
+            stream,
+            _sink: sink,
+            _queue: queue,
+        })));
+        STREAMS.lock().unwrap().push(LiveStream {
+            key,
+            display_id: id,
+            resources: resources.clone(),
+            frames: frames.clone(),
+            stopped: stopped.clone(),
+        });
+        Ok(MacCapture { key, display_id: id, resources, frames, stopped })
     }
+}
+
+fn stop_capture_once(
+    stopped: &AtomicBool,
+    resources: &Mutex<Option<StreamResources>>,
+    frames: &Frames,
+    display_id: CGDirectDisplayID,
+) -> bool {
+    if stopped.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let res = resources.lock().unwrap().take();
+    if let Some(res) = res {
+        let started = Instant::now();
+        let stop_res = wait(Duration::from_millis(1500), |tx| {
+            let block = block2::RcBlock::new(move |error: *mut NSError| {
+                let result = match unsafe { error.as_ref() } {
+                    Some(e) => Err(e.localizedDescription().to_string()),
+                    None => Ok(()),
+                };
+                let _ = tx.send(result);
+            });
+            unsafe { res.stream.stopCaptureWithCompletionHandler(Some(&block)) };
+        });
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match stop_res {
+            Ok(Ok(())) => info!(display = display_id, elapsed_ms, "同步停止 SCStream 完成"),
+            Ok(Err(e)) => warn!(display = display_id, elapsed_ms, "同步停止 SCStream 返回错误：{e}"),
+            Err(e) => warn!(display = display_id, elapsed_ms, "等待 SCStream 停止完成回调超时：{e:#}"),
+        }
+        frames.close();
+        objc2::rc::autoreleasepool(|_| drop(res));
+    } else {
+        frames.close();
+    }
+    true
+}
+
+/// 同步停止当前全部活跃的 `SCStream`，确保在销毁任何 `CGVirtualDisplay` 前采流管线与 IOSurface 引用已彻底释放。
+pub(crate) fn stop_all_streams_sync() -> usize {
+    let entries = {
+        let mut guard = STREAMS.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+    let mut stopped_count = 0usize;
+    for entry in entries {
+        if stop_capture_once(&entry.stopped, &entry.resources, &entry.frames, entry.display_id) {
+            stopped_count += 1;
+        }
+    }
+    stopped_count
 }
 
 impl Drop for MacCapture {
     fn drop(&mut self) {
-        STREAMS.lock().unwrap().retain(|(k, _, _)| *k != self.key);
-        unsafe { self.stream.stopCaptureWithCompletionHandler(None) };
-        self.frames.close();
-        debug!("停止抓屏");
+        STREAMS.lock().unwrap().retain(|e| e.key != self.key);
+        stop_capture_once(&self.stopped, &self.resources, &self.frames, self.display_id);
+        debug!(display = self.display_id, "MacCapture 已清理");
     }
 }
 

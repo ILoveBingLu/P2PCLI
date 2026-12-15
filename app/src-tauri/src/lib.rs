@@ -28,6 +28,8 @@ mod win_service;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -53,6 +55,8 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, oneshot};
+#[cfg(desktop)]
+use tracing::debug;
 use tracing::{info, warn};
 
 /// 每批推给界面的终端输出上限，太碎会拖慢界面
@@ -639,6 +643,141 @@ enum TermCmd {
     Close,
 }
 
+#[cfg(desktop)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[allow(dead_code)]
+pub(crate) enum ExitReason {
+    Unknown = 0,
+    TrayQuit = 1,
+    UserQuit = 2,
+    UpdateRestart = 3,
+    AppRestart = 4,
+    SignalTerm = 5,
+    SignalInt = 6,
+    SystemLogoutOrRestart = 7,
+    SystemPowerOff = 8,
+}
+
+#[cfg(desktop)]
+impl ExitReason {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TrayQuit,
+            2 => Self::UserQuit,
+            3 => Self::UpdateRestart,
+            4 => Self::AppRestart,
+            5 => Self::SignalTerm,
+            6 => Self::SignalInt,
+            7 => Self::SystemLogoutOrRestart,
+            8 => Self::SystemPowerOff,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::TrayQuit => "tray_quit",
+            Self::UserQuit => "user_quit",
+            Self::UpdateRestart => "update_restart",
+            Self::AppRestart => "app_restart",
+            Self::SignalTerm => "signal_term",
+            Self::SignalInt => "signal_int",
+            Self::SystemLogoutOrRestart => "system_logout_or_restart",
+            Self::SystemPowerOff => "system_power_off",
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_apple_event_quit_reason() -> Option<u32> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let cls = AnyClass::get(c"NSAppleEventManager")?;
+        let mgr: Option<Retained<AnyObject>> = msg_send![cls, sharedAppleEventManager];
+        let mgr = mgr?;
+        let event: Option<Retained<AnyObject>> = msg_send![&mgr, currentAppleEvent];
+        let event = event?;
+        // kAEQuitReason ('why?') = 0x7768_793f
+        let attr: Option<Retained<AnyObject>> = msg_send![&event, attributeDescriptorForKeyword: 0x7768_793fu32];
+        let attr = attr?;
+        let code: u32 = msg_send![&attr, enumCodeValue];
+        Some(code)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn classify_macos_exit_reason(
+    recorded: ExitReason,
+    ae_quit_reason: Option<u32>,
+    power_off_notified: bool,
+) -> ExitReason {
+    if recorded != ExitReason::Unknown {
+        return recorded;
+    }
+    if power_off_notified {
+        return ExitReason::SystemPowerOff;
+    }
+    // kAELogOut ('logo'), kAEReallyLogOut ('rlgo'), kAERestart ('rest'),
+    // kAEShutDown ('shut'), kAERestartToUpdate ('rrst'), kAEReallyShutDown ('rsdn')
+    if let Some(
+        0x6c6f_676f | 0x726c_676f | 0x7265_7374 | 0x7368_7574 | 0x7272_7374 | 0x7273_646e,
+    ) = ae_quit_reason
+    {
+        return ExitReason::SystemLogoutOrRestart;
+    }
+    ExitReason::UserQuit
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_poweroff_observer(flag: Arc<AtomicBool>) {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    unsafe {
+        let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+            return;
+        };
+        let ws: Option<Retained<AnyObject>> = msg_send![ws_cls, sharedWorkspace];
+        let Some(ws) = ws else {
+            return;
+        };
+        let center: Option<Retained<AnyObject>> = msg_send![&ws, notificationCenter];
+        let Some(center) = center else {
+            return;
+        };
+        let Some(str_cls) = AnyClass::get(c"NSString") else {
+            return;
+        };
+        let name: Option<Retained<AnyObject>> =
+            msg_send![str_cls, stringWithUTF8String: c"NSWorkspaceWillPowerOffNotification".as_ptr()];
+        let Some(name) = name else {
+            return;
+        };
+        let block = block2::RcBlock::new(move |_notif: *mut AnyObject| {
+            flag.store(true, Ordering::Release);
+            info!("收到 macOS NSWorkspaceWillPowerOffNotification，系统正在关机或注销");
+        });
+        let block_ptr: &block2::Block<dyn Fn(*mut AnyObject)> = &*block;
+        let observer: Option<Retained<AnyObject>> = msg_send![
+            &center,
+            addObserverForName: &*name,
+            object: std::ptr::null::<AnyObject>(),
+            queue: std::ptr::null::<AnyObject>(),
+            usingBlock: block_ptr
+        ];
+        if let Some(obs) = observer {
+            std::mem::forget(obs);
+            std::mem::forget(block);
+        }
+    }
+}
+
 pub(crate) struct AppState {
     pub(crate) node: RwLock<Arc<Node>>,
     pub(crate) config_gate: tokio::sync::Mutex<()>,
@@ -669,6 +808,12 @@ pub(crate) struct AppState {
     /// 临时浏览器救援会话管理器（仅桌面端可用）
     #[cfg(desktop)]
     pub(crate) rescue: p2pcli_core::rescue_host::RescueHostManager,
+    #[cfg(desktop)]
+    exit_reason: AtomicU8,
+    #[cfg(desktop)]
+    exit_cleanup_done: AtomicBool,
+    #[cfg(target_os = "macos")]
+    power_off_notified: Arc<AtomicBool>,
     /// 主窗口已经不要、但画面、端口转发、反向转发还在用的连接：都不用了再断（见 release_if_unused）
     pub(crate) held: Mutex<std::collections::HashSet<u64>>,
     next: AtomicU64,
@@ -2876,15 +3021,110 @@ async fn save_settings(
 }
 
 #[cfg(desktop)]
+pub(crate) fn cleanup_before_exit(app: &AppHandle, reason: ExitReason) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if reason != ExitReason::Unknown {
+        let _ = state.exit_reason.compare_exchange(
+            ExitReason::Unknown as u8,
+            reason as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    if state.exit_cleanup_done.swap(true, Ordering::AcqRel) {
+        debug!(reason = reason.as_str(), "退出清理已执行过，跳过重复清理");
+        return;
+    }
+
+    let final_reason = {
+        let stored = ExitReason::from_u8(state.exit_reason.load(Ordering::Acquire));
+        if stored != ExitReason::Unknown { stored } else { reason }
+    };
+    let started = std::time::Instant::now();
+    let host = &state.node().host;
+    let active_screen_sessions = host.active_screen_count();
+    let virtual_displays_before = host
+        .screen_backend()
+        .map_or(0, |b| b.virtual_display_count());
+
+    state.rescue.revoke();
+    let report = host.shutdown_screen_sync();
+    win_service::notify_gui_exiting();
+
+    #[cfg(target_os = "macos")]
+    let keepalive_action = match final_reason {
+        ExitReason::TrayQuit | ExitReason::UserQuit => {
+            autostart::mark_user_quit(&state.data_dir);
+            "clean_exit_no_restart"
+        }
+        ExitReason::SystemLogoutOrRestart => {
+            autostart::clear_user_quit(&state.data_dir);
+            if !portable() && autostart::spawn_aborted_quit_recovery(&state.data_dir) {
+                "aborted_quit_recover_scheduled"
+            } else {
+                "system_logout_no_autostart"
+            }
+        }
+        ExitReason::SystemPowerOff => "system_power_off_no_restart",
+        ExitReason::UpdateRestart | ExitReason::AppRestart => {
+            autostart::clear_user_quit(&state.data_dir);
+            "app_restart"
+        }
+        ExitReason::SignalTerm | ExitReason::SignalInt | ExitReason::Unknown => {
+            autostart::clear_user_quit(&state.data_dir);
+            "signal_exit_keepalive_eligible"
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let keepalive_action = "not_applicable";
+
+    info!(
+        pid = std::process::id(),
+        reason = final_reason.as_str(),
+        active_screen_sessions,
+        stopped_captures = report.active_captures,
+        virtual_displays_before,
+        cleaned_virtual_displays = report.virtual_displays,
+        cleanup_elapsed_ms = started.elapsed().as_millis() as u64,
+        keepalive_action,
+        "应用进程退出清理完成；保留后台会话"
+    );
+}
+
+#[cfg(desktop)]
 pub(crate) fn restart_show_window(app: &AppHandle) -> ! {
-    autostart::mark_restart_show_window(&app.state::<AppState>().data_dir);
+    let state = app.state::<AppState>();
+    let effective_reason = {
+        let stored = ExitReason::from_u8(state.exit_reason.load(Ordering::Acquire));
+        if stored != ExitReason::Unknown { stored } else { ExitReason::AppRestart }
+    };
+    autostart::mark_restart_show_window(&state.data_dir);
+    cleanup_before_exit(app, effective_reason);
+    #[cfg(target_os = "macos")]
+    if !portable() {
+        let (enabled, silent) = {
+            let s = state.settings.lock().unwrap();
+            (!s.autostart_off, !s.autostart_show_window)
+        };
+        autostart::sync_macos_plist_if_registered(enabled, silent);
+        if let Ok(exe) = std::env::current_exe()
+            && autostart::spawn_launchd_relaunch(&exe)
+        {
+            info!(reason = effective_reason.as_str(), "已交由 LaunchAgent 重启新进程");
+            std::process::exit(0);
+        }
+    }
     app.restart();
 }
 
 #[tauri::command]
-fn restart(app: AppHandle) {
+async fn restart(app: AppHandle) {
     #[cfg(desktop)]
-    restart_show_window(&app);
+    {
+        let _ = tokio::task::spawn_blocking(move || restart_show_window(&app)).await;
+    }
     #[cfg(not(desktop))]
     app.restart();
 }
@@ -3025,6 +3265,13 @@ pub fn run() {
                 win_service::notify_gui_started(&data_dir);
                 win_service::keep_reporting_gui(app.handle().clone());
             }
+            #[cfg(target_os = "macos")]
+            let power_off_notified = {
+                autostart::clear_user_quit(&data_dir);
+                let flag = Arc::new(AtomicBool::new(false));
+                install_macos_poweroff_observer(flag.clone());
+                flag
+            };
             #[cfg(desktop)]
             let (autostart_enabled, autostart_silent, silent_launch) = {
                 let args: Vec<String> = std::env::args().collect();
@@ -3104,6 +3351,12 @@ pub fn run() {
                 clip_syncs: Mutex::new(HashMap::new()),
                 #[cfg(desktop)]
                 rescue: rescue::create_manager(app.handle().clone()),
+                #[cfg(desktop)]
+                exit_reason: AtomicU8::new(ExitReason::Unknown as u8),
+                #[cfg(desktop)]
+                exit_cleanup_done: AtomicBool::new(false),
+                #[cfg(target_os = "macos")]
+                power_off_notified: power_off_notified.clone(),
                 held: Mutex::new(Default::default()),
                 next: AtomicU64::new(1),
                 local_conn: AtomicU64::new(0),
@@ -3168,6 +3421,52 @@ pub fn run() {
                 let hint_on = auto_global && !app.state::<AppState>().settings.lock().unwrap().ai_hint_off;
                 std::thread::spawn(move || ai_hint::auto_install(hint_on));
                 autostart::auto_sync_on_startup(autostart_enabled, autostart_silent, portable);
+            }
+
+            #[cfg(all(desktop, unix))]
+            {
+                let sig_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let mut sigterm = signal(SignalKind::terminate()).ok();
+                    let mut sigint = signal(SignalKind::interrupt()).ok();
+                    let (reason, raw_code) = tokio::select! {
+                        _ = async {
+                            match sigterm.as_mut() {
+                                Some(s) => s.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => (ExitReason::SignalTerm, 143),
+                        _ = async {
+                            match sigint.as_mut() {
+                                Some(s) => s.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => (ExitReason::SignalInt, 130),
+                    };
+                    #[cfg(target_os = "macos")]
+                    let (effective_reason, exit_code) = {
+                        let power_off = sig_app
+                            .try_state::<AppState>()
+                            .is_some_and(|st| st.power_off_notified.load(Ordering::Acquire));
+                        if power_off {
+                            (ExitReason::SystemPowerOff, 0)
+                        } else {
+                            (reason, raw_code)
+                        }
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let (effective_reason, exit_code) = (reason, raw_code);
+
+                    info!(reason = effective_reason.as_str(), exit_code, "收到 Unix 退出信号，开始同步清理");
+                    let cleanup_app = sig_app.clone();
+                    let _ = tokio::task::spawn_blocking(move || cleanup_before_exit(&cleanup_app, effective_reason)).await;
+                    if let Some(st) = sig_app.try_state::<AppState>() {
+                        let node = st.node();
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), node.shutdown()).await;
+                    }
+                    std::process::exit(exit_code);
+                });
             }
 
             // 传输进度：有变化就推给界面
@@ -3282,12 +3581,15 @@ pub fn run() {
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "show" => show_main(app),
                     "quit" => {
-                        let state = app.state::<AppState>();
-                        #[cfg(desktop)]
-                        state.rescue.revoke();
-                        tauri::async_runtime::block_on(state.node().shutdown());
-                        win_service::notify_gui_exiting();
-                        app.exit(0);
+                        let app_quit = app.clone();
+                        let _ = std::thread::Builder::new().name("p2pcli-tray-quit".into()).spawn(move || {
+                            cleanup_before_exit(&app_quit, ExitReason::TrayQuit);
+                            let node = app_quit.state::<AppState>().node();
+                            tauri::async_runtime::block_on(async move {
+                                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), node.shutdown()).await;
+                            });
+                            app_quit.exit(0);
+                        });
                     }
                     _ => {}
                 });
@@ -3600,9 +3902,26 @@ pub fn run() {
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = &event {
             #[cfg(desktop)]
-            app.state::<AppState>().rescue.revoke();
-            win_service::notify_gui_exiting();
-            info!(pid = std::process::id(), "应用进程正常退出；保留后台会话");
+            {
+                let recorded = app
+                    .try_state::<AppState>()
+                    .map_or(ExitReason::Unknown, |st| ExitReason::from_u8(st.exit_reason.load(Ordering::Acquire)));
+                #[cfg(target_os = "macos")]
+                let reason = {
+                    let power_off = app
+                        .try_state::<AppState>()
+                        .is_some_and(|st| st.power_off_notified.load(Ordering::Acquire));
+                    classify_macos_exit_reason(recorded, detect_macos_apple_event_quit_reason(), power_off)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let reason = recorded;
+                cleanup_before_exit(app, reason);
+            }
+            #[cfg(not(desktop))]
+            {
+                win_service::notify_gui_exiting();
+                info!(pid = std::process::id(), "应用进程正常退出；保留后台会话");
+            }
         }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
@@ -3626,5 +3945,37 @@ mod channel_tests {
         assert_eq!(s.ai_hint_off, expect_canary);
         assert_eq!(parsed.autostart_off, expect_canary);
         assert_eq!(parsed.ai_hint_off, expect_canary);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn exit_reason_roundtrip_is_exact() {
+        for r in [
+            ExitReason::Unknown,
+            ExitReason::TrayQuit,
+            ExitReason::UserQuit,
+            ExitReason::UpdateRestart,
+            ExitReason::AppRestart,
+            ExitReason::SignalTerm,
+            ExitReason::SignalInt,
+            ExitReason::SystemLogoutOrRestart,
+            ExitReason::SystemPowerOff,
+        ] {
+            assert_eq!(ExitReason::from_u8(r as u8), r);
+            assert!(!r.as_str().is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_exit_reason_distinguishes_user_quit_logout_and_power_off() {
+        assert_eq!(classify_macos_exit_reason(ExitReason::TrayQuit, Some(0x6c6f_676f), true), ExitReason::TrayQuit);
+        assert_eq!(classify_macos_exit_reason(ExitReason::Unknown, Some(0x6c6f_676f), true), ExitReason::SystemPowerOff);
+        for code in [0x6c6f_676f, 0x726c_676f, 0x7265_7374, 0x7368_7574, 0x7272_7374, 0x7273_646e] {
+            assert_eq!(classify_macos_exit_reason(ExitReason::Unknown, Some(code), false), ExitReason::SystemLogoutOrRestart);
+        }
+        assert_eq!(classify_macos_exit_reason(ExitReason::Unknown, None, false), ExitReason::UserQuit);
+        assert_eq!(classify_macos_exit_reason(ExitReason::Unknown, Some(0x706c_6561), false), ExitReason::UserQuit);
+        assert!(detect_macos_apple_event_quit_reason().is_none());
     }
 }

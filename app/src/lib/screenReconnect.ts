@@ -23,7 +23,12 @@ export function isTransientDisconnect(reason: string | null | undefined): boolea
   const trimmed = reason.trim();
   if (!trimmed) return false;
   const lower = trimmed.toLowerCase();
-  if (lower.startsWith("denied:") || lower.startsWith("permission:") || lower.startsWith("relay:")) {
+  if (
+    lower.startsWith("denied:") ||
+    lower.startsWith("permission:") ||
+    lower.startsWith("relay:") ||
+    lower.startsWith("capture_zero_frame:")
+  ) {
     return false;
   }
   if (
@@ -36,7 +41,8 @@ export function isTransientDisconnect(reason: string | null | undefined): boolea
     lower.includes("非已知或受信") ||
     lower.includes("本机的人点了断开") ||
     lower.includes("已停止查看") ||
-    lower.includes("已断开对方看画面")
+    lower.includes("已断开对方看画面") ||
+    lower.includes("持续 0 帧")
   ) {
     return false;
   }

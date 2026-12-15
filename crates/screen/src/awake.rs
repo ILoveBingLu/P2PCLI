@@ -12,9 +12,10 @@ use p2pcli_core::screen::{EncodedFrame, ScreenCapture};
 /// 抓屏对象外面包一层：活着时屏幕不熄
 pub(crate) struct KeepAwake {
     inner: Arc<dyn ScreenCapture>,
-    _guard: Guard,
-    /// 抓屏期间要一起留着的东西（比如无头模式的虚拟显示器）
+    /// 抓屏期间要一起留着的东西（比如无头模式的虚拟显示器）：须在 inner 停完后、_guard 放开前释放，
+    /// 确保回收虚拟屏时电源唤醒断言仍有效，避免 WindowServer 处于非唤醒态而卡死
     _hold: Option<Box<dyn std::any::Any + Send + Sync>>,
+    _guard: Guard,
 }
 
 impl KeepAwake {
@@ -31,7 +32,7 @@ impl KeepAwake {
     ) -> Result<Arc<dyn ScreenCapture>> {
         let guard = Guard::new();
         let inner = start()?;
-        Ok(Arc::new(KeepAwake { inner, _guard: guard, _hold: hold }))
+        Ok(Arc::new(KeepAwake { inner, _hold: hold, _guard: guard }))
     }
 }
 
@@ -79,6 +80,39 @@ mod imp {
     const LEVEL_ON: u32 = 255;
     /// kIOPMUserActiveLocal：本机有人在用
     const USER_ACTIVE_LOCAL: u32 = 0;
+
+    /// 一次性叫醒屏幕（用于列举休眠屏幕、创建/回收虚拟屏、0 帧自愈前的局部唤醒）
+    pub(crate) struct WakeAssertion {
+        id: Option<u32>,
+    }
+
+    impl WakeAssertion {
+        pub(crate) fn new(reason: &'static str) -> Self {
+            let mut assertion = Self { id: None };
+            assertion.pulse(reason);
+            assertion
+        }
+
+        pub(crate) fn pulse(&mut self, reason: &'static str) {
+            if let Some(prev) = self.id.take() {
+                unsafe { IOPMAssertionRelease(prev) };
+            }
+            let name = CFString::from_static_str(reason);
+            let mut id = 0;
+            match unsafe { IOPMAssertionDeclareUserActivity(&name, USER_ACTIVE_LOCAL, &mut id) } {
+                0 => self.id = Some(id),
+                code => warn!(code, reason, "叫醒屏幕失败"),
+            }
+        }
+    }
+
+    impl Drop for WakeAssertion {
+        fn drop(&mut self) {
+            if let Some(id) = self.id.take() {
+                unsafe { IOPMAssertionRelease(id) };
+            }
+        }
+    }
 
     pub(crate) struct Guard {
         ids: Vec<u32>,
@@ -157,6 +191,8 @@ mod imp {
 }
 
 use imp::Guard;
+#[cfg(target_os = "macos")]
+pub(crate) use imp::WakeAssertion;
 
 #[cfg(test)]
 mod tests {

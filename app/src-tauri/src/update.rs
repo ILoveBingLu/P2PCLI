@@ -105,6 +105,9 @@ pub async fn install(app: &AppHandle, progress: Channel<UpdateProgress>) -> Resu
             format!("更新失败：{e}")
         })?;
     info!(version = %update.version, "新版本已装好，重启");
+    crate::cleanup_before_exit(app, crate::ExitReason::UpdateRestart);
+    let node = app.state::<crate::AppState>().node();
+    let _ = tokio::time::timeout(Duration::from_secs(2), node.shutdown()).await;
     crate::restart_show_window(app);
 }
 
