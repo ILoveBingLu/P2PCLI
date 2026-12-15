@@ -1,5 +1,5 @@
-// 官网（www.p2pcli.cn）：React + HeroUI + Tailwind，和软件、救火页面用同一套前端组件。
-// 两个页面：首页 index.html、文档 docs.html。构建：仓库根目录 `pnpm run build:website`（见 website/build.mjs），
+// 官网（www.p2pcli.cn）：React + Tailwind + Magic UI 组件（website/src/components/ui）。
+// 三个页面：首页 index.html、文档 docs.html、更新日志 changelog.html。构建：仓库根目录 `pnpm run build:website`（见 website/build.mjs），
 // 产物在 website/dist，Cloudflare 从那里发。
 import { defineConfig } from "vite";
 import path from "node:path";
@@ -15,6 +15,7 @@ const version: string = JSON.parse(readFileSync(path.join(dir, "../package.json"
 export default defineConfig({
   root: dir,
   base: "/",
+  resolve: { alias: { "@": path.join(dir, "src") } },
   plugins: [
     react(),
     tailwindcss(),
@@ -35,11 +36,8 @@ export default defineConfig({
       input: {
         index: path.join(dir, "index.html"),
         docs: path.join(dir, "docs.html"),
+        changelog: path.join(dir, "changelog.html"),
       },
     },
-  },
-  ssr: {
-    // 预渲染时把组件库一起打进去，Node 直接跑
-    noExternal: ["@heroui/react", /^@react-aria\//, /^@react-stately\//, "react-aria", "react-aria-components", "react-stately"],
   },
 });

@@ -1,22 +1,198 @@
-/* 官网样式：Tailwind（不带 preflight，重置用 home.css 自己的）+ HeroUI 组件样式 + 官网原来的样式。
-   官网样式放在 base 层，HeroUI 组件（components 层）和 Tailwind 工具类（utilities 层）能盖过它的全局重置 */
-@layer theme, base, components, utilities;
-@import "tailwindcss/theme.css" layer(theme);
-@import "tailwindcss/utilities.css" layer(utilities);
-@import "@heroui/styles";
-@import "./home.css" layer(base);
-@import "./docs.css" layer(base);
+/* 官网样式：Tailwind v4 + Magic UI 组件（website/src/components/ui，源码从 magicui.design 的组件库拿来的）。
+   颜色照 shadcn 的叫法（background、foreground、primary……），Magic UI 组件直接认；浅色、深色两套，跟系统走，也能手动切。
+   品牌色：薄荷绿（尖括号）和蓝色（指针），和软件图标一样 */
+@import "tailwindcss";
+@import "./docs.css";
 
 @source "./";
 @source "../*.html";
 
-/* HeroUI 跟着官网的暗色和薄荷绿 */
-.dark {
-  --accent: #34d399;
-  --accent-foreground: #04110b;
-  --background: #060708;
-  --foreground: #ededef;
-  --surface: #0e1013;
-  --border: rgba(255, 255, 255, 0.12);
-  --muted: #9b9ca3;
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-brand: var(--brand);
+  --color-brand-blue: var(--brand-blue);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+
+  /* Magic UI 组件要的动画 */
+  --animate-shiny-text: shiny-text 8s infinite;
+  --animate-marquee: marquee var(--duration) infinite linear;
+  --animate-marquee-vertical: marquee-vertical var(--duration) linear infinite;
+  --animate-shimmer-slide: shimmer-slide var(--speed) ease-in-out infinite alternate;
+  --animate-spin-around: spin-around calc(var(--speed) * 2) infinite linear;
+  --animate-blink-cursor: blink-cursor 1.2s step-end infinite;
 }
+
+:root {
+  --background: oklch(0.99 0.002 165);
+  --foreground: oklch(0.2 0.01 260);
+  --card: oklch(1 0 0);
+  --card-foreground: var(--foreground);
+  --primary: oklch(0.6 0.14 163);
+  --primary-foreground: oklch(0.99 0 0);
+  --secondary: oklch(0.955 0.006 165);
+  --secondary-foreground: var(--foreground);
+  --muted: oklch(0.96 0.004 165);
+  --muted-foreground: oklch(0.5 0.012 260);
+  --accent: oklch(0.95 0.01 165);
+  --accent-foreground: var(--foreground);
+  --border: oklch(0.91 0.006 165);
+  --input: var(--border);
+  --ring: oklch(0.6 0.14 163);
+  --brand: oklch(0.6 0.14 163);
+  --brand-blue: oklch(0.6 0.17 255);
+  --term-bg: oklch(0.2 0.01 260);
+}
+
+.dark {
+  --background: oklch(0.145 0.006 260);
+  --foreground: oklch(0.95 0.004 260);
+  --card: oklch(0.18 0.007 260);
+  --card-foreground: var(--foreground);
+  --primary: oklch(0.77 0.15 163);
+  --primary-foreground: oklch(0.17 0.03 163);
+  --secondary: oklch(0.22 0.008 260);
+  --secondary-foreground: var(--foreground);
+  --muted: oklch(0.22 0.008 260);
+  --muted-foreground: oklch(0.68 0.012 260);
+  --accent: oklch(0.24 0.01 260);
+  --accent-foreground: var(--foreground);
+  --border: oklch(1 0 0 / 0.1);
+  --input: oklch(1 0 0 / 0.14);
+  --ring: oklch(0.77 0.15 163);
+  --brand: oklch(0.77 0.15 163);
+  --brand-blue: oklch(0.71 0.15 255);
+  --term-bg: oklch(0.12 0.006 260);
+}
+
+/* 文档页（docs.css）原来用的变量名，接到新的颜色上；Magic UI 有的组件直接读 --color-* 变量 */
+:root, .dark {
+  --color-background: var(--background);
+  --color-border: var(--border);
+  --color-foreground: var(--foreground);
+  --text: var(--foreground);
+  --text-2: var(--muted-foreground);
+  --text-3: color-mix(in oklab, var(--muted-foreground) 75%, var(--background));
+  --line: var(--border);
+  --line-2: color-mix(in oklab, var(--foreground) 16%, transparent);
+  --panel: var(--card);
+  --mint: var(--brand);
+  --mono: var(--font-mono);
+  --font: var(--font-sans);
+  --bg: var(--background);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: 80px;
+    background: var(--background);
+  }
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--brand) 30%, transparent);
+  }
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+  /* 只管正文里的行内代码；代码块、终端里的 code 不加底色 */
+  :not(pre) > code {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    padding: 0.1em 0.35em;
+    border-radius: 0.3em;
+    background: var(--muted);
+  }
+}
+
+/* 中英文两种字都在页面里，按 html 的 lang 只显示一种（见 lib/lang.tsx） */
+html[lang^="zh"] .en { display: none !important; }
+html[lang="en"] .zh { display: none !important; }
+
+/* 页面内容的宽度：文档页也用 */
+.wrap {
+  width: 100%;
+  max-width: 1200px;
+  margin-inline: auto;
+  padding-inline: 24px;
+}
+
+/* 主题切换的过渡（Magic UI animated-theme-toggler） */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+@keyframes shiny-text {
+  0%, 90%, 100% { background-position: calc(-100% - var(--shiny-width)) 0; }
+  30%, 60% { background-position: calc(100% + var(--shiny-width)) 0; }
+}
+@keyframes marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(calc(-100% - var(--gap))); }
+}
+@keyframes marquee-vertical {
+  from { transform: translateY(0); }
+  to { transform: translateY(calc(-100% - var(--gap))); }
+}
+@keyframes shimmer-slide {
+  to { transform: translate(calc(100cqw - 100%), 0); }
+}
+@keyframes spin-around {
+  0% { transform: translateZ(0) rotate(0); }
+  15%, 35% { transform: translateZ(0) rotate(90deg); }
+  65%, 85% { transform: translateZ(0) rotate(270deg); }
+  100% { transform: translateZ(0) rotate(360deg); }
+}
+/* 首页传文件那张卡的进度条 */
+@keyframes fill {
+  0% { transform: scaleX(0); }
+  70%, 100% { transform: scaleX(1); }
+}
+@keyframes blink-cursor {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .animate-marquee, .animate-marquee-vertical, .animate-shiny-text { animation: none !important; }
+}
+
+/* 命令行那段代码里的高亮（home/cli.ts 里的 class） */
+.cli-code .c { color: #71717a; }
+.cli-code .p { color: #34d399; }
+.cli-code .o { color: #d4d4d8; }
+.cli-code .g { color: #34d399; }
+.cli-code .s { color: #fbbf24; }

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
-import { IconSprite } from "../components/Icons";
 import { Footer, Nav } from "../components/Nav";
 import { T, useLang } from "../lib/lang";
 import { REPO, cachedStarCount } from "../lib/github";
@@ -29,6 +28,9 @@ const GROUPS = [
 function docIdFromUrl(): string {
   return new URLSearchParams(location.search).get("doc") || "usage";
 }
+
+/** 更新日志挪到了单独的页面（/changelog），旧链接 ?doc=releases 跳过去 */
+if (typeof location !== "undefined" && docIdFromUrl() === "releases") location.replace("/changelog");
 
 export function Docs() {
   const [docs, setDocs] = useState<Doc[] | null>(null);
@@ -108,7 +110,6 @@ export function Docs() {
 
   return (
     <>
-      <IconSprite />
       <Nav page="docs" stars={typeof window === "undefined" ? null : cachedStarCount()} />
       <main className="wrap docs-shell">
         {/* 手机上的文档选择器 */}
@@ -130,7 +131,7 @@ export function Docs() {
                   <div className="ds-group-title">{zh ? g.zh : g.en}</div>
                   <div className="ds-list">
                     {items.map((d) => (
-                      <a className={"ds-link" + (d.id === doc?.id ? " is-active" : "")} href={`?doc=${d.id}`} onClick={jump(d.id)} key={d.id}>
+                      <a className={"ds-link" + (d.id === doc?.id ? " is-active" : "")} href={d.id === "releases" ? "/changelog" : `?doc=${d.id}`} onClick={d.id === "releases" ? undefined : jump(d.id)} key={d.id}>
                         {title(d)}
                       </a>
                     ))}
