@@ -689,6 +689,7 @@ try {{
     if ($actual -ne $expected) {{ throw "SHA256 mismatch for $assetFile" }}
 
     $guiPid = if ($guiCim) {{ [int]$guiCim.ProcessId }} else {{ 0 }}
+    $guiExePath = if ($guiCim -and $guiCim.ExecutablePath) {{ [string]$guiCim.ExecutablePath }} elseif ($instLoc) {{ Join-Path $instLoc 'p2pcli-app.exe' }} else {{ '' }}
     $wasAutostart = if ($guiCim -and $guiCim.CommandLine -and $guiCim.CommandLine -match '--autostart') {{ 1 }} else {{ 0 }}
     $runnerPath = Join-Path $tmp 'run-update.ps1'
     $runnerScript = @'
@@ -697,27 +698,30 @@ param(
   [string]$WorkDir,
   [string]$BundleId,
   [int]$GuiPid,
-  [int]$WasAutostart
+  [int]$WasAutostart,
+  [string]$GuiExePath
 )
 $logPath = Join-Path $env:TEMP 'p2pcli-remote-update.log'
 try {{
   Start-Sleep -Seconds 2
-  if ($GuiPid -gt 0) {{
-    $ev = $null
-    $rights = [System.Security.AccessControl.EventWaitHandleRights]::Modify
-    if ([System.Threading.EventWaitHandle]::TryOpenExisting("Local\P2PCLI-UpdateExit-$BundleId", $rights, [ref]$ev)) {{
-      try {{ $ev.Set() | Out-Null }} finally {{ $ev.Dispose() }}
+  $ev = $null
+  $rights = [System.Security.AccessControl.EventWaitHandleRights]::Modify
+  if ([System.Threading.EventWaitHandle]::TryOpenExisting("Local\P2PCLI-UpdateExit-$BundleId", $rights, [ref]$ev)) {{
+    try {{ $ev.Set() | Out-Null }} finally {{ $ev.Dispose() }}
+    if ($GuiPid -gt 0) {{
       for ($i = 0; $i -lt 24; $i++) {{
         if (-not (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{ break }}
         Start-Sleep -Milliseconds 250
       }}
+    }} else {{
+      Start-Sleep -Seconds 2
     }}
-    if (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue) {{
-      Stop-Process -Id $GuiPid -Force -ErrorAction SilentlyContinue
-      for ($i = 0; $i -lt 20; $i++) {{
-        if (-not (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{ break }}
-        Start-Sleep -Milliseconds 250
-      }}
+  }}
+  if ($GuiPid -gt 0 -and (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{
+    Stop-Process -Id $GuiPid -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 20; $i++) {{
+      if (-not (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{ break }}
+      Start-Sleep -Milliseconds 250
     }}
   }}
   $nsisArgs = @('/S', '/UPDATE', '/R')
@@ -727,6 +731,20 @@ try {{
   }}
   $p = Start-Process -FilePath $InstPath -ArgumentList $nsisArgs -Wait -PassThru
   Add-Content -Path $logPath -Value ("[" + (Get-Date -Format o) + "] remote-update exit=" + $p.ExitCode + " installer=" + $InstPath) -Encoding UTF8
+  if ($p.ExitCode -ne 0 -and $GuiExePath -and (Test-Path $GuiExePath)) {{
+    $stillRunning = Get-CimInstance Win32_Process -Filter "Name='p2pcli-app.exe'" -ErrorAction SilentlyContinue | Where-Object {{
+      $_.ExecutablePath -and $_.ExecutablePath.Equals($GuiExePath, [System.StringComparison]::OrdinalIgnoreCase)
+    }}
+    if (-not $stillRunning) {{
+      $relaunchArgs = if ($WasAutostart -eq 1) {{ @('--autostart') }} else {{ @() }}
+      if ($relaunchArgs.Count -gt 0) {{
+        Start-Process -FilePath $GuiExePath -ArgumentList $relaunchArgs
+      }} else {{
+        Start-Process -FilePath $GuiExePath
+      }}
+      Add-Content -Path $logPath -Value ("[" + (Get-Date -Format o) + "] remote-update relaunched previous app after non-zero exit") -Encoding UTF8
+    }}
+  }}
 }} catch {{
   Add-Content -Path $logPath -Value ("[" + (Get-Date -Format o) + "] remote-update error=" + $_.Exception.Message) -Encoding UTF8
 }} finally {{
@@ -746,7 +764,8 @@ try {{
       "`"$tmp`"",
       $bundleId,
       [string]$guiPid,
-      [string]$wasAutostart
+      [string]$wasAutostart,
+      "`"$guiExePath`""
     )
     Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden
     $tmp = $null
@@ -850,6 +869,11 @@ mod tests {
         assert!(win_stable.contains("p2pcli-app.exe"));
         assert!(win_stable.contains("SHA256SUMS"));
         assert!(win_stable.contains("Compare-SemVer"));
+        assert!(win_stable.contains("remote-update relaunched previous app after non-zero exit"));
+        assert!(
+            win_stable.find("TryOpenExisting").unwrap()
+                < win_stable.find("Stop-Process -Id $GuiPid").unwrap()
+        );
 
         let win_canary_cmd = build_remote_exec_updater_command(
             "windows",

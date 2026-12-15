@@ -119,7 +119,8 @@ mod win_exit {
         TokenUser,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
+        CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent,
+        WaitForSingleObject,
     };
     use windows_core::{BOOL, PCWSTR, PWSTR};
 
@@ -221,6 +222,8 @@ mod win_exit {
                 PCWSTR(name_w.as_ptr()),
             )
         }?;
+        // 若更新重启瞬间旧句柄尚未完全释放导致打开了已触发的同名事件，先复位避免新实例启动即自退。
+        let _ = unsafe { ResetEvent(handle) };
         Ok(OwnedHandle(handle))
     }
 

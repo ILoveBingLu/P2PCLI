@@ -140,17 +140,22 @@ test("Rescue relay and NSIS installer hooks keep defensive defaults", () => {
   const nsh = read("app/src-tauri/installer/nsis-hooks.nsh");
   assert.match(nsh, /Delete "\$INSTDIR\\p2pcli-service\.exe\.old"/);
   assert.match(nsh, /Delete \/REBOOTOK "\$INSTDIR\\p2pcli-service\.exe\.old"/);
+  assert.match(nsh, /Delete "\$INSTDIR\\p2pcli\.exe\.old"/);
+  assert.match(nsh, /Delete \/REBOOTOK "\$INSTDIR\\p2pcli\.exe\.old"/);
   assert.match(nsh, /Delete \/REBOOTOK "\$INSTDIR\\psmux\.exe\.old"/);
   assert.match(
     nsh,
-    /!macro NSIS_HOOK_PREINSTALL[\s\S]*?!insertmacro P2PCLI_PREPARE_APP_CLOSE[\s\S]*?!insertmacro P2PCLI_RELEASE_PSMUX[\s\S]*?!insertmacro P2PCLI_RELEASE_SERVICE[\s\S]*?!macroend/,
+    /!macro NSIS_HOOK_PREINSTALL[\s\S]*?!insertmacro P2PCLI_PREPARE_APP_CLOSE[\s\S]*?!insertmacro P2PCLI_RELEASE_PSMUX[\s\S]*?!insertmacro P2PCLI_RELEASE_CLI[\s\S]*?!insertmacro P2PCLI_RELEASE_SERVICE[\s\S]*?!macroend/,
   );
   assert.match(
     nsh,
-    /!macro NSIS_HOOK_PREUNINSTALL[\s\S]*?!insertmacro P2PCLI_PREPARE_APP_CLOSE[\s\S]*?!insertmacro P2PCLI_RELEASE_PSMUX[\s\S]*?!insertmacro P2PCLI_RELEASE_SERVICE[\s\S]*?!macroend/,
+    /!macro NSIS_HOOK_PREUNINSTALL[\s\S]*?!insertmacro P2PCLI_PREPARE_APP_CLOSE[\s\S]*?!insertmacro P2PCLI_RELEASE_PSMUX[\s\S]*?!insertmacro P2PCLI_RELEASE_CLI[\s\S]*?!insertmacro P2PCLI_RELEASE_SERVICE[\s\S]*?!macroend/,
   );
   assert.match(nsh, /Local\\P2PCLI-UpdateExit-\$\{BUNDLEID\}/);
   assert.match(nsh, /RSTRTMGR::RmGetList/);
+  assert.match(nsh, /RSTRTMGR::RmShutdown/);
+  assert.match(nsh, /kernel32::GetFullPathNameW/);
+  assert.match(nsh, /kernel32::GetLongPathNameW/);
   assert.match(nsh, /kernel32::QueryFullProcessImageNameW/);
   assert.match(nsh, /shell32::IsUserAnAdmin/);
   assert.match(nsh, /ExecShellWait "runas"/);
@@ -170,6 +175,7 @@ test("Startup COM isolation, update restart visibility, and launcher protocol gu
   assert.match(updateRs, /crate::cleanup_before_exit\(/);
   assert.match(updateRs, /Local\\P2PCLI-UpdateExit-/);
   assert.match(updateRs, /S:\(ML;;NW;;;ME\)/);
+  assert.match(updateRs, /ResetEvent\(/);
 
   const terminalView = read("app/src/TerminalView.tsx");
   assert.match(terminalView, /if\s*\(isTerminalProtocolReply\(d\)\)/);

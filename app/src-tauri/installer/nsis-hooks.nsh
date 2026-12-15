@@ -24,6 +24,7 @@ Var P2PCLI_ElevKillArgs
 Var P2PCLI_PollIdx
 Var P2PCLI_Flag
 Var P2PCLI_IsAdmin
+Var P2PCLI_NormPath
 
 ; 兼容 @tauri-apps/cli 2.12.6（不含 WriteErrorToConsole 宏）：静默模式下将错误输出到附着的控制台。
 !macro P2PCLI_WRITE_CONSOLE_ERR msg
@@ -65,9 +66,23 @@ Var P2PCLI_IsAdmin
   !define P2PCLI_KILL_UID ${__COUNTER__}
   StrCpy $P2PCLI_ElevKillArgs ""
   StrCpy $P2PCLI_KilledAny 0
+  ; 规范化目标路径（消除 8.3 短路径与多余分隔符），确保与 QueryFullProcessImageNameW 返回的长路径精确匹配。
+  StrCpy $P2PCLI_NormPath "${targetPath}"
+  StrCpy $4 ""
+  System::Call 'kernel32::GetFullPathNameW(w "${targetPath}", i ${NSIS_MAX_STRLEN}, w .r4, p 0) i .r0'
+  ${If} $0 > 0
+  ${AndIf} $0 < ${NSIS_MAX_STRLEN}
+    StrCpy $P2PCLI_NormPath $4
+  ${EndIf}
+  StrCpy $4 ""
+  System::Call 'kernel32::GetLongPathNameW(w "$P2PCLI_NormPath", w .r4, i ${NSIS_MAX_STRLEN}) i .r0'
+  ${If} $0 > 0
+  ${AndIf} $0 < ${NSIS_MAX_STRLEN}
+    StrCpy $P2PCLI_NormPath $4
+  ${EndIf}
   !insertmacro RestartManager_StartSession $P2PCLI_RmSession
   ${If} $P2PCLI_RmSession != ""
-    !insertmacro RestartManager_RegisterFile $P2PCLI_RmSession "${targetPath}"
+    !insertmacro RestartManager_RegisterFile $P2PCLI_RmSession "$P2PCLI_NormPath"
     ${If} $0 = 0
       System::Call 'RSTRTMGR::RmGetList(i $P2PCLI_RmSession, *i .r1, *i 0 r2, p 0, *i .r3) i .r0'
       ${If} $0 = ${ERROR_MORE_DATA}
@@ -103,12 +118,13 @@ Var P2PCLI_IsAdmin
                     System::Call 'kernel32::QueryFullProcessImageNameW(p r9, i 0, w .r6, *i ${NSIS_MAX_STRLEN} r5) i .r0'
                     System::Call 'kernel32::CloseHandle(p r9)'
                     ${If} $0 <> 0
-                    ${AndIf} $6 == "${targetPath}"
+                    ${AndIf} $6 == "$P2PCLI_NormPath"
                       StrCpy $P2PCLI_Matched 1
                     ${EndIf}
                   ${ElseIf} "${expectedAppName}" != ""
                     ; OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) 失败时仅允许匹配普通应用进程类型 (0..2)，
                     ; 绝不误杀 RmService(3) / RmExplorer(4) / RmConsole(5) / RmCritical(1000)。
+                    ; Restart Manager 已按精确文件路径注册，因此 strAppName 兜底同样严格隔离跨通道。
                     ${If} $P2PCLI_RmType >= 0
                     ${AndIf} $P2PCLI_RmType <= 2
                       System::Int64Op $P2PCLI_RmEntry + 12
@@ -116,6 +132,8 @@ Var P2PCLI_IsAdmin
                       StrCpy $6 ""
                       System::Call '*$P2PCLI_RmPtr(&w256 .r6)'
                       ${If} $6 == "${expectedAppName}"
+                      ${OrIf} $6 == "${MAINBINARYNAME}"
+                      ${OrIf} $6 == "${MAINBINARYNAME}.exe"
                         StrCpy $P2PCLI_Matched 1
                       ${EndIf}
                     ${EndIf}
@@ -261,15 +279,43 @@ Var P2PCLI_IsAdmin
       ${EndIf}
     ${EndIf}
 
-    ; 最终兜底拦截：若仍报告权限不足且未能关闭，立即在此中止，绝不继续改名旁路文件
-    IntOp $P2PCLI_Flag $P2PCLI_RmReasons & ${RmRebootReasonPermissionDenied}
+    ; 若仍被占用且不属于权限不足，先在此尝试一次 Restart Manager 强制关闭，避免落到后续模板检查引发二次弹窗或残留 .old 文件
     ${If} $P2PCLI_RmErr = ${ERROR_MORE_DATA}
-    ${AndIf} $P2PCLI_Flag <> 0
-      ${If} ${Silent}
-        !insertmacro P2PCLI_WRITE_CONSOLE_ERR "权限不足，无法关闭 ${PRODUCTNAME}，请关闭后再试。$\n"
-        Abort
+      IntOp $P2PCLI_Flag $P2PCLI_RmReasons & ${RmRebootReasonPermissionDenied}
+      ${If} $P2PCLI_Flag = 0
+        !insertmacro RestartManager_StartSession $P2PCLI_RmSession
+        ${If} $P2PCLI_RmSession != ""
+          !insertmacro RestartManager_RegisterFile $P2PCLI_RmSession "$INSTDIR\${MAINBINARYNAME}.exe"
+          ${If} $0 = 0
+            System::Call 'RSTRTMGR::RmShutdown(i $P2PCLI_RmSession, i ${RmForceShutdown}, p 0) i .r0'
+          ${EndIf}
+          !insertmacro RestartManager_EndSession $P2PCLI_RmSession
+          StrCpy $P2PCLI_RmSession ""
+        ${EndIf}
+        !insertmacro P2PCLI_PROBE_RM "$INSTDIR\${MAINBINARYNAME}.exe"
+        ${If} $P2PCLI_RmErr <> ${ERROR_MORE_DATA}
+          Goto p2pcli_app_ready_${P2PCLI_APP_UID}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+
+    ; 最终兜底拦截：无论权限不足、跨会话占用或其他占用原因，只要主程序仍未释放即在此中止，绝不继续改名旁路文件
+    ${If} $P2PCLI_RmErr = ${ERROR_MORE_DATA}
+      IntOp $P2PCLI_Flag $P2PCLI_RmReasons & ${RmRebootReasonPermissionDenied}
+      ${If} $P2PCLI_Flag <> 0
+        ${If} ${Silent}
+          !insertmacro P2PCLI_WRITE_CONSOLE_ERR "权限不足，无法关闭 ${PRODUCTNAME}，请关闭后再试。$\n"
+          Abort
+        ${Else}
+          Abort "权限不足，无法关闭 ${PRODUCTNAME}。请先手动关闭 ${PRODUCTNAME} 后再试。"
+        ${EndIf}
       ${Else}
-        Abort "权限不足，无法关闭 ${PRODUCTNAME}。请先手动关闭 ${PRODUCTNAME} 后再试。"
+        ${If} ${Silent}
+          !insertmacro P2PCLI_WRITE_CONSOLE_ERR "无法关闭 ${PRODUCTNAME}（进程仍占用安装目录），请关闭后再试。$\n"
+          Abort
+        ${Else}
+          Abort "无法关闭 ${PRODUCTNAME}。请先手动关闭 ${PRODUCTNAME} 后再试。"
+        ${EndIf}
       ${EndIf}
     ${EndIf}
   p2pcli_app_ready_${P2PCLI_APP_UID}:
@@ -292,6 +338,17 @@ Var P2PCLI_IsAdmin
   !undef P2PCLI_PSMUX_UID
 !macroend
 
+; 若命令行或守护进程正使用当前安装目录的 p2pcli.exe，覆盖升级时仅将旧文件改名，不强杀活跃 CLI/守护进程。
+!macro P2PCLI_RELEASE_CLI
+  !define P2PCLI_CLI_UID ${__COUNTER__}
+  IfFileExists "$INSTDIR\p2pcli.exe" 0 p2pcli_cli_ready_${P2PCLI_CLI_UID}
+    Delete "$INSTDIR\p2pcli.exe.old"
+    ClearErrors
+    Rename "$INSTDIR\p2pcli.exe" "$INSTDIR\p2pcli.exe.old"
+  p2pcli_cli_ready_${P2PCLI_CLI_UID}:
+  !undef P2PCLI_CLI_UID
+!macroend
+
 ; 如果用户开启了可选的 Windows 系统服务，安装版覆盖升级时仅将旧 p2pcli-service.exe 改名，
 ; 不在普通用户安装器里强杀 SYSTEM 服务。
 !macro P2PCLI_RELEASE_SERVICE
@@ -307,21 +364,25 @@ Var P2PCLI_IsAdmin
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro P2PCLI_PREPARE_APP_CLOSE
   !insertmacro P2PCLI_RELEASE_PSMUX
+  !insertmacro P2PCLI_RELEASE_CLI
   !insertmacro P2PCLI_RELEASE_SERVICE
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro P2PCLI_PREPARE_APP_CLOSE
   !insertmacro P2PCLI_RELEASE_PSMUX
+  !insertmacro P2PCLI_RELEASE_CLI
   !insertmacro P2PCLI_RELEASE_SERVICE
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   Delete /REBOOTOK "$INSTDIR\psmux.exe.old"
+  Delete /REBOOTOK "$INSTDIR\p2pcli.exe.old"
   Delete /REBOOTOK "$INSTDIR\p2pcli-service.exe.old"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   Delete /REBOOTOK "$INSTDIR\psmux.exe.old"
+  Delete /REBOOTOK "$INSTDIR\p2pcli.exe.old"
   Delete /REBOOTOK "$INSTDIR\p2pcli-service.exe.old"
 !macroend
