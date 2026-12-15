@@ -3351,6 +3351,7 @@ pub fn run() {
                 // 若启用了 Windows 系统服务，先通知其停止无人值守待命 Node，确保单一 Node 互不冲突
                 win_service::notify_gui_started(&data_dir);
                 win_service::keep_reporting_gui(app.handle().clone());
+                update::start_installer_exit_listener(app.handle().clone());
             }
             #[cfg(target_os = "macos")]
             let power_off_notified = {

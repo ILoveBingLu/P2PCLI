@@ -141,12 +141,31 @@ test("Rescue relay and NSIS installer hooks keep defensive defaults", () => {
   assert.match(nsh, /Delete "\$INSTDIR\\p2pcli-service\.exe\.old"/);
   assert.match(nsh, /Delete \/REBOOTOK "\$INSTDIR\\p2pcli-service\.exe\.old"/);
   assert.match(nsh, /Delete \/REBOOTOK "\$INSTDIR\\psmux\.exe\.old"/);
+  assert.match(
+    nsh,
+    /!macro NSIS_HOOK_PREINSTALL[\s\S]*?!insertmacro P2PCLI_PREPARE_APP_CLOSE[\s\S]*?!insertmacro P2PCLI_RELEASE_PSMUX[\s\S]*?!insertmacro P2PCLI_RELEASE_SERVICE[\s\S]*?!macroend/,
+  );
+  assert.match(
+    nsh,
+    /!macro NSIS_HOOK_PREUNINSTALL[\s\S]*?!insertmacro P2PCLI_PREPARE_APP_CLOSE[\s\S]*?!insertmacro P2PCLI_RELEASE_PSMUX[\s\S]*?!insertmacro P2PCLI_RELEASE_SERVICE[\s\S]*?!macroend/,
+  );
+  assert.match(nsh, /Local\\P2PCLI-UpdateExit-\$\{BUNDLEID\}/);
+  assert.match(nsh, /RSTRTMGR::RmGetList/);
+  assert.match(nsh, /kernel32::QueryFullProcessImageNameW/);
+  assert.match(nsh, /shell32::IsUserAnAdmin/);
+  assert.match(nsh, /ExecShellWait "runas"/);
+  assert.doesNotMatch(nsh, /\/IM\s+psmux\.exe/i);
+  assert.doesNotMatch(nsh, /\/IM\s+p2pcli-app\.exe/i);
 });
 
 test("Startup COM isolation, update restart visibility, and launcher protocol guards remain intact", () => {
   const updateRs = read("app/src-tauri/src/update.rs");
   assert.match(updateRs, /crate::restart_show_window\(app\)/);
   assert.doesNotMatch(updateRs, /\bapp\.restart\(\)/);
+  assert.match(updateRs, /\.on_before_exit\(/);
+  assert.match(updateRs, /crate::cleanup_before_exit\(/);
+  assert.match(updateRs, /Local\\P2PCLI-UpdateExit-/);
+  assert.match(updateRs, /S:\(ML;;NW;;;ME\)/);
 
   const terminalView = read("app/src/TerminalView.tsx");
   assert.match(terminalView, /if\s*\(isTerminalProtocolReply\(d\)\)/);
@@ -159,6 +178,7 @@ test("Startup COM isolation, update restart visibility, and launcher protocol gu
   assert.ok(setupBlock, ".setup block not found");
   assert.match(setupBlock[0], /p2pcli_screen::set_win_mic_device\(/);
   assert.doesNotMatch(setupBlock[0], /p2pcli_screen::win_mic_select\(/);
+  assert.match(setupBlock[0], /update::start_installer_exit_listener\(/);
 });
 
 test("Canary channel isolation, updater config, and prerelease workflow contracts", () => {

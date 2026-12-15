@@ -561,16 +561,61 @@ fn build_windows_powershell_script(
     mode_hint: &str,
 ) -> String {
     let want_is_canary = if channel == "canary" { "$true" } else { "$false" };
+    let bundle_id = if channel == "canary" {
+        "io.github.ilovebinglu.p2pcli.canary"
+    } else {
+        "io.github.ilovebinglu.p2pcli"
+    };
     format!(
         r#"$ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {{
+  Write-Output ("P2PCLI_REMOTE_MANUAL_REQUIRED:当前处于 Windows Session 0 系统服务待命模式，请登录桌面后由桌面版自动更新")
+  exit 0
+}}
+
 $wantCanary = {want_is_canary}
 $targetVer = '{target_version}'
 $modeHint = '{mode_hint}'
+$bundleId = '{bundle_id}'
 $officialPrefix = '{OFFICIAL_RELEASE_PREFIX}'
 $manifestUrl = if ($env:P2PCLI_UPDATE_MANIFEST_URL) {{ $env:P2PCLI_UPDATE_MANIFEST_URL }} else {{ '{default_manifest}' }}
 if (-not ($manifestUrl.StartsWith($officialPrefix) -or $manifestUrl.StartsWith('http://127.0.0.1:') -or $manifestUrl.StartsWith('http://localhost:'))) {{
   throw "Rejected untrusted manifest URL: $manifestUrl"
+}}
+
+function Compare-SemVer([string]$a, [string]$b) {{
+  function Parse-SV([string]$v) {{
+    $clean = ($v.Trim().TrimStart('v') -split '\+')[0]
+    $parts = $clean -split '-', 2
+    $core = @($parts[0].Split('.') | ForEach-Object {{ [int]$_ }})
+    while ($core.Count -lt 3) {{ $core += 0 }}
+    $pre = if ($parts.Length -gt 1 -and $parts[1]) {{ @($parts[1].Split('.')) }} else {{ @() }}
+    return @{{ Core = $core; Pre = $pre }}
+  }}
+  $pa = Parse-SV $a
+  $pb = Parse-SV $b
+  for ($i = 0; $i -lt 3; $i++) {{
+    if ($pa.Core[$i] -ne $pb.Core[$i]) {{ return $pa.Core[$i].CompareTo($pb.Core[$i]) }}
+  }}
+  if ($pa.Pre.Count -eq 0 -and $pb.Pre.Count -eq 0) {{ return 0 }}
+  if ($pa.Pre.Count -eq 0) {{ return 1 }}
+  if ($pb.Pre.Count -eq 0) {{ return -1 }}
+  $n = [Math]::Min($pa.Pre.Count, $pb.Pre.Count)
+  for ($i = 0; $i -lt $n; $i++) {{
+    $x = $pa.Pre[$i]
+    $y = $pb.Pre[$i]
+    if ($x -eq $y) {{ continue }}
+    $nx = 0
+    $ny = 0
+    $ix = [int]::TryParse($x, [ref]$nx)
+    $iy = [int]::TryParse($y, [ref]$ny)
+    if ($ix -and $iy) {{ return $nx.CompareTo($ny) }}
+    if ($ix) {{ return -1 }}
+    if ($iy) {{ return 1 }}
+    return [string]::CompareOrdinal($x, $y)
+  }}
+  return $pa.Pre.Count.CompareTo($pb.Pre.Count)
 }}
 
 $archKey = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()) {{
@@ -589,17 +634,41 @@ try {{
   if ($isCanaryVer -ne $wantCanary) {{ throw "Channel mismatch in manifest: $remVer" }}
 
   $procName = if ($wantCanary) {{ 'P2PCLI Canary' }} else {{ 'P2PCLI' }}
-  $guiProc = Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ProcessName -match 'p2pcli' -and $_.Path -like '*.exe' }} | Select-Object -First 1
-  if ($modeHint -eq 'gui' -or ($guiProc -and $guiProc.Path -notmatch '\\p2pcli\.exe$')) {{
+  $uninstKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$procName"
+  $curVer = $null
+  $instLoc = $null
+  try {{
+    $regObj = Get-ItemProperty -Path $uninstKey -ErrorAction SilentlyContinue
+    if ($regObj) {{
+      if ($regObj.DisplayVersion) {{ $curVer = [string]$regObj.DisplayVersion }}
+      if ($regObj.InstallLocation) {{ $instLoc = ([string]$regObj.InstallLocation).Trim().Trim('"').TrimEnd('\') }}
+    }}
+  }} catch {{}}
+
+  $guiCim = Get-CimInstance Win32_Process -Filter "Name='p2pcli-app.exe'" -ErrorAction SilentlyContinue | Where-Object {{
+    if (-not $_.ExecutablePath) {{ return $false }}
+    if ($instLoc) {{ return $_.ExecutablePath.StartsWith($instLoc + '\', [System.StringComparison]::OrdinalIgnoreCase) }}
+    if ($wantCanary) {{ return ($_.ExecutablePath -match 'P2PCLI Canary') }}
+    return ($_.ExecutablePath -notmatch 'Canary')
+  }} | Select-Object -First 1
+
+  if ($modeHint -eq 'gui' -or $null -ne $guiCim) {{
     $platObj = $manifest.platforms.$archKey
     if (-not $platObj -or -not $platObj.url) {{ throw "Missing platform $archKey in latest.json" }}
     $assetUrl = [string]$platObj.url
     if (-not ($assetUrl.StartsWith($officialPrefix) -or $assetUrl.StartsWith('http://127.0.0.1:') -or $assetUrl.StartsWith('http://localhost:'))) {{
       throw "Rejected untrusted installer URL: $assetUrl"
     }}
-    if ($guiProc -and $guiProc.MainModule.FileVersionInfo.ProductVersion -eq $remVer) {{
-      Write-Output ("P2PCLI_REMOTE_ALREADY_UP_TO_DATE:" + $remVer)
-      exit 0
+    if (-not $curVer -and $guiCim -and $guiCim.ExecutablePath) {{
+      try {{ $curVer = [string](Get-Item -Path $guiCim.ExecutablePath -ErrorAction Stop).VersionInfo.ProductVersion }} catch {{}}
+    }}
+    if ($curVer) {{
+      try {{
+        if ((Compare-SemVer $remVer $curVer) -le 0) {{
+          Write-Output ("P2PCLI_REMOTE_ALREADY_UP_TO_DATE:" + $curVer)
+          exit 0
+        }}
+      }} catch {{}}
     }}
     $assetFile = [System.IO.Path]::GetFileName(([Uri]$assetUrl).AbsolutePath)
     $assetBase = $assetUrl.Substring(0, $assetUrl.LastIndexOf('/'))
@@ -618,8 +687,68 @@ try {{
     if (-not $expected) {{ throw "Missing $assetFile in SHA256SUMS" }}
     $actual = (Get-FileHash -Path $instPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {{ throw "SHA256 mismatch for $assetFile" }}
-    $runner = "Start-Sleep -Seconds 2; Start-Process -FilePath '$instPath' -ArgumentList '/S' -Wait; Remove-Item -Recurse -Force '$tmp' -ErrorAction SilentlyContinue"
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command',$runner) -WindowStyle Hidden
+
+    $guiPid = if ($guiCim) {{ [int]$guiCim.ProcessId }} else {{ 0 }}
+    $wasAutostart = if ($guiCim -and $guiCim.CommandLine -and $guiCim.CommandLine -match '--autostart') {{ 1 }} else {{ 0 }}
+    $runnerPath = Join-Path $tmp 'run-update.ps1'
+    $runnerScript = @'
+param(
+  [string]$InstPath,
+  [string]$WorkDir,
+  [string]$BundleId,
+  [int]$GuiPid,
+  [int]$WasAutostart
+)
+$logPath = Join-Path $env:TEMP 'p2pcli-remote-update.log'
+try {{
+  Start-Sleep -Seconds 2
+  if ($GuiPid -gt 0) {{
+    $ev = $null
+    $rights = [System.Security.AccessControl.EventWaitHandleRights]::Modify
+    if ([System.Threading.EventWaitHandle]::TryOpenExisting("Local\P2PCLI-UpdateExit-$BundleId", $rights, [ref]$ev)) {{
+      try {{ $ev.Set() | Out-Null }} finally {{ $ev.Dispose() }}
+      for ($i = 0; $i -lt 24; $i++) {{
+        if (-not (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{ break }}
+        Start-Sleep -Milliseconds 250
+      }}
+    }}
+    if (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue) {{
+      Stop-Process -Id $GuiPid -Force -ErrorAction SilentlyContinue
+      for ($i = 0; $i -lt 20; $i++) {{
+        if (-not (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{ break }}
+        Start-Sleep -Milliseconds 250
+      }}
+    }}
+  }}
+  $nsisArgs = @('/S', '/UPDATE', '/R')
+  if ($WasAutostart -eq 1) {{
+    $nsisArgs += '/ARGS'
+    $nsisArgs += '--autostart'
+  }}
+  $p = Start-Process -FilePath $InstPath -ArgumentList $nsisArgs -Wait -PassThru
+  Add-Content -Path $logPath -Value ("[" + (Get-Date -Format o) + "] remote-update exit=" + $p.ExitCode + " installer=" + $InstPath) -Encoding UTF8
+}} catch {{
+  Add-Content -Path $logPath -Value ("[" + (Get-Date -Format o) + "] remote-update error=" + $_.Exception.Message) -Encoding UTF8
+}} finally {{
+  if ($WorkDir -and (Test-Path $WorkDir)) {{
+    Remove-Item -Recurse -Force $WorkDir -ErrorAction SilentlyContinue
+  }}
+}}
+'@
+    Set-Content -Path $runnerPath -Value $runnerScript -Encoding UTF8
+    $psArgs = @(
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy', 'Bypass',
+      '-WindowStyle', 'Hidden',
+      '-File', "`"$runnerPath`"",
+      "`"$instPath`"",
+      "`"$tmp`"",
+      $bundleId,
+      [string]$guiPid,
+      [string]$wasAutostart
+    )
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden
     $tmp = $null
     Write-Output ("P2PCLI_REMOTE_EXEC_STARTED:" + $remVer)
     exit 0
@@ -698,6 +827,43 @@ mod tests {
         )
         .unwrap();
         assert!(win_cmd.contains("-EncodedCommand "));
+        let decode_ps = |cmd: &str| -> String {
+            let b64 = cmd
+                .split("-EncodedCommand ")
+                .nth(1)
+                .expect("base64 payload in powershell wrapper");
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("valid base64");
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).expect("utf16le powershell script")
+        };
+        let win_stable = decode_ps(&win_cmd);
+        assert!(win_stable.contains("SessionId -eq 0"));
+        assert!(win_stable.contains("P2PCLI-UpdateExit-"));
+        assert!(win_stable.contains("io.github.ilovebinglu.p2pcli"));
+        assert!(!win_stable.contains("io.github.ilovebinglu.p2pcli.canary"));
+        assert!(win_stable.contains("'/S', '/UPDATE', '/R'"));
+        assert!(win_stable.contains("p2pcli-app.exe"));
+        assert!(win_stable.contains("SHA256SUMS"));
+        assert!(win_stable.contains("Compare-SemVer"));
+
+        let win_canary_cmd = build_remote_exec_updater_command(
+            "windows",
+            Some("gui"),
+            "canary",
+            "0.1.41-canary.31.hanshou101",
+            false,
+        )
+        .unwrap();
+        let win_canary = decode_ps(&win_canary_cmd);
+        assert!(win_canary.contains("io.github.ilovebinglu.p2pcli.canary"));
+        assert!(win_canary.contains("SessionId -eq 0"));
+        assert!(win_canary.contains("P2PCLI-UpdateExit-"));
+        assert!(win_canary.contains("'/S', '/UPDATE', '/R'"));
 
         assert!(
             build_remote_exec_updater_command("macos", Some("gui"), "canary", "0.1.41-canary.28.hanshou101", true)
