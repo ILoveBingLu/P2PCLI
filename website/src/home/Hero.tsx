@@ -3,10 +3,9 @@ import { AnimatedShinyText } from "@/components/ui/animated-shiny-text";
 import { AuroraText } from "@/components/ui/aurora-text";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { BorderBeam } from "@/components/ui/border-beam";
-import { DotPattern } from "@/components/ui/dot-pattern";
+import { Dither } from "@/components/ui/dither";
 import { ShimmerButton } from "@/components/ui/shimmer-button";
 import { AnimatedSpan, Terminal, TypingAnimation } from "@/components/ui/terminal";
-import { cn } from "@/lib/utils";
 import type { SimpleIcon } from "simple-icons";
 import { siAndroid, siApple, siHarmonyos, siLinux } from "simple-icons";
 import { BrandIcon } from "../components/BrandIcon";
@@ -21,12 +20,15 @@ const BRAND_AURORA = ["#34d399", "#22d3ee", "#60a5fa", "#34d399"];
 export function Hero({ stable, platform }: { stable: Build; platform: Platform | null }) {
   const heroHref = platform?.asset ? stable.files.get(platform.asset) ?? "#download" : "#download";
   return (
-    <section id="top" className="relative overflow-hidden pt-16 pb-24 sm:pt-24 sm:pb-32">
-      <DotPattern
-        className={cn(
-          "-z-10 text-foreground/15",
-          "[mask-image:radial-gradient(ellipse_70%_60%_at_50%_0%,black_30%,transparent_75%)]",
-        )}
+    <section id="top" className="relative isolate overflow-hidden pt-16 pb-24 sm:pt-24 sm:pb-32">
+      {/* 点阵的地平线：太阳从底下升起来，在终端后面；鼠标划过的地方亮一点 */}
+      <Dither
+        pattern="horizon"
+        colors={["var(--brand-blue)", "var(--brand)"]}
+        dotSize={2}
+        intensity={0.8}
+        interactive
+        className="-z-10 [mask-image:linear-gradient(to_bottom,transparent_42%,black_72%)]"
       />
       {/* 顶上两团品牌色的光 */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 -top-40 -z-10 flex justify-center blur-3xl">

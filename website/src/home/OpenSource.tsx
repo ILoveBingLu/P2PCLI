@@ -1,7 +1,7 @@
 import { Star } from "lucide-react";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { NumberTicker } from "@/components/ui/number-ticker";
-import { FlickeringGrid } from "@/components/ui/flickering-grid";
+import { Dither } from "@/components/ui/dither";
 import { siGithub, siRust, siTauri } from "simple-icons";
 import { BrandIcon } from "../components/BrandIcon";
 import { Logo } from "../components/Nav";
@@ -28,13 +28,14 @@ export function OpenSource({ stars }: { stars: number | null }) {
       <div className="wrap">
         <BlurFade inView>
           <div className="relative isolate overflow-hidden rounded-3xl border border-border bg-card px-6 py-16 text-center shadow-xs sm:py-20">
-            <FlickeringGrid
-              className="pointer-events-none absolute inset-0 -z-10 [mask-image:radial-gradient(ellipse_60%_55%_at_50%_45%,black,transparent)]"
-              squareSize={4}
-              gridGap={6}
-              color="rgb(52, 211, 153)"
-              maxOpacity={0.18}
-              flickerChance={0.08}
+            {/* 点阵极光铺在四周，中间的字留空 */}
+            <Dither
+              pattern="aurora"
+              colors={["var(--brand-blue)", "var(--brand)"]}
+              dotSize={2}
+              intensity={0.5}
+              interactive
+              className="-z-10 [mask-image:radial-gradient(ellipse_42%_48%_at_50%_50%,transparent_55%,black_100%)]"
             />
             <div className="flex flex-col items-center">
             <Logo className="size-14" />
