@@ -49,6 +49,7 @@ printf '%s\n' "$RUNNER_PATH" > "$RUNNER_DIR/.path"
 cat > "$RUNNER_DIR/.env" <<'ENVEOF'
 RUSTFLAGS=-C debuginfo=0
 CARGO_INCREMENTAL=0
+COREPACK_ENABLE_AUTO_PIN=0
 ENVEOF
 
 # 若之前装过服务先平滑卸载再重注册

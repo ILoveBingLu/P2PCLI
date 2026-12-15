@@ -135,13 +135,19 @@ runs:
         P2PCLI_CHANNEL: ${{ inputs.channel }}
         VITE_P2PCLI_CHANNEL: ${{ inputs.channel }}
         CANARY_VERSION_OVERRIDE: ${{ inputs.version-override }}
-        # Tauri 发现在 CI 里就跳过 dmg 窗口的排版（背景图、图标位置），GitHub 的 Mac 机器能排，让它照常排
-        TAURI_BUNDLER_DMG_IGNORE_CI: "true"
         APPIMAGE_EXTRACT_AND_RUN: "1"
       run: |
         if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
           echo "仓库 Secrets 里没有 TAURI_SIGNING_PRIVATE_KEY，在线更新包签不了名"
           exit 1
+        fi
+        # GitHub 云端 Mac 预授权了 Finder AppleEvents，可启用 DMG 窗口美化排版；
+        # 自托管 Mac Runner（LaunchAgent 无头后台）若触发 Finder AppleScript 会卡在 macOS TCC 自动化弹窗直至 -1712 超时，
+        # 仅在 github-hosted 环境开启 TAURI_BUNDLER_DMG_IGNORE_CI，自托管环境保留 CI=true 让 Tauri 自动附加 --skip-jenkins 安全打包。
+        if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+          export TAURI_BUNDLER_DMG_IGNORE_CI="true"
+        else
+          unset TAURI_BUNDLER_DMG_IGNORE_CI
         fi
         if [ "${{ inputs.channel }}" = "canary" ]; then
           canary_json="$(node -e '
