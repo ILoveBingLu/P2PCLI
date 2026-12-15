@@ -10,8 +10,9 @@ import type { HomeDevice } from "./DeviceCards";
 import dots from "./deviceMapDots.json";
 import { intlLocale, t } from "@/i18n";
 
-type GridName = keyof typeof dots;
-type Grid = (typeof dots)[GridName];
+type Grid = typeof dots.land;
+/** 全球一张 0.25 度一格的点阵，见 scripts/gen-map-dots.py */
+const GRID: Grid = dots.land;
 
 /** 墨卡托投影的 y，和 scripts/gen-map-dots.py 里的一样 */
 const merc = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
@@ -26,18 +27,17 @@ function inGrid(grid: Grid, loc: GeoLoc) {
   return loc.lng >= grid.west && loc.lng <= grid.east && loc.lat >= grid.south && loc.lat <= grid.north;
 }
 
-/** 每一格是不是陆地，按游程展开一次记下来 */
-const lands = new Map<Grid, Uint8Array>();
+/** 每一格是不是陆地，第一次画的时候按游程展开 */
+let landCache: Uint8Array | null = null;
 function landOf(grid: Grid) {
-  let land = lands.get(grid);
-  if (!land) {
-    land = new Uint8Array(grid.cols * grid.rows);
+  if (!landCache) {
+    const land = new Uint8Array(grid.cols * grid.rows);
     grid.runs.forEach((row, r) => {
-      for (let i = 0; i < row.length; i += 2) land!.fill(1, r * grid.cols + row[i], r * grid.cols + row[i] + row[i + 1]);
+      for (let i = 0; i < row.length; i += 2) land.fill(1, r * grid.cols + row[i], r * grid.cols + row[i] + row[i + 1]);
     });
-    lands.set(grid, land);
+    landCache = land;
   }
-  return land;
+  return landCache;
 }
 
 /** 地图上看的那一块：点阵里的左上角、宽高（格子），每隔几格画一个点 */
@@ -50,20 +50,23 @@ interface Frame {
   step: number;
 }
 
-/** 放大看时的宽高比；最少看 12 度经度那么宽，免得只有一台设备时放得太大 */
+/** 放大看时的宽高比；最少看 12 度经度那么宽（一格 0.25 度），免得只有一台设备时放得太大 */
 const ASPECT = 1.6;
 const MIN_SPAN = 48;
 /** 一行最多画多少个点 */
 const MAX_DOTS_ACROSS = 120;
-/** 还没有任何位置时看的一块：中国东部 */
-const DEFAULT_BOX = { west: 98, east: 128, south: 18, north: 46 };
+/** 自动时设备铺得比这还宽（半个地球）就直接看全球 */
+const AUTO_WORLD_SPAN = 720;
+/** 看的范围比这窄（40 度经度）算放大了：同城的几台散开摆；更宽时离得近的叠成一个 */
+const ZOOMED_SPAN = 160;
 
+function worldFrame(grid: Grid): Frame {
+  return { grid, x0: 0, y0: 0, w: grid.cols, h: grid.rows, step: Math.max(1, Math.round(grid.cols / MAX_DOTS_ACROSS)) };
+}
+
+/** 刚好框住这些点的一块，四周留点边；一个点都没有就看全球 */
 function fitFrame(grid: Grid, points: { x: number; y: number }[]): Frame {
-  if (!points.length) {
-    const a = toGrid(grid, DEFAULT_BOX.north, DEFAULT_BOX.west);
-    const b = toGrid(grid, DEFAULT_BOX.south, DEFAULT_BOX.east);
-    points = [a, b];
-  }
+  if (!points.length) return worldFrame(grid);
   const xs = points.map((p) => p.x);
   const ys = points.map((p) => p.y);
   const [minX, maxX, minY, maxY] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
@@ -125,7 +128,8 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
   onShowSessions: (target: SessionTarget) => void;
 }) {
   const remarks = useRemarks();
-  const [chosen, setChosen] = useState<GridName | null>(null);
+  // auto：设备挤在一片就放大到那一片，分散在各大洲就看全球；world：看全球；focus：点了叠在一起的那几台，放大看它们
+  const [view, setView] = useState<"auto" | "world" | { focus: string[] }>("auto");
   const [sharing, setSharing] = useState<boolean | null>(null);
   const statuses = new Map((ov?.devices ?? []).map((d) => [d.endpoint_id, d]));
   const lanOnline = new Set((ov?.nearby ?? []).filter((d) => d.online).map((d) => d.endpoint_id));
@@ -150,37 +154,40 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
     });
   }
 
-  // 设备都在东亚就放大看设备所在的那一块，有更远的就看全球；也可以手动切
   const pinKey = pins.map((p) => `${p.id}:${p.loc.lat},${p.loc.lng}:${p.kind}:${p.name}`).join("|");
-  const auto: GridName = pins.every((p) => inGrid(dots.asia, p.loc)) ? "asia" : "world";
-  const gridName = chosen ?? auto;
+  const viewKey = typeof view === "string" ? view : view.focus.join(",");
   const frame = useMemo<Frame>(() => {
-    const grid = dots[gridName];
-    if (gridName === "world") return { grid, x0: 0, y0: 0, w: grid.cols, h: grid.rows, step: 1 };
-    return fitFrame(grid, pins.filter((p) => inGrid(grid, p.loc)).map((p) => toGrid(grid, p.loc.lat, p.loc.lng)));
-  }, [gridName, pinKey]);
+    const points = (list: Pin[]) => list.filter((p) => inGrid(GRID, p.loc)).map((p) => toGrid(GRID, p.loc.lat, p.loc.lng));
+    if (view === "world") return worldFrame(GRID);
+    if (typeof view === "object") {
+      const focused = pins.filter((p) => view.focus.includes(p.id));
+      if (focused.length) return fitFrame(GRID, points(focused));
+    }
+    const fit = fitFrame(GRID, points(pins));
+    return fit.w >= AUTO_WORLD_SPAN ? worldFrame(GRID) : fit;
+  }, [viewKey, pinKey]);
   const path = useMemo(() => dotPath(frame), [frame]);
+  const zoomed = frame.w <= ZOOMED_SPAN;
 
-  // 同一个城市的几台设备围成一小圈，不叠在一起
+  // 放大看时，同一个城市的几台设备围成一小圈，不叠在一起
   const placed = useMemo(() => {
     const groups = new Map<string, Pin[]>();
     for (const p of pins) {
-      if (!inGrid(frame.grid, p.loc)) continue;
+      if (!inGrid(GRID, p.loc)) continue;
       const key = `${p.loc.lat.toFixed(1)},${p.loc.lng.toFixed(1)}`;
       groups.set(key, [...(groups.get(key) ?? []), p]);
     }
     return [...groups.values()].flatMap((group) => group.map((pin, i) => {
-      const { x, y } = toGrid(frame.grid, pin.loc.lat, pin.loc.lng);
-      // 看全球时不散开，下面整组叠成一个
-      const spread = group.length > 1 && gridName !== "world" ? frame.w * 0.02 : 0;
+      const { x, y } = toGrid(GRID, pin.loc.lat, pin.loc.lng);
+      const spread = group.length > 1 && zoomed ? frame.w * 0.02 : 0;
       const angle = (i / group.length) * Math.PI * 2 - Math.PI / 2;
       return { pin, left: (x + Math.cos(angle) * spread - frame.x0) / frame.w, top: (y + Math.sin(angle) * spread - frame.y0) / frame.h };
     })).filter((p) => p.left >= 0 && p.left <= 1 && p.top >= 0 && p.top <= 1);
-  }, [frame, pinKey, gridName]);
+  }, [frame, pinKey, zoomed]);
 
-  // 看全球时离得近的设备（国内的几台）叠成一个“几台设备”，点一下放大看
+  // 看得比较远时，挨得近的几台叠成一个“几台设备”，点一下放大到它们那一片
   const clusters = useMemo(() => {
-    if (gridName !== "world") return placed.map((p) => ({ ...p, pins: [p.pin] }));
+    if (zoomed) return placed.map((p) => ({ ...p, pins: [p.pin] }));
     const out: { pin: Pin; left: number; top: number; pins: Pin[] }[] = [];
     for (const p of placed) {
       const near = out.find((c) => Math.hypot(c.left - p.left, (c.top - p.top) * (frame.h / frame.w)) < 0.04);
@@ -188,7 +195,7 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
       else out.push({ ...p, pins: [p.pin] });
     }
     return out;
-  }, [placed, gridName]);
+  }, [placed, zoomed]);
 
   const open = (device: HomeDevice) => {
     const target = targets.get(device.endpoint_id);
@@ -216,12 +223,11 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
         {clusters.filter((c) => c.pins.length > 1).map(({ pin, left, top, pins: group }) => {
           const style = { left: `${left * 100}%`, top: `${top * 100}%` };
           const kind = group.some((p) => p.kind === "self") ? "self" : group.some((p) => p.kind === "online") ? "online" : "offline";
-          const zoomable = group.every((p) => inGrid(dots.asia, p.loc));
           const title = group.map((p) => `${p.name} · ${placeName(p.loc)}`).join("\n");
           return (
-            <button key={`cluster-${pin.id}`} type="button" className="device-map-pin" data-kind={kind} style={style}
-              title={title} aria-label={t("{{count}} 台设备", { count: group.length })} disabled={!zoomable}
-              onClick={() => setChosen(auto === "asia" ? null : "asia")}>
+            <button key={`cluster-${pin.id}`} type="button" className="device-map-pin" data-side={left > 0.72 ? "left" : undefined} data-kind={kind} style={style}
+              title={title} aria-label={t("{{count}} 台设备", { count: group.length })}
+              onClick={() => setView({ focus: group.map((p) => p.id) })}>
               <span className="device-map-dot" />
               <span className="device-map-label">{t("{{count}} 台设备", { count: group.length })}</span>
             </button>
@@ -242,22 +248,22 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
           );
           const title = `${pin.name} · ${place} · ${state}`;
           return pin.device ? (
-            <button key={pin.id} type="button" className="device-map-pin" data-kind={pin.kind} style={style}
+            <button key={pin.id} type="button" className="device-map-pin" data-side={left > 0.72 ? "left" : undefined} data-kind={pin.kind} style={style}
               title={title} aria-label={title} disabled={busy && !targets.has(pin.id)}
               onClick={() => open(pin.device!)}
               onContextMenu={(e: MouseEvent) => deviceMenuBridge.open?.(e, pin.id)}>
               {body}
             </button>
           ) : (
-            <span key={pin.id} className="device-map-pin" data-kind={pin.kind} style={style} title={title}>{body}</span>
+            <span key={pin.id} className="device-map-pin" data-side={left > 0.72 ? "left" : undefined} data-kind={pin.kind} style={style} title={title}>{body}</span>
           );
         })}
         <div className="device-map-views" role="group" aria-label={t("地图范围")}>
-          {(["asia", "world"] as const).map((name) => (
-            <Button key={name} size="sm" variant={gridName === name ? "secondary" : "ghost"} aria-pressed={gridName === name}
-              title={name === "asia" ? t("放大到设备所在的一块（东亚）") : t("看整个世界")}
-              onPress={() => setChosen(name === auto ? null : name)}>
-              {name === "asia" ? t("区域") : t("全球")}
+          {(["auto", "world"] as const).map((name) => (
+            <Button key={name} size="sm" variant={view === name ? "secondary" : "ghost"} aria-pressed={view === name}
+              title={name === "auto" ? t("设备挤在一片时放大到那一片，分散在各大洲时看全球") : t("看整个世界")}
+              onPress={() => setView(name)}>
+              {name === "auto" ? t("自动") : t("全球")}
             </Button>
           ))}
         </div>

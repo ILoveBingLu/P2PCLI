@@ -2748,8 +2748,7 @@
   "卡片": "Cards",
   "地图": "Map",
   "设备地图：按外网 IP 估算的城市": "Device map: cities estimated from public IP addresses",
-  "区域": "Region",
-  "放大到设备所在的一块（东亚）": "Zoom to where the devices are (East Asia)",
   "看整个世界": "Show the whole world",
-  "{{count}} 台设备": "{{count}} devices"
+  "{{count}} 台设备": "{{count}} devices",
+  "设备挤在一片时放大到那一片，分散在各大洲时看全球": "Zoom in when the devices are close together; show the world when they're on different continents"
 }

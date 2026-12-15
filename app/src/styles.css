@@ -1092,6 +1092,11 @@ html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
   max-width: 220px;
   outline: none;
 }
+/* 靠右边的点，名字放在点的左边，免得被裁掉 */
+.device-map-pin[data-side="left"] {
+  flex-direction: row-reverse;
+  transform: translate(calc(-100% + 6px), -50%);
+}
 button.device-map-pin { cursor: pointer; }
 button.device-map-pin:disabled { cursor: default; }
 .device-map-pin:hover,

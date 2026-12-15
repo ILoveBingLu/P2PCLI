@@ -129,6 +129,16 @@ const ov: Overview = {
   remarks: {},
   inbox_dir: "/Users/me/Downloads/P2PCLI",
 };
+// s=map-eu：设备都在欧洲，看地图能不能放大到欧洲那一片
+if (s === "map-eu") {
+  const eu: Record<string, Overview["location"]> = {
+    x: { country: "France", region: "Ile-de-France", city: "Paris", lat: 48.85, lng: 2.35 },
+    y: { country: "United Kingdom", region: "England", city: "London", lat: 51.51, lng: -0.13 },
+    m1: { country: "Germany", region: "Land Berlin", city: "Berlin", lat: 52.52, lng: 13.41 },
+  };
+  ov.location = { country: "Germany", region: "Land Berlin", city: "Berlin", lat: 52.52, lng: 13.41 };
+  for (const d of ov.devices) if (eu[d.endpoint_id]) d.location = eu[d.endpoint_id];
+}
 
 if (s === "unconfigured") {
   ov.server = { state: "none" };
