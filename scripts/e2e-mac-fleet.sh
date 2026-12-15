@@ -29,6 +29,7 @@ VAULT_PASS="e2e-vault-pass-2026"
 
 MOCK_PID=""
 M1_SSH_PID=""
+MOCK_TMUX_PID=""
 WEBDAV_REMOTE_PID_FILE="/tmp/p2pcli-e2e-webdav.pid"
 
 ssh_m1() {
@@ -51,6 +52,9 @@ cleanup() {
   fi
   if [ -n "${M1_SSH_PID:-}" ]; then
     kill "$M1_SSH_PID" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${MOCK_TMUX_PID:-}" ]; then
+    kill "$MOCK_TMUX_PID" >/dev/null 2>&1 || true
   fi
   ssh_m1 "if [ -x '$REMOTE_BIN' ]; then '$REMOTE_BIN' --data-dir '$M1_DATA' daemon stop >/dev/null 2>&1 || true; fi; if [ -f '$WEBDAV_REMOTE_PID_FILE' ]; then kill \$(cat '$WEBDAV_REMOTE_PID_FILE') >/dev/null 2>&1 || true; fi; find /tmp/ -maxdepth 1 -name 'p2pcli-e2e-*' -exec rm -rf {} + 2>/dev/null || true" >/dev/null 2>&1 || true
   rm -rf "$M2_DATA" "$M2_WORK" "$MOCK_ROOT" "$MOCK_APP_ROOT" /tmp/p2pcli-e2e-kc* /tmp/p2pcli-e2e-rec* /tmp/p2pcli-e2e-c* /tmp/p2pcli-e2e-poll* /tmp/p2pcli-e2e-badsha* /tmp/p2pcli-e2e-revpull* /tmp/p2pcli-e2e-m1* || true
@@ -709,6 +713,16 @@ int main(int argc, char **argv) {
 }
 CEOF
 cc "$MOCK_APP_ROOT/launcher.c" -o "$MOCK_BUNDLE/Contents/MacOS/p2pcli-app"
+cat >"$MOCK_APP_ROOT/tmux_dummy.c" <<'TEOF'
+#include <unistd.h>
+int main(void) {
+  sleep(30);
+  return 0;
+}
+TEOF
+cc "$MOCK_APP_ROOT/tmux_dummy.c" -o "$MOCK_BUNDLE/Contents/MacOS/tmux"
+"$MOCK_BUNDLE/Contents/MacOS/tmux" >/dev/null 2>&1 &
+MOCK_TMUX_PID=$!
 GUI_OUT="$(
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
     P2PCLI_UPDATE_MANIFEST_URL="http://127.0.0.1:${MOCK_PORT}/canary/latest.json" \
@@ -727,9 +741,12 @@ for _ in $(seq 1 30); do
   fi
 done
 [ "$APP_SWAPPED" = "1" ] || fail "沙盒 .app 换包未生效（/tmp/p2pcli-remote-update.log: $(cat /tmp/p2pcli-remote-update.log 2>/dev/null || true)）"
+kill -0 "$MOCK_TMUX_PID" 2>/dev/null || fail "沙盒 .app 换包误杀了同束持久 tmux 会话（PID $MOCK_TMUX_PID）！"
+kill "$MOCK_TMUX_PID" >/dev/null 2>&1 || true
+MOCK_TMUX_PID=""
 LIVE_AFTER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' '/Applications/P2PCLI Canary.app/Contents/Info.plist' 2>/dev/null || true)"
 [ "$LIVE_PLIST_VER" = "$LIVE_AFTER" ] || fail "真实 Canary App 意外变动！"
-echo "Scenario 5b PASS: sandboxed .app swapped canary.27 -> 0.1.41-canary.99.e2e; live Canary untouched ($LIVE_AFTER)"
+echo "Scenario 5b PASS: sandboxed .app swapped canary.27 -> 0.1.41-canary.99.e2e; bundled tmux preserved; live Canary untouched ($LIVE_AFTER)"
 
 # 5c: 最后验证 2FA 设备撤销隔离（同时阻断 sync pull 与 update remote）
 m1_cli sync 2fa revoke "$M2_EP" --reason "e2e-final-revoke" --json >/dev/null

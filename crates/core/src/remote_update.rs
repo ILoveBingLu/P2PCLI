@@ -357,14 +357,18 @@ UID_NUM='$UID_NUM'
 PLIST="$HOME/Library/LaunchAgents/$LAUNCH_LABEL.plist"
 WAS_AUTO='$WAS_AUTOSTART'
 HAS_OWN_PLIST=0
+HAS_ABANDON_PG=0
 if [ -f "\$PLIST" ] && grep -Fq "\$APP_PATH" "\$PLIST" 2>/dev/null; then
   HAS_OWN_PLIST=1
+  if grep -Fq "AbandonProcessGroup" "\$PLIST" 2>/dev/null; then
+    HAS_ABANDON_PG=1
+  fi
 fi
 sleep 1
-if [ "\$HAS_OWN_PLIST" = "1" ]; then
+if [ "\$HAS_OWN_PLIST" = "1" ] && [ "\$HAS_ABANDON_PG" = "1" ]; then
   launchctl bootout "gui/\$UID_NUM/\$LABEL" >/dev/null 2>&1 || true
 fi
-PIDS="\$(pgrep -f "\$APP_PATH/Contents/MacOS/" || true)"
+PIDS="\$(pgrep -f "\$APP_PATH/Contents/MacOS/p2pcli-app" || true)"
 if [ -n "\$PIDS" ]; then
   for p in \$PIDS; do kill -TERM "\$p" >/dev/null 2>&1 || true; done
   i=0
@@ -393,7 +397,7 @@ else
   exit 1
 fi
 xattr -dr com.apple.quarantine "\$APP_PATH" >/dev/null 2>&1 || true
-if [ "\$HAS_OWN_PLIST" = "1" ]; then
+if [ "\$HAS_OWN_PLIST" = "1" ] && [ "\$HAS_ABANDON_PG" = "1" ]; then
   launchctl enable "gui/\$UID_NUM/\$LABEL" >/dev/null 2>&1 || true
   launchctl bootstrap "gui/\$UID_NUM" "\$PLIST" >/dev/null 2>&1 || true
   launchctl kickstart -k "gui/\$UID_NUM/\$LABEL" >/dev/null 2>&1 || open -g -a "\$APP_PATH"
@@ -681,6 +685,9 @@ mod tests {
         assert!(decoded.contains("SHA256SUMS"));
         assert!(decoded.contains("P2PCLI Canary.app"));
         assert!(decoded.contains("AbandonProcessGroup"));
+        assert!(decoded.contains("HAS_ABANDON_PG"));
+        assert!(decoded.contains("pgrep -f \"\\$APP_PATH/Contents/MacOS/p2pcli-app\""));
+        assert!(!decoded.contains("pgrep -f \"\\$APP_PATH/Contents/MacOS/\""));
 
         let win_cmd = build_remote_exec_updater_command(
             "windows",
