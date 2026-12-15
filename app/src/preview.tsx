@@ -970,6 +970,12 @@ let previewRemoteEnabledYanchongwen = false;
 let previewRemoteTier1Yanchongwen = false;
 
 function buildPreviewQuotaOverview(): QuotaOverview {
+  const customOverride = (
+    window as unknown as { __P2PCLI_PREVIEW_QUOTA_OVERRIDE__?: QuotaOverview }
+  ).__P2PCLI_PREVIEW_QUOTA_OVERRIDE__;
+  if (customOverride) {
+    return customOverride;
+  }
   const now = Math.floor(Date.now() / 1000);
   const quotaMod = previewModulesState.find((m) => m.id === "agent_quota");
   const enabled = quotaMod?.enabled ?? false;

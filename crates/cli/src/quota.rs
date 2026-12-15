@@ -9,9 +9,10 @@ use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use p2pcli_core::agent_quota::{
     AgentQuotaConfig, AgentQuotaService, AgentQuotaSnapshot, BreakerState,
-    ClaudeStatusLineInstallReport, QuotaAvailability, QuotaOverview, QuotaSourceTier,
-    QuotaWindowEntry, RefreshTrigger, RemotePeerQuotaProbeState, RemoteQuotaControlAction,
-    RemoteQuotaControlResult, claude_setup_guide, guard::MIN_TIER1_COOLDOWN_SECS,
+    ClaudeStatusLineInstallReport, QuotaAvailability, QuotaMetricKind, QuotaOverview,
+    QuotaSourceTier, QuotaWindowEntry, RefreshTrigger, RemotePeerQuotaProbeState,
+    RemoteQuotaControlAction, RemoteQuotaControlResult, claude_setup_guide,
+    guard::MIN_TIER1_COOLDOWN_SECS,
 };
 use p2pcli_core::control::{self, Reply, Request};
 use p2pcli_core::identity::DeviceInfo;
@@ -47,9 +48,12 @@ pub enum QuotaCmd {
         /// 展示分组方式：按机器（device）或按 Agent 品牌（agent）
         #[arg(long, value_enum, default_value_t = GroupBy::Device)]
         group_by: GroupBy,
-        /// 仅展示有真实配额或用量数据的条目（折叠空白/未配置项）
+        /// 仅展示有真实配额或近期活跃数据的条目（折叠空白/未配置项及超过 7 天历史归档）
         #[arg(long)]
         active_only: bool,
+        /// 包含超过 7 天未活跃的历史归档明细（默认折叠为底部单行摘要）
+        #[arg(long)]
+        include_stale: bool,
     },
     /// 查看当前防封号护栏与 Tier-1 探针授权配置
     Config,
@@ -150,15 +154,52 @@ pub async fn run(dir: &Path, cmd: QuotaCmd, json: bool) -> Result<()> {
             provider,
             group_by,
             active_only,
+            include_stale,
         } => {
             let mut overview = fetch_overview(dir, use_ipc, all, refresh, provider).await?;
+            let now = now_unix_secs();
+            let total_archive = overview
+                .snapshots
+                .iter()
+                .filter(|s| !is_breaker_active(s, now) && classify_tier(s, now) == CliSignalTier::StaleArchive)
+                .count();
+            let total_inactive = overview
+                .snapshots
+                .iter()
+                .filter(|s| !is_breaker_active(s, now) && classify_tier(s, now) == CliSignalTier::Inactive)
+                .count();
             if active_only {
-                overview.snapshots.retain(snapshot_has_data);
+                let has_fresh_or_live = overview.snapshots.iter().any(|s| {
+                    matches!(
+                        classify_tier(s, now),
+                        CliSignalTier::LiveQuota | CliSignalTier::RecentUsage
+                    ) || is_breaker_active(s, now)
+                });
+                overview.snapshots.retain(|s| {
+                    if is_breaker_active(s, now) {
+                        return true;
+                    }
+                    match classify_tier(s, now) {
+                        CliSignalTier::LiveQuota | CliSignalTier::RecentUsage => true,
+                        CliSignalTier::StaleArchive => include_stale || !has_fresh_or_live,
+                        CliSignalTier::Inactive => false,
+                    }
+                });
             }
+            overview
+                .snapshots
+                .sort_by(|a, b| compare_snapshots_by_priority(a, b, now));
             if json {
                 println!("{}", serde_json::to_string_pretty(&overview)?);
             } else {
-                print_overview(&overview, group_by);
+                print_overview(
+                    &overview,
+                    group_by,
+                    include_stale,
+                    active_only,
+                    total_archive,
+                    total_inactive,
+                );
             }
         }
         QuotaCmd::Config => {
@@ -554,8 +595,141 @@ fn availability_label(avail: QuotaAvailability) -> &'static str {
     }
 }
 
-fn snapshot_has_data(s: &AgentQuotaSnapshot) -> bool {
-    s.availability == QuotaAvailability::Ok || !s.windows.is_empty() || !s.metrics.is_empty()
+const RECENT_ACTIVITY_WINDOW_SECS: u64 = 7 * 86400;
+const BUDGET_STALE_CUTOFF_SECS: u64 = 30 * 86400;
+const LIVE_FRESH_WINDOW_SECS: u64 = 6 * 3600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CliSignalTier {
+    LiveQuota = 0,
+    RecentUsage = 1,
+    StaleArchive = 2,
+    Inactive = 3,
+}
+
+fn is_breaker_active(s: &AgentQuotaSnapshot, now: u64) -> bool {
+    match &s.breaker_state {
+        BreakerState::Tripped403 { .. } => true,
+        BreakerState::Backoff429 { retry_after, .. } => *retry_after > now,
+        BreakerState::Normal => false,
+    }
+}
+
+fn budget_used_pct(used: Option<f64>, limit: Option<f64>, remaining: Option<f64>) -> Option<f64> {
+    let lim = limit.filter(|v| v.is_finite() && *v > 0.0)?;
+    if let Some(u) = used.filter(|v| v.is_finite()) {
+        return Some(((u / lim) * 100.0).clamp(0.0, 100.0));
+    }
+    if let Some(r) = remaining.filter(|v| v.is_finite()) {
+        return Some((((lim - r) / lim) * 100.0).clamp(0.0, 100.0));
+    }
+    None
+}
+
+fn classify_tier(s: &AgentQuotaSnapshot, now: u64) -> CliSignalTier {
+    let has_active_windows = s.availability != QuotaAvailability::Expired
+        && !s.windows.is_empty()
+        && s.windows
+            .iter()
+            .any(|w| w.resets_at.is_none_or(|at| at > now));
+    let has_active_budget = s.metrics.iter().any(|m| {
+        m.kind == QuotaMetricKind::Budget && budget_used_pct(m.used, m.limit, m.remaining).is_some()
+    }) && s
+        .collected_at
+        .is_none_or(|ts| now.saturating_sub(ts) <= BUDGET_STALE_CUTOFF_SECS);
+    if has_active_windows || has_active_budget {
+        return CliSignalTier::LiveQuota;
+    }
+
+    let has_usage = s
+        .metrics
+        .iter()
+        .any(|m| matches!(m.kind, QuotaMetricKind::Usage | QuotaMetricKind::Budget));
+    if has_usage {
+        if let Some(ts) = s.collected_at
+            && now.saturating_sub(ts) <= RECENT_ACTIVITY_WINDOW_SECS
+        {
+            return CliSignalTier::RecentUsage;
+        }
+        return CliSignalTier::StaleArchive;
+    }
+
+    if !s.metrics.is_empty() || s.availability == QuotaAvailability::Ok {
+        return CliSignalTier::StaleArchive;
+    }
+    CliSignalTier::Inactive
+}
+
+fn max_used_percent_tenths(s: &AgentQuotaSnapshot) -> i64 {
+    let mut peak: f64 = -1.0;
+    for w in &s.windows {
+        let p = w.used_percent.clamp(0.0, 100.0);
+        if p > peak {
+            peak = p;
+        }
+    }
+    for m in &s.metrics {
+        if m.kind == QuotaMetricKind::Budget
+            && let Some(p) = budget_used_pct(m.used, m.limit, m.remaining)
+            && p > peak
+        {
+            peak = p;
+        }
+    }
+    if peak < 0.0 {
+        -1
+    } else {
+        (peak * 10.0).round() as i64
+    }
+}
+
+fn compare_snapshots_by_priority(
+    a: &AgentQuotaSnapshot,
+    b: &AgentQuotaSnapshot,
+    now: u64,
+) -> std::cmp::Ordering {
+    let brk_a = is_breaker_active(a, now);
+    let brk_b = is_breaker_active(b, now);
+    if brk_a != brk_b {
+        return brk_b.cmp(&brk_a);
+    }
+
+    let ta = classify_tier(a, now);
+    let tb = classify_tier(b, now);
+    if ta != tb {
+        return ta.cmp(&tb);
+    }
+
+    let col_a = a.collected_at.unwrap_or(0);
+    let col_b = b.collected_at.unwrap_or(0);
+    match ta {
+        CliSignalTier::LiveQuota => {
+            let fresh_a = !a.stale || (col_a > 0 && now.saturating_sub(col_a) <= LIVE_FRESH_WINDOW_SECS);
+            let fresh_b = !b.stale || (col_b > 0 && now.saturating_sub(col_b) <= LIVE_FRESH_WINDOW_SECS);
+            if fresh_a != fresh_b {
+                return fresh_b.cmp(&fresh_a);
+            }
+            let peak_a = max_used_percent_tenths(a);
+            let peak_b = max_used_percent_tenths(b);
+            if peak_a != peak_b {
+                return peak_b.cmp(&peak_a);
+            }
+            if col_a != col_b {
+                return col_b.cmp(&col_a);
+            }
+        }
+        CliSignalTier::RecentUsage | CliSignalTier::StaleArchive => {
+            if col_a != col_b {
+                return col_b.cmp(&col_a);
+            }
+        }
+        CliSignalTier::Inactive => {}
+    }
+
+    b.is_local
+        .cmp(&a.is_local)
+        .then_with(|| a.device_name.cmp(&b.device_name))
+        .then_with(|| a.agent_kind.cmp(&b.agent_kind))
 }
 
 fn format_window(w: &QuotaWindowEntry, now: u64) -> String {
@@ -612,21 +786,35 @@ fn format_duration(secs: u64) -> String {
     format!("{days} 天 {rem_hours} 小时")
 }
 
-fn format_age(collected_at: Option<u64>, now: u64) -> String {
-    match collected_at {
+fn format_age_for_snapshot(s: &AgentQuotaSnapshot, now: u64) -> String {
+    let is_live_probe = s.source_tier == QuotaSourceTier::OfficialCli || !s.windows.is_empty();
+    match s.collected_at {
         Some(ts) => {
             let diff = now.saturating_sub(ts);
             if diff < 60 {
-                "刚刚采集".to_string()
+                if is_live_probe {
+                    "刚刚刷新".to_string()
+                } else {
+                    "刚刚活跃".to_string()
+                }
+            } else if is_live_probe {
+                format!("{}前刷新", format_duration(diff))
             } else {
-                format!("{}前采集", format_duration(diff))
+                format!("最近活跃 {}前", format_duration(diff))
             }
         }
-        None => "尚未采集".to_string(),
+        None => "暂无记录".to_string(),
     }
 }
 
-fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
+fn print_overview(
+    overview: &QuotaOverview,
+    group_by: GroupBy,
+    include_stale: bool,
+    active_only: bool,
+    total_archive_all: usize,
+    total_inactive_all: usize,
+) {
     if !overview.module_enabled {
         println!("可选子模块 agent_quota 尚未启用（关闭态下零扫描、零网络请求）。");
         println!("如需开启：p2pcli module enable agent_quota");
@@ -641,8 +829,40 @@ fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
         );
     }
 
+    let mut live_cnt = 0usize;
+    let mut recent_cnt = 0usize;
+    let mut archive_cnt = 0usize;
+    let mut inactive_cnt = 0usize;
+    for s in &overview.snapshots {
+        match classify_tier(s, now) {
+            CliSignalTier::LiveQuota => live_cnt += 1,
+            CliSignalTier::RecentUsage => recent_cnt += 1,
+            CliSignalTier::StaleArchive => archive_cnt += 1,
+            CliSignalTier::Inactive => inactive_cnt += 1,
+        }
+    }
+    let summary_archive = archive_cnt.max(total_archive_all);
+    let summary_inactive = inactive_cnt.max(total_inactive_all);
+    println!(
+        "配额摘要：实时限额/预算 {live_cnt} 项 · 近 7 天活跃 {recent_cnt} 项 · 历史归档(>7天) {summary_archive} 项 · 无数据 {summary_inactive} 项"
+    );
+    if active_only && !include_stale && total_archive_all > 0 && archive_cnt == 0 {
+        println!(
+            "（已隐藏 {total_archive_all} 项超过 7 天历史归档与 {total_inactive_all} 项无数据，追加 --include-stale 查看历史明细）"
+        );
+    }
+
+    let fold_stale = !include_stale && (live_cnt + recent_cnt > 0);
     let mut groups: BTreeMap<String, Vec<&AgentQuotaSnapshot>> = BTreeMap::new();
+    let mut folded_archives: Vec<&AgentQuotaSnapshot> = Vec::new();
     for snap in &overview.snapshots {
+        if fold_stale
+            && !is_breaker_active(snap, now)
+            && classify_tier(snap, now) == CliSignalTier::StaleArchive
+        {
+            folded_archives.push(snap);
+            continue;
+        }
         let key = match group_by {
             GroupBy::Device => format!(
                 "{}{} ({})",
@@ -655,8 +875,27 @@ fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
         groups.entry(key).or_default().push(snap);
     }
 
-    for (header, mut list) in groups {
-        list.sort_by_key(|s| !snapshot_has_data(s));
+    let mut ordered_groups: Vec<(String, Vec<&AgentQuotaSnapshot>)> = groups
+        .into_iter()
+        .map(|(header, mut list)| {
+            list.sort_by(|a, b| compare_snapshots_by_priority(a, b, now));
+            (header, list)
+        })
+        .collect();
+
+    // 组间也按最高信号项排序（实时配额 > 近 7 天活跃 > 历史归档 > 无数据），不再按字母序盲排
+    ordered_groups.sort_by(|(ha, la), (hb, lb)| {
+        match (la.first(), lb.first()) {
+            (Some(a), Some(b)) => {
+                compare_snapshots_by_priority(a, b, now).then_with(|| ha.cmp(hb))
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => ha.cmp(hb),
+        }
+    });
+
+    for (header, list) in ordered_groups {
         println!("\n=== {header} ===");
         for s in list {
             let subject = match group_by {
@@ -667,7 +906,12 @@ fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
                     if s.is_local { " [本机]" } else { "" }
                 ),
             };
-            let stale_tag = if s.stale { " [快照已过期]" } else { "" };
+            let tier_tag = match classify_tier(s, now) {
+                CliSignalTier::LiveQuota => " [实时配额]",
+                CliSignalTier::RecentUsage => " [近7天活跃]",
+                CliSignalTier::StaleArchive => " [历史归档]",
+                CliSignalTier::Inactive => "",
+            };
             let plan_tag = s
                 .plan_summary
                 .as_deref()
@@ -677,9 +921,9 @@ fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
                 "- {subject} | {} | {}{}{} | {}",
                 source_tier_label(s.source_tier),
                 availability_label(s.availability),
-                stale_tag,
+                tier_tag,
                 plan_tag,
-                format_age(s.collected_at, now)
+                format_age_for_snapshot(s, now)
             );
             for w in &s.windows {
                 println!("    · {}", format_window(w, now));
@@ -729,6 +973,33 @@ fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
                 println!("    · 冷却锁定剩余：{}", format_duration(until - now));
             }
         }
+    }
+
+    if !folded_archives.is_empty() {
+        folded_archives.sort_by(|a, b| compare_snapshots_by_priority(a, b, now));
+        let preview: Vec<String> = folded_archives
+            .iter()
+            .take(6)
+            .map(|s| {
+                format!(
+                    "{}@{}({})",
+                    s.agent_name,
+                    s.device_name,
+                    format_age_for_snapshot(s, now)
+                )
+            })
+            .collect();
+        let more = if folded_archives.len() > 6 {
+            format!(" 等共 {} 项", folded_archives.len())
+        } else {
+            String::new()
+        };
+        println!(
+            "\n[已折叠 {} 项超过 7 天未活跃的历史归档，追加 --include-stale 查看明细]：{}{}",
+            folded_archives.len(),
+            preview.join(" · "),
+            more
+        );
     }
 
     if !overview.peers.is_empty() {

@@ -1,5 +1,15 @@
 import { useState } from "react";
-import { AlertTriangle, Clock, ShieldAlert, ShieldCheck, Unlock } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Laptop,
+  ShieldAlert,
+  ShieldCheck,
+  Star,
+  Unlock,
+} from "lucide-react";
 import type { AgentQuotaSnapshot, QuotaMetricEntry, QuotaWindowEntry } from "../../api";
 import { platformLabel } from "../../api";
 import { AgentIcon } from "@/components/Agent";
@@ -19,13 +29,21 @@ import { t } from "@/i18n";
 import {
   budgetUsedPercent,
   clampPercent,
+  classifySnapshotTier,
+  deduplicateActiveModels,
   groupMetricsByGroup,
   groupWindowsByModelGroup,
+  isSnapshotBreakerActive,
+  partitionCardMetrics,
   quotaBarSeverity,
   remainingPercent,
   summarizeDurationParts,
+  windowGroupIsUntouched,
   type QuotaDisplayMode,
+  type QuotaViewMode,
 } from "./quotaHelpers";
+
+export type QuotaCardDensity = "hero" | "compact" | "archive" | "inactive";
 
 function formatDurationLabel(secs: number): string {
   const parts = summarizeDurationParts(secs);
@@ -51,6 +69,20 @@ function formatDurationLabel(secs: number): string {
   }
 }
 
+function formatShortAge(secs: number): string {
+  const parts = summarizeDurationParts(secs);
+  switch (parts.unit) {
+    case "seconds":
+      return t("刚刚");
+    case "minutes":
+      return t("{{value}} 分钟前", { value: parts.primary });
+    case "hours":
+      return t("{{value}} 小时前", { value: parts.primary });
+    case "days":
+      return t("{{value}} 天前", { value: parts.primary });
+  }
+}
+
 function windowDisplayName(w: QuotaWindowEntry): string {
   if (w.minutes === 300) return t("5 小时限额");
   if (w.minutes === 10080) return t("周限（7 天）");
@@ -63,19 +95,35 @@ function windowDisplayName(w: QuotaWindowEntry): string {
   return w.label ? w.label : t("配额窗口");
 }
 
-function resetCountdownText(resetsAt: number | null | undefined, nowSecs: number): string {
-  if (!resetsAt) return t("重置时间未写明");
+function resetCountdownText(
+  resetsAt: number | null | undefined,
+  usedPct: number,
+  nowSecs: number,
+): string {
+  if (!resetsAt) {
+    return usedPct <= 0 ? t("未消耗") : t("重置时间未写明");
+  }
   if (resetsAt <= nowSecs) return t("已到达重置时间");
   return t("{{duration}} 后重置", {
     duration: formatDurationLabel(resetsAt - nowSecs),
   });
 }
 
-function collectedAgeText(collectedAt: number | null | undefined, nowSecs: number): string {
-  if (!collectedAt) return t("暂无采集记录");
-  const diff = Math.max(0, nowSecs - collectedAt);
-  if (diff < 60) return t("刚刚采集");
-  return t("{{duration}}前采集", { duration: formatDurationLabel(diff) });
+function freshnessText(
+  snapshot: AgentQuotaSnapshot,
+  nowSecs: number,
+): string {
+  if (!snapshot.collected_at) return t("暂无记录");
+  const diff = Math.max(0, nowSecs - snapshot.collected_at);
+  const isLiveProbe =
+    snapshot.source_tier === "official_cli" || snapshot.windows.length > 0;
+  if (diff < 60) {
+    return isLiveProbe ? t("刚刚刷新") : t("刚刚活跃");
+  }
+  const dur = formatShortAge(diff);
+  return isLiveProbe
+    ? t("{{age}}刷新", { age: dur })
+    : t("最近活跃 {{age}}", { age: dur });
 }
 
 function barFillClass(usedPercent: number): string {
@@ -162,6 +210,30 @@ function availabilityNotice(snap: AgentQuotaSnapshot): string | null {
   }
 }
 
+function summarizeSnapshotHeadline(
+  snap: AgentQuotaSnapshot,
+  displayMode: QuotaDisplayMode,
+): string {
+  if (snap.windows.length > 0) {
+    const first = snap.windows[0];
+    const used = clampPercent(first.used_percent);
+    const rem = remainingPercent(first.used_percent);
+    return displayMode === "remaining_first"
+      ? t("{{win}} 剩 {{rem}}%", { win: windowDisplayName(first), rem: rem.toFixed(1) })
+      : t("{{win}} 已用 {{used}}%", { win: windowDisplayName(first), used: used.toFixed(1) });
+  }
+  const metrics = snap.metrics ?? [];
+  const { primary } = partitionCardMetrics(metrics, 1);
+  if (primary.length > 0) {
+    const m = primary[0];
+    const val =
+      m.display_value ??
+      (m.used !== null && m.used !== undefined ? `${m.used} ${m.unit}` : "-");
+    return `${m.label}：${val}`;
+  }
+  return snap.plan_summary ?? shortAvailabilityTag(snap);
+}
+
 function renderMetricBlock(
   m: QuotaMetricEntry,
   displayMode: QuotaDisplayMode,
@@ -180,10 +252,10 @@ function renderMetricBlock(
     return (
       <div
         key={key}
-        className="flex flex-col gap-1 rounded-md border border-border/70 bg-muted-surface/35 px-2.5 py-2"
+        className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted-surface/35 px-3 py-2"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="font-medium text-foreground">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <span className="text-xs font-medium text-foreground">
             {m.label}
             {m.period ? (
               <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">
@@ -191,29 +263,43 @@ function renderMetricBlock(
               </span>
             ) : null}
           </span>
-          <span className="tabular-nums text-[11px] text-muted-foreground">
-            {m.display_value ? (
-              <strong className="font-semibold text-foreground">{m.display_value}</strong>
-            ) : null}
+          <span className="flex flex-wrap items-baseline gap-1.5 tabular-nums">
             {remPct !== null && usedPct !== null ? (
-              <span className="ml-1.5">
-                {displayMode === "remaining_first"
-                  ? t("剩 {{rem}}% · 已用 {{used}}%", {
-                      rem: remPct.toFixed(1),
-                      used: usedPct.toFixed(1),
-                    })
-                  : t("已用 {{used}}% · 剩 {{rem}}%", {
-                      used: usedPct.toFixed(1),
-                      rem: remPct.toFixed(1),
-                    })}
+              displayMode === "remaining_first" ? (
+                <>
+                  <strong className={`text-sm font-bold ${primaryTextClass(usedPct)}`}>
+                    {remPct.toFixed(1)}%
+                  </strong>
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("剩")} · {t("已用 {{pct}}%", { pct: usedPct.toFixed(1) })}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <strong className={`text-sm font-bold ${primaryTextClass(usedPct)}`}>
+                    {usedPct.toFixed(1)}%
+                  </strong>
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("已用")} · {t("剩 {{pct}}%", { pct: remPct.toFixed(1) })}
+                  </span>
+                </>
+              )
+            ) : null}
+            {m.display_value ? (
+              <span className="text-[11px] font-medium text-foreground">
+                {m.display_value}
               </span>
             ) : null}
-            {m.resets_at ? ` · ${resetCountdownText(m.resets_at, nowSecs)}` : ""}
+            {m.resets_at ? (
+              <span className="text-[11px] text-muted-foreground">
+                · {resetCountdownText(m.resets_at, usedPct ?? 0, nowSecs)}
+              </span>
+            ) : null}
           </span>
         </div>
         {usedPct !== null && (
           <div
-            className="h-1.5 w-full overflow-hidden rounded-full bg-muted-surface"
+            className="h-2 w-full overflow-hidden rounded-full bg-muted-surface"
             role="progressbar"
             aria-valuemin={0}
             aria-valuemax={100}
@@ -234,7 +320,7 @@ function renderMetricBlock(
     return (
       <div
         key={key}
-        className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-border/60 bg-muted-surface/30 px-2.5 py-1.5 text-[11px]"
+        className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-border/60 bg-muted-surface/30 px-2.5 py-1 text-[11px]"
       >
         <span className="text-muted-foreground">{m.label}</span>
         <span className="truncate font-medium text-foreground">
@@ -244,18 +330,18 @@ function renderMetricBlock(
     );
   }
 
-  // Usage 计量卡块（Token / Credits / USD / Requests）
   return (
     <div
       key={key}
-      className="flex flex-col gap-0.5 rounded-md border border-border/60 bg-muted-surface/40 px-2.5 py-1.5"
+      className="flex flex-col gap-0.5 rounded-md border border-border/60 bg-muted-surface/35 px-2.5 py-1.5"
     >
       <div className="flex items-center justify-between gap-1.5 text-[10px] text-muted-foreground">
         <span className="truncate">{m.label}</span>
         {m.period ? <span className="shrink-0">{m.period}</span> : null}
       </div>
       <div className="truncate text-xs font-semibold tabular-nums text-foreground">
-        {m.display_value ?? (m.used !== null && m.used !== undefined ? `${m.used} ${m.unit}` : "-")}
+        {m.display_value ??
+          (m.used !== null && m.used !== undefined ? `${m.used} ${m.unit}` : "-")}
       </div>
     </div>
   );
@@ -264,9 +350,11 @@ function renderMetricBlock(
 export function QuotaCard({
   snapshot,
   nowSecs,
-  showDeviceHeader,
+  contextMode = "overview",
   displayMode = "remaining_first",
-  compactInactive = false,
+  density = "hero",
+  isPinned = false,
+  onTogglePin,
   busy,
   canRemoteManage = false,
   onResetBreaker,
@@ -276,9 +364,11 @@ export function QuotaCard({
 }: {
   snapshot: AgentQuotaSnapshot;
   nowSecs: number;
-  showDeviceHeader: boolean;
+  contextMode?: QuotaViewMode;
   displayMode?: QuotaDisplayMode;
-  compactInactive?: boolean;
+  density?: QuotaCardDensity;
+  isPinned?: boolean;
+  onTogglePin?: () => void;
   busy: boolean;
   canRemoteManage?: boolean;
   onResetBreaker: (provider: string) => void;
@@ -287,11 +377,12 @@ export function QuotaCard({
   onOpenClaudeGuide: () => void;
 }) {
   const [confirmReset, setConfirmReset] = useState(false);
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [archiveExpanded, setArchiveExpanded] = useState(false);
 
   const groupedWindows = groupWindowsByModelGroup(snapshot.windows);
   const metrics = snapshot.metrics ?? [];
-  const groupedMetrics = groupMetricsByGroup(metrics);
-  const activeModels = snapshot.active_models ?? [];
+  const tier = classifySnapshotTier(snapshot, nowSecs);
   const notice = availabilityNotice(snapshot);
   const exactCollectedTime = snapshot.collected_at
     ? new Date(snapshot.collected_at * 1000).toLocaleString()
@@ -301,6 +392,7 @@ export function QuotaCard({
   const is429Active =
     snapshot.breaker_state.kind === "backoff429" &&
     snapshot.breaker_state.retry_after > nowSecs;
+  const breakerActive = isSnapshotBreakerActive(snapshot, nowSecs);
   const cooldownRemaining =
     snapshot.cooldown_until && snapshot.cooldown_until > nowSecs
       ? snapshot.cooldown_until - nowSecs
@@ -328,10 +420,32 @@ export function QuotaCard({
     (snapshot.is_local || canRemoteManage) &&
     Boolean(onAuthorizeTier1);
 
-  // 淡化置后模式：对无有效数据的卡片渲染极简紧凑单行，不占大块空白且保留一键操作
-  if (compactInactive && !hasContent && !is403 && !is429Active) {
+  const primaryTitle =
+    contextMode === "agent" ? snapshot.device_name : snapshot.agent_name;
+
+  const pinButton = onTogglePin ? (
+    <button
+      type="button"
+      onClick={onTogglePin}
+      aria-label={isPinned ? t("取消置顶") : t("置顶到最前")}
+      title={isPinned ? t("取消置顶") : t("置顶到最前")}
+      className={`inline-flex size-6 shrink-0 items-center justify-center rounded-md border transition-colors ${
+        isPinned
+          ? "border-amber-400/70 bg-amber-500/15 text-amber-500 hover:bg-amber-500/25"
+          : "border-transparent text-muted-foreground/60 hover:border-border hover:bg-muted-surface hover:text-foreground"
+      }`}
+    >
+      <Star
+        className={`size-3.5 ${isPinned ? "fill-current" : ""}`}
+        aria-hidden="true"
+      />
+    </button>
+  ) : null;
+
+  // 1. 极简无数据 / 待配置行（inactive 模式）
+  if (density === "inactive" && !hasContent && !breakerActive) {
     return (
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border/80 bg-muted-surface/25 px-3 py-2 opacity-70 transition-opacity hover:opacity-100">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border/80 bg-muted-surface/20 px-3 py-2 opacity-80 transition-opacity hover:opacity-100">
         <div className="flex min-w-0 items-center gap-2">
           <div className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/70 bg-muted-surface">
             <AgentIcon kind={snapshot.agent_kind} className="size-3.5" />
@@ -339,16 +453,16 @@ export function QuotaCard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="truncate text-xs font-medium text-foreground">
-                {showDeviceHeader ? snapshot.device_name : snapshot.agent_name}
+                {primaryTitle}
               </span>
+              {contextMode === "overview" && (
+                <span className="truncate rounded bg-muted-surface px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                  {snapshot.device_name}
+                </span>
+              )}
               <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                 {shortAvailabilityTag(snapshot)}
               </Badge>
-            </div>
-            <div className="truncate text-[10px] text-muted-foreground">
-              {showDeviceHeader
-                ? `${snapshot.agent_name} · ${platformLabel(snapshot.platform)}`
-                : `${snapshot.device_name} · ${platformLabel(snapshot.platform)}`}
             </div>
           </div>
         </div>
@@ -357,7 +471,7 @@ export function QuotaCard({
           {canInstallClaude && onInstallClaudeStatusline && (
             <Button
               type="button"
-              size="sm"
+              size="xs"
               variant="outline"
               disabled={busy}
               onPress={onInstallClaudeStatusline}
@@ -368,7 +482,7 @@ export function QuotaCard({
           {canAuthorizeAgy && onAuthorizeTier1 && (
             <Button
               type="button"
-              size="sm"
+              size="xs"
               variant="outline"
               disabled={busy}
               onPress={() => onAuthorizeTier1("antigravity")}
@@ -379,7 +493,7 @@ export function QuotaCard({
           {canAuthorizeCodex && onAuthorizeTier1 && (
             <Button
               type="button"
-              size="sm"
+              size="xs"
               variant="outline"
               disabled={busy}
               onPress={() => onAuthorizeTier1("codex")}
@@ -387,61 +501,178 @@ export function QuotaCard({
               {t("启用 Codex 探针")}
             </Button>
           )}
+          {pinButton}
         </div>
       </div>
     );
   }
 
+  // 2. 紧凑历史归档行（超过 7 天未活跃项，默认 1 行紧凑，点击可就地展开详情）
+  if (density === "archive" && !archiveExpanded && !breakerActive) {
+    const headline = summarizeSnapshotHeadline(snapshot, displayMode);
+    const ageLabel = snapshot.collected_at
+      ? formatShortAge(Math.max(0, nowSecs - snapshot.collected_at))
+      : t("无时间记录");
+    return (
+      <div className="flex items-center justify-between gap-2.5 rounded-lg border border-border/75 bg-card/70 px-3 py-2 transition-colors hover:bg-card">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <div className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border/70 bg-muted-surface/70">
+            <AgentIcon kind={snapshot.agent_kind} className="size-3.5 opacity-80" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-xs font-semibold text-foreground">
+                {primaryTitle}
+              </span>
+              {contextMode === "overview" && (
+                <span className="inline-flex max-w-[140px] items-center gap-1 truncate rounded bg-muted-surface px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                  {snapshot.device_name}
+                </span>
+              )}
+              <span
+                className="shrink-0 text-[10px] text-muted-foreground"
+                title={exactCollectedTime}
+              >
+                {ageLabel}
+              </span>
+            </div>
+            <div className="mt-0.5 truncate text-[11px] tabular-nums text-muted-foreground">
+              {headline}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {canInstallClaude && onInstallClaudeStatusline && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={busy}
+              onPress={onInstallClaudeStatusline}
+            >
+              {t("配钩子")}
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            onPress={() => setArchiveExpanded(true)}
+          >
+            {t("详情")}
+            <ChevronDown className="ml-0.5 size-3" />
+          </Button>
+          {pinButton}
+        </div>
+      </div>
+    );
+  }
+
+  // 3. 实时配额卡（hero）与近期活跃紧凑卡（compact / 展开后的归档卡）
+  const shouldCompactMetrics =
+    groupedWindows.length === 0 && !detailsExpanded && metrics.length > 2;
+  const { primary: primaryMetrics, extra: extraMetrics } = shouldCompactMetrics
+    ? partitionCardMetrics(metrics, 2)
+    : { primary: metrics, extra: [] };
+  const visibleMetrics = detailsExpanded ? metrics : primaryMetrics;
+  const groupedVisibleMetrics = groupMetricsByGroup(visibleMetrics);
+  const dedupedModels = deduplicateActiveModels(
+    snapshot.active_models ?? [],
+    visibleMetrics,
+  );
+  const isFreshLive =
+    tier === "live_quota" &&
+    !snapshot.stale &&
+    snapshot.collected_at != null &&
+    nowSecs - snapshot.collected_at <= 3600;
+
   return (
-    <Card className="flex flex-col">
-      <CardHeader className="px-4 py-3 pb-2">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted-surface">
+    <Card
+      className={`flex flex-col ${
+        isPinned
+          ? "border-amber-400/60 shadow-xs"
+          : tier === "live_quota"
+            ? "border-border shadow-xs"
+            : "border-border/80"
+      }`}
+    >
+      <CardHeader className="px-3.5 pb-1.5 pt-3">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-muted-surface">
               <AgentIcon kind={snapshot.agent_kind} className="size-4" />
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
-                <CardTitle className="truncate text-sm">
-                  {showDeviceHeader ? snapshot.device_name : snapshot.agent_name}
+                <CardTitle className="truncate text-sm font-semibold">
+                  {primaryTitle}
                 </CardTitle>
+                {contextMode === "overview" && (
+                  <Badge
+                    variant="secondary"
+                    className="max-w-[165px] gap-1 truncate px-1.5 py-0 text-[10px] font-medium"
+                  >
+                    <Laptop className="size-2.5 shrink-0 opacity-75" aria-hidden="true" />
+                    <span className="truncate">{snapshot.device_name}</span>
+                  </Badge>
+                )}
                 {snapshot.is_local && (
                   <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                     {t("本机")}
                   </Badge>
                 )}
+                {isPinned && (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    {t("已置顶")}
+                  </Badge>
+                )}
               </div>
-              <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                {showDeviceHeader
-                  ? `${snapshot.agent_name} · ${platformLabel(snapshot.platform)}`
-                  : `${snapshot.device_name} · ${platformLabel(snapshot.platform)}`}
-                {snapshot.plan_summary ? ` · ${snapshot.plan_summary}` : ""}
-              </div>
+              {snapshot.plan_summary && (
+                <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                  {contextMode === "agent"
+                    ? `${platformLabel(snapshot.platform)} · ${snapshot.plan_summary}`
+                    : snapshot.plan_summary}
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-1">
-            {snapshot.source_tier === "passive_file" ? (
-              <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px]">
-                <ShieldCheck className="size-3 text-emerald-500" aria-hidden="true" />
-                {t("本机只读")}
-              </Badge>
-            ) : (
-              <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10px]">
-                <ShieldAlert className="size-3 text-amber-500" aria-hidden="true" />
-                {t("官方 CLI")}
-              </Badge>
+          <div className="flex shrink-0 items-center gap-1">
+            {isFreshLive ? (
+              <span
+                className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
+                title={exactCollectedTime}
+              >
+                <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                {freshnessText(snapshot, nowSecs)}
+              </span>
+            ) : snapshot.collected_at ? (
+              <span
+                className="inline-flex items-center gap-1 text-[10px] text-muted-foreground"
+                title={exactCollectedTime}
+              >
+                <Clock className="size-3" aria-hidden="true" />
+                {freshnessText(snapshot, nowSecs)}
+              </span>
+            ) : null}
+            {density === "archive" && archiveExpanded && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onPress={() => setArchiveExpanded(false)}
+              >
+                {t("收起")}
+                <ChevronUp className="ml-0.5 size-3" />
+              </Button>
             )}
-            {snapshot.stale && (
-              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                {t("非实时")}
-              </Badge>
-            )}
+            {pinButton}
           </div>
         </div>
       </CardHeader>
 
-      <CardContent className="flex flex-1 flex-col gap-2.5 px-4 pb-3 pt-1">
+      <CardContent className="flex flex-1 flex-col gap-2 px-3.5 pb-3 pt-1">
         {is403 && snapshot.breaker_state.kind === "tripped403" && (
           <Alert variant="destructive">
             <AlertTriangle className="size-4" />
@@ -507,83 +738,152 @@ export function QuotaCard({
 
         {groupedWindows.length > 0 && (
           <div className="flex flex-col gap-2.5">
-            {groupedWindows.map((group) => (
-              <div key={group.groupName ?? "__default"} className="flex flex-col gap-1.5">
-                {group.groupName && (
-                  <div className="text-[11px] font-medium text-muted-foreground">
-                    {group.groupName}
-                  </div>
-                )}
-                {group.windows.map((w, idx) => {
-                  const usedPct = clampPercent(w.used_percent);
-                  const remPct = remainingPercent(w.used_percent);
-                  const barPct =
-                    displayMode === "remaining_first" ? remPct : usedPct;
-                  return (
-                    <div
-                      key={`${group.groupName ?? ""}:${w.minutes}:${idx}`}
-                      className="flex flex-col gap-1"
-                    >
-                      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                        <span className="font-medium text-foreground">
-                          {windowDisplayName(w)}
+            {groupedWindows.map((group) => {
+              const untouched =
+                groupedWindows.length > 1 && windowGroupIsUntouched(group.windows);
+
+              if (untouched) {
+                return (
+                  <div
+                    key={group.groupName ?? "__default"}
+                    className="rounded-lg border border-border/60 bg-muted-surface/25 px-2.5 py-2"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      {group.groupName && (
+                        <span className="text-[11px] font-medium text-muted-foreground">
+                          {group.groupName}
                         </span>
-                        <span className="tabular-nums text-[11px] text-muted-foreground">
-                          {displayMode === "remaining_first" ? (
-                            <>
-                              <strong
-                                className={`font-semibold ${primaryTextClass(usedPct)}`}
-                              >
-                                {t("剩余 {{pct}}%", { pct: remPct.toFixed(1) })}
-                              </strong>
-                              {" · "}
-                              <span>
-                                {t("已用 {{pct}}%", { pct: usedPct.toFixed(1) })}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <strong
-                                className={`font-semibold ${primaryTextClass(usedPct)}`}
-                              >
-                                {t("已用 {{pct}}%", { pct: usedPct.toFixed(1) })}
-                              </strong>
-                              {" · "}
-                              <span>
-                                {t("剩余 {{pct}}%", { pct: remPct.toFixed(1) })}
-                              </span>
-                            </>
-                          )}
-                          {" · "}
-                          {resetCountdownText(w.resets_at, nowSecs)}
-                        </span>
-                      </div>
-                      <div
-                        className="h-2 w-full overflow-hidden rounded-full bg-muted-surface"
-                        role="progressbar"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={Math.round(barPct)}
-                        aria-label={windowDisplayName(w)}
-                      >
-                        <div
-                          className={`h-full rounded-full transition-all ${barFillClass(usedPct)}`}
-                          style={{
-                            width: `${Math.max(barPct > 0 ? 3 : 0, barPct)}%`,
-                          }}
-                        />
-                      </div>
+                      )}
+                      <span className="text-[10px] text-muted-foreground">
+                        {t("未消耗")}
+                      </span>
                     </div>
-                  );
-                })}
-              </div>
-            ))}
+                    <div className="grid grid-cols-2 gap-2">
+                      {group.windows.map((w, idx) => {
+                        const usedPct = clampPercent(w.used_percent);
+                        const remPct = remainingPercent(w.used_percent);
+                        const barPct =
+                          displayMode === "remaining_first" ? remPct : usedPct;
+                        return (
+                          <div
+                            key={`${group.groupName ?? ""}:${w.minutes}:${idx}`}
+                            className="flex flex-col gap-1"
+                          >
+                            <div className="flex items-baseline justify-between gap-1 text-[11px]">
+                              <span className="truncate text-muted-foreground">
+                                {windowDisplayName(w)}
+                              </span>
+                              <span className="shrink-0 font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                                {displayMode === "remaining_first"
+                                  ? t("剩 {{pct}}%", { pct: remPct.toFixed(0) })
+                                  : t("已用 {{pct}}%", { pct: usedPct.toFixed(0) })}
+                              </span>
+                            </div>
+                            <div
+                              className="h-1.5 w-full overflow-hidden rounded-full bg-muted-surface"
+                              role="progressbar"
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={Math.round(barPct)}
+                              aria-label={windowDisplayName(w)}
+                            >
+                              <div
+                                className={`h-full rounded-full ${barFillClass(usedPct)}`}
+                                style={{
+                                  width: `${Math.max(barPct > 0 ? 3 : 0, barPct)}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={group.groupName ?? "__default"}
+                  className="flex flex-col gap-2"
+                >
+                  {group.groupName && (
+                    <div className="text-[11px] font-semibold text-foreground/80">
+                      {group.groupName}
+                    </div>
+                  )}
+                  {group.windows.map((w, idx) => {
+                    const usedPct = clampPercent(w.used_percent);
+                    const remPct = remainingPercent(w.used_percent);
+                    const barPct =
+                      displayMode === "remaining_first" ? remPct : usedPct;
+                    return (
+                      <div
+                        key={`${group.groupName ?? ""}:${w.minutes}:${idx}`}
+                        className="flex flex-col gap-1"
+                      >
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            <span className="text-xs font-medium text-foreground">
+                              {windowDisplayName(w)}
+                            </span>
+                            <span className="text-[11px] text-muted-foreground">
+                              · {resetCountdownText(w.resets_at, usedPct, nowSecs)}
+                            </span>
+                          </div>
+                          <div className="flex items-baseline gap-1.5 tabular-nums">
+                            {displayMode === "remaining_first" ? (
+                              <>
+                                <strong
+                                  className={`text-sm font-bold ${primaryTextClass(usedPct)}`}
+                                >
+                                  {t("剩余 {{pct}}%", { pct: remPct.toFixed(1) })}
+                                </strong>
+                                <span className="text-[11px] text-muted-foreground">
+                                  ({t("已用 {{pct}}%", { pct: usedPct.toFixed(1) })})
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <strong
+                                  className={`text-sm font-bold ${primaryTextClass(usedPct)}`}
+                                >
+                                  {t("已用 {{pct}}%", { pct: usedPct.toFixed(1) })}
+                                </strong>
+                                <span className="text-[11px] text-muted-foreground">
+                                  ({t("剩余 {{pct}}%", { pct: remPct.toFixed(1) })})
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <div
+                          className="h-2 w-full overflow-hidden rounded-full bg-muted-surface"
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={Math.round(barPct)}
+                          aria-label={windowDisplayName(w)}
+                        >
+                          <div
+                            className={`h-full rounded-full transition-all ${barFillClass(usedPct)}`}
+                            style={{
+                              width: `${Math.max(barPct > 0 ? 3 : 0, barPct)}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
           </div>
         )}
 
-        {groupedMetrics.length > 0 && (
-          <div className="flex flex-col gap-2">
-            {groupedMetrics.map((gm) => {
+        {groupedVisibleMetrics.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            {groupedVisibleMetrics.map((gm) => {
               const budgetOrInfo = gm.metrics.filter((m) => m.kind !== "usage");
               const usageOnly = gm.metrics.filter((m) => m.kind === "usage");
               return (
@@ -625,6 +925,27 @@ export function QuotaCard({
                 </div>
               );
             })}
+
+            {(extraMetrics.length > 0 || (detailsExpanded && metrics.length > 2)) && (
+              <div className="flex justify-start">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  className="h-6 px-1.5 text-[11px] text-muted-foreground"
+                  onPress={() => setDetailsExpanded((v) => !v)}
+                >
+                  {detailsExpanded
+                    ? t("收起明细")
+                    : t("展开全部 {{count}} 项明细", { count: metrics.length })}
+                  {detailsExpanded ? (
+                    <ChevronUp className="ml-0.5 size-3" />
+                  ) : (
+                    <ChevronDown className="ml-0.5 size-3" />
+                  )}
+                </Button>
+              </div>
+            )}
           </div>
         )}
 
@@ -634,17 +955,18 @@ export function QuotaCard({
             {snapshot.agent_kind === "claude" &&
               snapshot.availability === "no_snapshot" && (
                 <div className="mt-2 flex flex-wrap gap-2">
-                  {(snapshot.is_local || canRemoteManage) && onInstallClaudeStatusline && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="default"
-                      disabled={busy}
-                      onPress={onInstallClaudeStatusline}
-                    >
-                      {t("一键无损配置配额采集")}
-                    </Button>
-                  )}
+                  {(snapshot.is_local || canRemoteManage) &&
+                    onInstallClaudeStatusline && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        disabled={busy}
+                        onPress={onInstallClaudeStatusline}
+                      >
+                        {t("一键无损配置配额采集")}
+                      </Button>
+                    )}
                   <Button
                     type="button"
                     size="sm"
@@ -684,51 +1006,62 @@ export function QuotaCard({
           </div>
         )}
 
-        {hasContent && canInstallClaude && onInstallClaudeStatusline && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border/80 bg-muted-surface/30 px-2.5 py-1.5 text-[11px] text-muted-foreground">
-            <span>{t("尚未产生交互式 5h / 7d 窗口快照，可无损挂载 statusLine 补齐")}</span>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onPress={onInstallClaudeStatusline}
-            >
-              {t("一键配置")}
-            </Button>
-          </div>
-        )}
-
-        {activeModels.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1 pt-0.5">
-            {activeModels.slice(0, 4).map((m) => (
+        {dedupedModels.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1">
+            {dedupedModels.slice(0, 3).map((m) => (
               <span
                 key={m}
-                className="max-w-[180px] truncate rounded bg-muted-surface px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                className="max-w-[175px] truncate rounded bg-muted-surface px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
                 title={m}
               >
                 {m}
               </span>
             ))}
-            {activeModels.length > 4 && (
-              <span className="text-[10px] text-muted-foreground">
-                +{activeModels.length - 4}
+            {dedupedModels.length > 3 && (
+              <span
+                className="text-[10px] text-muted-foreground"
+                title={dedupedModels.slice(3).join(", ")}
+              >
+                +{dedupedModels.length - 3}
               </span>
             )}
           </div>
         )}
 
-        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
-          <span className="flex items-center gap-1" title={exactCollectedTime}>
-            <Clock className="size-3" aria-hidden="true" />
-            {collectedAgeText(snapshot.collected_at, nowSecs)}
-          </span>
-          {cooldownRemaining !== null && (
-            <Badge variant="outline" className="text-[10px] tabular-nums">
-              {t("冷却锁定：{{duration}}", {
-                duration: formatDurationLabel(cooldownRemaining),
-              })}
-            </Badge>
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-1.5 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1" title={exactCollectedTime}>
+              {snapshot.source_tier === "passive_file" ? (
+                <>
+                  <ShieldCheck className="size-3 text-emerald-500" aria-hidden="true" />
+                  {t("本机只读")}
+                </>
+              ) : (
+                <>
+                  <ShieldAlert className="size-3 text-amber-500" aria-hidden="true" />
+                  {t("官方 CLI")}
+                </>
+              )}
+            </span>
+            {cooldownRemaining !== null && (
+              <span className="rounded bg-muted-surface px-1.5 py-0.5 text-[10px] tabular-nums">
+                {t("冷却 {{duration}}", {
+                  duration: formatDurationLabel(cooldownRemaining),
+                })}
+              </span>
+            )}
+          </div>
+
+          {hasContent && canInstallClaude && onInstallClaudeStatusline && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onPress={onInstallClaudeStatusline}
+            >
+              {t("补齐 5h/7d 窗口")}
+            </Button>
           )}
         </div>
       </CardContent>

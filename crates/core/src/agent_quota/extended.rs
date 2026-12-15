@@ -355,9 +355,14 @@ pub fn enrich_claude_snapshot(
         });
     }
     if tokens_30d > 0 {
+        let is_historical = latest_ts > 0 && now.saturating_sub(latest_ts) > SECS_30D;
         metrics.push(QuotaMetricEntry {
             group: None,
-            label: "近期会话 Token".to_string(),
+            label: if is_historical {
+                "历史会话 Token".to_string()
+            } else {
+                "近期会话 Token".to_string()
+            },
             kind: QuotaMetricKind::Usage,
             unit: "tokens".to_string(),
             used: Some(tokens_30d as f64),
@@ -510,9 +515,14 @@ pub fn enrich_codex_snapshot(
         return;
     }
 
+    let codex_historical = latest_ts > 0 && now.saturating_sub(latest_ts) > SECS_30D;
     snap.metrics.push(QuotaMetricEntry {
         group: None,
-        label: "近期会话 Token".to_string(),
+        label: if codex_historical {
+            "历史会话 Token".to_string()
+        } else {
+            "近期会话 Token".to_string()
+        },
         kind: QuotaMetricKind::Usage,
         unit: "tokens".to_string(),
         used: Some(total_tokens as f64),
@@ -1511,9 +1521,14 @@ pub fn collect_opencode_snapshot(
                 msgs_recent
             )
         };
+        let oc_historical = latest_ts > 0 && now.saturating_sub(latest_ts) > SECS_30D;
         metrics.push(QuotaMetricEntry {
             group: None,
-            label: "近期消息消耗".to_string(),
+            label: if oc_historical {
+                "历史消息消耗".to_string()
+            } else {
+                "近期消息消耗".to_string()
+            },
             kind: QuotaMetricKind::Usage,
             unit: "tokens".to_string(),
             used: Some(tokens_recent as f64),
