@@ -299,9 +299,6 @@ impl Node {
             tokio::spawn(async move { node.share_relays_if_changed().await });
         }
         crate::collaboration::delivery::start(self);
-        if !self.config.offline && self.rdv.is_some() {
-            tokio::spawn(locate_loop(Arc::downgrade(self)));
-        }
     }
 
     #[cfg(feature = "host")]
@@ -1362,40 +1359,6 @@ impl Node {
         self.host.kick_all();
         v6::invalidate_nat66_cache(self.id());
         self.endpoint.close().await;
-    }
-}
-
-/// 查本机大概在哪个城市（设备地图用）：牵线服务器按它看到的外网 IP 查。
-/// 查到了半小时后再查一次（换了网络会变）；没查成的一分钟后再试，一直不成（比如自建的旧服务器不认）就越隔越久，
-/// 最多也是半小时一次。节点换掉或关了就停
-async fn locate_loop(node: std::sync::Weak<Node>) {
-    const EVERY: Duration = Duration::from_secs(30 * 60);
-    let mut retry = Duration::from_secs(60);
-    // 刚启动时牵线服务器还没连上
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    loop {
-        let wait = {
-            let Some(node) = node.upgrade() else { return };
-            let Some(rdv) = node.rdv.clone() else { return };
-            match rdv.locate().await {
-                Ok(loc) => {
-                    retry = Duration::from_secs(60);
-                    // 服务器查不到（没装 IP 库、走中继看不到 IP）：记的留着
-                    if let Some(loc) = loc {
-                        debug!(country = %loc.country, city = ?loc.city, "查到本机位置");
-                        node.host.set_location(Some(loc));
-                    }
-                    EVERY
-                }
-                Err(e) => {
-                    debug!("查本机位置失败：{e:#}");
-                    let wait = retry;
-                    retry = (retry * 2).min(EVERY);
-                    wait
-                }
-            }
-        };
-        tokio::time::sleep(wait).await;
     }
 }
 

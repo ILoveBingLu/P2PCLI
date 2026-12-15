@@ -814,11 +814,6 @@ async fn presence_probe_paired_unpaired_and_old_version() {
         _ => panic!("配对过的设备应该拿到壁纸"),
     }
     assert!(matches!(presence::ask_wallpaper(&conn, Some("wall-1".into()), true).await.unwrap(), presence::WallpaperAnswer::Same));
-    // 位置：还没查到时说没有；查到了配对过的拿得到
-    assert_eq!(presence::ask_location(&conn).await.unwrap(), Some(None));
-    let hz = p2pcli_core::rendezvous::GeoLoc { country: "中国".into(), region: Some("浙江省".into()), city: Some("杭州市".into()), lat: 30.29, lng: 120.16 };
-    host.host.set_location(Some(hz.clone()));
-    assert_eq!(presence::ask_location(&conn).await.unwrap(), Some(Some(hz)));
     let paired_conn = conn;
 
     // 没配对过的：只回“没配对”，延迟照样有
@@ -827,7 +822,6 @@ async fn presence_probe_paired_unpaired_and_old_version() {
     assert!(p2pcli_core::path::current(&conn).rtt_ms.is_some());
     presence::ping(&conn).await.expect("没配对的也能 ping，只是测延迟");
     assert!(matches!(presence::ask_wallpaper(&conn, None, false).await.unwrap(), presence::WallpaperAnswer::None), "没配对的拿不到壁纸");
-    assert_eq!(presence::ask_location(&conn).await.unwrap(), None, "没配对的拿不到位置");
     assert_eq!(delegate.request_count(), requests, "探测不该弹窗");
 
     // 旧版本：只认终端协议，探测要认出是旧版本，不是离线

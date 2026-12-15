@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { ArrowRight, LayoutGrid, LoaderCircle, Map as MapIcon, Monitor, Radar, RefreshCw } from "lucide-react";
+import { ArrowRight, LoaderCircle, Monitor, Radar, RefreshCw } from "lucide-react";
 import logo from "@/assets/logo.svg";
 import type { Overview } from "../api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -13,9 +13,6 @@ import {
 } from "@/components/ui/empty";
 import { t } from "@/i18n";
 
-/** 首页看卡片还是地图，记在本机 */
-const HOME_VIEW_KEY = "p2pcli.home.view";
-
 export function Welcome({
   ov,
   onSettings,
@@ -24,7 +21,6 @@ export function Welcome({
   onScanNearby,
   scanning,
   cards,
-  map,
   onRefresh,
 }: {
   ov: Overview | null;
@@ -35,17 +31,10 @@ export function Welcome({
   scanning: boolean;
   /** 有设备时首页放设备卡片，「本机信息、开始连接、附近设备」挪到右上角 */
   cards?: ReactNode;
-  /** 设备地图：和卡片二选一，右上角切换，记住上次看的是哪个 */
-  map?: ReactNode;
   /** 首页上的刷新：马上重新探一遍设备，壁纸也重新拿 */
   onRefresh?: () => void;
 }) {
   const [refreshing, setRefreshing] = useState(false);
-  const [showMap, setShowMap] = useState(() => localStorage.getItem(HOME_VIEW_KEY) === "map");
-  const pickView = (mapView: boolean) => {
-    setShowMap(mapView);
-    localStorage.setItem(HOME_VIEW_KEY, mapView ? "map" : "cards");
-  };
   const actions = (
     <>
       <Button variant="ghost" className="text-muted-foreground" onClick={onLocalDevice}>
@@ -92,23 +81,11 @@ export function Welcome({
                   <RefreshCw className={refreshing ? "animate-spin" : undefined} />
                 </Button>
               )}
-              {map && (
-                <div className="home-view-switch" role="group" aria-label={t("显示方式")}>
-                  <Button variant={showMap ? "ghost" : "secondary"} size="icon-sm" aria-pressed={!showMap}
-                    aria-label={t("卡片")} title={t("卡片")} onPress={() => pickView(false)}>
-                    <LayoutGrid />
-                  </Button>
-                  <Button variant={showMap ? "secondary" : "ghost"} size="icon-sm" aria-pressed={showMap}
-                    aria-label={t("地图")} title={t("设备地图：按外网 IP 估算的城市")} onPress={() => pickView(true)}>
-                    <MapIcon />
-                  </Button>
-                </div>
-              )}
             </div>
             <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div>
           </header>
           {serverAlert}
-          {showMap && map ? map : cards}
+          {cards}
         </section>
       </div>
     );

@@ -112,15 +112,6 @@ async fn quic_and_ws_reflect_plus_dual_stack_stun() {
         }) if *v6.ip() == "240e:3b4:1::42".parse::<Ipv6Addr>().unwrap()
     ));
 
-    // 2b. 没装 IP 归属地库时查位置：回“查不到”，不是报错
-    let frame = WsFrame { id: Some(2), req: Some(RdvRequest::Locate), ..Default::default() };
-    ws.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.unwrap();
-    let Message::Text(text) = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap() else {
-        panic!("预期文本帧");
-    };
-    let resp: WsFrame = serde_json::from_str(&text).unwrap();
-    assert_eq!(resp.resp, Some(RdvResponse::Located { loc: None }));
-
     // 3. 极简双栈 UDP STUN 反射（IPv4 必测，IPv6 在本机支持回环时实测）
     let v4_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let v4_addr = v4_sock.local_addr().unwrap();

@@ -61,7 +61,6 @@ docker compose -f crates/server/docker-compose.yml logs -f
 
 - `--ws-port` 开的是明文 WebSocket，对外用 `wss://` 时在前面加反向代理（例如 Caddy：`rdv.example.com { reverse_proxy 127.0.0.1:7789 }`），或者放在 CDN 后面。
 - 仅想把牵线服务器部署在 Cloudflare Workers：见 `cloudflare/` 目录与 [cloudflare/README.md](../cloudflare/README.md)。
-- 设备地图（桌面端首页）：牵线服务器按设备的外网 IP 查它在哪个城市，用的是 [ip2region](https://github.com/lionsoul2014/ip2region) 的 IP 库。把 `ip2region_v4.xdb`（和可选的 `ip2region_v6.xdb`）放在程序旁边或数据目录里，或者用 `--geoip-dir` 指定目录；一键安装脚本会自动下载。没放就查不到位置，别的功能不受影响。城市坐标来自 [GeoNames](https://www.geonames.org)（CC-BY 4.0），生成脚本见 `crates/server/geo/gen_coords.py`。
 - 桌面端与 CLI 也支持继续用环境变量 `P2PCLI_RELAY`（可用逗号分隔多个 URL 或 `p2pcli://relay?...` 口令），未配置时默认保底使用内置公共节点池。
 
 ---

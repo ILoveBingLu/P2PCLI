@@ -24,7 +24,7 @@ use crate::relay::RelayOfferCard;
 use crate::ALPN_PRESENCE;
 use crate::path::{self, PathInfo};
 use crate::proto::{TerminalSession, read_json, write_json};
-use crate::rendezvous::{GeoLoc, RdvClient, RdvResponse};
+use crate::rendezvous::{RdvClient, RdvResponse};
 use crate::store::{RecentStore, now_secs};
 
 /// 多久完整探测一轮：连不上的设备重试、刷新会话列表
@@ -40,8 +40,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// 配对过的在线设备多久问一次壁纸换没换（没换只回一句“一样”，几乎不占流量）
 const WALLPAPER_EVERY: Duration = Duration::from_secs(10 * 60);
-/// 配对过的在线设备多久问一次在哪个城市
-const LOCATION_EVERY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -67,8 +65,6 @@ pub enum PresenceReq {
     /// 连接过的设备之间交换自己的中继（地址 + 口令，见 [`crate::relay_share`]）。对方收下这份，回它自己的那份。
     /// 旧版本不认，直接关流
     RelayShare { cards: Vec<crate::relay::RelayEntry> },
-    /// 问对方大概在哪个城市（设备地图用）。只给配对过、受信任的设备。旧版本不认，直接关流
-    Location,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -106,8 +102,6 @@ pub enum PresenceResp {
     Done,
     /// 回 [`PresenceReq::RelayShare`]：本机的中继
     RelayShare { cards: Vec<crate::relay::RelayEntry> },
-    /// 回 [`PresenceReq::Location`]：主人关了分享、还没查到是 None
-    Location { loc: Option<GeoLoc> },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -135,8 +129,6 @@ pub struct DeviceStatus {
     pub sessions: Vec<TerminalSession>,
     /// 本机记住的对方壁纸的标记：变了界面就重新读一遍小图；没有就显示按系统区分的渐变
     pub wallpaper: Option<String>,
-    /// 对方大概在哪个城市（对方告诉本机、本机记住的），设备地图用
-    pub location: Option<GeoLoc>,
     /// true 表示刚从对方拿到；false 表示是记住的旧列表
     pub sessions_live: bool,
     /// 这份会话列表是什么时候拿到的
@@ -232,14 +224,6 @@ pub async fn ask_wallpaper(conn: &Connection, have: Option<String>, fresh: bool)
     })
     .await
     .map_err(|_| anyhow!("读取壁纸超时"))?
-}
-
-/// 问对方在哪个城市。Some(位置或 None) 是对方的回答；对方是旧版本、没跟我配对，或者没读成是 Err/Ok(None)
-pub async fn ask_location(conn: &Connection) -> Result<Option<Option<GeoLoc>>> {
-    Ok(match ask_presence(conn, &PresenceReq::Location, REQUEST_TIMEOUT).await? {
-        Some(PresenceResp::Location { loc }) => Some(loc.and_then(GeoLoc::sanitized)),
-        _ => None,
-    })
 }
 
 /// 连对方中继要建 TCP、TLS 握手、再验口令，比普通探测慢
@@ -377,8 +361,6 @@ pub struct Prober {
     wallpaper_checked: Mutex<HashMap<EndpointId, std::time::Instant>>,
     /// 用户手动刷新过、下一轮要请对方重新截壁纸的设备
     wallpaper_fresh: Mutex<std::collections::HashSet<EndpointId>>,
-    /// 每台设备上次问位置的时间
-    location_checked: Mutex<HashMap<EndpointId, std::time::Instant>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// 建的时候所在的 tokio 运行时。界面上点“刷新状态”是同步命令，跑在主线程上，
     /// 那里没有运行时，直接 tokio::spawn 会 panic，Windows 上整个软件闪退
@@ -397,7 +379,6 @@ impl Prober {
             seen: Default::default(),
             wallpaper_checked: Default::default(),
             wallpaper_fresh: Default::default(),
-            location_checked: Default::default(),
             tasks: Mutex::new(Vec::new()),
             runtime: tokio::runtime::Handle::current(),
         })
@@ -509,7 +490,6 @@ impl Prober {
     pub fn refresh_with_wallpapers(self: &Arc<Self>) {
         let ids: Vec<EndpointId> = self.devices().into_iter().map(|(id, _)| id).collect();
         self.wallpaper_checked.lock().unwrap().clear();
-        self.location_checked.lock().unwrap().clear();
         self.wallpaper_fresh.lock().unwrap().extend(ids);
         self.refresh_now();
     }
@@ -592,30 +572,6 @@ impl Prober {
         self.record(id, seen);
         if let Some(conn) = wallpaper_conn {
             self.refresh_wallpaper(id, &conn).await;
-            self.refresh_location(id, &conn).await;
-        }
-    }
-
-    /// 配对过的设备隔一阵问一次在哪个城市。对方说没有（关了分享）就删掉记的；旧版本、没问成的，记的留着
-    async fn refresh_location(&self, id: EndpointId, conn: &Connection) {
-        {
-            let mut checked = self.location_checked.lock().unwrap();
-            if checked.get(&id).is_some_and(|at| at.elapsed() < LOCATION_EVERY) {
-                return;
-            }
-            checked.insert(id, std::time::Instant::now());
-        }
-        match ask_location(conn).await {
-            Ok(Some(loc)) => {
-                if let Err(e) = self.recent.save_location(&id.to_string(), loc) {
-                    debug!("记位置失败：{e:#}");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                debug!(id = %id.fmt_short(), "问位置失败：{e:#}");
-                self.location_checked.lock().unwrap().remove(&id);
-            }
         }
     }
 
@@ -710,7 +666,6 @@ impl Prober {
                     .then(|| conns.get(&id).filter(|c| c.close_reason().is_none()).map(path::current))
                     .flatten();
                 let wallpaper = self.recent.wallpaper_tag(&key);
-                let location = self.recent.location(&key);
                 DeviceStatus {
                     endpoint_id: key,
                     state,
@@ -718,7 +673,6 @@ impl Prober {
                     path: live_path.or_else(|| s.and_then(|s| s.path.clone())),
                     paired: s.and_then(|s| s.paired),
                     sessions,
-                    location,
                     sessions_live: live,
                     sessions_at: at,
                     wallpaper,

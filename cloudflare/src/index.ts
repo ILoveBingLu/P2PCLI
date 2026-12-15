@@ -18,8 +18,6 @@ const AUTH_MAX_SKEW = 300;
 const LOOKUPS_PER_MINUTE = 20;
 /** 转给被连方的地址最多几个 */
 const MAX_PUNCH_ADDRS = 6;
-/** Worker 把 Cloudflare 查到的归属地转给 Durable Object 用的请求头（客户端自己带的会被盖掉） */
-const GEO_HEADER = "x-p2pcli-geo";
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
@@ -28,10 +26,7 @@ export default {
       if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return new Response("这里只接 WebSocket\n", { status: 426 });
       }
-      // 归属地只有入口 Worker 的 request.cf 里有，转给 Durable Object
-      const fwd = new Request(req);
-      fwd.headers.set(GEO_HEADER, JSON.stringify(cfGeo(req.cf as IncomingRequestCfProperties | undefined)));
-      return env.RDV.get(env.RDV.idFromName("global")).fetch(fwd);
+      return env.RDV.get(env.RDV.idFromName("global")).fetch(req);
     }
     if (url.pathname === "/") {
       return new Response("P2PCLI 牵线服务\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -70,27 +65,6 @@ function clientIp(raw: string | null): string | null {
   return null;
 }
 
-/** IP 归属地，城市一级，和 Rust 版的 GeoLoc 一样 */
-interface GeoLoc {
-  country: string;
-  region?: string;
-  city?: string;
-  lat: number;
-  lng: number;
-}
-
-/** Cloudflare 按客户端 IP 查到的归属地；没有坐标就是 null */
-function cfGeo(cf: IncomingRequestCfProperties | undefined): GeoLoc | null {
-  const lat = Number(cf?.latitude);
-  const lng = Number(cf?.longitude);
-  const country = typeof cf?.country === "string" ? cf.country : "";
-  if (!country || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
-  const loc: GeoLoc = { country: clean(country, 48), lat, lng };
-  if (typeof cf?.region === "string" && cf.region) loc.region = clean(cf.region, 48);
-  if (typeof cf?.city === "string" && cf.city) loc.city = clean(cf.city, 48);
-  return loc;
-}
-
 /** 设备码统一成 9 位数字，用户输入时的空格、横杠都去掉 */
 function normalizeCode(input: unknown): string | null {
   if (typeof input !== "string" || !/^[0-9\s-]+$/.test(input)) return null;
@@ -111,8 +85,6 @@ interface Attachment {
   lookups: number[];
   /** Cloudflare 看到的客户端公网 IP（cf-connecting-ip），给 reflect 用；老连接上没有 */
   ip?: string | null;
-  /** Cloudflare 查到的归属地，给 locate 用；老连接上没有 */
-  geo?: GeoLoc | null;
 }
 
 type Resp =
@@ -121,7 +93,6 @@ type Resp =
   | { t: "found"; endpoint_id: string; name: string; platform: string; online: boolean; addr: unknown }
   | { t: "not_found" }
   | { t: "reflected"; addr: string }
-  | { t: "located"; loc: GeoLoc | null }
   | { t: "error"; message: string };
 
 export class Rendezvous extends DurableObject<Env> {
@@ -152,13 +123,7 @@ export class Rendezvous extends DurableObject<Env> {
     // 用设备公钥打标签，之后按公钥找它的连接
     this.ctx.acceptWebSocket(server, [id]);
     const ip = clientIp(req.headers.get("cf-connecting-ip"));
-    let geo: GeoLoc | null = null;
-    try {
-      geo = JSON.parse(req.headers.get(GEO_HEADER) ?? "null");
-    } catch {
-      geo = null;
-    }
-    server.serializeAttachment({ id, registered: false, addr: null, lookups: [], ip, geo } satisfies Attachment);
+    server.serializeAttachment({ id, registered: false, addr: null, lookups: [], ip } satisfies Attachment);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -280,8 +245,6 @@ export class Rendezvous extends DurableObject<Env> {
         // Rust 的 SocketAddr 写成 "1.2.3.4:0" 或 "[2001:db8::1]:0"
         return { t: "reflected", addr: att.ip.includes(":") ? `[${att.ip}]:0` : `${att.ip}:0` };
       }
-      case "locate":
-        return { t: "located", loc: att.geo ?? null };
       default:
         return { t: "error", message: "看不懂的请求" };
     }

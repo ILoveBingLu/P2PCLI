@@ -59,7 +59,6 @@ The rendezvous server only issues device codes, exchanges addresses, and forward
 
 - `--ws-port` serves plain WebSocket for reverse proxies (Caddy/nginx) or CDNs.
 - For serverless Cloudflare Workers deployment of rendezvous only, see [cloudflare/README.md](../cloudflare/README.md).
-- Device map (desktop home page): the rendezvous server looks up the city of each device from its public IP with the [ip2region](https://github.com/lionsoul2014/ip2region) database. Put `ip2region_v4.xdb` (and optionally `ip2region_v6.xdb`) next to the executable or in the data directory, or point `--geoip-dir` at a directory; the one-line installer downloads them for you. Without them devices simply have no location; nothing else is affected. City coordinates come from [GeoNames](https://www.geonames.org) (CC-BY 4.0); see `crates/server/geo/gen_coords.py`.
 - Desktop and CLI also accept `P2PCLI_RELAY` with comma-separated URLs or `p2pcli://relay?...` links.
 
 ---

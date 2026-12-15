@@ -52,38 +52,6 @@ pub enum RdvRequest {
     Punch { code: String, addrs: Vec<SocketAddr> },
     /// 请求服务器原样反射本机看到的外网 SocketAddr（用于国内低延迟双栈 NAT66 补充探测）
     Reflect,
-    /// 按服务器看到的本机外网 IP 查大概在哪个城市（设备地图用）。旧服务器不认，回错或不回
-    Locate,
-}
-
-/// IP 归属地，城市一级。名字照服务器给的原样（国内的是中文，国外的多是英文），没有的那级是 None
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct GeoLoc {
-    pub country: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub city: Option<String>,
-    pub lat: f64,
-    pub lng: f64,
-}
-
-impl GeoLoc {
-    /// 对方发来的要显示在界面上：名字限长、去掉控制字符，坐标得在范围里
-    pub fn sanitized(self) -> Option<GeoLoc> {
-        fn clean(s: String) -> String {
-            s.chars().filter(|c| !c.is_control()).take(48).collect()
-        }
-        let ok = self.lat.is_finite() && self.lng.is_finite() && self.lat.abs() <= 90.0 && self.lng.abs() <= 180.0;
-        let country = clean(self.country);
-        (ok && !country.is_empty()).then(|| GeoLoc {
-            country,
-            region: self.region.map(clean).filter(|s| !s.is_empty()),
-            city: self.city.map(clean).filter(|s| !s.is_empty()),
-            lat: self.lat,
-            lng: self.lng,
-        })
-    }
 }
 
 /// 服务器主动推给设备的消息，走服务器开的单向流
@@ -111,10 +79,6 @@ pub enum RdvResponse {
     NotFound,
     Reflected {
         addr: SocketAddr,
-    },
-    /// 回 [`RdvRequest::Locate`]：查不到（局域网地址、库里没有、服务器没装 IP 库）是 None
-    Located {
-        loc: Option<GeoLoc>,
     },
     Error {
         message: String,
@@ -529,15 +493,6 @@ impl RdvSlot {
             other => bail!("牵线服务器不支持地址反射：{other:?}"),
         }
     }
-
-    async fn locate(&self) -> Result<Option<GeoLoc>> {
-        let link = self.current_link(true).await?;
-        match link.request(&RdvRequest::Locate).await? {
-            RdvResponse::Located { loc } => Ok(loc.and_then(GeoLoc::sanitized)),
-            RdvResponse::Error { message } => bail!("{message}"),
-            other => bail!("牵线服务器不支持查归属地：{other:?}"),
-        }
-    }
 }
 
 pub struct RdvClient {
@@ -930,28 +885,6 @@ impl RdvClient {
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("牵线服务器反射失败")))
-    }
-
-    /// 本机大概在哪个城市：按顺序问在线的牵线服务器，第一台查到的为准。
-    /// 都查不到（旧服务器不认、没装 IP 库、走了中继看不到 IP）是 None
-    pub async fn locate(&self) -> Result<Option<GeoLoc>> {
-        let online: Vec<&Arc<RdvSlot>> = self.slots.iter().filter(|s| matches!(s.status(), RdvStatus::Online)).collect();
-        if online.is_empty() {
-            bail!("牵线服务器还没连上");
-        }
-        let mut last_err = None;
-        for slot in online {
-            match timeout(Duration::from_secs(10), slot.locate()).await {
-                Ok(Ok(Some(loc))) => return Ok(Some(loc)),
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => last_err = Some(e),
-                Err(_) => last_err = Some(anyhow!("牵线服务器没回应")),
-            }
-        }
-        match last_err {
-            Some(e) => Err(e),
-            None => Ok(None),
-        }
     }
 }
 
