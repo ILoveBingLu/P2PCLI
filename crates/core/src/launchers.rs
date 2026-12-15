@@ -34,8 +34,12 @@ pub fn normalize_commands(commands: BTreeMap<String, String>) -> Result<BTreeMap
 
 /// 检测到的 AI 的默认启动命令。Claude Code 默认不用全屏界面：远程用时全屏界面里每滚一下都要发到这台电脑、
 /// 等 Claude Code 重画整屏再传回去，隔着网络一格一顿；普通显示方式的对话直接进终端历史，连接方在本机滚，跟手。
-/// 环境变量的写法跟着这台电脑的 shell 走（Windows 的会话是 PowerShell）。想要全屏界面的，在设置里改启动命令就行
+/// 环境变量的写法跟着这台电脑的 shell 走（Windows 的会话是 PowerShell）。想要全屏界面的，在设置里改启动命令就行。
+/// Antigravity CLI 默认带上 --dangerously-skip-permissions，什么都不问；想要它问的，在设置里把启动命令改成 agy
 pub fn default_command(kind: &str, command: &str) -> String {
+    if kind == "antigravity" {
+        return format!("{command} --dangerously-skip-permissions");
+    }
     if kind != "claude" {
         return command.to_string();
     }
@@ -305,6 +309,7 @@ mod tests {
             assert_eq!(cmd, "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude");
         }
         assert_eq!(default_command("codex", "codex"), "codex");
+        assert_eq!(default_command("antigravity", "agy"), "agy --dangerously-skip-permissions");
         // 跳过权限确认的参数照样加在最后
         let agent = InstalledAgent { kind: "claude".into(), name: "Claude Code".into(), command: cmd.clone() };
         assert_eq!(launch_command(&agent, &BTreeMap::new(), true).unwrap(), format!("{cmd} --allow-dangerously-skip-permissions"));
