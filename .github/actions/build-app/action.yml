@@ -50,6 +50,8 @@ runs:
         version: 12.14.0
 
     - uses: actions/setup-node@v4
+      env:
+        COREPACK_ENABLE_AUTO_PIN: "0"
       with:
         node-version: 24
         cache: pnpm
