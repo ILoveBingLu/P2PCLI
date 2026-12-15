@@ -56,6 +56,9 @@ importers:
       react-i18next:
         specifier: ^17.1.10
         version: 17.1.10(i18next@26.6.0(typescript@7.0.2))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(typescript@7.0.2)
+      simple-icons:
+        specifier: ^16.41.0
+        version: 16.41.0
       tailwind-merge:
         specifier: ^3.7.0
         version: 3.7.0
@@ -1108,6 +1111,10 @@ packages:
   scheduler@0.28.0:
     resolution: {integrity: sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==}
 
+  simple-icons@16.41.0:
+    resolution: {integrity: sha512-29nOUWjDlGmcPn2IOPbYRsvDDPnQgtI3WHv2Fm/BD4eVe8rtdf+h07v4rAEco0B/jx9H3vsFjPbKZzrbzs/xbQ==}
+    engines: {node: '>=0.12.18'}
+
   source-map-js@1.2.2:
     resolution: {integrity: sha512-KGj/8Y43x35aZVDtt+J4mK1hoLGHULMYfSkODJNQjNDC3oW1PqPoxMwo0pLUsWM/UEGzON/NxeHywEfNXNP3Vw==}
     engines: {node: '>=0.10.0'}
@@ -1998,6 +2005,8 @@ snapshots:
       '@rolldown/binding-win32-x64-msvc': 1.2.15
 
   scheduler@0.28.0: {}
+
+  simple-icons@16.41.0: {}
 
   source-map-js@1.2.2: {}
 

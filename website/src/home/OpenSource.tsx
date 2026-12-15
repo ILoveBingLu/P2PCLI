@@ -2,7 +2,8 @@ import { Star } from "lucide-react";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { NumberTicker } from "@/components/ui/number-ticker";
 import { FlickeringGrid } from "@/components/ui/flickering-grid";
-import { GithubIcon } from "../components/Icons";
+import { siGithub, siRust, siTauri } from "simple-icons";
+import { BrandIcon } from "../components/BrandIcon";
 import { Logo } from "../components/Nav";
 import { T } from "../lib/lang";
 import { REPO } from "../lib/github";
@@ -42,9 +43,14 @@ export function OpenSource({ stars }: { stars: number | null }) {
             </h2>
             <p className="mx-auto mt-4 max-w-xl text-balance text-muted-foreground sm:text-lg">
               <T
-                zh="Rust + Tauri + iroh。觉得好用，去 GitHub 点个 Star，是对我们最大的支持。"
-                en="Rust + Tauri + iroh. If it's useful to you, a Star on GitHub helps more than you'd think."
+                zh="觉得好用，去 GitHub 点个 Star，是对我们最大的支持。"
+                en="If it's useful to you, a Star on GitHub helps more than you'd think."
               />
+            </p>
+            <p className="mt-5 flex items-center gap-4 text-sm text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5"><BrandIcon icon={siRust} mono />Rust</span>
+              <span className="inline-flex items-center gap-1.5"><BrandIcon icon={siTauri} />Tauri</span>
+              <span>iroh</span>
             </p>
             <div className="mt-10 grid w-full max-w-2xl grid-cols-2 gap-8 sm:grid-cols-4">
               <Stat value={AIS.length} label={<T zh="种命令行 AI" en="CLI AIs" />} />
@@ -58,7 +64,7 @@ export function OpenSource({ stars }: { stars: number | null }) {
               rel="noopener"
               className="mt-12 inline-flex h-12 items-center gap-2.5 rounded-full bg-foreground px-6 text-base font-medium text-background transition-opacity hover:opacity-85"
             >
-              <GithubIcon className="size-5" />
+              <BrandIcon icon={siGithub} mono className="size-5" />
               Star on GitHub
               {stars !== null && (
                 <span className="ml-1 inline-flex items-center gap-1 rounded-full bg-background/15 px-2.5 py-0.5 text-sm tabular-nums">

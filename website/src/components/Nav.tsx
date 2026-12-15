@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Languages } from "lucide-react";
-import { GithubIcon } from "./Icons";
+import { siGithub } from "simple-icons";
+import { BrandIcon } from "./BrandIcon";
 import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
 import { cn } from "@/lib/utils";
 import { T, toggleLang } from "../lib/lang";
@@ -76,7 +77,7 @@ export function Nav({ page, stars }: { page: "home" | "docs"; stars: string | nu
             rel="noopener"
             aria-label="GitHub"
           >
-            <GithubIcon className="size-[18px]" />
+            <BrandIcon icon={siGithub} mono className="size-[18px]" />
             {stars && <span className="tabular-nums">{stars}</span>}
           </a>
           <a

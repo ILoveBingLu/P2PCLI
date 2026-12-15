@@ -5,6 +5,7 @@ import { BlurFade } from "@/components/ui/blur-fade";
 import { MagicCard } from "@/components/ui/magic-card";
 import { cn } from "@/lib/utils";
 import { T } from "../lib/lang";
+import { AiIcon } from "./Ais";
 import { Section, SectionHead } from "./Section";
 
 /** 一张功能卡：上面一块示意图，下面标题和一句话；鼠标移上去边框跟着亮 */
@@ -48,11 +49,11 @@ function Card({
 }
 
 /** “AI 在干嘛”的提醒，一条条冒出来 */
-const ALERTS: { name: string; hue: number; zh: string; en: string; time: [string, string] }[] = [
-  { name: "Claude Code", hue: 40, zh: "在等你确认：运行 cargo test？", en: "Waiting for you: run cargo test?", time: ["刚刚", "now"] },
-  { name: "Codex", hue: 163, zh: "干完了", en: "Done", time: ["1 分钟前", "1m"] },
-  { name: "Gemini CLI", hue: 255, zh: "5 小时额度用了 92%", en: "92% of the 5-hour quota used", time: ["3 分钟前", "3m"] },
-  { name: "OpenCode", hue: 290, zh: "正在干活…", en: "Working…", time: ["5 分钟前", "5m"] },
+const ALERTS: { name: string; zh: string; en: string; time: [string, string] }[] = [
+  { name: "Claude Code", zh: "在等你确认：运行 cargo test？", en: "Waiting for you: run cargo test?", time: ["刚刚", "now"] },
+  { name: "Codex", zh: "干完了", en: "Done", time: ["1 分钟前", "1m"] },
+  { name: "Gemini CLI", zh: "5 小时额度用了 92%", en: "92% of the 5-hour quota used", time: ["3 分钟前", "3m"] },
+  { name: "OpenCode", zh: "正在干活…", en: "Working…", time: ["5 分钟前", "5m"] },
 ];
 
 function AiAlerts() {
@@ -62,9 +63,7 @@ function AiAlerts() {
     <AnimatedList delay={1600} className="absolute inset-x-6 top-6 gap-3">
       {items.map((a, i) => (
         <div key={i} className="flex w-full items-center gap-3 rounded-xl border border-border bg-card p-3 shadow-sm">
-          <span className="flex size-9 shrink-0 items-center justify-center rounded-lg text-white" style={{ background: `oklch(0.65 0.15 ${a.hue})` }}>
-            <Bot className="size-4.5" />
-          </span>
+          <AiIcon name={a.name} className="size-9 shrink-0 rounded-lg text-sm [&_svg]:size-5" />
           <div className="min-w-0 flex-1 text-left">
             <div className="flex items-center gap-2 text-sm font-medium">
               {a.name}

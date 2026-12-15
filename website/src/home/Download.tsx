@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Apple, ChevronDown, Download as DownloadIcon, Monitor, Smartphone, Terminal } from "lucide-react";
+import { ChevronDown, Download as DownloadIcon, Monitor, Smartphone } from "lucide-react";
+import { siApple, siLinux } from "simple-icons";
+import { BrandIcon } from "../components/BrandIcon";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { cn } from "@/lib/utils";
@@ -9,10 +11,10 @@ import { ASSET_SPECS, buildFromRelease, type Build, type Os, type Platform } fro
 import { Section, SectionHead } from "./Section";
 
 const OS_ROWS: { os: Os; icon: ReactNode; name: [string, string]; small: [string, string]; note: [ReactNode, ReactNode] }[] = [
-  { os: "mac", icon: <Apple />, name: ["macOS", "macOS"], small: ["15 及以上", "15+"], note: ["苹果菜单 → 关于本机 看芯片", "Apple menu → About This Mac"] },
+  { os: "mac", icon: <BrandIcon icon={siApple} mono />, name: ["macOS", "macOS"], small: ["15 及以上", "15+"], note: ["苹果菜单 → 关于本机 看芯片", "Apple menu → About This Mac"] },
   { os: "win", icon: <Monitor />, name: ["Windows", "Windows"], small: ["10 及以上", "10+"], note: ["大多数电脑选 x64", "Most PCs use x64"] },
   {
-    os: "linux", icon: <Terminal />, name: ["Linux", "Linux"], small: ["x64 · ARM64", "x64 · ARM64"],
+    os: "linux", icon: <BrandIcon icon={siLinux} mono />, name: ["Linux", "Linux"], small: ["x64 · ARM64", "x64 · ARM64"],
     note: [<>内置 tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">说明</a></>, <>Bundled tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">Notes</a></>],
   },
   { os: "mobile", icon: <Smartphone />, name: ["手机", "Mobile"], small: ["预览版", "Preview"], note: ["iPhone 包未签名，需 AltStore / SideStore 自签", "iPhone build is unsigned; sign with AltStore / SideStore"] },

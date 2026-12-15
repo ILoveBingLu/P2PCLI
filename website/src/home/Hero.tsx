@@ -7,6 +7,9 @@ import { DotPattern } from "@/components/ui/dot-pattern";
 import { ShimmerButton } from "@/components/ui/shimmer-button";
 import { AnimatedSpan, Terminal, TypingAnimation } from "@/components/ui/terminal";
 import { cn } from "@/lib/utils";
+import type { SimpleIcon } from "simple-icons";
+import { siAndroid, siApple, siHarmonyos, siLinux } from "simple-icons";
+import { BrandIcon } from "../components/BrandIcon";
 import { T, useLang } from "../lib/lang";
 import type { Build, Platform } from "./downloads";
 
@@ -86,8 +89,8 @@ export function Hero({ stable, platform }: { stable: Build; platform: Platform |
 
         <BlurFade delay={0.34}>
           <p className="mt-6 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-            <span>macOS</span><Dot /><span>Windows</span><Dot /><span>Linux</span><Dot />
-            <span>Android</span><Dot /><span>iOS</span><Dot /><span><T zh="鸿蒙" en="HarmonyOS" /></span><Dot />
+            <Os icon={siApple}>macOS</Os><Dot /><span>Windows</span><Dot /><Os icon={siLinux}>Linux</Os><Dot />
+            <Os icon={siAndroid}>Android</Os><Dot /><Os icon={siApple}>iOS</Os><Dot /><Os icon={siHarmonyos}><T zh="鸿蒙" en="HarmonyOS" /></Os><Dot />
             <span className="inline-flex items-center gap-1"><Lock className="size-3.5" /><T zh="端到端加密" en="End-to-end encrypted" /></span>
           </p>
         </BlurFade>
@@ -97,6 +100,15 @@ export function Hero({ stable, platform }: { stable: Build; platform: Platform |
         </BlurFade>
       </div>
     </section>
+  );
+}
+
+function Os({ icon, children }: { icon: SimpleIcon; children: React.ReactNode }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <BrandIcon icon={icon} mono className="size-3.5" />
+      {children}
+    </span>
   );
 }
 
