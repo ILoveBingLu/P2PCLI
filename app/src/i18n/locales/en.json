@@ -2737,5 +2737,18 @@
   "在系统设置里允许 P2PCLI 使用相机，或者从相册选二维码图片。": "Allow P2PCLI to use the camera in system settings, or pick a QR code image from your photos.",
   "扫码导入中继": "Scan to import relay",
   "对准中继口令的二维码": "Point at the relay's QR code",
-  "中继口令二维码": "Relay link QR code"
+  "中继口令二维码": "Relay link QR code",
+  "地图范围": "Map area",
+  "全球": "World",
+  "位置按外网 IP 估算，只到城市；开着代理的设备显示的是代理出口的位置。": "Locations are estimated from public IP addresses, to the city. Devices behind a proxy show where the proxy exits.",
+  "还没查到本机的位置：要连上牵线服务器，而且服务器装了 IP 归属地库。": "This device's location isn't known yet. It needs a connection to a rendezvous server that has an IP location database.",
+  "没有位置的设备：{{names}}。对方要更新到新版、开着位置分享，而且和本机配对过。": "No location for: {{names}}. Those devices need the latest version, location sharing on, and pairing with this device.",
+  "让配对过的设备看到本机所在城市": "Let paired devices see this device's city",
+  "显示方式": "View",
+  "卡片": "Cards",
+  "地图": "Map",
+  "设备地图：按外网 IP 估算的城市": "Device map: cities estimated from public IP addresses",
+  "看整个世界": "Show the whole world",
+  "{{count}} 台设备": "{{count}} devices",
+  "设备挤在一片时放大到那一片，分散在各大洲时看全球": "Zoom in when the devices are close together; show the world when they're on different continents"
 }

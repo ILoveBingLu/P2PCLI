@@ -126,6 +126,9 @@ pub(crate) struct Settings {
     /// 不让配对过的设备在首页卡片上看到本机壁纸；默认给看
     #[serde(default)]
     pub(crate) wallpaper_share_off: bool,
+    /// 不让配对过的设备知道本机大概在哪个城市（设备地图）；默认给
+    #[serde(default)]
+    pub(crate) location_share_off: bool,
     /// 不自动采用受信任设备借出的中继（改成什么也不做，想要可以让对方手动借）；默认自动采用
     #[serde(default)]
     pub(crate) relay_auto_adopt_off: bool,
@@ -204,6 +207,7 @@ impl Default for Settings {
             autostart_show_window: false,
             screen_single_window_off: false,
             wallpaper_share_off: false,
+            location_share_off: false,
             relay_auto_adopt_off: false,
             server: None,
             device_name: None,
@@ -492,6 +496,10 @@ impl HostDelegate for UiDelegate {
     }
 
     /// 本机壁纸小图：主人没关分享才给；手机、没有桌面的系统读不到就是没有
+    fn share_location(&self) -> bool {
+        self.app.try_state::<AppState>().is_some_and(|state| !state.settings.lock().unwrap().location_share_off)
+    }
+
     fn wallpaper(&self, fresh: bool) -> Option<p2pcli_core::host::WallpaperImage> {
         let state = self.app.try_state::<AppState>()?;
         if state.settings.lock().unwrap().wallpaper_share_off {
@@ -743,6 +751,10 @@ struct Overview {
     inbox_dir: String,
     /// 正在看本机画面的设备
     screen_viewers: Vec<p2pcli_core::screen::ScreenViewerSummary>,
+    /// 本机大概在哪个城市（牵线服务器按外网 IP 查的），设备地图用；还没查到是 None
+    location: Option<p2pcli_core::rendezvous::GeoLoc>,
+    /// 本机位置给不给配对过的设备看
+    location_share: bool,
 }
 
 /// UI language from the process environment: LC_ALL, then LC_MESSAGES, then LANG.
@@ -859,6 +871,18 @@ fn set_window_controls_visible(window: tauri::WebviewWindow, visible: bool) {
     let _ = (window, visible);
 }
 
+/// 设备地图上的开关：本机位置给不给配对过的设备看。关了以后对方下次来问（最多十分钟）就说没有，对方那边记的也会删掉
+#[tauri::command]
+async fn set_location_share(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let _gate = state.config_gate.lock().await;
+    let mut s = state.settings.lock().unwrap().clone();
+    s.location_share_off = !enabled;
+    let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+    p2pcli_core::store::write_private(&settings_path(&state.data_dir), &bytes).map_err(|e| format!("保存设置失败：{e:#}"))?;
+    *state.settings.lock().unwrap() = s;
+    Ok(())
+}
+
 #[tauri::command]
 fn overview(state: State<'_, AppState>) -> Overview {
     let node = state.node();
@@ -887,6 +911,8 @@ fn overview(state: State<'_, AppState>) -> Overview {
         servers: node.rdv.as_ref().map(|r| r.servers()).unwrap_or_default(),
         sessions: node.host.sessions(),
         screen_viewers: node.host.screen_viewers(),
+        location: node.host.location(),
+        location_share: !state.settings.lock().unwrap().location_share_off,
         recent: node.recent.list(),
         remarks: node.recent.remarks(),
         nearby: node.nearby(),
@@ -2813,6 +2839,7 @@ async fn save_settings(
         autostart_show_window: cur.autostart_show_window,
         screen_single_window_off: cur.screen_single_window_off,
         wallpaper_share_off: cur.wallpaper_share_off,
+        location_share_off: cur.location_share_off,
         relay_auto_adopt_off: cur.relay_auto_adopt_off,
         server: clean(server),
         device_name: clean(device_name),
@@ -3375,6 +3402,7 @@ pub fn run() {
             screen::screen_merge_to_hub,
             screen::screen_set_tabbed_mode,
             screen::screen_set_wallpaper_share,
+            set_location_share,
             device_wallpaper,
             screen::screen_set_pip,
             screen::screen_set_pip_opacity,

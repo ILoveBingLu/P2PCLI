@@ -193,6 +193,10 @@ pub trait HostDelegate: Send + Sync + 'static {
     fn wallpaper(&self, _fresh: bool) -> Option<WallpaperImage> {
         None
     }
+    /// 配对过的设备能不能知道本机大概在哪个城市（设备地图用）。主人在设置里关了就不给
+    fn share_location(&self) -> bool {
+        true
+    }
     /// 有设备要看本机画面，问主人（或按设置直接决定）；没有界面的默认不给看
     fn approve_screen(&self, _req: ScreenRequest) -> BoxFuture<ScreenDecision> {
         Box::pin(async { ScreenDecision::default() })
@@ -342,6 +346,8 @@ pub struct Host {
     screen_backend: RwLock<Option<Arc<dyn ScreenBackend>>>,
     /// 自建/授权中继放行远程画面策略（按节点池实时更新）
     relay_policy: Arc<RwLock<crate::relay::ScreenRelayPolicy>>,
+    /// 本机大概在哪个城市：牵线服务器按外网 IP 查的，见 [`crate::node::Node::activate`]
+    location: RwLock<Option<crate::rendezvous::GeoLoc>>,
     /// 正在看本机画面的：编号 → (摘要, 叫它停下)
     screens: Mutex<HashMap<u64, (ScreenViewerSummary, Arc<tokio::sync::Notify>)>>,
     /// 所有远控退出且超时未重连后自动锁屏配置与状态机
@@ -365,6 +371,15 @@ pub struct Host {
 
 impl Host {
     /// 本机记过的设备：受信的、同意过的、本机连过的都算。用来给别的设备开在本机上的会话标上设备名
+    /// 本机大概在哪个城市；还没查到、查不到是 None
+    pub fn location(&self) -> Option<crate::rendezvous::GeoLoc> {
+        self.location.read().unwrap().clone()
+    }
+
+    pub fn set_location(&self, loc: Option<crate::rendezvous::GeoLoc>) {
+        *self.location.write().unwrap() = loc;
+    }
+
     pub fn known_device(&self, endpoint_id: &str) -> Option<crate::store::TrustedDevice> {
         [&self.trust, &self.paired, &self.connected].into_iter().find_map(|store| store.get(endpoint_id))
     }
@@ -410,6 +425,7 @@ impl Host {
             node: RwLock::new(Weak::new()),
             screen_backend: RwLock::new(None),
             relay_policy: Arc::new(RwLock::new(crate::relay::ScreenRelayPolicy::default())),
+            location: RwLock::new(None),
             screens: Mutex::new(HashMap::new()),
             disconnect_lock: Arc::new(Mutex::new(crate::screen::DisconnectLockState::default())),
             #[cfg(feature = "host")]
@@ -827,6 +843,11 @@ impl Host {
                         }
                     }
                     PresenceReq::RelayShare { .. } => PresenceResp::NotPaired,
+                    // 位置和壁纸一样，只给配对过、受信任的设备；主人关了分享就说没有
+                    PresenceReq::Location if host.trust.contains(&remote) || host.paired.contains(&remote) => {
+                        PresenceResp::Location { loc: host.delegate.share_location().then(|| host.location()).flatten() }
+                    }
+                    PresenceReq::Location => PresenceResp::NotPaired,
                 };
                 if write_json(&mut send, &resp).await.is_ok() {
                     let _ = send.finish();

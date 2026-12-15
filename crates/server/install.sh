@@ -195,6 +195,23 @@ install -d -m 755 /opt/p2pcli
 install -m 755 "$tmp/p2pcli-server" "$BIN.new"
 mv -f "$BIN.new" "$BIN"
 
+# IP 归属地库（ip2region，Apache-2.0 / MIT）：设备地图按它查设备在哪个城市。放在程序旁边，服务器启动时自己找；
+# 下不下来不影响别的功能，只是设备地图上没有位置。每次安装、升级都重新下一份，库会更新
+# 只开中继的（这次指定的，或者升级时原来就是）用不上
+geo_skip=$relay_only
+[ "$reconfigure" != 1 ] && [ -f "$UNIT" ] && grep -q -- '--relay-only' "$UNIT" && geo_skip=1
+if [ "$geo_skip" != 1 ]; then
+  for f in ip2region_v4.xdb ip2region_v6.xdb; do
+    if fetch "${mirror}https://github.com/lionsoul2014/ip2region/raw/master/data/$f" "$tmp/$f" \
+      && [ "$(head -c 2 "$tmp/$f" | od -An -tu1 | tr -d ' ')" = "30" ]; then
+      install -m 644 "$tmp/$f" "/opt/p2pcli/$f.new" && mv -f "/opt/p2pcli/$f.new" "/opt/p2pcli/$f"
+      say "更新了 IP 归属地库 $f"
+    else
+      echo "没下载到 IP 归属地库 $f，设备地图上暂时没有位置（可以以后手动放到 /opt/p2pcli/）" >&2
+    fi
+  done
+fi
+
 need_priv_cap=0
 effective_relay_https=""
 effective_relay_http=""

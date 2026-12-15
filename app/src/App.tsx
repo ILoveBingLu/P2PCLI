@@ -88,6 +88,7 @@ import { ScreenPermissionGuide } from "./components/ScreenPermissions";
 import { SettingsPage } from "./components/SettingsPage";
 import { Welcome } from "./components/Welcome";
 import { DeviceCards, homeDevices } from "./components/DeviceCards";
+import { DeviceMap } from "./components/DeviceMap";
 import { beginTabDrag } from "./lib/tabDrag";
 import {
   MAX_GROUPS, activate, dividers, groupOf, groups, moveTo, normalize, rects, setRatio, singleGroup, splitWith, zoneAt, zoneRect,
@@ -1592,6 +1593,17 @@ export default function App() {
                       onOpenSession={(target) => addTab(target.connId, target.info, target.code)}
                       onShowSessions={showSessions}
                       onPendingOpen={setPendingOpen}
+                    />
+                  ) : undefined}
+                  map={homeList.length ? (
+                    <DeviceMap
+                      ov={ov}
+                      devices={homeList}
+                      targets={homeTargets}
+                      busy={connection.busy}
+                      onConnect={connectByCode}
+                      onConnectLan={connectLan}
+                      onShowSessions={showSessions}
                     />
                   ) : undefined}
                 />
