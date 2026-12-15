@@ -17,10 +17,15 @@ import qoder from "../assets/brands/qoder.svg?raw";
 import qwen from "../assets/brands/qwen.svg?raw";
 import trae from "../assets/brands/trae.svg?raw";
 import zai from "../assets/brands/zai.svg?raw";
+import aider from "../assets/brands/aider.svg?raw";
+import augment from "../assets/brands/augment.svg?raw";
+import factory from "../assets/brands/factory.svg?raw";
+import charmPng from "../assets/brands/charm.png";
+import iflowPng from "../assets/brands/iflow.png";
 
 /** 软件认得的命令行 AI，照 crates/core/src/agents.rs 里的 KNOWN。
- * 图标来自 LobeHub Icons（见 assets/brands/README.md）；那里没有的用首字母 */
-export const AIS: { name: string; svg?: string }[] = [
+ * 图标来自 LobeHub Icons 和各家官网（见 assets/brands/README.md）；Crush 用的是 Charm 公司的图标 */
+export const AIS: { name: string; svg?: string; img?: string }[] = [
   { name: "Claude Code", svg: claudecode },
   { name: "Codex", svg: codex },
   { name: "Antigravity CLI", svg: antigravity },
@@ -32,15 +37,15 @@ export const AIS: { name: string; svg?: string }[] = [
   { name: "Kimi CLI", svg: kimi },
   { name: "CodeBuddy", svg: codebuddy },
   { name: "Qoder CLI", svg: qoder },
-  { name: "iFlow CLI" },
+  { name: "iFlow CLI", img: iflowPng },
   { name: "Kiro CLI", svg: kiro },
   { name: "Trae CLI", svg: trae },
   { name: "Amp", svg: amp },
-  { name: "Aider" },
-  { name: "Crush" },
-  { name: "Droid" },
+  { name: "Aider", svg: aider },
+  { name: "Crush", img: charmPng },
+  { name: "Droid", svg: factory },
   { name: "Goose", svg: goose },
-  { name: "Auggie" },
+  { name: "Auggie", svg: augment },
   { name: "ZCode", svg: zai },
 ];
 
@@ -55,6 +60,14 @@ const HUES = [163, 200, 255, 290, 25, 85, 135];
 export function AiIcon({ name, className }: { name: string; className?: string }) {
   const i = AIS.findIndex((a) => a.name === name);
   const svg = AIS[i]?.svg;
+  const img = AIS[i]?.img;
+  if (img) {
+    return (
+      <span className={cn("flex size-6 items-center justify-center overflow-hidden rounded-md bg-muted", className)}>
+        <img src={img} alt="" className="size-full object-cover" loading="lazy" />
+      </span>
+    );
+  }
   if (svg) {
     return (
       <span className={cn("flex size-6 items-center justify-center rounded-md bg-muted", className)}>
