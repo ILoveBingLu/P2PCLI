@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,8 +9,9 @@
   <meta name="robots" content="index,follow,max-image-preview:large" />
   <meta name="applicable-device" content="pc,mobile" />
   <meta http-equiv="Cache-Control" content="no-transform" />
-  <meta name="theme-color" content="#060708" />
-  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#fcfdfc" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0d0f13" media="(prefers-color-scheme: dark)" />
+  <meta name="color-scheme" content="light dark" />
   <link rel="canonical" id="canonical" href="https://www.p2pcli.cn/docs?doc=usage" />
   <meta property="og:type" content="article" />
   <meta property="og:site_name" content="P2PCLI" />
@@ -38,6 +39,11 @@
       if (q) saved = q[1] === "zh" ? "zh-CN" : "en";
       var lang = saved || ((navigator.language || "").toLowerCase().indexOf("zh") === 0 ? "zh-CN" : "en");
       document.documentElement.lang = lang;
+      // 主题：手动切过的（Magic UI 的主题按钮记在 theme 里）照记的，不然跟系统
+      var theme = null;
+      try { theme = localStorage.getItem("theme"); } catch (e) {}
+      var dark = theme ? theme === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+      if (dark) document.documentElement.classList.add("dark");
     })();
   </script>
   <script

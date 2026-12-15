@@ -33,16 +33,16 @@
   color: var(--text-2);
   transition: color 0.15s, background 0.15s;
 }
-.ds-link:hover { color: var(--text); background: rgba(255, 255, 255, 0.035); }
+.ds-link:hover { color: var(--text); background: color-mix(in oklab, var(--foreground) 4%, transparent); }
 .ds-link.is-active {
   color: var(--text);
   font-weight: 600;
-  background: rgba(255, 255, 255, 0.07);
+  background: color-mix(in oklab, var(--foreground) 8%, transparent);
 }
 
 /* 正文排版 */
 .docs-main { min-width: 0; }
-.docs-prose { max-width: 740px; color: #b4b6bd; font-size: 15px; line-height: 1.75; }
+.docs-prose { max-width: 740px; color: color-mix(in oklab, var(--foreground) 80%, var(--background)); font-size: 15px; line-height: 1.75; }
 .docs-prose h1 {
   font-size: clamp(28px, 3.6vw, 38px);
   line-height: 1.18;
@@ -80,14 +80,14 @@
 .docs-prose strong { color: var(--text); font-weight: 600; }
 .docs-prose a {
   color: var(--mint);
-  border-bottom: 1px solid rgba(52, 211, 153, 0.35);
+  border-bottom: 1px solid color-mix(in oklab, var(--brand) 40%, transparent);
 }
 .docs-prose a:hover { border-bottom-color: var(--mint); }
 .docs-prose blockquote {
   margin: 16px 0;
   padding: 10px 16px;
   border-left: 2px solid var(--line-2);
-  background: rgba(255, 255, 255, 0.035);
+  background: color-mix(in oklab, var(--foreground) 4%, transparent);
   color: var(--text-2);
   border-radius: 0 6px 6px 0;
 }
@@ -99,7 +99,7 @@
   margin: 16px 0;
   border: 1px solid var(--line-2);
   border-radius: 9px;
-  background: #0b0c0f;
+  background: var(--term-bg);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -122,7 +122,7 @@
   text-align: right;
   padding: 5px 12px;
   border-bottom: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.02);
+  background: color-mix(in oklab, var(--foreground) 2.5%, transparent);
   font: 500 11px var(--mono);
   color: var(--text-3);
   transition: color 0.15s;
@@ -148,7 +148,7 @@
   vertical-align: top;
 }
 .docs-prose tr:last-child td { border-bottom: 0; }
-.docs-prose th { font-weight: 650; color: var(--text); background: rgba(255, 255, 255, 0.035); }
+.docs-prose th { font-weight: 650; color: var(--text); background: color-mix(in oklab, var(--foreground) 4%, transparent); }
 .docs-prose td code, .docs-prose th code { white-space: normal; }
 
 /* 页底上下篇与原文链接 */
@@ -173,7 +173,7 @@
   background: var(--panel);
   transition: border-color 0.15s, background 0.15s;
 }
-.pager-card:hover { border-color: rgba(255, 255, 255, 0.28); background: rgba(255, 255, 255, 0.035); }
+.pager-card:hover { border-color: var(--line-2); background: color-mix(in oklab, var(--foreground) 4%, transparent); }
 .pager-card.is-next { text-align: right; }
 .pager-card small { display: block; font: 500 11px var(--mono); color: var(--text-3); }
 .pager-card strong { display: block; margin-top: 3px; font-size: 13.5px; color: var(--text); }
@@ -216,7 +216,7 @@
     padding: 10px 12px;
     border: 1px solid var(--line);
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.035);
+    background: color-mix(in oklab, var(--foreground) 4%, transparent);
   }
   .docs-mobile-bar label { font-size: 12.5px; color: var(--text-3); white-space: nowrap; }
   .docs-mobile-bar select {
@@ -228,12 +228,13 @@
     font: 600 13.5px var(--font);
     outline: none;
   }
-  .docs-mobile-bar option { background: #0e1013; color: #ededef; }
+  .docs-mobile-bar option { background: var(--card); color: var(--foreground); }
   .docs-pager { grid-template-columns: 1fr; }
   .pager-card.is-next { text-align: left; }
 }
 
 /* 暗色下的细节：正文里的行内代码、选中当前文档的标记 */
-.docs-prose code { color: #e6e7ea; }
+.docs-prose code { color: var(--foreground); }
+.doc-pre pre code { color: #e4e4e7; }
 .ds-link.is-active { box-shadow: inset 2px 0 0 var(--mint); border-radius: 0 7px 7px 0; }
-.docs-prose h1 { background: linear-gradient(180deg, #fff 40%, #a5a7ae 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.docs-prose h1 { background: linear-gradient(180deg, var(--foreground) 40%, var(--muted-foreground) 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }

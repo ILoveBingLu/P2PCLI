@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
-import { IconSprite } from "../components/Icons";
 import { Footer, Nav } from "../components/Nav";
 import { T, useLang } from "../lib/lang";
 import { REPO, cachedStarCount } from "../lib/github";
@@ -108,7 +107,6 @@ export function Docs() {
 
   return (
     <>
-      <IconSprite />
       <Nav page="docs" stars={typeof window === "undefined" ? null : cachedStarCount()} />
       <main className="wrap docs-shell">
         {/* 手机上的文档选择器 */}

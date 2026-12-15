@@ -51,6 +51,12 @@ export async function latestCanary(): Promise<Release | null> {
   return list.find((r) => r.prerelease && r.tag_name.startsWith("canary-v")) ?? null;
 }
 
+/** GitHub 上的 Star 数，原样的数字（首页的数字滚动用） */
+export async function starTotal(): Promise<number | null> {
+  const repo = await cachedJson<Repo>(`https://api.github.com/repos/${REPO}`, "p2pcli-repo");
+  return repo.stargazers_count || null;
+}
+
 export async function starCount(): Promise<string | null> {
   const repo = await cachedJson<Repo>(`https://api.github.com/repos/${REPO}`, "p2pcli-repo");
   const n = repo.stargazers_count;
