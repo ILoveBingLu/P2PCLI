@@ -310,10 +310,20 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
+    let inferred_canary = std::env::args()
+        .next()
+        .and_then(|a| {
+            Path::new(&a)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().starts_with("p2pcli-canary"))
+        })
+        .unwrap_or(false);
     let channel = match cli.channel.as_deref() {
         Some("stable") => Some(ReleaseChannel::Stable),
         Some("canary") => Some(ReleaseChannel::Canary),
         Some(other) => bail!("未知发布通道：{other}（可选 stable 或 canary）"),
+        None if inferred_canary => Some(ReleaseChannel::Canary),
         None => None,
     };
     runtime::init(runtime::RuntimeOpts {

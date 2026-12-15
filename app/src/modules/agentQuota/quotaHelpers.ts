@@ -1,11 +1,14 @@
 import type {
   AgentQuotaSnapshot,
+  QuotaMetricEntry,
   QuotaOverview,
   QuotaWindowEntry,
   RemotePeerQuotaStatus,
 } from "../../api";
 
 export type QuotaGroupBy = "device" | "agent";
+export type QuotaDisplayMode = "remaining_first" | "used_first";
+export type QuotaVisibilityMode = "active_only" | "dim_inactive" | "all";
 export type QuotaSeverity = "normal" | "warn" | "high";
 
 export interface QuotaGroupBucket {
@@ -18,15 +21,41 @@ export interface QuotaGroupBucket {
   items: AgentQuotaSnapshot[];
 }
 
+export interface PartitionedQuotaBucket extends QuotaGroupBucket {
+  activeItems: AgentQuotaSnapshot[];
+  inactiveItems: AgentQuotaSnapshot[];
+}
+
+export interface OrderedQuotaView {
+  visibleBuckets: PartitionedQuotaBucket[];
+  hiddenEmptyBuckets: PartitionedQuotaBucket[];
+  totalActiveCards: number;
+  totalInactiveCards: number;
+}
+
 const AGENT_ORDER: Record<string, number> = {
   claude: 0,
   codex: 1,
   antigravity: 2,
-  gemini: 3,
+  codebuddy: 3,
+  omp: 4,
+  kiro: 5,
+  opencode: 6,
+  cc_switch: 7,
+  cursor: 8,
+  gemini: 9,
 };
 
 function agentRank(kind: string): number {
   return AGENT_ORDER[kind] ?? 99;
+}
+
+export function snapshotHasMeaningfulData(snap: AgentQuotaSnapshot): boolean {
+  return (
+    snap.availability === "ok" ||
+    (snap.windows.length > 0 && snap.availability !== "expired") ||
+    (snap.metrics?.length ?? 0) > 0
+  );
 }
 
 export function groupQuotaSnapshots(
@@ -104,6 +133,32 @@ export function groupWindowsByModelGroup(
   return out;
 }
 
+export function groupMetricsByGroup(
+  metrics: QuotaMetricEntry[],
+): Array<{ groupName: string | null; metrics: QuotaMetricEntry[] }> {
+  const out: Array<{ groupName: string | null; metrics: QuotaMetricEntry[] }> = [];
+  for (const m of metrics) {
+    const g = m.group ?? null;
+    const existing = out.find((entry) => entry.groupName === g);
+    if (existing) {
+      existing.metrics.push(m);
+    } else {
+      out.push({ groupName: g, metrics: [m] });
+    }
+  }
+  return out;
+}
+
+export function clampPercent(usedPercent: number): number {
+  if (!Number.isFinite(usedPercent)) return 0;
+  return Math.max(0, Math.min(100, Math.round(usedPercent * 10) / 10));
+}
+
+export function remainingPercent(usedPercent: number): number {
+  const used = clampPercent(usedPercent);
+  return clampPercent(100 - used);
+}
+
 export function quotaBarSeverity(usedPercent: number): QuotaSeverity {
   if (!Number.isFinite(usedPercent)) return "normal";
   if (usedPercent >= 90) return "high";
@@ -111,9 +166,17 @@ export function quotaBarSeverity(usedPercent: number): QuotaSeverity {
   return "normal";
 }
 
-export function clampPercent(usedPercent: number): number {
-  if (!Number.isFinite(usedPercent)) return 0;
-  return Math.max(0, Math.min(100, Math.round(usedPercent * 10) / 10));
+export function budgetUsedPercent(metric: QuotaMetricEntry): number | null {
+  if (metric.limit == null || !Number.isFinite(metric.limit) || metric.limit <= 0) {
+    return null;
+  }
+  if (metric.used != null && Number.isFinite(metric.used)) {
+    return clampPercent((metric.used / metric.limit) * 100);
+  }
+  if (metric.remaining != null && Number.isFinite(metric.remaining)) {
+    return clampPercent(((metric.limit - metric.remaining) / metric.limit) * 100);
+  }
+  return null;
 }
 
 export function summarizeDurationParts(secs: number): {
@@ -210,11 +273,7 @@ export function summarizePeerProbeDetails(
 }
 
 export function bucketHasActiveQuota(items: AgentQuotaSnapshot[]): boolean {
-  return items.some(
-    (s) =>
-      s.availability === "ok" ||
-      (s.windows.length > 0 && s.availability !== "expired"),
-  );
+  return items.some(snapshotHasMeaningfulData);
 }
 
 export function orderDeviceBucketsForDisplay(
@@ -230,6 +289,64 @@ export function orderDeviceBucketsForDisplay(
     }
   }
   return [...active, ...inactive];
+}
+
+/**
+ * 对「按机器」与「按 Agent 品牌」两种视图统一生效的排序与过滤：
+ * - 桶内永远把有真实数据的项排在前面、空白/未配置项排在后面；
+ * - 桶间永远把有数据的分组排在前面；
+ * - 在 `active_only` 模式下，完全无数据的空分组收进 `hiddenEmptyBuckets` 供底部一行折叠展开。
+ */
+export function buildOrderedQuotaView(
+  buckets: QuotaGroupBucket[],
+  visibility: QuotaVisibilityMode,
+): OrderedQuotaView {
+  const activeBuckets: PartitionedQuotaBucket[] = [];
+  const emptyBuckets: PartitionedQuotaBucket[] = [];
+  let totalActiveCards = 0;
+  let totalInactiveCards = 0;
+
+  for (const bucket of buckets) {
+    const activeItems: AgentQuotaSnapshot[] = [];
+    const inactiveItems: AgentQuotaSnapshot[] = [];
+    for (const snap of bucket.items) {
+      if (snapshotHasMeaningfulData(snap)) {
+        activeItems.push(snap);
+      } else {
+        inactiveItems.push(snap);
+      }
+    }
+    totalActiveCards += activeItems.length;
+    totalInactiveCards += inactiveItems.length;
+
+    const partitioned: PartitionedQuotaBucket = {
+      ...bucket,
+      items: [...activeItems, ...inactiveItems],
+      activeItems,
+      inactiveItems,
+    };
+    if (activeItems.length > 0) {
+      activeBuckets.push(partitioned);
+    } else {
+      emptyBuckets.push(partitioned);
+    }
+  }
+
+  if (visibility === "active_only" && activeBuckets.length > 0) {
+    return {
+      visibleBuckets: activeBuckets,
+      hiddenEmptyBuckets: emptyBuckets,
+      totalActiveCards,
+      totalInactiveCards,
+    };
+  }
+
+  return {
+    visibleBuckets: [...activeBuckets, ...emptyBuckets],
+    hiddenEmptyBuckets: [],
+    totalActiveCards,
+    totalInactiveCards,
+  };
 }
 
 export function hasActiveBreaker(overview: QuotaOverview | null, nowSecs: number): boolean {

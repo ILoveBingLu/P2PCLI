@@ -61,6 +61,9 @@ impl PassiveQuotaRead {
             agent_kind: self.agent_kind.to_string(),
             agent_name: display_name_for_kind(self.agent_kind).to_string(),
             windows: self.windows,
+            metrics: Vec::new(),
+            plan_summary: None,
+            active_models: Vec::new(),
             source_tier: QuotaSourceTier::PassiveFile,
             availability: self.availability,
             collected_at: self.collected_at,
@@ -93,17 +96,32 @@ pub fn collect_local_passive_snapshots(
         ];
     };
 
+    let claude_dir = resolve_claude_config_dir(&home, home_override.is_some());
     let claude_path = resolve_claude_quota_path(&home, home_override.is_some());
     let codex_sessions = resolve_codex_sessions_dir(&home, home_override.is_some());
 
-    let claude = read_claude_quota_from_path(&claude_path, now)
+    let mut claude = read_claude_quota_from_path(&claude_path, now)
         .into_snapshot(endpoint_id, device_name, platform);
-    let codex = read_codex_quota_from_sessions(&codex_sessions, now)
+    crate::agent_quota::extended::enrich_claude_snapshot(&mut claude, &claude_dir, now);
+
+    let mut codex = read_codex_quota_from_sessions(&codex_sessions, now)
         .into_snapshot(endpoint_id, device_name, platform);
+    crate::agent_quota::extended::enrich_codex_snapshot(&mut codex, &codex_sessions, now);
+
     let gemini = read_gemini_passive_quota(&home, home_override.is_some(), now)
         .into_snapshot(endpoint_id, device_name, platform);
 
-    vec![claude, codex, gemini]
+    let mut all = vec![claude, codex, gemini];
+    all.extend(
+        crate::agent_quota::extended::collect_extended_runtime_snapshots(
+            &home,
+            endpoint_id,
+            device_name,
+            platform,
+            now,
+        ),
+    );
+    all
 }
 
 fn unsupported_passive(

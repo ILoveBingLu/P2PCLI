@@ -7,12 +7,17 @@ import { fileURLToPath } from "node:url";
 
 import {
   bucketHasActiveQuota,
+  budgetUsedPercent,
+  buildOrderedQuotaView,
   clampPercent,
+  groupMetricsByGroup,
   groupQuotaSnapshots,
   groupWindowsByModelGroup,
   hasActiveBreaker,
   orderDeviceBucketsForDisplay,
   quotaBarSeverity,
+  remainingPercent,
+  snapshotHasMeaningfulData,
   summarizePeerProbeCounts,
   summarizePeerProbeDetails,
 } from "../app/src/modules/agentQuota/quotaHelpers.ts";
@@ -211,5 +216,141 @@ test("production bundle keeps AgentQuotaPanel lazy chunk separate from main entr
     mainCode.includes("Tier-1 官方 CLI 探针授权与防封号频控"),
     false,
     "main bundle must not inline AgentQuotaPanel body",
+  );
+});
+
+test("remainingPercent, budgetUsedPercent, snapshotHasMeaningfulData, and buildOrderedQuotaView", () => {
+  assert.equal(remainingPercent(21.4), 78.6);
+  assert.equal(remainingPercent(120), 0);
+  assert.equal(remainingPercent(-5), 100);
+
+  assert.equal(
+    budgetUsedPercent({
+      label: "日预算",
+      kind: "budget",
+      unit: "usd",
+      used: 18.4,
+      limit: 50,
+      remaining: 31.6,
+    }),
+    36.8,
+  );
+  assert.equal(
+    budgetUsedPercent({
+      label: "Token",
+      kind: "usage",
+      unit: "tokens",
+      used: 1000,
+      limit: null,
+      remaining: null,
+    }),
+    null,
+  );
+
+  // Metric-only snapshots (OMP / Kiro / CC-Switch) count as meaningful active data
+  const ompMetricOnly = makeSnap({
+    endpoint_id: "mac-1",
+    device_name: "Mac 1",
+    agent_kind: "omp",
+    agent_name: "OMP",
+    windows: [],
+    metrics: [
+      {
+        group: "模型调用统计",
+        label: "glm-5.3-flash",
+        kind: "usage",
+        unit: "tokens",
+        used: 91200,
+        display_value: "91.2K out",
+      },
+    ],
+    availability: "ok",
+    is_local: true,
+  });
+  const emptyGemini = makeSnap({
+    endpoint_id: "mac-1",
+    device_name: "Mac 1",
+    agent_kind: "gemini",
+    agent_name: "Gemini CLI",
+    windows: [],
+    metrics: [],
+    availability: "unsupported_passive",
+    is_local: true,
+  });
+  const emptyWinClaude = makeSnap({
+    endpoint_id: "win-empty",
+    device_name: "Empty Win",
+    platform: "windows",
+    agent_kind: "claude",
+    agent_name: "Claude Code",
+    windows: [],
+    metrics: [],
+    availability: "no_snapshot",
+    is_local: false,
+  });
+  const activeWinKiro = makeSnap({
+    endpoint_id: "win-laptop",
+    device_name: "Laptop",
+    platform: "windows",
+    agent_kind: "kiro",
+    agent_name: "Kiro CLI",
+    windows: [],
+    metrics: [
+      {
+        group: "积分消耗",
+        label: "近 7 天 Credits",
+        kind: "usage",
+        unit: "credits",
+        used: 12.5,
+        display_value: "12.50 credits",
+      },
+    ],
+    availability: "ok",
+    is_local: false,
+  });
+
+  assert.equal(snapshotHasMeaningfulData(ompMetricOnly), true);
+  assert.equal(snapshotHasMeaningfulData(emptyGemini), false);
+  assert.equal(snapshotHasMeaningfulData(emptyWinClaude), false);
+  assert.equal(snapshotHasMeaningfulData(activeWinKiro), true);
+
+  const groupedMetrics = groupMetricsByGroup([
+    { group: "预算", label: "日预算", kind: "budget", unit: "usd", used: 10, limit: 50 },
+    { group: "预算", label: "月预算", kind: "budget", unit: "usd", used: 20, limit: 100 },
+    { group: null, label: "近 7 天 Token", kind: "usage", unit: "tokens", used: 5000 },
+  ]);
+  assert.equal(groupedMetrics.length, 2);
+  assert.equal(groupedMetrics[0].metrics.length, 2);
+
+  const snaps = [emptyWinClaude, emptyGemini, ompMetricOnly, activeWinKiro];
+
+  // 1. By device + active_only: active machines first, empty machine collapsed to hiddenEmptyBuckets, empty card hidden inside Mac 1
+  const devActiveOnly = buildOrderedQuotaView(groupQuotaSnapshots(snaps, "device"), "active_only");
+  assert.equal(devActiveOnly.totalActiveCards, 2);
+  assert.equal(devActiveOnly.totalInactiveCards, 2);
+  assert.equal(devActiveOnly.visibleBuckets.length, 2);
+  assert.equal(devActiveOnly.hiddenEmptyBuckets.length, 1);
+  assert.equal(devActiveOnly.hiddenEmptyBuckets[0].title, "Empty Win");
+  assert.equal(devActiveOnly.visibleBuckets[0].title, "Mac 1");
+  assert.equal(devActiveOnly.visibleBuckets[0].activeItems.length, 1);
+  assert.equal(devActiveOnly.visibleBuckets[0].inactiveItems.length, 1);
+
+  // 2. By agent + active_only: active brands first, empty brands (Claude / Gemini) collapsed to hiddenEmptyBuckets!
+  const agentActiveOnly = buildOrderedQuotaView(groupQuotaSnapshots(snaps, "agent"), "active_only");
+  assert.deepEqual(
+    agentActiveOnly.visibleBuckets.map((b) => b.agentKind),
+    ["omp", "kiro"],
+  );
+  assert.deepEqual(
+    agentActiveOnly.hiddenEmptyBuckets.map((b) => b.agentKind),
+    ["claude", "gemini"],
+  );
+
+  // 3. By agent + dim_inactive: all buckets visible, active brands strictly sorted ahead of empty brands
+  const agentDim = buildOrderedQuotaView(groupQuotaSnapshots(snaps, "agent"), "dim_inactive");
+  assert.equal(agentDim.hiddenEmptyBuckets.length, 0);
+  assert.deepEqual(
+    agentDim.visibleBuckets.map((b) => b.agentKind),
+    ["omp", "kiro", "claude", "gemini"],
   );
 });

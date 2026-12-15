@@ -129,7 +129,9 @@ p2pcli inbox                               # 本机最近收到的文件
 
 ## 出错时怎么办
 
-- 提示需要配对密码或首次连接：`p2pcli` 不再强制打开桌面 GUI。如果用户已经给你设备码和验证码（或完整口令/链接），直接跑 `p2pcli connect <设备码或口令> -p <密码>` 或 `p2pcli exec <设备码> -p <密码> -- ...`；如果手头没有密码或口令，再向用户索取（不要自己去猜密码）。
+- 提示需要配对密码或首次连接：
+  - **先核对是否双线通道错位**：若本机同时安装了正式版 `P2PCLI` 与 `P2PCLI Canary`，`p2pcli` 默认可能指向正式版，而目标机器可能配对在 Canary 通道。请先尝试 `p2pcli-canary devices` 或 `p2pcli --channel canary devices`（macOS Canary 安装路径为 `"/Applications/P2PCLI Canary.app/Contents/MacOS/p2pcli"`）。
+  - 若确认未配对且用户已给设备码和验证码（或完整口令/链接），直接跑 `p2pcli connect <设备码或口令> -p <密码> --mutual` 或 `p2pcli exec <设备码> -p <密码> -- ...`；手头没有密码时再向用户索取（不要自己猜密码）。
 - 提示运行中的旧版 P2PCLI GUI 不支持某新命令：提醒用户更新桌面端，或使用独立数据目录 `--standalone --data-dir <目录>` 执行。
 - 提示等某台设备同意：对方电脑上弹了窗（或对端无头守护进程配置了 `deny`），请用户让对方点允许或改用密码 / `--mutual` 配对，不要死循环重试。
 - 设备离线、或版本太旧需要更新：照实告诉用户。

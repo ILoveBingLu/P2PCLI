@@ -1900,3 +1900,188 @@ async fn e1_e5_auto_anchor_sas_reject_recent_merge_and_event() {
     assert!(enrolled_ok);
     assert_eq!(peer.external_sync.status().role, SyncRole::Peer);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrolled_auto_trust_grants_passwordless_access_and_revocation_immediately_denies() {
+    use p2pcli_core::external_sync::service::SasApproveResult;
+
+    let d_anchor = TempDirGuard::new("sync-autotrust-anchor");
+    let d_peer_a = TempDirGuard::new("sync-autotrust-peera");
+    let d_peer_b = TempDirGuard::new("sync-autotrust-peerb");
+    let vault_dir = TempDirGuard::new("sync-autotrust-vault");
+
+    let anchor = start_offline_node(d_anchor.path(), "AnchorWin").await;
+    let peer_a = start_offline_node(d_peer_a.path(), "MacA").await;
+    let peer_b = start_offline_node(d_peer_b.path(), "MacB").await;
+
+    for n in [&anchor, &peer_a, &peer_b] {
+        n.modules()
+            .set_module_enabled_with_ack(ModuleId::ExternalSync, true, Some(true))
+            .unwrap();
+    }
+
+    // 1. Anchor 初始化外置加密 Vault 并开启“新入网设备自动信任”
+    anchor
+        .external_sync
+        .configure_backend(
+            BackendConfig::Folder(FolderConfig {
+                path: vault_dir.path().to_string_lossy().to_string(),
+            }),
+            BackendSecrets::None,
+            false,
+        )
+        .await
+        .unwrap();
+    anchor
+        .external_sync
+        .init_vault("autotrust-pass-42".into(), false, true, false)
+        .await
+        .unwrap();
+    anchor
+        .external_sync
+        .set_auto_allow_enrolled(true)
+        .await
+        .unwrap();
+
+    // 确认三台机器的 trusted.json 初始均为空，且 TestDelegate 默认 Deny
+    assert!(anchor.host.trust.list().is_empty());
+    assert!(peer_a.host.trust.list().is_empty());
+    assert!(peer_b.host.trust.list().is_empty());
+
+    // 未入网前，Peer A 无密码连 Peer B 必须被拒绝（两者从未互相配对）
+    let err_before = match peer_a.connect_addr(local_addr(&peer_b), None).await {
+        Ok(_) => panic!("untrusted peer A must not connect to peer B passwordlessly before enrollment"),
+        Err(e) => format!("{e:?}"),
+    };
+    assert!(
+        err_before.contains("NeedPassword") || err_before.contains("Denied"),
+        "unexpected pre-enrollment error: {err_before}"
+    );
+
+    // 2. 星型拓扑：Peer A 与 Peer B 各自仅与 Anchor 做过一次基础配对（A 与 B 之间完全未配对、且三方 trusted.json 均为空）
+    anchor.host.paired.add(&peer_a.id(), "MacA", "macos").unwrap();
+    anchor.host.paired.add(&peer_b.id(), "MacB", "macos").unwrap();
+    peer_a.host.paired.add(&anchor.id(), "AnchorWin", "windows").unwrap();
+    peer_b.host.paired.add(&anchor.id(), "AnchorWin", "windows").unwrap();
+    anchor.external_sync.register_peer_addr(local_addr(&peer_a));
+    anchor.external_sync.register_peer_addr(local_addr(&peer_b));
+    peer_a.external_sync.register_peer_addr(local_addr(&anchor));
+    peer_b.external_sync.register_peer_addr(local_addr(&anchor));
+
+    let anchor_id = anchor.id().to_string();
+    for peer in [&peer_a, &peer_b] {
+        let req = peer
+            .external_sync
+            .request_sas_enrollment(&anchor_id)
+            .await
+            .unwrap();
+        let res = anchor
+            .external_sync
+            .decide_sas(&req.request_id, true)
+            .await
+            .unwrap();
+        assert!(matches!(res, SasApproveResult::Approved(_)));
+        let (st, enrolled, _) = peer
+            .external_sync
+            .poll_sas_enrollment(&anchor_id, &req.request_id)
+            .await
+            .unwrap();
+        assert_eq!(st, SasRequestState::Approved);
+        assert!(enrolled);
+    }
+
+    // Anchor 推送最新入网成员证书，Peer A 与 Peer B 各自配置同一 Folder 后端并拉取合并
+    anchor.external_sync.push().await.unwrap();
+    for peer in [&peer_a, &peer_b] {
+        peer.external_sync
+            .configure_backend(
+                BackendConfig::Folder(FolderConfig {
+                    path: vault_dir.path().to_string_lossy().to_string(),
+                }),
+                BackendSecrets::None,
+                false,
+            )
+            .await
+            .unwrap();
+        peer.external_sync
+            .unlock_vault("autotrust-pass-42".into(), false)
+            .await
+            .unwrap();
+        peer.external_sync.pull(None).await.unwrap();
+    }
+
+    // 3. 验证 auto_allow_enrolled_peers 已自动将 Anchor 与已入网兄弟机器写入信任并允许免密直连
+    assert!(
+        anchor
+            .external_sync
+            .is_enrolled_auto_trusted(&peer_a.id().to_string()),
+        "anchor must auto-trust enrolled peer A"
+    );
+    assert!(
+        peer_a
+            .external_sync
+            .is_enrolled_auto_trusted(&peer_b.id().to_string()),
+        "peer A must auto-trust enrolled sibling peer B"
+    );
+    assert!(
+        peer_a
+            .external_sync
+            .is_enrolled_auto_trusted(&anchor.id().to_string()),
+        "peer A must auto-trust vault anchor"
+    );
+    assert!(
+        peer_a.host.trust.contains(&peer_b.id()),
+        "apply_merged_state must also populate trusted.json for enrolled sibling"
+    );
+    assert!(
+        peer_a.host.trust.contains(&anchor.id()),
+        "apply_merged_state must also populate trusted.json for anchor"
+    );
+
+    // 真实 QUIC 连接测试：Peer A -> Anchor 与 Peer A -> Peer B 无需配对密码直接放行
+    let conn_a_anchor = match peer_a.connect_addr(local_addr(&anchor), None).await {
+        Ok(c) => c,
+        Err(e) => panic!("enrolled peer A must connect to anchor without pairing password: {e:?}"),
+    };
+    drop(conn_a_anchor);
+
+    let conn_a_b = match peer_a.connect_addr(local_addr(&peer_b), None).await {
+        Ok(c) => c,
+        Err(e) => panic!("enrolled peer A must connect to sibling peer B without pairing password: {e:?}"),
+    };
+    drop(conn_a_b);
+
+    // 4. Anchor 撤销 Peer B 后推送，Peer A 拉取后必须立刻拒绝 Peer B（即使残留 trust.json 条目）
+    anchor
+        .external_sync
+        .revoke_device(&peer_b.id().to_string(), Some("compromised".into()))
+        .await
+        .unwrap();
+    anchor.external_sync.push().await.unwrap();
+    peer_a.external_sync.pull(None).await.unwrap();
+
+    assert!(
+        !peer_a
+            .external_sync
+            .is_enrolled_auto_trusted(&peer_b.id().to_string()),
+        "revoked peer must not be auto-trusted"
+    );
+    // 即使人为在 trusted.json 遗留旧条目，host.rs 也必须因 is_peer_revoked 立即拒绝
+    peer_a
+        .host
+        .trust
+        .add(&peer_b.id(), "StaleMacB", "macos")
+        .unwrap();
+    let denied = match peer_b.connect_addr(local_addr(&peer_a), None).await {
+        Ok(_) => panic!("revoked peer B must be denied even with stale trusted.json entry"),
+        Err(e) => format!("{e:?}"),
+    };
+    assert!(
+        denied.contains("Denied"),
+        "expected Denied rejection for revoked peer, got: {denied}"
+    );
+
+    anchor.shutdown().await;
+    peer_a.shutdown().await;
+    peer_b.shutdown().await;
+}

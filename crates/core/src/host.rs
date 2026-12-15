@@ -1193,7 +1193,18 @@ impl Host {
         }
         let collaboration = capabilities.iter().any(|c| c == COLLABORATION_V1);
 
-        let trusted = self.trust.contains(&remote);
+        let remote_str = remote.to_string();
+        if self
+            .node()
+            .is_some_and(|n| n.external_sync.is_peer_revoked(&remote_str))
+        {
+            info!(remote = %remote.fmt_short(), "拒绝连接：设备已被外置同步安全名单撤销");
+            return reject(conn, &mut send, RejectCode::Denied).await;
+        }
+        let trusted = self.trust.contains(&remote)
+            || self
+                .node()
+                .is_some_and(|n| n.external_sync.is_enrolled_auto_trusted(&remote_str));
         // 本机连过的设备反过来连本机：不要求配对密码（密码是给陌生人用的），没带密码时一定要主人点同意
         let known = !trusted && self.connected.contains(&remote);
         // 配对密码对了直接进、不弹窗，和大部分远程软件一样；本机界面照样提示有设备连上

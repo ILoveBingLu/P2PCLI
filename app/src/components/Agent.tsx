@@ -87,20 +87,33 @@ export function resetText(secs: number | null | undefined) {
   return t("{{value}}月{{value2}}日 {{hm}} 重置", { value: at.getMonth() + 1, value2: at.getDate(), hm });
 }
 
-/** 额度：“5 小时 35% · 7 天 75%”，用到 75% 变黄、90% 变红，悬停看重置时间 */
+/** 额度：“5 小时 剩 65% · 7 天 剩 25%”，用到 75% 变黄、90% 变红，悬停同时看剩余与已用 */
 export function AgentQuotaLabel({ quota }: { quota: AgentQuota }) {
   const ago = Math.max(0, Math.round((Date.now() / 1000 - quota.at) / 60));
   const tip = [
-    ...quota.windows.map((w) => t("{{value}}额度已用 {{value2}}%，{{value3}}", { value: quotaWindowLabel(w.minutes), value2: Math.round(w.used_percent), value3: resetText(w.resets_at) })),
+    ...quota.windows.map((w) => {
+      const used = Math.max(0, Math.min(100, Math.round(w.used_percent)));
+      const rem = 100 - used;
+      return t("{{value}}额度剩余 {{rem}}%（已用 {{value2}}%），{{value3}}", {
+        value: quotaWindowLabel(w.minutes),
+        rem,
+        value2: used,
+        value3: resetText(w.resets_at),
+      });
+    }),
     ago < 1 ? t("刚刚读到的") : t("{{ago}} 分钟前的数据", { ago }),
   ].join("\n");
   return (
     <span className="agent-quota" title={tip}>
-      {quota.windows.map((w) => (
-        <span key={w.minutes} data-level={w.used_percent >= QUOTA_ALERT ? "high" : w.used_percent >= QUOTA_WARN ? "warn" : undefined}>
-          {quotaWindowLabel(w.minutes)} {Math.round(w.used_percent)}%
-        </span>
-      ))}
+      {quota.windows.map((w) => {
+        const used = Math.max(0, Math.min(100, Math.round(w.used_percent)));
+        const rem = 100 - used;
+        return (
+          <span key={w.minutes} data-level={w.used_percent >= QUOTA_ALERT ? "high" : w.used_percent >= QUOTA_WARN ? "warn" : undefined}>
+            {quotaWindowLabel(w.minutes)} {t("剩 {{rem}}%", { rem })}
+          </span>
+        );
+      })}
     </span>
   );
 }

@@ -4,6 +4,7 @@
 //! - Tier-1（默认关闭、手动刷新为主）：受限子进程调用官方公开 CLI（如 `agy usage --json`），强制 >=15 分钟冷却与 403/429 瞬时熔断
 //! - Tier-2（硬性红线）：绝不读取 Cookie/LocalStorage/Keychain/OAuth Token 直连厂商 HTTP API，跨机只传脱敏 DTO
 
+pub mod extended;
 pub mod guard;
 pub mod passive;
 pub mod probe;
@@ -38,8 +39,10 @@ use probe::{
 
 pub const QUOTA_PROBE_PROTOCOL_VERSION: u32 = 1;
 const PASSIVE_MEMORY_TTL: Duration = Duration::from_secs(10);
-const MAX_REMOTE_SNAPSHOTS: usize = 32;
+const MAX_REMOTE_SNAPSHOTS: usize = 64;
 const MAX_WINDOWS_PER_SNAPSHOT: usize = 16;
+const MAX_METRICS_PER_SNAPSHOT: usize = 24;
+const MAX_ACTIVE_MODELS_PER_SNAPSHOT: usize = 8;
 
 pub fn round_percent(v: f64) -> f64 {
     if !v.is_finite() {
@@ -55,6 +58,12 @@ pub fn display_name_for_kind(kind: &str) -> &str {
         "codex" => "Codex",
         "antigravity" => "Antigravity CLI",
         "gemini" => "Gemini CLI",
+        "codebuddy" => "CodeBuddy",
+        "omp" => "Oh-My-Pi (OMP)",
+        "kiro" => "Kiro",
+        "opencode" => "OpenCode",
+        "cc_switch" => "CC-Switch 路由账本",
+        "cursor" => "Cursor",
         other => other,
     }
 }
@@ -113,6 +122,38 @@ pub struct QuotaWindowEntry {
     pub resets_at: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaMetricKind {
+    /// 有明确上限的预算/额度进度条（如日/月 USD 预算、月度积分/请求上限）
+    Budget,
+    /// 按量消耗统计（Token、Credits 积分、USD 成本、请求次数）
+    Usage,
+    /// 状态或路由摘要信息（如当前激活线路、账号套餐类型）
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaMetricEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub label: String,
+    pub kind: QuotaMetricKind,
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+}
+
 /// 跨机传递与前端展示的严格脱敏配额快照 DTO（绝不包含 Token、Cookie、本地路径或原始 stderr）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentQuotaSnapshot {
@@ -123,6 +164,12 @@ pub struct AgentQuotaSnapshot {
     pub agent_name: String,
     #[serde(default)]
     pub windows: Vec<QuotaWindowEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<QuotaMetricEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_models: Vec<String>,
     pub source_tier: QuotaSourceTier,
     pub availability: QuotaAvailability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,15 +640,31 @@ impl AgentQuotaService {
                     continue;
                 }
                 let passive_ok = passive_slot.availability == QuotaAvailability::Ok;
+                let passive_has_windows = !passive_slot.windows.is_empty();
                 let tier1_ok = tier1_snap.availability == QuotaAvailability::Ok;
                 let keep_passive = passive_ok
-                    && (!tier1_ok || passive_slot.collected_at >= tier1_snap.collected_at);
+                    && (!tier1_ok
+                        || (passive_has_windows
+                            && passive_slot.collected_at >= tier1_snap.collected_at));
                 if keep_passive {
                     passive_slot.tier1_authorized = true;
                     passive_slot.breaker_state = tier1_snap.breaker_state;
                     passive_slot.cooldown_until = tier1_snap.cooldown_until;
+                    if !passive_has_windows && passive_slot.last_error_code.is_none() {
+                        passive_slot.last_error_code = tier1_snap.last_error_code;
+                    }
                 } else {
-                    *passive_slot = tier1_snap;
+                    let mut merged = tier1_snap;
+                    if merged.metrics.is_empty() && !passive_slot.metrics.is_empty() {
+                        merged.metrics = passive_slot.metrics.clone();
+                    }
+                    if merged.active_models.is_empty() && !passive_slot.active_models.is_empty() {
+                        merged.active_models = passive_slot.active_models.clone();
+                    }
+                    if merged.plan_summary.is_none() {
+                        merged.plan_summary = passive_slot.plan_summary.clone();
+                    }
+                    *passive_slot = merged;
                 }
                 continue;
             }
@@ -696,7 +759,8 @@ impl AgentQuotaService {
                 ProbeParseOutcome::Ok {
                     windows,
                     collected_at,
-                } => record_probe_success(st, windows, collected_at),
+                    models,
+                } => record_probe_success(st, windows, collected_at, models),
                 ProbeParseOutcome::Tripped403 { reason_code } => {
                     record_403_trip(st, now, reason_code);
                 }
@@ -913,6 +977,48 @@ pub fn sanitize_snapshots(
                     w.used_percent = round_percent(w.used_percent);
                     w
                 })
+                .collect();
+            s.metrics = s
+                .metrics
+                .into_iter()
+                .take(MAX_METRICS_PER_SNAPSHOT)
+                .filter_map(|mut m| {
+                    m.label = sanitize_text(&m.label, 64);
+                    if m.label.is_empty() {
+                        return None;
+                    }
+                    m.group = m
+                        .group
+                        .map(|g| sanitize_text(&g, 64))
+                        .filter(|g| !g.is_empty());
+                    m.unit = sanitize_text(&m.unit, 24).to_ascii_lowercase();
+                    if m.unit.is_empty() {
+                        m.unit = "text".to_string();
+                    }
+                    m.used = m.used.filter(|v| v.is_finite() && *v >= 0.0);
+                    m.limit = m.limit.filter(|v| v.is_finite() && *v > 0.0);
+                    m.remaining = m.remaining.filter(|v| v.is_finite() && *v >= 0.0);
+                    m.display_value = m
+                        .display_value
+                        .map(|v| sanitize_text(&v, 96))
+                        .filter(|v| !v.is_empty());
+                    m.period = m
+                        .period
+                        .map(|p| sanitize_text(&p, 40))
+                        .filter(|p| !p.is_empty());
+                    Some(m)
+                })
+                .collect();
+            s.plan_summary = s
+                .plan_summary
+                .map(|p| sanitize_text(&p, 120))
+                .filter(|p| !p.is_empty());
+            s.active_models = s
+                .active_models
+                .into_iter()
+                .map(|m| sanitize_text(&m, 64))
+                .filter(|m| !m.is_empty())
+                .take(MAX_ACTIVE_MODELS_PER_SNAPSHOT)
                 .collect();
             s.last_error_code = s
                 .last_error_code

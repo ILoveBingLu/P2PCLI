@@ -47,6 +47,9 @@ pub enum QuotaCmd {
         /// 展示分组方式：按机器（device）或按 Agent 品牌（agent）
         #[arg(long, value_enum, default_value_t = GroupBy::Device)]
         group_by: GroupBy,
+        /// 仅展示有真实配额或用量数据的条目（折叠空白/未配置项）
+        #[arg(long)]
+        active_only: bool,
     },
     /// 查看当前防封号护栏与 Tier-1 探针授权配置
     Config,
@@ -146,8 +149,12 @@ pub async fn run(dir: &Path, cmd: QuotaCmd, json: bool) -> Result<()> {
             refresh,
             provider,
             group_by,
+            active_only,
         } => {
-            let overview = fetch_overview(dir, use_ipc, all, refresh, provider).await?;
+            let mut overview = fetch_overview(dir, use_ipc, all, refresh, provider).await?;
+            if active_only {
+                overview.snapshots.retain(snapshot_has_data);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&overview)?);
             } else {
@@ -547,6 +554,10 @@ fn availability_label(avail: QuotaAvailability) -> &'static str {
     }
 }
 
+fn snapshot_has_data(s: &AgentQuotaSnapshot) -> bool {
+    s.availability == QuotaAvailability::Ok || !s.windows.is_empty() || !s.metrics.is_empty()
+}
+
 fn format_window(w: &QuotaWindowEntry, now: u64) -> String {
     let label = w
         .label
@@ -574,7 +585,9 @@ fn format_window(w: &QuotaWindowEntry, now: u64) -> String {
             }
         })
         .unwrap_or_else(|| "重置时间未写明".to_string());
-    format!("{prefix}{label}: {:.1}% ({reset})", w.used_percent)
+    let used = w.used_percent.clamp(0.0, 100.0);
+    let rem = (100.0 - used).clamp(0.0, 100.0);
+    format!("{prefix}{label}: 剩余 {rem:.1}%（已用 {used:.1}% · {reset}）")
 }
 
 fn format_duration(secs: u64) -> String {
@@ -642,7 +655,8 @@ fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
         groups.entry(key).or_default().push(snap);
     }
 
-    for (header, list) in groups {
+    for (header, mut list) in groups {
+        list.sort_by_key(|s| !snapshot_has_data(s));
         println!("\n=== {header} ===");
         for s in list {
             let subject = match group_by {
@@ -654,15 +668,42 @@ fn print_overview(overview: &QuotaOverview, group_by: GroupBy) {
                 ),
             };
             let stale_tag = if s.stale { " [快照已过期]" } else { "" };
+            let plan_tag = s
+                .plan_summary
+                .as_deref()
+                .map(|p| format!(" · {p}"))
+                .unwrap_or_default();
             println!(
-                "- {subject} | {} | {}{} | {}",
+                "- {subject} | {} | {}{}{} | {}",
                 source_tier_label(s.source_tier),
                 availability_label(s.availability),
                 stale_tag,
+                plan_tag,
                 format_age(s.collected_at, now)
             );
             for w in &s.windows {
                 println!("    · {}", format_window(w, now));
+            }
+            for m in &s.metrics {
+                let grp = m
+                    .group
+                    .as_deref()
+                    .map(|g| format!("[{g}] "))
+                    .unwrap_or_default();
+                let val = m
+                    .display_value
+                    .clone()
+                    .or_else(|| m.used.map(|u| format!("{u:.2} {}", m.unit)))
+                    .unwrap_or_else(|| "-".to_string());
+                let period = m
+                    .period
+                    .as_deref()
+                    .map(|p| format!(" ({p})"))
+                    .unwrap_or_default();
+                println!("    · {grp}{}: {val}{period}", m.label);
+            }
+            if !s.active_models.is_empty() {
+                println!("    · 模型：{}", s.active_models.join(", "));
             }
             match &s.breaker_state {
                 BreakerState::Tripped403 { reason_code, .. } => {

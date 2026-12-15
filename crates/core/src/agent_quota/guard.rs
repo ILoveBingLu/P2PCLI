@@ -51,6 +51,12 @@ pub fn normalize_provider_name(raw: &str) -> String {
         "claude" | "claude-code" | "claude_code" => "claude".to_string(),
         "codex" | "codex-cli" | "codex_cli" => "codex".to_string(),
         "gemini" | "gemini-cli" | "gemini_cli" => "gemini".to_string(),
+        "codebuddy" | "cbc" | "workbuddy" => "codebuddy".to_string(),
+        "omp" | "oh-my-pi" | "oh_my_pi" => "omp".to_string(),
+        "kiro" | "kiro-cli" | "kiro_cli" => "kiro".to_string(),
+        "opencode" | "open-code" => "opencode".to_string(),
+        "cc_switch" | "cc-switch" | "ccswitch" => "cc_switch".to_string(),
+        "cursor" | "cursor-agent" | "cursor_agent" => "cursor".to_string(),
         other => other.to_string(),
     }
 }
@@ -67,6 +73,8 @@ pub struct Tier1ProviderState {
     pub breaker: BreakerState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_windows: Vec<QuotaWindowEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_collected_at: Option<u64>,
     #[serde(default)]
@@ -281,9 +289,11 @@ pub fn record_probe_success(
     state: &mut Tier1ProviderState,
     windows: Vec<QuotaWindowEntry>,
     collected_at: u64,
+    models: Vec<String>,
 ) {
     state.breaker = BreakerState::Normal;
     state.cached_windows = windows;
+    state.cached_models = models;
     state.cached_collected_at = Some(collected_at);
     state.last_availability = if state.cached_windows.is_empty() {
         QuotaAvailability::NoSnapshot
@@ -424,6 +434,16 @@ pub fn build_tier1_snapshot(
 
     let cooldown_until = state.cooldown_until.filter(|&u| u > now);
 
+    let plan_summary = if !windows.is_empty() {
+        match kind {
+            "antigravity" => Some("Antigravity 订阅（分组 5h / 周限）".to_string()),
+            "codex" => Some("ChatGPT / Codex 订阅（5h / 周限）".to_string()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     AgentQuotaSnapshot {
         endpoint_id: endpoint_id.to_string(),
         device_name: device_name.to_string(),
@@ -431,6 +451,9 @@ pub fn build_tier1_snapshot(
         agent_kind: kind.to_string(),
         agent_name: display_name_for_kind(kind).to_string(),
         windows,
+        metrics: Vec::new(),
+        plan_summary,
+        active_models: state.cached_models.clone(),
         source_tier: QuotaSourceTier::OfficialCli,
         availability,
         collected_at: state.cached_collected_at,

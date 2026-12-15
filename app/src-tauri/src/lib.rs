@@ -3500,6 +3500,9 @@ pub fn run() {
                 std::thread::spawn(move || {
                     if auto_global {
                         cli::auto_install(&dir);
+                    } else if canary && !portable {
+                        // Canary 不覆写正式版 p2pcli，仅安装不冲突的 p2pcli-canary 独立入口
+                        cli::auto_install_canary_alias(&dir);
                     }
                     // 命令行装好以后：已经生成过的 SSH 配置按现在的格式重写一遍（Canary 不碰全局 ~/.ssh/p2pcli_hosts）
                     if !canary {

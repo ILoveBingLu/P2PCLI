@@ -23,6 +23,12 @@ pub struct CliStatus {
 }
 
 const NAME: &str = if cfg!(windows) { "p2pcli.exe" } else { "p2pcli" };
+#[cfg(desktop)]
+const CANARY_ALIAS_NAME: &str = if cfg!(windows) {
+    "p2pcli-canary.exe"
+} else {
+    "p2pcli-canary"
+};
 
 /// 安装包里带的那份，和主程序在同一个目录
 fn bundled() -> Option<PathBuf> {
@@ -40,6 +46,53 @@ pub fn auto_install(data_dir: &Path) {
         Ok(s) => tracing::info!(?s, "命令行工具已就绪"),
         Err(e) => tracing::warn!("命令行工具没装上：{e:#}"),
     }
+}
+
+/// Canary 独立并存命令行入口（`p2pcli-canary`）：绝不覆写正式版 `~/.local/bin/p2pcli`，
+/// 让双线并存时终端与 AI 代理可直接调用 Canary 通道而不误连正式版数据目录。
+#[cfg(desktop)]
+pub fn auto_install_canary_alias(data_dir: &Path) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(src) = bundled() else {
+        return;
+    };
+    let Some(path) = canary_alias_target(data_dir) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        tracing::warn!("建 Canary 命令行目录失败：{e:#}");
+        return;
+    }
+    if !same_install(&path, &src) {
+        match place(&src, &path) {
+            Ok(()) => tracing::info!(path = %path.display(), "Canary 独立命令行入口已就绪"),
+            Err(e) => tracing::warn!("安装 Canary 独立命令行入口失败：{e:#}"),
+        }
+    }
+    if cfg!(windows) && !on_path(dir) {
+        if let Err(e) = add_to_path(dir) {
+            tracing::warn!("写入 Canary 命令行 PATH 失败：{e:#}");
+        }
+    }
+}
+
+#[cfg(all(desktop, unix, not(target_os = "linux")))]
+fn canary_alias_target(_data_dir: &Path) -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("HOME")?)
+            .join(".local/bin")
+            .join(CANARY_ALIAS_NAME),
+    )
+}
+
+#[cfg(all(desktop, any(windows, target_os = "linux")))]
+fn canary_alias_target(data_dir: &Path) -> Option<PathBuf> {
+    Some(data_dir.join("bin").join(CANARY_ALIAS_NAME))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]

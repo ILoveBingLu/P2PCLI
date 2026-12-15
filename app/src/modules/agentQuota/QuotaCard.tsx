@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { AlertTriangle, Clock, ShieldAlert, ShieldCheck, Unlock } from "lucide-react";
-import type { AgentQuotaSnapshot, QuotaWindowEntry } from "../../api";
+import type { AgentQuotaSnapshot, QuotaMetricEntry, QuotaWindowEntry } from "../../api";
 import { platformLabel } from "../../api";
 import { AgentIcon } from "@/components/Agent";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -17,10 +17,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { t } from "@/i18n";
 import {
+  budgetUsedPercent,
   clampPercent,
+  groupMetricsByGroup,
   groupWindowsByModelGroup,
   quotaBarSeverity,
+  remainingPercent,
   summarizeDurationParts,
+  type QuotaDisplayMode,
 } from "./quotaHelpers";
 
 function formatDurationLabel(secs: number): string {
@@ -81,6 +85,38 @@ function barFillClass(usedPercent: number): string {
   return "bg-emerald-500";
 }
 
+function primaryTextClass(usedPercent: number): string {
+  const sev = quotaBarSeverity(usedPercent);
+  if (sev === "high") return "text-destructive";
+  if (sev === "warn") return "text-amber-600 dark:text-amber-400";
+  return "text-emerald-600 dark:text-emerald-400";
+}
+
+export function shortAvailabilityTag(snap: AgentQuotaSnapshot): string {
+  switch (snap.availability) {
+    case "ok":
+      return t("可用");
+    case "no_snapshot":
+      return snap.agent_kind === "claude" ? t("待配钩子") : t("暂无快照");
+    case "expired":
+      return t("已过期");
+    case "unsupported_passive":
+      return t("暂不支持被动读取");
+    case "not_authorized":
+      return t("未授权探针");
+    case "cli_not_found":
+      return t("未安装 CLI");
+    case "needs_login":
+      return t("未登录订阅");
+    case "breaker_tripped":
+      return t("熔断保护中");
+    case "unsupported_platform":
+      return t("平台不支持");
+    default:
+      return snap.last_error_code === "timeout" ? t("探针超时") : t("读取异常");
+  }
+}
+
 function availabilityNotice(snap: AgentQuotaSnapshot): string | null {
   switch (snap.availability) {
     case "ok":
@@ -96,7 +132,9 @@ function availabilityNotice(snap: AgentQuotaSnapshot): string | null {
     case "unsupported_passive":
       return snap.agent_kind === "gemini"
         ? t("Gemini CLI 暂未提供官方配额查询命令或本机只读快照文件（严格不抓凭证），仅展示显式缓存。")
-        : t("未知 / 不支持被动读取（此工具无公开本地只读配额文件，绝不抓凭证探测）。");
+        : snap.agent_kind === "cursor"
+          ? t("已检测到 Cursor，但暂未提供无凭据只读配额快照（严格不读取浏览器 Cookie 或钥匙串）。")
+          : t("未知 / 不支持被动读取（此工具无公开本地只读配额文件，绝不抓凭证探测）。");
     case "not_authorized":
       return t("Tier-1 官方 CLI 探针未授权（默认关闭，保护账号防误封）。");
     case "cli_not_found":
@@ -124,10 +162,111 @@ function availabilityNotice(snap: AgentQuotaSnapshot): string | null {
   }
 }
 
+function renderMetricBlock(
+  m: QuotaMetricEntry,
+  displayMode: QuotaDisplayMode,
+  nowSecs: number,
+  key: string,
+) {
+  if (m.kind === "budget") {
+    const usedPct = budgetUsedPercent(m);
+    const remPct = usedPct !== null ? remainingPercent(usedPct) : null;
+    const barWidth =
+      usedPct === null
+        ? 0
+        : displayMode === "remaining_first"
+          ? remPct ?? 0
+          : usedPct;
+    return (
+      <div
+        key={key}
+        className="flex flex-col gap-1 rounded-md border border-border/70 bg-muted-surface/35 px-2.5 py-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-medium text-foreground">
+            {m.label}
+            {m.period ? (
+              <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">
+                {m.period}
+              </span>
+            ) : null}
+          </span>
+          <span className="tabular-nums text-[11px] text-muted-foreground">
+            {m.display_value ? (
+              <strong className="font-semibold text-foreground">{m.display_value}</strong>
+            ) : null}
+            {remPct !== null && usedPct !== null ? (
+              <span className="ml-1.5">
+                {displayMode === "remaining_first"
+                  ? t("剩 {{rem}}% · 已用 {{used}}%", {
+                      rem: remPct.toFixed(1),
+                      used: usedPct.toFixed(1),
+                    })
+                  : t("已用 {{used}}% · 剩 {{rem}}%", {
+                      used: usedPct.toFixed(1),
+                      rem: remPct.toFixed(1),
+                    })}
+              </span>
+            ) : null}
+            {m.resets_at ? ` · ${resetCountdownText(m.resets_at, nowSecs)}` : ""}
+          </span>
+        </div>
+        {usedPct !== null && (
+          <div
+            className="h-1.5 w-full overflow-hidden rounded-full bg-muted-surface"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(barWidth)}
+            aria-label={m.label}
+          >
+            <div
+              className={`h-full rounded-full transition-all ${barFillClass(usedPct)}`}
+              style={{ width: `${Math.max(barWidth > 0 ? 3 : 0, barWidth)}%` }}
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (m.kind === "info") {
+    return (
+      <div
+        key={key}
+        className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-border/60 bg-muted-surface/30 px-2.5 py-1.5 text-[11px]"
+      >
+        <span className="text-muted-foreground">{m.label}</span>
+        <span className="truncate font-medium text-foreground">
+          {m.display_value ?? "-"}
+        </span>
+      </div>
+    );
+  }
+
+  // Usage 计量卡块（Token / Credits / USD / Requests）
+  return (
+    <div
+      key={key}
+      className="flex flex-col gap-0.5 rounded-md border border-border/60 bg-muted-surface/40 px-2.5 py-1.5"
+    >
+      <div className="flex items-center justify-between gap-1.5 text-[10px] text-muted-foreground">
+        <span className="truncate">{m.label}</span>
+        {m.period ? <span className="shrink-0">{m.period}</span> : null}
+      </div>
+      <div className="truncate text-xs font-semibold tabular-nums text-foreground">
+        {m.display_value ?? (m.used !== null && m.used !== undefined ? `${m.used} ${m.unit}` : "-")}
+      </div>
+    </div>
+  );
+}
+
 export function QuotaCard({
   snapshot,
   nowSecs,
   showDeviceHeader,
+  displayMode = "remaining_first",
+  compactInactive = false,
   busy,
   canRemoteManage = false,
   onResetBreaker,
@@ -138,6 +277,8 @@ export function QuotaCard({
   snapshot: AgentQuotaSnapshot;
   nowSecs: number;
   showDeviceHeader: boolean;
+  displayMode?: QuotaDisplayMode;
+  compactInactive?: boolean;
   busy: boolean;
   canRemoteManage?: boolean;
   onResetBreaker: (provider: string) => void;
@@ -148,6 +289,9 @@ export function QuotaCard({
   const [confirmReset, setConfirmReset] = useState(false);
 
   const groupedWindows = groupWindowsByModelGroup(snapshot.windows);
+  const metrics = snapshot.metrics ?? [];
+  const groupedMetrics = groupMetricsByGroup(metrics);
+  const activeModels = snapshot.active_models ?? [];
   const notice = availabilityNotice(snapshot);
   const exactCollectedTime = snapshot.collected_at
     ? new Date(snapshot.collected_at * 1000).toLocaleString()
@@ -162,57 +306,142 @@ export function QuotaCard({
       ? snapshot.cooldown_until - nowSecs
       : null;
 
+  const hasContent = groupedWindows.length > 0 || metrics.length > 0;
+  const canInstallClaude =
+    snapshot.agent_kind === "claude" &&
+    snapshot.windows.length === 0 &&
+    (snapshot.availability === "no_snapshot" ||
+      snapshot.last_error_code === "claude_statusline_not_configured") &&
+    (snapshot.is_local || canRemoteManage) &&
+    Boolean(onInstallClaudeStatusline);
+
+  const canAuthorizeAgy =
+    snapshot.agent_kind === "antigravity" &&
+    snapshot.availability === "not_authorized" &&
+    (snapshot.is_local || canRemoteManage) &&
+    Boolean(onAuthorizeTier1);
+
+  const canAuthorizeCodex =
+    snapshot.agent_kind === "codex" &&
+    !snapshot.tier1_authorized &&
+    (snapshot.availability === "no_snapshot" || snapshot.availability === "expired") &&
+    (snapshot.is_local || canRemoteManage) &&
+    Boolean(onAuthorizeTier1);
+
+  // 淡化置后模式：对无有效数据的卡片渲染极简紧凑单行，不占大块空白且保留一键操作
+  if (compactInactive && !hasContent && !is403 && !is429Active) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border/80 bg-muted-surface/25 px-3 py-2 opacity-70 transition-opacity hover:opacity-100">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/70 bg-muted-surface">
+            <AgentIcon kind={snapshot.agent_kind} className="size-3.5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-xs font-medium text-foreground">
+                {showDeviceHeader ? snapshot.device_name : snapshot.agent_name}
+              </span>
+              <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                {shortAvailabilityTag(snapshot)}
+              </Badge>
+            </div>
+            <div className="truncate text-[10px] text-muted-foreground">
+              {showDeviceHeader
+                ? `${snapshot.agent_name} · ${platformLabel(snapshot.platform)}`
+                : `${snapshot.device_name} · ${platformLabel(snapshot.platform)}`}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {canInstallClaude && onInstallClaudeStatusline && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onPress={onInstallClaudeStatusline}
+            >
+              {t("一键配置")}
+            </Button>
+          )}
+          {canAuthorizeAgy && onAuthorizeTier1 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onPress={() => onAuthorizeTier1("antigravity")}
+            >
+              {t("授权探针")}
+            </Button>
+          )}
+          {canAuthorizeCodex && onAuthorizeTier1 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onPress={() => onAuthorizeTier1("codex")}
+            >
+              {t("启用 Codex 探针")}
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <Card className="flex flex-col">
-      <CardHeader className="pb-3">
+      <CardHeader className="px-4 py-3 pb-2">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted-surface">
               <AgentIcon kind={snapshot.agent_kind} className="size-4" />
             </div>
             <div className="min-w-0">
-              <CardTitle className="truncate text-sm">
-                {showDeviceHeader
-                  ? snapshot.device_name
-                  : snapshot.agent_name}
-              </CardTitle>
-              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                <span>
-                  {showDeviceHeader
-                    ? `${snapshot.agent_name} · ${platformLabel(snapshot.platform)}`
-                    : `${snapshot.device_name} · ${platformLabel(snapshot.platform)}`}
-                </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <CardTitle className="truncate text-sm">
+                  {showDeviceHeader ? snapshot.device_name : snapshot.agent_name}
+                </CardTitle>
                 {snapshot.is_local && (
                   <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                     {t("本机")}
                   </Badge>
                 )}
               </div>
+              <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                {showDeviceHeader
+                  ? `${snapshot.agent_name} · ${platformLabel(snapshot.platform)}`
+                  : `${snapshot.device_name} · ${platformLabel(snapshot.platform)}`}
+                {snapshot.plan_summary ? ` · ${snapshot.plan_summary}` : ""}
+              </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1">
             {snapshot.source_tier === "passive_file" ? (
-              <Badge variant="secondary" className="gap-1 text-[11px]">
+              <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px]">
                 <ShieldCheck className="size-3 text-emerald-500" aria-hidden="true" />
-                {t("本机静态文件・零风险")}
+                {t("本机只读")}
               </Badge>
             ) : (
-              <Badge variant="outline" className="gap-1 text-[11px]">
+              <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10px]">
                 <ShieldAlert className="size-3 text-amber-500" aria-hidden="true" />
-                {t("官方 CLI 手动探针")}
+                {t("官方 CLI")}
               </Badge>
             )}
             {snapshot.stale && (
-              <Badge variant="warning" className="text-[11px]">
-                {t("快照已过期")}
+              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                {t("非实时")}
               </Badge>
             )}
           </div>
         </div>
       </CardHeader>
 
-      <CardContent className="flex flex-1 flex-col gap-3">
+      <CardContent className="flex flex-1 flex-col gap-2.5 px-4 pb-3 pt-1">
         {is403 && snapshot.breaker_state.kind === "tripped403" && (
           <Alert variant="destructive">
             <AlertTriangle className="size-4" />
@@ -247,11 +476,16 @@ export function QuotaCard({
             <AlertTitle>{t("429 限流指数退避中（零自动重试）")}</AlertTitle>
             <AlertDescription className="flex flex-col gap-2 text-xs">
               <span>
-                {t("已连续命中 {{hits}} 次限流，当前退避档位 {{tier}}，剩余 {{remain}} 后才允许再次手动探针。", {
-                  hits: snapshot.breaker_state.consecutive_hits,
-                  tier: formatDurationLabel(snapshot.breaker_state.tier_secs),
-                  remain: formatDurationLabel(snapshot.breaker_state.retry_after - nowSecs),
-                })}
+                {t(
+                  "已连续命中 {{hits}} 次限流，当前退避档位 {{tier}}，剩余 {{remain}} 后才允许再次手动探针。",
+                  {
+                    hits: snapshot.breaker_state.consecutive_hits,
+                    tier: formatDurationLabel(snapshot.breaker_state.tier_secs),
+                    remain: formatDurationLabel(
+                      snapshot.breaker_state.retry_after - nowSecs,
+                    ),
+                  },
+                )}
               </span>
               {(snapshot.is_local || canRemoteManage) && (
                 <div>
@@ -271,30 +505,55 @@ export function QuotaCard({
           </Alert>
         )}
 
-        {groupedWindows.length > 0 ? (
-          <div className="flex flex-col gap-3">
+        {groupedWindows.length > 0 && (
+          <div className="flex flex-col gap-2.5">
             {groupedWindows.map((group) => (
-              <div key={group.groupName ?? "__default"} className="flex flex-col gap-2">
+              <div key={group.groupName ?? "__default"} className="flex flex-col gap-1.5">
                 {group.groupName && (
                   <div className="text-[11px] font-medium text-muted-foreground">
                     {group.groupName}
                   </div>
                 )}
                 {group.windows.map((w, idx) => {
-                  const pct = clampPercent(w.used_percent);
+                  const usedPct = clampPercent(w.used_percent);
+                  const remPct = remainingPercent(w.used_percent);
+                  const barPct =
+                    displayMode === "remaining_first" ? remPct : usedPct;
                   return (
                     <div
                       key={`${group.groupName ?? ""}:${w.minutes}:${idx}`}
                       className="flex flex-col gap-1"
                     >
-                      <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
                         <span className="font-medium text-foreground">
                           {windowDisplayName(w)}
                         </span>
-                        <span className="tabular-nums text-muted-foreground">
-                          <strong className="font-semibold text-foreground">
-                            {pct.toFixed(1)}%
-                          </strong>
+                        <span className="tabular-nums text-[11px] text-muted-foreground">
+                          {displayMode === "remaining_first" ? (
+                            <>
+                              <strong
+                                className={`font-semibold ${primaryTextClass(usedPct)}`}
+                              >
+                                {t("剩余 {{pct}}%", { pct: remPct.toFixed(1) })}
+                              </strong>
+                              {" · "}
+                              <span>
+                                {t("已用 {{pct}}%", { pct: usedPct.toFixed(1) })}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <strong
+                                className={`font-semibold ${primaryTextClass(usedPct)}`}
+                              >
+                                {t("已用 {{pct}}%", { pct: usedPct.toFixed(1) })}
+                              </strong>
+                              {" · "}
+                              <span>
+                                {t("剩余 {{pct}}%", { pct: remPct.toFixed(1) })}
+                              </span>
+                            </>
+                          )}
                           {" · "}
                           {resetCountdownText(w.resets_at, nowSecs)}
                         </span>
@@ -304,12 +563,14 @@ export function QuotaCard({
                         role="progressbar"
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-valuenow={Math.round(pct)}
+                        aria-valuenow={Math.round(barPct)}
                         aria-label={windowDisplayName(w)}
                       >
                         <div
-                          className={`h-full rounded-full transition-all ${barFillClass(pct)}`}
-                          style={{ width: `${Math.max(pct > 0 ? 3 : 0, pct)}%` }}
+                          className={`h-full rounded-full transition-all ${barFillClass(usedPct)}`}
+                          style={{
+                            width: `${Math.max(barPct > 0 ? 3 : 0, barPct)}%`,
+                          }}
                         />
                       </div>
                     </div>
@@ -318,73 +579,146 @@ export function QuotaCard({
               </div>
             ))}
           </div>
-        ) : (
-          notice && (
-            <div className="rounded-lg border border-dashed border-border bg-muted-surface/40 p-3 text-xs leading-relaxed text-muted-foreground">
-              <p>{notice}</p>
-              {snapshot.agent_kind === "claude" &&
-                snapshot.availability === "no_snapshot" && (
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    {(snapshot.is_local || canRemoteManage) && onInstallClaudeStatusline && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="default"
-                        disabled={busy}
-                        onPress={onInstallClaudeStatusline}
-                      >
-                        {t("一键无损配置配额采集")}
-                      </Button>
-                    )}
+        )}
+
+        {groupedMetrics.length > 0 && (
+          <div className="flex flex-col gap-2">
+            {groupedMetrics.map((gm) => {
+              const budgetOrInfo = gm.metrics.filter((m) => m.kind !== "usage");
+              const usageOnly = gm.metrics.filter((m) => m.kind === "usage");
+              return (
+                <div
+                  key={gm.groupName ?? "__metrics_default"}
+                  className="flex flex-col gap-1.5"
+                >
+                  {gm.groupName && (
+                    <div className="text-[11px] font-medium text-muted-foreground">
+                      {gm.groupName}
+                    </div>
+                  )}
+                  {budgetOrInfo.map((m, idx) =>
+                    renderMetricBlock(
+                      m,
+                      displayMode,
+                      nowSecs,
+                      `bi:${gm.groupName ?? ""}:${m.label}:${idx}`,
+                    ),
+                  )}
+                  {usageOnly.length > 0 && (
+                    <div
+                      className={
+                        usageOnly.length >= 2
+                          ? "grid grid-cols-1 gap-1.5 sm:grid-cols-2"
+                          : "flex flex-col gap-1.5"
+                      }
+                    >
+                      {usageOnly.map((m, idx) =>
+                        renderMetricBlock(
+                          m,
+                          displayMode,
+                          nowSecs,
+                          `u:${gm.groupName ?? ""}:${m.label}:${idx}`,
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {!hasContent && notice && (
+          <div className="rounded-lg border border-dashed border-border bg-muted-surface/40 p-2.5 text-xs leading-relaxed text-muted-foreground">
+            <p>{notice}</p>
+            {snapshot.agent_kind === "claude" &&
+              snapshot.availability === "no_snapshot" && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {(snapshot.is_local || canRemoteManage) && onInstallClaudeStatusline && (
                     <Button
                       type="button"
                       size="sm"
-                      variant="outline"
-                      onPress={onOpenClaudeGuide}
+                      variant="default"
+                      disabled={busy}
+                      onPress={onInstallClaudeStatusline}
                     >
-                      {t("查看 Claude Code 配置指引")}
+                      {t("一键无损配置配额采集")}
                     </Button>
-                  </div>
-                )}
-              {snapshot.agent_kind === "antigravity" &&
-                snapshot.availability === "not_authorized" &&
-                (snapshot.is_local || canRemoteManage) &&
-                onAuthorizeTier1 && (
+                  )}
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    className="mt-2"
-                    disabled={busy}
-                    onPress={() => onAuthorizeTier1("antigravity")}
+                    onPress={onOpenClaudeGuide}
                   >
-                    {snapshot.is_local
-                      ? t("授权并立即探测 Antigravity")
-                      : t("授权此远端设备探针")}
+                    {t("查看 Claude Code 配置指引")}
                   </Button>
-                )}
-              {snapshot.agent_kind === "codex" &&
-                !snapshot.tier1_authorized &&
-                (snapshot.availability === "no_snapshot" ||
-                  snapshot.availability === "expired") &&
-                (snapshot.is_local || canRemoteManage) &&
-                onAuthorizeTier1 && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="mt-2"
-                    disabled={busy}
-                    onPress={() => onAuthorizeTier1("codex")}
-                  >
-                    {t("启用 Codex 官方 CLI 探针")}
-                  </Button>
-                )}
-            </div>
-          )
+                </div>
+              )}
+            {canAuthorizeAgy && onAuthorizeTier1 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-2"
+                disabled={busy}
+                onPress={() => onAuthorizeTier1("antigravity")}
+              >
+                {snapshot.is_local
+                  ? t("授权并立即探测 Antigravity")
+                  : t("授权此远端设备探针")}
+              </Button>
+            )}
+            {canAuthorizeCodex && onAuthorizeTier1 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-2"
+                disabled={busy}
+                onPress={() => onAuthorizeTier1("codex")}
+              >
+                {t("启用 Codex 官方 CLI 探针")}
+              </Button>
+            )}
+          </div>
         )}
 
-        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-[11px] text-muted-foreground">
+        {hasContent && canInstallClaude && onInstallClaudeStatusline && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border/80 bg-muted-surface/30 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            <span>{t("尚未产生交互式 5h / 7d 窗口快照，可无损挂载 statusLine 补齐")}</span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onPress={onInstallClaudeStatusline}
+            >
+              {t("一键配置")}
+            </Button>
+          </div>
+        )}
+
+        {activeModels.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+            {activeModels.slice(0, 4).map((m) => (
+              <span
+                key={m}
+                className="max-w-[180px] truncate rounded bg-muted-surface px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                title={m}
+              >
+                {m}
+              </span>
+            ))}
+            {activeModels.length > 4 && (
+              <span className="text-[10px] text-muted-foreground">
+                +{activeModels.length - 4}
+              </span>
+            )}
+          </div>
+        )}
+
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
           <span className="flex items-center gap-1" title={exactCollectedTime}>
             <Clock className="size-3" aria-hidden="true" />
             {collectedAgeText(snapshot.collected_at, nowSecs)}

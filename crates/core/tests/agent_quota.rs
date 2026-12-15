@@ -1063,7 +1063,7 @@ async fn remote_quota_control_trusted_enable_authorize_refresh_cooldown_and_reje
 #[test]
 fn static_source_audit_no_credential_scraping_or_http_clients() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/agent_quota");
-    for file in ["mod.rs", "passive.rs", "guard.rs", "probe.rs"] {
+    for file in ["mod.rs", "passive.rs", "guard.rs", "probe.rs", "extended.rs"] {
         let content = std::fs::read_to_string(root.join(file)).unwrap();
         let code_only: String = content
             .lines()
@@ -1343,4 +1343,328 @@ async fn codex_tier1_app_server_probe_merges_cleanly_without_duplicating_card() 
     assert!(codex_cards[0].tier1_authorized);
     assert_eq!(codex_cards[0].windows[0].used_percent, 31.0);
     assert_eq!(codex_cards[0].windows[1].used_percent, 12.5);
+}
+
+#[tokio::test]
+async fn extended_runtime_collectors_cover_multi_paradigm_quotas_without_credentials() {
+    use p2pcli_core::agent_quota::{QuotaMetricKind, sanitize_snapshots};
+    use rusqlite::Connection;
+
+    let data = TempDirGuard::new("ext-rt-data");
+    let home = TempDirGuard::new("ext-rt-home");
+    let now = 1_797_350_000_u64;
+
+    // 1. Claude Code 无头模式（无 .statusline-ratelimits.json，仅 projects/*.jsonl 与 stats-cache.json）
+    let claude_proj = home.path().join(".claude/projects/demo-proj");
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    std::fs::write(
+        claude_proj.join("session-1.jsonl"),
+        format!(
+            "{{\"timestamp\":{ts},\"totalCostUSD\":2.45,\"message\":{{\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":12000,\"output_tokens\":4500,\"cache_read_input_tokens\":80000}}}}}}\n",
+            ts = now - 600
+        ),
+    )
+    .unwrap();
+
+    // 2. Codex API Key / 中转模式（rollout JSONL 仅有 total_token_usage，rate_limits 为 null）
+    let codex_sess = home.path().join(".codex/sessions/2026/12/15");
+    std::fs::create_dir_all(&codex_sess).unwrap();
+    std::fs::write(
+        codex_sess.join("rollout-2026-12-15.jsonl"),
+        format!(
+            "{{\"timestamp\":{ts},\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":50000,\"cached_input_tokens\":12000,\"output_tokens\":8000,\"total_tokens\":58000}}}},\"rate_limits\":null}}}}\n",
+            ts = now - 300
+        ),
+    )
+    .unwrap();
+
+    // 3. CodeBuddy（providerData.rawUsage + settings.json model）
+    let cb_proj = home.path().join(".codebuddy/projects/repo-a");
+    std::fs::create_dir_all(&cb_proj).unwrap();
+    std::fs::write(
+        home.path().join(".codebuddy/settings.json"),
+        r#"{"model":"BC-GLM-5.3-Flash"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cb_proj.join("conv-1.jsonl"),
+        format!(
+            "{{\"timestamp\":{ts},\"providerData\":{{\"requestModelName\":\"BC-GLM-5.3-Flash\",\"rawUsage\":{{\"prompt_tokens\":31000,\"completion_tokens\":2200,\"total_tokens\":33200}}}}}}\n",
+            ts = now - 400
+        ),
+    )
+    .unwrap();
+
+    // 4. OMP (Oh-My-Pi)：agent.db（含 usage_history / model_perf / auth_credentials 诱饵表）+ sessions/*.jsonl + models.yml
+    let omp_dir = home.path().join(".omp/agent");
+    let omp_sess = omp_dir.join("sessions/proj");
+    std::fs::create_dir_all(&omp_sess).unwrap();
+    std::fs::write(
+        omp_dir.join("models.yml"),
+        "providers:\n  zhipu-oai:\n    apiKey: SECRET_MUST_NOT_LEAK\n    models:\n      - id: glm-5.3-flash\n  colab-qwen4:\n    models:\n      - id: qwen4-35b-a3b-cyber\n",
+    )
+    .unwrap();
+    std::fs::write(
+        omp_sess.join("s1.jsonl"),
+        format!(
+            "{{\"timestamp\":{ts},\"message\":{{\"provider\":\"zhipu-oai\",\"model\":\"glm-5.3-flash\",\"usage\":{{\"totalTokens\":120000,\"cost\":{{\"total\":0.42}}}}}}}}\n",
+            ts = now - 200
+        ),
+    )
+    .unwrap();
+    {
+        let conn = Connection::open(omp_dir.join("agent.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE auth_credentials (id INTEGER, secret TEXT);
+             INSERT INTO auth_credentials VALUES (1, 'OMP_SUPER_SECRET_TOKEN');
+             CREATE TABLE usage_history (recorded_at INTEGER, provider TEXT, label TEXT, window_label TEXT, used_fraction REAL, resets_at INTEGER);
+             CREATE TABLE model_perf (model_key TEXT, samples REAL, output_tokens REAL, updated_at INTEGER);
+             CREATE TABLE client_usage (provider TEXT, requests INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, cost_usd REAL, recorded_at INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_history VALUES (?1, 'anthropic', 'Claude', '5h', 0.28, ?2)",
+            rusqlite::params![(now - 120) as i64, (now + 7200) as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_perf VALUES ('colab-qwen4/qwen4-35b-a3b-cyber', 171, 142000, ?1)",
+            rusqlite::params![(now - 180) as i64],
+        )
+        .unwrap();
+    }
+
+    // 5. Kiro：sessions/s1/session.json + messages.jsonl usage_summary (credits)
+    let kiro_sess = home.path().join(".kiro/sessions/sess-01");
+    std::fs::create_dir_all(&kiro_sess).unwrap();
+    std::fs::write(
+        kiro_sess.join("session.json"),
+        r#"{"modelId":"claude-sonnet-4.5"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        kiro_sess.join("messages.jsonl"),
+        format!(
+            "{{\"timestamp\":{ts},\"payload\":{{\"type\":\"usage_summary\",\"promptTurnSummaries\":[{{\"unit\":\"credit\",\"usage\":9.087}},{{\"unit\":\"credit\",\"usage\":2.413}}]}}}}\n",
+            ts = now - 500
+        ),
+    )
+    .unwrap();
+
+    // 6. OpenCode：.local/share/opencode/opencode.db
+    let oc_dir = home.path().join(".local/share/opencode");
+    std::fs::create_dir_all(&oc_dir).unwrap();
+    {
+        let conn = Connection::open(oc_dir.join("opencode.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('m1', ?1, ?2)",
+            rusqlite::params![
+                ((now - 100) * 1000) as i64,
+                r#"{"providerID":"openrouter","modelID":"kimi-k2.5","cost":1.25,"tokens":{"total":450000,"input":350000,"output":100000}}"#
+            ],
+        )
+        .unwrap();
+    }
+
+    // 7. CC-Switch：.cc-switch/cc-switch.db（含敏感 settings_config 列作为防泄露诱饵）
+    let ccs_dir = home.path().join(".cc-switch");
+    std::fs::create_dir_all(&ccs_dir).unwrap();
+    {
+        let conn = Connection::open(ccs_dir.join("cc-switch.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, is_current INTEGER, sort_index INTEGER, limit_daily_usd REAL, limit_monthly_usd REAL, settings_config TEXT);
+             CREATE TABLE usage_daily_rollups (date TEXT, app_type TEXT, provider_id TEXT, model TEXT, request_count INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER, total_cost_usd REAL);
+             CREATE TABLE proxy_request_logs (id INTEGER, created_at INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO providers VALUES ('p1', 'claude', 'OpenRouter Prime', 1, 0, 50.0, 200.0, '{\"apiKey\":\"CCS_SECRET_KEY_NEVER_READ\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO usage_daily_rollups VALUES ('2026-12-15', 'claude', 'p1', 'claude-opus-5-5', 25, 1000000, 200000, 500000, 0, 12.5)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO proxy_request_logs VALUES (1, ?1)",
+            rusqlite::params![(now - 60) as i64],
+        )
+        .unwrap();
+    }
+
+    // 8. Cursor：显式只读缓存 ~/.cursor/p2pcli-usage.json
+    let cursor_dir = home.path().join(".cursor");
+    std::fs::create_dir_all(&cursor_dir).unwrap();
+    std::fs::write(
+        cursor_dir.join("p2pcli-usage.json"),
+        format!(
+            "{{\"used\":180,\"limit\":500,\"unit\":\"requests\",\"plan\":\"Cursor Pro\",\"at\":{ts}}}",
+            ts = now - 300
+        ),
+    )
+    .unwrap();
+
+    // 9. Antigravity Tier-1 探针输出（验证真实 agy usage --json 格式 + groups[].description 提取 active_models）
+    let runner = MockRunner::new(CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: Some(0),
+        stdout: serde_json::json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "gemini-4-neon-xhigh, gemini-4-carbon",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.79,
+                                    "reset_time": "2030-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.875,
+                                    "reset_time": "2030-01-07T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+        stderr: String::new(),
+    });
+    // 同时模拟 Codex Tier-1 探针在 API Key 模式下返回 NeedsLogin，验证合并后仍保留被动 Token 用量！
+    runner.set_codex_output(CliExecOutput {
+        not_found: false,
+        unsupported_platform: false,
+        timed_out: false,
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "not logged in".into(),
+    });
+
+    let svc = AgentQuotaService::with_test_deps(
+        data.path(),
+        "ep-local",
+        test_device_info(),
+        runner.clone(),
+        Some(home.path().to_path_buf()),
+    );
+    svc.set_provider_enabled("antigravity", true).unwrap();
+    svc.set_provider_enabled("codex", true).unwrap();
+
+    let (snaps, _, _) = svc
+        .local_snapshots_at(true, RefreshTrigger::Manual, None, now, 0)
+        .await
+        .unwrap();
+
+    // 全量序列化后不得泄露任何诱饵密钥
+    let dumped = serde_json::to_string(&snaps).unwrap();
+    assert!(!dumped.contains("SECRET_MUST_NOT_LEAK"));
+    assert!(!dumped.contains("OMP_SUPER_SECRET_TOKEN"));
+    assert!(!dumped.contains("CCS_SECRET_KEY_NEVER_READ"));
+
+    let find = |kind: &str| {
+        snaps
+            .iter()
+            .find(|s| s.agent_kind == kind)
+            .unwrap_or_else(|| panic!("missing snapshot for {kind}"))
+    };
+
+    // Claude 无头模式：变为 Ok + 带 Token/Cost 指标 + 识别模型
+    let claude = find("claude");
+    assert_eq!(claude.availability, QuotaAvailability::Ok);
+    assert!(!claude.metrics.is_empty());
+    assert!(claude.active_models.iter().any(|m| m.contains("claude-opus-5-5")));
+
+    // Codex API Key 模式：即使 Tier-1 探针 NeedsLogin，合并后仍保留被动 Token 指标且状态 Ok
+    let codex = find("codex");
+    assert_eq!(codex.availability, QuotaAvailability::Ok);
+    assert!(codex.metrics.iter().any(|m| m.unit == "tokens"));
+
+    // Antigravity：提取 active_models
+    let agy = find("antigravity");
+    assert_eq!(agy.availability, QuotaAvailability::Ok);
+    assert!(agy.active_models.iter().any(|m| m.contains("gemini-4-neon-xhigh")));
+
+    // CodeBuddy
+    let cb = find("codebuddy");
+    assert_eq!(cb.availability, QuotaAvailability::Ok);
+    assert!(cb.metrics.iter().any(|m| m.unit == "tokens"));
+    assert!(cb.active_models.iter().any(|m| m.contains("BC-GLM-5.3-Flash")));
+
+    // OMP：同时具备 usage_history 窗口 + model_perf / sessions 指标 + 已配置线路
+    let omp = find("omp");
+    assert_eq!(omp.availability, QuotaAvailability::Ok);
+    assert_eq!(omp.windows.len(), 1);
+    assert_eq!(omp.windows[0].used_percent, 28.0);
+    assert!(omp.metrics.iter().any(|m| m.label.contains("qwen4-35b-a3b-cyber")));
+    assert!(omp.metrics.iter().any(|m| m.kind == QuotaMetricKind::Info));
+
+    // Kiro：Credits 积分统计
+    let kiro = find("kiro");
+    assert_eq!(kiro.availability, QuotaAvailability::Ok);
+    let kiro_credit = kiro
+        .metrics
+        .iter()
+        .find(|m| m.unit == "credits")
+        .expect("missing kiro credits metric");
+    assert_eq!(kiro_credit.used, Some(11.5));
+    assert!(kiro.active_models.iter().any(|m| m == "claude-sonnet-4.5"));
+
+    // OpenCode
+    let oc = find("opencode");
+    assert_eq!(oc.availability, QuotaAvailability::Ok);
+    assert!(oc.metrics.iter().any(|m| m.unit == "tokens"));
+    assert!(oc.active_models.iter().any(|m| m == "kimi-k2.5"));
+
+    // CC-Switch：日/月 USD Budget 进度条 + 当前激活路由 Info + 汇总 Usage
+    let ccs = find("cc_switch");
+    assert_eq!(ccs.availability, QuotaAvailability::Ok);
+    let daily_budget = ccs
+        .metrics
+        .iter()
+        .find(|m| m.kind == QuotaMetricKind::Budget && m.label.contains("日预算"))
+        .expect("missing cc_switch daily budget");
+    assert_eq!(daily_budget.used, Some(12.5));
+    assert_eq!(daily_budget.limit, Some(50.0));
+    assert_eq!(daily_budget.remaining, Some(37.5));
+    assert!(ccs.metrics.iter().any(|m| m.kind == QuotaMetricKind::Info && m.display_value.as_deref() == Some("OpenRouter Prime")));
+
+    // Cursor：显式只读缓存 Budget
+    let cursor = find("cursor");
+    assert_eq!(cursor.availability, QuotaAvailability::Ok);
+    let cursor_budget = cursor
+        .metrics
+        .iter()
+        .find(|m| m.kind == QuotaMetricKind::Budget)
+        .expect("missing cursor budget");
+    assert_eq!(cursor_budget.used, Some(180.0));
+    assert_eq!(cursor_budget.limit, Some(500.0));
+    assert_eq!(cursor_budget.remaining, Some(320.0));
+
+    // 校验 sanitize_snapshots 正确保留并限幅 metrics / plan_summary / active_models
+    let sanitized = sanitize_snapshots(snaps.clone(), "remote-ep", "Remote", "macos");
+    assert_eq!(sanitized.len(), snaps.len());
+    let s_ccs = sanitized.iter().find(|s| s.agent_kind == "cc_switch").unwrap();
+    assert!(!s_ccs.is_local);
+    assert!(!s_ccs.metrics.is_empty());
+    assert!(s_ccs.plan_summary.is_some());
 }

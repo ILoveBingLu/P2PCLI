@@ -411,6 +411,21 @@ export interface QuotaWindowEntry {
   resets_at?: number | null;
 }
 
+export type QuotaMetricKind = "budget" | "usage" | "info";
+
+export interface QuotaMetricEntry {
+  group?: string | null;
+  label: string;
+  kind: QuotaMetricKind;
+  unit: string;
+  used?: number | null;
+  limit?: number | null;
+  remaining?: number | null;
+  display_value?: string | null;
+  period?: string | null;
+  resets_at?: number | null;
+}
+
 export interface AgentQuotaSnapshot {
   endpoint_id: string;
   device_name: string;
@@ -418,6 +433,9 @@ export interface AgentQuotaSnapshot {
   agent_kind: string;
   agent_name: string;
   windows: QuotaWindowEntry[];
+  metrics?: QuotaMetricEntry[];
+  plan_summary?: string | null;
+  active_models?: string[];
   source_tier: QuotaSourceTier;
   availability: QuotaAvailability;
   collected_at?: number | null;

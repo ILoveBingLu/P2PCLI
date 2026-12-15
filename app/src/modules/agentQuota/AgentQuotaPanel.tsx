@@ -7,6 +7,8 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Eye,
+  EyeOff,
   Gauge,
   Laptop,
   LoaderCircle,
@@ -30,6 +32,7 @@ import {
 } from "../../api";
 import type { ModulePanelProps } from "../registry";
 import { moduleStateBadge } from "../ModuleSlotOverview";
+import { AgentIcon } from "@/components/Agent";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -45,17 +48,36 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { toast } from "@/components/ui/toast";
 import { t, tr } from "@/i18n";
 import { writeClipboardText } from "@/lib/clipboard";
-import { QuotaCard } from "./QuotaCard";
+import { QuotaCard, shortAvailabilityTag } from "./QuotaCard";
 import {
-  bucketHasActiveQuota,
+  buildOrderedQuotaView,
   groupQuotaSnapshots,
-  orderDeviceBucketsForDisplay,
   summarizePeerProbeDetails,
+  type QuotaDisplayMode,
   type QuotaGroupBy,
+  type QuotaVisibilityMode,
 } from "./quotaHelpers";
 
 const AUTO_REFRESH_CHECK_MS = 60_000;
 const AUTO_INTERVAL_OPTIONS_MINS = [15, 30, 60];
+const STORAGE_DISPLAY_MODE_KEY = "p2pcli.agentQuota.displayMode";
+const STORAGE_VISIBILITY_KEY = "p2pcli.agentQuota.visibilityMode";
+
+function loadStoredDisplayMode(): QuotaDisplayMode {
+  try {
+    const v = window.localStorage.getItem(STORAGE_DISPLAY_MODE_KEY);
+    if (v === "used_first" || v === "remaining_first") return v;
+  } catch {}
+  return "remaining_first";
+}
+
+function loadStoredVisibilityMode(): QuotaVisibilityMode {
+  try {
+    const v = window.localStorage.getItem(STORAGE_VISIBILITY_KEY);
+    if (v === "active_only" || v === "dim_inactive" || v === "all") return v;
+  } catch {}
+  return "active_only";
+}
 
 export default function AgentQuotaPanel({
   module: mod,
@@ -71,6 +93,13 @@ export default function AgentQuotaPanel({
   const [mutating, setMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [groupBy, setGroupBy] = useState<QuotaGroupBy>("device");
+  const [displayMode, setDisplayMode] = useState<QuotaDisplayMode>(loadStoredDisplayMode);
+  const [visibilityMode, setVisibilityMode] = useState<QuotaVisibilityMode>(
+    loadStoredVisibilityMode,
+  );
+  const [expandedBucketKeys, setExpandedBucketKeys] = useState<Record<string, boolean>>({});
+  const [showEmptyBuckets, setShowEmptyBuckets] = useState(false);
+  const [showCliHelp, setShowCliHelp] = useState(false);
   const [showSettingsAndGuide, setShowSettingsAndGuide] = useState(false);
   const [confirmTier1, setConfirmTier1] = useState<"antigravity" | "codex" | null>(null);
   const [confirmRemoteTier1, setConfirmRemoteTier1] = useState<{
@@ -83,8 +112,24 @@ export default function AgentQuotaPanel({
   const [busyPeerId, setBusyPeerId] = useState<string | null>(null);
   const [batchEnabling, setBatchEnabling] = useState(false);
   const [showPeersCard, setShowPeersCard] = useState<boolean | null>(null);
-  const [expandEmptyLocal, setExpandEmptyLocal] = useState(false);
   const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000));
+
+  const updateDisplayMode = (mode: QuotaDisplayMode) => {
+    setDisplayMode(mode);
+    try {
+      window.localStorage.setItem(STORAGE_DISPLAY_MODE_KEY, mode);
+    } catch {}
+  };
+
+  const updateVisibilityMode = (mode: QuotaVisibilityMode) => {
+    setVisibilityMode(mode);
+    if (mode !== "active_only") {
+      setShowEmptyBuckets(false);
+    }
+    try {
+      window.localStorage.setItem(STORAGE_VISIBILITY_KEY, mode);
+    } catch {}
+  };
 
   const fetchOverview = useCallback(
     async (refresh: boolean, trigger: RefreshTrigger) => {
@@ -390,13 +435,14 @@ export default function AgentQuotaPanel({
             t("已在「{{name}}」启动官方远程更新", { name: peer.device_name }),
         );
       } else if (first.outcome === "offline_queued") {
-        toast.notice(t("已排队等待「{{name}}」上线后自动执行官方更新", { name: peer.device_name }));
+        toast.notice(
+          t("已排队等待「{{name}}」上线后自动执行官方更新", { name: peer.device_name }),
+        );
       } else if (first.outcome === "failed" || first.outcome === "rejected_not_trusted") {
         toast.error(first.detail || t("远程更新失败：{{outcome}}", { outcome: first.outcome }));
       } else {
         toast.notice(
-          first.detail ||
-            t("版本更新结果：{{outcome}}", { outcome: first.outcome }),
+          first.detail || t("版本更新结果：{{outcome}}", { outcome: first.outcome }),
         );
       }
       await fetchOverview(false, "cached_only");
@@ -430,12 +476,9 @@ export default function AgentQuotaPanel({
     () => groupQuotaSnapshots(overview?.snapshots ?? [], groupBy),
     [overview?.snapshots, groupBy],
   );
-  const displayBuckets = useMemo(
-    () =>
-      groupBy === "device"
-        ? orderDeviceBucketsForDisplay(groupedBuckets)
-        : groupedBuckets,
-    [groupedBuckets, groupBy],
+  const orderedView = useMemo(
+    () => buildOrderedQuotaView(groupedBuckets, visibilityMode),
+    [groupedBuckets, visibilityMode],
   );
   const peerDetails = useMemo(
     () => summarizePeerProbeDetails(overview?.peers ?? []),
@@ -454,22 +497,6 @@ export default function AgentQuotaPanel({
       peerDetails.disabledCount > 0 ||
       peerDetails.legacyCount > 0 ||
       peerDetails.notPairedCount > 0);
-  const localDeviceBucket = useMemo(
-    () =>
-      groupBy === "device"
-        ? displayBuckets.find((b) => b.isLocal) ?? null
-        : null,
-    [displayBuckets, groupBy],
-  );
-  const hasActiveRemoteBucket = useMemo(
-    () =>
-      groupBy === "device" &&
-      displayBuckets.some((b) => !b.isLocal && bucketHasActiveQuota(b.items)),
-    [displayBuckets, groupBy],
-  );
-  const localHasActiveQuota = localDeviceBucket
-    ? bucketHasActiveQuota(localDeviceBucket.items)
-    : false;
 
   const badge = moduleStateBadge(mod);
   const agyAuthorized =
@@ -481,49 +508,75 @@ export default function AgentQuotaPanel({
     Math.round((overview?.config.auto_refresh_interval_secs ?? 900) / 60),
   );
 
+  const renderCard = (snap: QuotaOverview["snapshots"][number], compactInactive: boolean) => {
+    const peerMeta = peerByEndpoint.get(snap.endpoint_id);
+    const canRemoteManage = Boolean(peerMeta?.can_remote_manage);
+    return (
+      <QuotaCard
+        key={`${snap.endpoint_id}:${snap.agent_kind}`}
+        snapshot={snap}
+        nowSecs={nowSecs}
+        showDeviceHeader={groupBy === "agent"}
+        displayMode={displayMode}
+        compactInactive={compactInactive}
+        busy={
+          mutating ||
+          refreshing ||
+          batchEnabling ||
+          busyPeerId === snap.endpoint_id
+        }
+        canRemoteManage={canRemoteManage}
+        onResetBreaker={(p) =>
+          snap.is_local
+            ? void handleResetBreaker(p)
+            : void handleRemoteResetBreaker(snap.endpoint_id, p)
+        }
+        onAuthorizeTier1={(provider) => {
+          if (snap.is_local) {
+            setConfirmTier1(provider);
+          } else {
+            setConfirmRemoteTier1({
+              endpointId: snap.endpoint_id,
+              deviceName: snap.device_name,
+              provider,
+            });
+          }
+        }}
+        onInstallClaudeStatusline={() =>
+          void handleInstallClaudeStatusline(
+            snap.is_local ? null : snap.endpoint_id,
+            snap.device_name,
+          )
+        }
+        onOpenClaudeGuide={() => setShowSettingsAndGuide(true)}
+      />
+    );
+  };
+
   return (
-    <div className="mx-auto flex w-full max-w-5xl flex-col gap-4 p-4 sm:p-6">
-      {/* 顶部总览栏与分组/刷新控制 */}
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-3.5 p-4 sm:p-5">
+      {/* 顶部总览栏与分组 / 剩余优先 / 空项过滤开关 */}
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader className="px-4 py-3 pb-2.5">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex min-w-0 items-start gap-3">
-              <div className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border bg-muted-surface">
-                <Gauge className="size-5" />
+            <div className="flex min-w-0 items-start gap-2.5">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-muted-surface">
+                <Gauge className="size-4.5" />
               </div>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <CardTitle className="text-base">{tr(mod.name)}</CardTitle>
                   <Badge variant={badge.variant}>{badge.label}</Badge>
                 </div>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                   {t(
-                    "集中查看本机与可连通受信设备上的 AI Agent 5 小时限额与周限。默认仅被动读取本机静态文件，绝不读取或传输 OAuth 令牌。",
+                    "统一汇总本机与跨机 P2PCLI 设备的订阅窗口、预算、积分与 Token 用量（默认剩余优先、零凭据抓取）。",
                   )}
                 </p>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-lg border border-border bg-muted-surface/50 p-0.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={groupBy === "device" ? "secondary" : "ghost"}
-                  onPress={() => setGroupBy("device")}
-                >
-                  {t("按机器")}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={groupBy === "agent" ? "secondary" : "ghost"}
-                  onPress={() => setGroupBy("agent")}
-                >
-                  {t("按 Agent 品牌")}
-                </Button>
-              </div>
-
               <Button
                 type="button"
                 size="sm"
@@ -556,54 +609,100 @@ export default function AgentQuotaPanel({
           </div>
         </CardHeader>
 
-        <CardContent className="border-t border-border/60 pt-3 text-xs text-muted-foreground">
+        <CardContent className="flex flex-col gap-2.5 border-t border-border/60 px-4 py-2.5 text-xs text-muted-foreground">
+          {/* 紧凑视图控制条：分组方式 + 剩余/已用视角 + 空项过滤三态开关 */}
           <div className="flex w-full flex-row flex-wrap items-center gap-2">
-            <Badge variant="secondary" className="gap-1">
-              <ShieldCheck className="size-3 text-emerald-500" aria-hidden="true" />
-              {t("Tier-2 红线生效：零凭据抓取")}
-            </Badge>
-            {overview && (
-              <>
+            <div className="inline-flex rounded-lg border border-border bg-muted-surface/50 p-0.5">
+              <Button
+                type="button"
+                size="sm"
+                variant={groupBy === "device" ? "secondary" : "ghost"}
+                onPress={() => setGroupBy("device")}
+              >
+                {t("按机器")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={groupBy === "agent" ? "secondary" : "ghost"}
+                onPress={() => setGroupBy("agent")}
+              >
+                {t("按 Agent 品牌")}
+              </Button>
+            </div>
+
+            <div
+              className="inline-flex rounded-lg border border-border bg-muted-surface/50 p-0.5"
+              aria-label={t("配额数值优先显示方式")}
+            >
+              <Button
+                type="button"
+                size="sm"
+                variant={displayMode === "remaining_first" ? "secondary" : "ghost"}
+                onPress={() => updateDisplayMode("remaining_first")}
+              >
+                {t("剩余优先")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={displayMode === "used_first" ? "secondary" : "ghost"}
+                onPress={() => updateDisplayMode("used_first")}
+              >
+                {t("已用优先")}
+              </Button>
+            </div>
+
+            <div
+              className="inline-flex rounded-lg border border-border bg-muted-surface/50 p-0.5"
+              aria-label={t("无数据项显示策略")}
+            >
+              <Button
+                type="button"
+                size="sm"
+                variant={visibilityMode === "active_only" ? "secondary" : "ghost"}
+                onPress={() => updateVisibilityMode("active_only")}
+              >
+                <EyeOff data-icon="inline-start" />
+                {t("仅有效")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={visibilityMode === "dim_inactive" ? "secondary" : "ghost"}
+                onPress={() => updateVisibilityMode("dim_inactive")}
+              >
+                {t("淡化置后")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={visibilityMode === "all" ? "secondary" : "ghost"}
+                onPress={() => updateVisibilityMode("all")}
+              >
+                <Eye data-icon="inline-start" />
+                {t("全部")}
+              </Button>
+            </div>
+
+            <div className="ml-auto flex flex-row flex-wrap items-center gap-1.5">
+              <Badge variant="secondary" className="gap-1">
+                <ShieldCheck className="size-3 text-emerald-500" aria-hidden="true" />
+                {t("有效 {{active}} 项", { active: orderedView.totalActiveCards })}
+              </Badge>
+              {orderedView.totalInactiveCards > 0 && (
                 <Badge variant="outline">
-                  {t("已连通远端：{{count}} 台", { count: peerDetails.okCount })}
+                  {t("无数据 {{inactive}} 项", {
+                    inactive: orderedView.totalInactiveCards,
+                  })}
                 </Badge>
-                {peerDetails.disabledCount > 0 && (
-                  <Badge variant="warning">
-                    {t("未启用模块：{{count}} 台", {
-                      count: peerDetails.disabledCount,
-                    })}
-                  </Badge>
-                )}
-                {peerDetails.legacyCount > 0 && (
-                  <Badge variant="outline">
-                    {t("旧版未支持：{{count}} 台", {
-                      count: peerDetails.legacyCount,
-                    })}
-                  </Badge>
-                )}
-                {peerDetails.notPairedCount > 0 && (
-                  <Badge variant="outline">
-                    {t("未配对：{{count}} 台", {
-                      count: peerDetails.notPairedCount,
-                    })}
-                  </Badge>
-                )}
-                {peerDetails.offlineCount > 0 && (
-                  <Badge variant="outline">
-                    {t("离线设备：{{count}} 台", {
-                      count: peerDetails.offlineCount,
-                    })}
-                  </Badge>
-                )}
-              </>
-            )}
-            <span className="ml-auto text-[11px]">
-              {autoRefreshEnabled
-                ? t("前景低频刷新：每 {{mins}} 分钟（+0～180s 抖动）", {
-                    mins: currentIntervalMins,
-                  })
-                : t("默认策略：仅手动刷新 + 打开时沿用缓存")}
-            </span>
+              )}
+              {overview && (
+                <Badge variant="outline">
+                  {t("远端已连通 {{count}} 台", { count: peerDetails.okCount })}
+                </Badge>
+              )}
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -618,7 +717,7 @@ export default function AgentQuotaPanel({
 
       {/* 可展开的安全护栏设置与 Claude Code statusLine 一键指引 */}
       {showSettingsAndGuide && (
-        <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-3.5">
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="flex items-center gap-2 text-sm">
@@ -626,7 +725,7 @@ export default function AgentQuotaPanel({
                 {t("Tier-1 官方 CLI 探针授权与防封号频控")}
               </CardTitle>
             </CardHeader>
-            <CardContent className="flex flex-col gap-4">
+            <CardContent className="flex flex-col gap-3.5">
               <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted-surface/40 p-3.5">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -823,10 +922,10 @@ export default function AgentQuotaPanel({
         </div>
       )}
 
-      {/* 远端设备配额接入状态：清晰展示未启用、旧版、离线及一键远程开启 */}
+      {/* 远端设备配额接入状态：全员接入时自动收起为一行，避免挤占首屏 */}
       {overview && overview.peers.length > 0 && (
         <Card>
-          <CardHeader className="pb-2.5">
+          <CardHeader className="px-4 py-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <CardTitle className="text-sm">
@@ -835,6 +934,21 @@ export default function AgentQuotaPanel({
                 <Badge variant="secondary" className="text-[11px]">
                   {t("共 {{count}} 台", { count: overview.peers.length })}
                 </Badge>
+                {peerDetails.disabledCount > 0 && (
+                  <Badge variant="warning" className="text-[11px]">
+                    {t("未启用模块：{{count}} 台", { count: peerDetails.disabledCount })}
+                  </Badge>
+                )}
+                {peerDetails.legacyCount > 0 && (
+                  <Badge variant="outline" className="text-[11px]">
+                    {t("旧版未支持：{{count}} 台", { count: peerDetails.legacyCount })}
+                  </Badge>
+                )}
+                {peerDetails.offlineCount > 0 && (
+                  <Badge variant="outline" className="text-[11px]">
+                    {t("离线设备：{{count}} 台", { count: peerDetails.offlineCount })}
+                  </Badge>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {peerDetails.remoteManageableDisabledCount > 0 && (
@@ -871,13 +985,13 @@ export default function AgentQuotaPanel({
           </CardHeader>
 
           {peersExpanded && (
-            <CardContent className="flex flex-col gap-2 pt-0">
+            <CardContent className="flex flex-col gap-2 px-4 pb-3 pt-0">
               {overview.peers.map((peer) => {
                 const peerBusy = busyPeerId === peer.endpoint_id || batchEnabling;
                 return (
                   <div
                     key={peer.endpoint_id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted-surface/40 px-3 py-2.5"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted-surface/40 px-3 py-2"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -904,7 +1018,10 @@ export default function AgentQuotaPanel({
                           </Badge>
                         )}
                         {peer.remote_version ? (
-                          <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
+                          <Badge
+                            variant="secondary"
+                            className="px-1.5 py-0 font-mono text-[10px]"
+                          >
                             {`v${peer.remote_version}`}
                           </Badge>
                         ) : (
@@ -938,7 +1055,7 @@ export default function AgentQuotaPanel({
                           </Badge>
                         )}
                       </div>
-                      <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
                         {peer.state === "ok"
                           ? peer.tier1_antigravity_authorized
                             ? t("已同步实时/缓存配额快照（含 Antigravity 探针授权）")
@@ -1052,75 +1169,45 @@ export default function AgentQuotaPanel({
           {t("正在采集本机与可连通受信设备配额快照…")}
         </div>
       ) : (
-        <div className="flex flex-col gap-5">
-          {groupBy === "device" &&
-            localDeviceBucket &&
-            !localHasActiveQuota &&
-            !hasActiveRemoteBucket &&
-            (overview?.peers.length ?? 0) > 0 && (
-              <Alert>
-                <AlertTriangle className="size-4" />
-                <AlertTitle>
-                  {t("当前设备与在线远端均未产生可展示的 AI 配额")}
-                </AlertTitle>
-                <AlertDescription className="text-xs">
-                  {t(
-                    "本机暂未检测到活跃 AI 配额（未安装对应工具或仅有过期记录）。请在上方「远端设备配额接入状态」一键开启受信设备，或先更新旧版远端至最新 Canary。",
-                  )}
-                </AlertDescription>
-              </Alert>
-            )}
+        <div className="flex flex-col gap-4">
+          {orderedView.totalActiveCards === 0 && (overview?.peers.length ?? 0) > 0 && (
+            <Alert>
+              <AlertTriangle className="size-4" />
+              <AlertTitle>{t("当前设备与在线远端均未产生可展示的 AI 配额")}</AlertTitle>
+              <AlertDescription className="text-xs">
+                {t(
+                  "本机暂未检测到活跃 AI 配额（未安装对应工具或仅有过期记录）。请在上方「远端设备配额接入状态」一键开启受信设备，或先更新旧版远端至最新 Canary。",
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
 
-          {displayBuckets.map((bucket) => {
-            const bucketActive = bucketHasActiveQuota(bucket.items);
-            const collapseEmptyLocal =
-              groupBy === "device" &&
-              Boolean(bucket.isLocal) &&
-              !bucketActive &&
-              hasActiveRemoteBucket &&
-              !expandEmptyLocal;
-
-            if (collapseEmptyLocal) {
-              return (
-                <div
-                  key={bucket.key}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-muted-surface/30 px-3.5 py-2.5 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Laptop className="size-4 text-muted-foreground" aria-hidden="true" />
-                    <span className="font-medium text-foreground">{bucket.title}</span>
-                    <Badge variant="secondary" className="text-[11px]">
-                      {t("当前设备")}
-                    </Badge>
-                    <span className="text-muted-foreground">
-                      {t("本机未检测到活跃 AI 配额（已折叠 {{count}} 项空闲/过期状态）", {
-                        count: bucket.items.length,
-                      })}
-                    </span>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onPress={() => setExpandEmptyLocal(true)}
-                  >
-                    {t("展开本机 {{count}} 项", { count: bucket.items.length })}
-                    <ChevronDown className="ml-1 size-3.5" />
-                  </Button>
-                </div>
-              );
-            }
+          {orderedView.visibleBuckets.map((bucket) => {
+            const bucketExpanded = Boolean(expandedBucketKeys[bucket.key]);
+            const isDimEmptyBucket =
+              visibilityMode === "dim_inactive" && bucket.activeItems.length === 0;
+            const showInactiveInline =
+              visibilityMode === "all" ||
+              visibilityMode === "dim_inactive" ||
+              bucket.activeItems.length === 0 ||
+              bucketExpanded;
+            const inactiveDimmed = visibilityMode === "dim_inactive";
 
             return (
-              <section key={bucket.key} className="flex flex-col gap-2.5">
+              <section
+                key={bucket.key}
+                className={`flex flex-col gap-2 ${isDimEmptyBucket ? "opacity-75" : ""}`}
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     {groupBy === "device" ? (
                       <Laptop className="size-4 text-muted-foreground" aria-hidden="true" />
+                    ) : bucket.agentKind ? (
+                      <AgentIcon kind={bucket.agentKind} className="size-4" />
                     ) : null}
                     <h3 className="text-sm font-semibold text-foreground">{bucket.title}</h3>
                     {bucket.isLocal && (
-                      <Badge variant="secondary" className="text-[11px]">
+                      <Badge variant="secondary" className="text-[10px]">
                         {t("当前设备")}
                       </Badge>
                     )}
@@ -1129,103 +1216,162 @@ export default function AgentQuotaPanel({
                         {bucket.subtitle}
                       </span>
                     )}
+                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                      {t("{{active}} 项有效", { active: bucket.activeItems.length })}
+                    </Badge>
                   </div>
-                  {groupBy === "device" &&
-                    bucket.isLocal &&
-                    !bucketActive &&
-                    hasActiveRemoteBucket && (
+
+                  {visibilityMode === "active_only" &&
+                    bucket.activeItems.length > 0 &&
+                    bucket.inactiveItems.length > 0 && (
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
-                        onPress={() => setExpandEmptyLocal(false)}
+                        onPress={() =>
+                          setExpandedBucketKeys((prev) => ({
+                            ...prev,
+                            [bucket.key]: !prev[bucket.key],
+                          }))
+                        }
                       >
-                        {t("折叠空本机项")}
-                        <ChevronUp className="ml-1 size-3.5" />
+                        {bucketExpanded
+                          ? t("收起 {{count}} 项无数据", {
+                              count: bucket.inactiveItems.length,
+                            })
+                          : t("展开 {{count}} 项无数据", {
+                              count: bucket.inactiveItems.length,
+                            })}
+                        {bucketExpanded ? (
+                          <ChevronUp className="ml-1 size-3.5" />
+                        ) : (
+                          <ChevronDown className="ml-1 size-3.5" />
+                        )}
                       </Button>
                     )}
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                  {bucket.items.map((snap) => {
-                    const peerMeta = peerByEndpoint.get(snap.endpoint_id);
-                    const canRemoteManage = Boolean(peerMeta?.can_remote_manage);
-                    return (
-                      <QuotaCard
-                        key={`${snap.endpoint_id}:${snap.agent_kind}`}
-                        snapshot={snap}
-                        nowSecs={nowSecs}
-                        showDeviceHeader={groupBy === "agent"}
-                        busy={
-                          mutating ||
-                          refreshing ||
-                          batchEnabling ||
-                          busyPeerId === snap.endpoint_id
-                        }
-                        canRemoteManage={canRemoteManage}
-                        onResetBreaker={(p) =>
-                          snap.is_local
-                            ? void handleResetBreaker(p)
-                            : void handleRemoteResetBreaker(snap.endpoint_id, p)
-                        }
-                        onAuthorizeTier1={(provider) => {
-                          if (snap.is_local) {
-                            setConfirmTier1(provider);
-                          } else {
-                            setConfirmRemoteTier1({
-                              endpointId: snap.endpoint_id,
-                              deviceName: snap.device_name,
-                              provider,
-                            });
-                          }
-                        }}
-                        onInstallClaudeStatusline={() =>
-                          void handleInstallClaudeStatusline(
-                            snap.is_local ? null : snap.endpoint_id,
-                            snap.device_name,
-                          )
-                        }
-                        onOpenClaudeGuide={() => setShowSettingsAndGuide(true)}
-                      />
-                    );
-                  })}
-                </div>
+                {bucket.activeItems.length > 0 && (
+                  <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+                    {bucket.activeItems.map((snap) => renderCard(snap, false))}
+                  </div>
+                )}
+
+                {bucket.inactiveItems.length > 0 &&
+                  (showInactiveInline ? (
+                    <div
+                      className={
+                        inactiveDimmed
+                          ? "grid grid-cols-1 gap-2 lg:grid-cols-2"
+                          : "grid grid-cols-1 gap-2.5 lg:grid-cols-2"
+                      }
+                    >
+                      {bucket.inactiveItems.map((snap) =>
+                        renderCard(snap, inactiveDimmed || bucketExpanded),
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-dashed border-border/70 bg-muted-surface/20 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                      <span>{t("已隐藏无数据项：")}</span>
+                      {bucket.inactiveItems.map((snap) => (
+                        <span
+                          key={`${snap.endpoint_id}:${snap.agent_kind}`}
+                          className="rounded bg-muted-surface/80 px-1.5 py-0.5 text-[10px]"
+                        >
+                          {groupBy === "agent" ? snap.device_name : snap.agent_name}（
+                          {shortAvailabilityTag(snap)}）
+                        </span>
+                      ))}
+                    </div>
+                  ))}
               </section>
             );
           })}
+
+          {/* 仅有效模式下：完全无数据的空机器 / 空 Agent 分组收拢在底部一行，一键展开 */}
+          {orderedView.hiddenEmptyBuckets.length > 0 && (
+            <div className="flex flex-col gap-2.5 rounded-lg border border-dashed border-border bg-muted-surface/25 px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+                  <EyeOff className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {t("已折叠 {{count}} 个暂无有效数据的分组：", {
+                      count: orderedView.hiddenEmptyBuckets.length,
+                    })}
+                  </span>
+                  {orderedView.hiddenEmptyBuckets.map((b) => (
+                    <Badge key={b.key} variant="outline" className="px-1.5 py-0 text-[10px]">
+                      {b.title}
+                    </Badge>
+                  ))}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onPress={() => setShowEmptyBuckets((v) => !v)}
+                >
+                  {showEmptyBuckets ? t("收起空分组") : t("展开空分组")}
+                  {showEmptyBuckets ? (
+                    <ChevronUp className="ml-1 size-3.5" />
+                  ) : (
+                    <ChevronDown className="ml-1 size-3.5" />
+                  )}
+                </Button>
+              </div>
+
+              {showEmptyBuckets && (
+                <div className="flex flex-col gap-3 border-t border-border/60 pt-2.5">
+                  {orderedView.hiddenEmptyBuckets.map((bucket) => (
+                    <div key={bucket.key} className="flex flex-col gap-1.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                        {groupBy === "device" ? (
+                          <Laptop className="size-3.5" aria-hidden="true" />
+                        ) : bucket.agentKind ? (
+                          <AgentIcon kind={bucket.agentKind} className="size-3.5" />
+                        ) : null}
+                        <span>{bucket.title}</span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+                        {bucket.inactiveItems.map((snap) => renderCard(snap, true))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
-      {/* 命令行等效操作与模块宿主控制 */}
+      {/* 底部模块宿主控制（命令行示例默认折叠，保持首屏精炼） */}
       <Card>
-        <CardContent className="flex flex-col gap-3 pt-4">
-          <div className="rounded-lg border border-border bg-muted-surface/40 p-3">
-            <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <Terminal className="size-3.5" />
-              {t("纯命令行等效操作")}
-            </div>
-            <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-foreground">
-              {[
-                "p2pcli quota list --all --json",
-                "p2pcli quota list --all --refresh",
-                "p2pcli quota allow antigravity",
-                "p2pcli quota allow codex",
-                "p2pcli quota setup claude",
-                "p2pcli quota remote enable <device>",
-                "p2pcli quota remote allow <device> antigravity",
-                "p2pcli quota remote setup-claude <device>",
-                "p2pcli quota guide claude",
-              ].join("\n")}
-            </pre>
-          </div>
-
+        <CardContent className="flex flex-col gap-2.5 px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span>
-              {t("本机模块数据：{{size}}", {
-                size: mod.data_exists ? formatSize(mod.data_bytes) : t("未创建"),
-              })}
-            </span>
             <div className="flex flex-wrap items-center gap-2">
+              <span>
+                {t("本机模块数据：{{size}}", {
+                  size: mod.data_exists ? formatSize(mod.data_bytes) : t("未创建"),
+                })}
+              </span>
+              <span className="text-[11px]">
+                {autoRefreshEnabled
+                  ? t("前景低频刷新：每 {{mins}} 分钟（+0～180s 抖动）", {
+                      mins: currentIntervalMins,
+                    })
+                  : t("默认策略：仅手动刷新 + 打开时沿用缓存")}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onPress={() => setShowCliHelp((v) => !v)}
+              >
+                <Terminal data-icon="inline-start" />
+                {showCliHelp ? t("收起 CLI 命令") : t("CLI 等效命令")}
+              </Button>
               <Button type="button" variant="outline" size="sm" onPress={onOpenSettings}>
                 <Settings2 data-icon="inline-start" />
                 {t("前往模块设置")}
@@ -1252,6 +1398,28 @@ export default function AgentQuotaPanel({
               </Button>
             </div>
           </div>
+
+          {showCliHelp && (
+            <div className="rounded-lg border border-border bg-muted-surface/40 p-3">
+              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <Terminal className="size-3.5" />
+                {t("纯命令行等效操作")}
+              </div>
+              <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-foreground">
+                {[
+                  "p2pcli-canary quota list --all --active-only",
+                  "p2pcli-canary quota list --all --refresh --json",
+                  "p2pcli-canary quota allow antigravity",
+                  "p2pcli-canary quota allow codex",
+                  "p2pcli-canary quota setup claude",
+                  "p2pcli-canary quota remote enable <device>",
+                  "p2pcli-canary quota remote allow <device> antigravity",
+                  "p2pcli-canary quota remote setup-claude <device>",
+                  "p2pcli-canary quota guide claude",
+                ].join("\n")}
+              </pre>
+            </div>
+          )}
         </CardContent>
       </Card>
 

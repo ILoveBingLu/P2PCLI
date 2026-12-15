@@ -250,6 +250,38 @@ impl ExternalSyncService {
         self.modules.is_enabled(EXTERNAL_SYNC_MODULE_ID) && self.is_device_revoked(endpoint_id)
     }
 
+    /// 当「外置加密同步与二次验证」已启用、本机持有同 Vault 有效入组证书、且开启了
+    /// `auto_allow_enrolled_peers` 时，对持有同 Vault 有效未撤销证书且未被拒绝的同组成员放行免密直连。
+    pub fn is_enrolled_auto_trusted(&self, endpoint_id: &str) -> bool {
+        if !self.modules.is_enabled(EXTERNAL_SYNC_MODULE_ID) {
+            return false;
+        }
+        if self.is_device_revoked(endpoint_id) {
+            return false;
+        }
+        let (auto_allow, denied, local_vault_id) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.auto_allow_enrolled_peers,
+                st.denied_peers.contains(endpoint_id),
+                st.local_cert.as_ref().map(|c| c.vault_id.clone()),
+            )
+        };
+        if !auto_allow || denied {
+            return false;
+        }
+        let Some(local_vault_id) = local_vault_id else {
+            return false;
+        };
+        let v = self.vault.lock().unwrap();
+        if v.revocations.contains_key(endpoint_id) {
+            return false;
+        }
+        v.certs
+            .get(endpoint_id)
+            .is_some_and(|cert| cert.vault_id == local_vault_id)
+    }
+
     pub fn allowed_peer_ids(&self) -> Vec<String> {
         if !self.modules.is_enabled(EXTERNAL_SYNC_MODULE_ID) {
             return Vec::new();
@@ -839,12 +871,32 @@ impl ExternalSyncService {
                 st.auto_allow_enrolled_peers = prefs.auto_allow_enrolled_peers;
             }
             if st.auto_allow_enrolled_peers {
-                for ep in merged.valid_certs.keys() {
+                for (ep, cert) in &merged.valid_certs {
                     if ep != &self_ep
                         && !merged.revoked_devices.contains_key(ep)
                         && !st.denied_peers.contains(ep)
                     {
                         st.allowed_peers.insert(ep.clone());
+                        if let Ok(id) = ep.parse::<EndpointId>()
+                            && !self.trust.contains(&id)
+                        {
+                            let platform = merged
+                                .recent
+                                .get(ep)
+                                .map(|(r, _)| r.platform.as_str())
+                                .or_else(|| {
+                                    self.paired.get(ep).map(|_| "")
+                                })
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or("unknown");
+                            let name = if cert.subject_name.trim().is_empty() {
+                                ep.chars().take(8).collect::<String>()
+                            } else {
+                                cert.subject_name.clone()
+                            };
+                            let _ = self.trust.add(&id, &name, platform);
+                            applied_trust += 1;
+                        }
                     }
                 }
             }
@@ -1412,12 +1464,24 @@ impl ExternalSyncService {
             if enabled {
                 let self_ep = self.local_endpoint_id_opt().unwrap_or_default();
                 let v = self.vault.lock().unwrap();
-                for ep in v.certs.keys() {
+                for (ep, cert) in &v.certs {
                     if ep != &self_ep
                         && !v.revocations.contains_key(ep)
                         && !st.denied_peers.contains(ep)
                     {
                         st.allowed_peers.insert(ep.clone());
+                        if let Ok(id) = ep.parse::<EndpointId>()
+                            && !self.trust.contains(&id)
+                        {
+                            let platform = self
+                                .recent
+                                .list()
+                                .into_iter()
+                                .find(|d| d.endpoint_id == *ep)
+                                .map(|d| d.platform)
+                                .unwrap_or_else(|| "unknown".into());
+                            let _ = self.trust.add(&id, &cert.subject_name, &platform);
+                        }
                     }
                 }
             }

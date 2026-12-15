@@ -2758,11 +2758,16 @@ impl Node {
         };
         let remote = match connected {
             Ok(remote) => Arc::new(remote),
-            Err(ConnectError::Rejected(RejectCode::NeedPassword | RejectCode::BadPassword)) => bail!(
-                "需要 {} 的配对密码：它没有连接过本机，本机也没连过它，请运行 `p2pcli connect <设备码或口令> -p <配对密码>`（或在 P2PCLI 里连一次并输入配对密码）。\
-                 连接是单向授权的：只有它连过本机、或本机连过它，另一边才能靠“点允许”连上，不需要密码",
-                device.name
-            ),
+            Err(ConnectError::Rejected(RejectCode::NeedPassword | RejectCode::BadPassword)) => {
+                let channel_hint =
+                    sibling_channel_pair_hint(&self.config.data_dir, &device.endpoint_id)
+                        .unwrap_or_default();
+                bail!(
+                    "需要 {} 的配对密码：它没有连接过本机，本机也没连过它，请运行 `p2pcli connect <设备码或口令> -p <配对密码>`（或在 P2PCLI 里连一次并输入配对密码）。\
+                     连接是单向授权的：只有它连过本机、或本机连过它，另一边才能靠“点允许”连上，不需要密码{channel_hint}",
+                    device.name
+                );
+            }
             Err(ConnectError::Rejected(code)) => bail!("{}（{}）", code.describe(), device.name),
             Err(ConnectError::Other(e)) => return Err(e),
         };
@@ -3153,4 +3158,91 @@ fn spawn_punch_handler(
             });
         }
     });
+}
+
+fn dir_has_paired_record(dir: &std::path::Path, endpoint_id: &str) -> bool {
+    for file in ["paired.json", "trusted.json", "saved_passwords.json"] {
+        let path = dir.join(file);
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes)
+            && map.contains_key(endpoint_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 当在某发布通道（正式版 / Canary）中遭遇“需要配对密码”时，检查同机并存的另一通道数据目录：
+/// 若目标设备已在兄弟通道中配对或保存过密码，返回明确的通道错位排查提示。
+pub(crate) fn sibling_channel_pair_hint(
+    current_data_dir: &std::path::Path,
+    endpoint_id: &str,
+) -> Option<String> {
+    let dir_name = current_data_dir.file_name().and_then(|n| n.to_str())?;
+    let stable_id = crate::channel::app_identifier(crate::channel::ReleaseChannel::Stable);
+    let canary_id = crate::channel::app_identifier(crate::channel::ReleaseChannel::Canary);
+
+    let (current_label, sibling_label, sibling_dir, suggested_cmd) = if dir_name == stable_id {
+        (
+            "正式版",
+            "Canary",
+            current_data_dir.with_file_name(canary_id),
+            "`p2pcli-canary` 或 `p2pcli --channel canary`",
+        )
+    } else if dir_name == canary_id {
+        (
+            "Canary",
+            "正式版",
+            current_data_dir.with_file_name(stable_id),
+            "`p2pcli --channel stable`",
+        )
+    } else {
+        return None;
+    };
+
+    if !dir_has_paired_record(&sibling_dir, endpoint_id) {
+        return None;
+    }
+
+    Some(format!(
+        "\n提示：当前命令行连接的是{current_label}通道，但检测到该设备已在同机并存的 {sibling_label} 通道完成配对；请改用 {suggested_cmd} 重试。"
+    ))
+}
+
+#[cfg(test)]
+mod sibling_channel_hint_tests {
+    use super::*;
+
+    #[test]
+    fn sibling_channel_hint_detects_peer_paired_in_canary() {
+        let base = std::env::temp_dir().join(format!(
+            "p2pcli-sibling-hint-{}-{}",
+            std::process::id(),
+            crate::store::now_secs()
+        ));
+        let stable_dir = base.join(crate::channel::app_identifier(
+            crate::channel::ReleaseChannel::Stable,
+        ));
+        let canary_dir = base.join(crate::channel::app_identifier(
+            crate::channel::ReleaseChannel::Canary,
+        ));
+        std::fs::create_dir_all(&stable_dir).unwrap();
+        std::fs::create_dir_all(&canary_dir).unwrap();
+
+        let ep = "5b12858859d1cd5beb7c4762360f83aab02d27f645ffb3380fdf56b6a0dfbb4e";
+        assert!(sibling_channel_pair_hint(&stable_dir, ep).is_none());
+
+        std::fs::write(
+            canary_dir.join("paired.json"),
+            format!(r#"{{"{ep}":{{"name":"Mac1","platform":"macos","added_at":1}}}}"#),
+        )
+        .unwrap();
+
+        let hint = sibling_channel_pair_hint(&stable_dir, ep).expect("should detect canary pairing");
+        assert!(hint.contains("Canary"));
+        assert!(hint.contains("--channel canary"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

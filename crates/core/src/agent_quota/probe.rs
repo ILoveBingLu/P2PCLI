@@ -643,6 +643,7 @@ pub enum ProbeParseOutcome {
     Ok {
         windows: Vec<QuotaWindowEntry>,
         collected_at: u64,
+        models: Vec<String>,
     },
     Tripped403 {
         reason_code: &'static str,
@@ -685,9 +686,11 @@ pub fn parse_agy_usage_output(out: &CliExecOutput, now: u64) -> ProbeParseOutcom
             && (status_str.is_empty() || status_str.eq_ignore_ascii_case("success"))
             && let Some(windows) = extract_agy_windows(&value, now)
         {
+            let models = extract_agy_models(&value);
             return ProbeParseOutcome::Ok {
                 windows,
                 collected_at: now,
+                models,
             };
         }
 
@@ -763,6 +766,7 @@ pub fn parse_codex_rate_limits_output(out: &CliExecOutput, now: u64) -> ProbePar
                 return ProbeParseOutcome::Ok {
                     windows,
                     collected_at: now,
+                    models: Vec::new(),
                 };
             }
             return ProbeParseOutcome::Error {
@@ -923,6 +927,37 @@ fn extract_agy_windows(value: &serde_json::Value, now: u64) -> Option<Vec<QuotaW
     }
 
     (!windows.is_empty()).then_some(windows)
+}
+
+fn extract_agy_models(value: &serde_json::Value) -> Vec<String> {
+    let Some(groups) = value
+        .pointer("/command/data/groups")
+        .or_else(|| value.pointer("/data/groups"))
+        .or_else(|| value.get("groups"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for group in groups {
+        let Some(desc) = group.get("description").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let list_part = desc
+            .split_once(':')
+            .map(|(_, rhs)| rhs)
+            .unwrap_or(desc);
+        for item in list_part.split(',') {
+            let clean = item.trim();
+            if !clean.is_empty() && !models.iter().any(|m: &String| m == clean) {
+                models.push(clean.to_string());
+                if models.len() >= 8 {
+                    return models;
+                }
+            }
+        }
+    }
+    models
 }
 
 fn extract_json_error_text(value: &serde_json::Value) -> String {
