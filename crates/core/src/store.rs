@@ -153,6 +153,9 @@ pub struct RecentStore {
     /// 设备壁纸小图：wallpapers/<公钥>.jpg，标记记在 wallpapers/index.json
     wallpapers_dir: PathBuf,
     wallpapers: Mutex<BTreeMap<String, String>>,
+    /// 设备大概在哪个城市（对方告诉本机的），设备地图用；对方离线了也还画在上次的位置
+    locations_path: PathBuf,
+    locations: Mutex<BTreeMap<String, crate::rendezvous::GeoLoc>>,
 }
 
 impl RecentStore {
@@ -175,6 +178,8 @@ impl RecentStore {
         let remarks = load_json(&remarks_path);
         let wallpapers_dir = data_dir.join("wallpapers");
         let wallpapers = load_json(&wallpapers_dir.join("index.json"));
+        let locations_path = data_dir.join("locations.json");
+        let locations = load_json(&locations_path);
         Self {
             path,
             map: Mutex::new(map),
@@ -187,6 +192,8 @@ impl RecentStore {
             sessions_written: Mutex::new(0),
             wallpapers_dir,
             wallpapers: Mutex::new(wallpapers),
+            locations_path,
+            locations: Mutex::new(locations),
         }
     }
 
@@ -214,6 +221,7 @@ impl RecentStore {
             self.forget_password(&dev.endpoint_id)?;
             self.forget_sessions(&dev.endpoint_id)?;
             self.clear_wallpaper(&dev.endpoint_id)?;
+            self.save_location(&dev.endpoint_id, None)?;
             let mut remarks = self.remarks.lock().unwrap();
             if remarks.remove(&dev.endpoint_id).is_some() {
                 write_private(&self.remarks_path, &serde_json::to_vec_pretty(&*remarks)?)?;
@@ -263,6 +271,24 @@ impl RecentStore {
         let mut map = self.wallpapers.lock().unwrap();
         map.insert(endpoint_id.to_string(), tag.to_string());
         write_private(&self.wallpapers_dir.join("index.json"), &serde_json::to_vec_pretty(&*map)?)
+    }
+
+    /// 记住的这台设备的位置
+    pub fn location(&self, endpoint_id: &str) -> Option<crate::rendezvous::GeoLoc> {
+        self.locations.lock().unwrap().get(endpoint_id).cloned()
+    }
+
+    /// 记下对方告诉本机的位置；None 是对方关了分享或者查不到，本机记的也删掉。没变就不写盘
+    pub fn save_location(&self, endpoint_id: &str, loc: Option<crate::rendezvous::GeoLoc>) -> Result<()> {
+        let mut map = self.locations.lock().unwrap();
+        let changed = match loc {
+            Some(loc) => map.insert(endpoint_id.to_string(), loc.clone()).as_ref() != Some(&loc),
+            None => map.remove(endpoint_id).is_some(),
+        };
+        if !changed {
+            return Ok(());
+        }
+        write_private(&self.locations_path, &serde_json::to_vec_pretty(&*map)?)
     }
 
     /// 对方不再给壁纸（关了分享、换成纯色），或者从历史里删了：本机的也删掉

@@ -65,6 +65,9 @@ const ov: Overview = {
   code: "246813579",
   password: "ankab7",
   password_fixed: false,
+  // 设备地图：本机在杭州；s=map-world 时多一台在洛杉矶的，地图切到全球
+  location: { country: "中国", region: "浙江省", city: "杭州市", lat: 30.29, lng: 120.16 },
+  location_share: true,
   server: { state: "online" },
   servers: [
     { address: "wss://p2pcli.aiqji.cn", primary: true, status: { state: "online" }, code: "246813579" },
@@ -81,6 +84,11 @@ const ov: Overview = {
   recent: [
     { code: "123456789", endpoint_id: "x", name: "工作室 Mac mini", platform: "macos", last_used: 3 },
     { code: "987654321", endpoint_id: "y", name: "办公室 PC", platform: "windows", last_used: 2 },
+    ...(s.startsWith("map") ? [
+      { code: "135792468", endpoint_id: "m1", name: "家里的 Mac", platform: "macos", last_used: 1 },
+      { code: "135792469", endpoint_id: "m2", name: "老家的台式机", platform: "linux", last_used: 1 },
+    ] : []),
+    ...(s === "map-world" ? [{ code: "112233445", endpoint_id: "m3", name: "zjlink 中继", platform: "linux", last_used: 1 }] : []),
   ],
   // 工作室 Mac mini 也在连接历史里，会标「局域网在线」；连客厅那台要密码
   nearby: [
@@ -97,13 +105,25 @@ const ov: Overview = {
       sessions: [], sessions_live: true, sessions_at: Math.floor(Date.now() / 1000),
       // 首页卡片上显示对方的壁纸（假的，画出来的）
       wallpaper: "preview",
+      location: { country: "中国", region: "上海市", city: "上海市", lat: 31.22, lng: 121.46 },
     },
     {
       endpoint_id: "y", state: "offline", paired: null, path: null,
       probing: false,
       sessions: [{ id: "d".repeat(32), created_at: Math.floor(Date.now() / 1000) - 26 * 3600, attached: false }],
       sessions_live: false, sessions_at: Math.floor(Date.now() / 1000) - 2 * 3600,
+      location: { country: "中国", region: "广东省", city: "深圳市", lat: 22.55, lng: 114.07 },
     },
+    ...(s.startsWith("map") ? [
+      // 同一个城市的两台围成一圈；老家那台还没给位置
+      { endpoint_id: "m1", state: "online" as const, paired: true, probing: false, path: { kind: "ipv4" as const, rtt_ms: 30, remote: "1.2.3.4:7788" },
+        sessions: [], sessions_live: true, sessions_at: null, location: { country: "中国", region: "浙江省", city: "杭州市", lat: 30.29, lng: 120.16 } },
+      { endpoint_id: "m2", state: "offline" as const, paired: true, probing: false, path: null, sessions: [], sessions_live: false, sessions_at: null },
+    ] : []),
+    ...(s === "map-world" ? [
+      { endpoint_id: "m3", state: "online" as const, paired: true, probing: false, path: { kind: "relay" as const, rtt_ms: 180, remote: null },
+        sessions: [], sessions_live: true, sessions_at: null, location: { country: "United States", region: "California", city: "Los Angeles", lat: 34.05, lng: -118.24 } },
+    ] : []),
   ],
   paired: [{ endpoint_id: "zz", name: "小王的 ThinkPad", platform: "windows", added_at: 0 }],
   remarks: {},
