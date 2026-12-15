@@ -154,6 +154,10 @@ test("Rescue relay and NSIS installer hooks keep defensive defaults", () => {
   assert.match(nsh, /kernel32::QueryFullProcessImageNameW/);
   assert.match(nsh, /shell32::IsUserAnAdmin/);
   assert.match(nsh, /ExecShellWait "runas"/);
+  assert.match(nsh, /!macro P2PCLI_WRITE_CONSOLE_ERR/);
+  assert.doesNotMatch(nsh, /!insertmacro\s+WriteErrorToConsole\b/);
+  assert.match(nsh, /\$\{__COUNTER__\}/);
+  assert.doesNotMatch(nsh, /\$\{__LINE__\}/);
   assert.doesNotMatch(nsh, /\/IM\s+psmux\.exe/i);
   assert.doesNotMatch(nsh, /\/IM\s+p2pcli-app\.exe/i);
 });
