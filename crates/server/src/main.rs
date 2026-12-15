@@ -103,6 +103,9 @@ struct Args {
     /// 分享口令中标记为仅走终端、不放行远程画面（screen=0）
     #[arg(long, default_value_t = false)]
     relay_no_screen: bool,
+    /// IP 归属地库目录，放 ip2region_v4.xdb、ip2region_v6.xdb（设备地图用）。默认找程序旁边和数据目录；都没有就不查
+    #[arg(long)]
+    geoip_dir: Option<PathBuf>,
     /// 免安装临时浏览器救援前端静态产物目录（默认自动探测可执行文件同级或数据目录中的 rescue-web）
     #[arg(long)]
     rescue_web_dir: Option<PathBuf>,
@@ -115,6 +118,19 @@ struct Args {
     /// 临时救援口令最长有效期（秒，默认与上限均为 600）
     #[arg(long, default_value_t = RESCUE_MAX_TTL_SECS)]
     rescue_max_ttl: u64,
+}
+
+/// IP 归属地库：指定了目录就只看那里，没指定先看程序旁边、再看数据目录
+fn load_geo(args: &Args) -> Option<p2pcli_server::geo::Geo> {
+    if let Some(dir) = &args.geoip_dir {
+        let geo = p2pcli_server::geo::Geo::load(dir);
+        if geo.is_none() {
+            tracing::warn!(dir = %dir.display(), "--geoip-dir 里没有能用的 ip2region_v4.xdb / ip2region_v6.xdb");
+        }
+        return geo;
+    }
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+    beside.into_iter().chain([args.data_dir.clone()]).find_map(|dir| p2pcli_server::geo::Geo::load(&dir))
 }
 
 fn discover_rescue_web_dir(args: &Args) -> Option<PathBuf> {
@@ -316,6 +332,10 @@ async fn main() -> Result<()> {
 
     let key = load_or_create_key(&args.data_dir)?;
     let state = p2pcli_server::State::open(&args.data_dir.join("devices.db"))?;
+    match load_geo(&args) {
+        Some(geo) => state.set_geo(geo),
+        None => info!("没有 IP 归属地库，设备地图查不到位置（见 --geoip-dir）"),
+    }
     let relays = args
         .relay
         .iter()
