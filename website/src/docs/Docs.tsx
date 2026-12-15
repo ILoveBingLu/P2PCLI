@@ -29,6 +29,9 @@ function docIdFromUrl(): string {
   return new URLSearchParams(location.search).get("doc") || "usage";
 }
 
+/** 更新日志挪到了单独的页面（/changelog），旧链接 ?doc=releases 跳过去 */
+if (typeof location !== "undefined" && docIdFromUrl() === "releases") location.replace("/changelog");
+
 export function Docs() {
   const [docs, setDocs] = useState<Doc[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -128,7 +131,7 @@ export function Docs() {
                   <div className="ds-group-title">{zh ? g.zh : g.en}</div>
                   <div className="ds-list">
                     {items.map((d) => (
-                      <a className={"ds-link" + (d.id === doc?.id ? " is-active" : "")} href={`?doc=${d.id}`} onClick={jump(d.id)} key={d.id}>
+                      <a className={"ds-link" + (d.id === doc?.id ? " is-active" : "")} href={d.id === "releases" ? "/changelog" : `?doc=${d.id}`} onClick={d.id === "releases" ? undefined : jump(d.id)} key={d.id}>
                         {title(d)}
                       </a>
                     ))}

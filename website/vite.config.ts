@@ -1,5 +1,5 @@
 // 官网（www.p2pcli.cn）：React + Tailwind + Magic UI 组件（website/src/components/ui）。
-// 两个页面：首页 index.html、文档 docs.html。构建：仓库根目录 `pnpm run build:website`（见 website/build.mjs），
+// 三个页面：首页 index.html、文档 docs.html、更新日志 changelog.html。构建：仓库根目录 `pnpm run build:website`（见 website/build.mjs），
 // 产物在 website/dist，Cloudflare 从那里发。
 import { defineConfig } from "vite";
 import path from "node:path";
@@ -36,6 +36,7 @@ export default defineConfig({
       input: {
         index: path.join(dir, "index.html"),
         docs: path.join(dir, "docs.html"),
+        changelog: path.join(dir, "changelog.html"),
       },
     },
   },

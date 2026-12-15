@@ -61,7 +61,7 @@ export function Hero({ stable, platform }: { stable: Build; platform: Platform |
       <div className="wrap flex flex-col items-center text-center">
         <BlurFade delay={0.05}>
           <a
-            href="/docs?doc=releases"
+            href={`/changelog#v${stable.version}`}
             className="group inline-flex items-center rounded-full border border-border bg-card/70 text-sm shadow-xs backdrop-blur transition-colors hover:bg-accent"
           >
             <AnimatedShinyText className="inline-flex items-center gap-1.5 px-4 py-1.5 transition ease-out">

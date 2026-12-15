@@ -82,12 +82,12 @@
     <priority>0.6</priority>
   </url>
   <url>
-    <loc>https://www.p2pcli.cn/docs?doc=releases</loc>
-    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://www.p2pcli.cn/docs?doc=releases&amp;lang=zh" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://www.p2pcli.cn/docs?doc=releases&amp;lang=en" />
-    <xhtml:link rel="alternate" hreflang="x-default" href="https://www.p2pcli.cn/docs?doc=releases" />
-    <lastmod>2026-12-04</lastmod>
+    <loc>https://www.p2pcli.cn/changelog</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://www.p2pcli.cn/changelog?lang=zh" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://www.p2pcli.cn/changelog?lang=en" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://www.p2pcli.cn/changelog" />
+    <lastmod>2026-12-15</lastmod>
     <changefreq>weekly</changefreq>
-    <priority>0.6</priority>
+    <priority>0.7</priority>
   </url>
 </urlset>

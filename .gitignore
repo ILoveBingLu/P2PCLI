@@ -34,3 +34,4 @@ devices.db*
 website/public/docs-data.json
 website/dist/
 website/dist-ssr/
+website/public/changelog-data.json

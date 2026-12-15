@@ -45,6 +45,14 @@ export function latestRelease(): Promise<Release> {
   return cachedJson<Release>(`https://api.github.com/repos/${REPO}/releases/latest`, "p2pcli-release");
 }
 
+/** 最近的正式版和它们的发布说明（更新日志页拿来补上网站发布之后出的新版本） */
+export async function recentReleases(): Promise<{ tag: string; date: string | null; url: string; body: string }[]> {
+  const list = await cachedJson<(Release & { body?: string; draft?: boolean })[]>(`https://api.github.com/repos/${REPO}/releases?per_page=20`, "p2pcli-canary");
+  return list
+    .filter((r) => /^v\d+\.\d+\.\d+$/.test(r.tag_name) && !r.prerelease && !r.draft)
+    .map((r) => ({ tag: r.tag_name, date: r.published_at ?? null, url: r.html_url, body: r.body ?? "" }));
+}
+
 /** 最新的测试版：tag 是 canary-v 开头的预发布版（固定的 canary 那条只放更新清单，不算） */
 export async function latestCanary(): Promise<Release | null> {
   const list = await cachedJson<Release[]>(`https://api.github.com/repos/${REPO}/releases?per_page=20`, "p2pcli-canary");

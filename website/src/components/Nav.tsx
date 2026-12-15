@@ -37,7 +37,7 @@ const iconBtn =
   "inline-flex size-9 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground [&_svg]:size-[18px]";
 
 /** 顶栏：首页和文档页共用。首页里的锚点直接跳，文档页里跳回首页对应位置 */
-export function Nav({ page, stars }: { page: "home" | "docs"; stars: string | null }) {
+export function Nav({ page, stars }: { page: "home" | "docs" | "changelog"; stars: string | null }) {
   const [scrolled, setScrolled] = useState(false);
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 8);
@@ -64,6 +64,7 @@ export function Nav({ page, stars }: { page: "home" | "docs"; stars: string | nu
           <a className={link} href={`${home}#connect`}><T zh="怎么连" en="How it connects" /></a>
           <a className={link} href={`${home}#cli`}><T zh="命令行" en="CLI" /></a>
           <a className={cn(link, page === "docs" && "text-foreground font-medium")} href="/docs?doc=usage"><T zh="文档" en="Docs" /></a>
+          <a className={cn(link, page === "changelog" && "text-foreground font-medium")} href="/changelog"><T zh="更新日志" en="Changelog" /></a>
         </nav>
         <div className="ml-auto flex items-center gap-1">
           <button type="button" className={iconBtn} onClick={toggleLang} aria-label="Switch language" title="中文 / English">
@@ -92,7 +93,7 @@ export function Nav({ page, stars }: { page: "home" | "docs"; stars: string | nu
   );
 }
 
-export function Footer({ page }: { page: "home" | "docs" }) {
+export function Footer({ page }: { page: "home" | "docs" | "changelog" }) {
   const link = "text-sm text-muted-foreground transition-colors hover:text-foreground";
   return (
     <footer className="border-t border-border">
@@ -109,7 +110,7 @@ export function Footer({ page }: { page: "home" | "docs" }) {
         </div>
         <FooterCol title={<T zh="产品" en="Product" />}>
           <a className={link} href={`${page === "home" ? "" : "/"}#download`}><T zh="下载" en="Download" /></a>
-          <a className={link} href="/docs?doc=releases"><T zh="更新日志" en="Releases" /></a>
+          <a className={link} href="/changelog"><T zh="更新日志" en="Changelog" /></a>
           <a className={link} href="/rescue/"><T zh="浏览器救援" en="Browser rescue" /></a>
         </FooterCol>
         <FooterCol title={<T zh="文档" en="Docs" />}>
