@@ -4,6 +4,7 @@
 //! 同时开两个入口：UDP（iroh）和 WebSocket（见 p2pcli_core::rdv_ws），
 //! 两边登记的设备在同一张表里，能互相查到。
 
+pub mod geo;
 pub mod stun;
 
 use std::collections::{HashMap, VecDeque};
@@ -91,6 +92,8 @@ pub struct State {
     lookups: Mutex<HashMap<EndpointId, VecDeque<Instant>>>,
     /// 推送转发（`POST /v1/push`），没设就回 503
     push: OnceLock<Arc<push::PushService>>,
+    /// IP 归属地库，没装是空的，见 [`geo`]
+    geo: OnceLock<geo::Geo>,
 }
 
 impl State {
@@ -112,12 +115,18 @@ impl State {
             online: Mutex::new(HashMap::new()),
             lookups: Mutex::new(HashMap::new()),
             push: OnceLock::new(),
+            geo: OnceLock::new(),
         }))
     }
 
     /// 开推送转发，只能设一次
     pub fn set_push(&self, svc: Arc<push::PushService>) {
         let _ = self.push.set(svc);
+    }
+
+    /// 装上 IP 归属地库，设备就能查自己大概在哪个城市
+    pub fn set_geo(&self, geo: geo::Geo) {
+        let _ = self.geo.set(geo);
     }
 }
 
@@ -462,39 +471,42 @@ async fn handle(state: &State, remote: EndpointId, me: &Peer, req: RdvRequest) -
             debug!(from = %remote.fmt_short(), to = %target.fmt_short(), ok = matches!(sent, Ok(Ok(()))), "转达发包请求");
             Ok(RdvResponse::Ok)
         }
-        RdvRequest::Reflect => match me {
-            Peer::Quic(conn) => {
-                let paths = conn.paths();
-                let addr = paths
-                    .iter()
-                    .filter(|p| p.is_selected())
-                    .find_map(|p| match p.remote_addr() {
+        RdvRequest::Reflect => match peer_addr(me) {
+            Ok(addr) => Ok(RdvResponse::Reflected { addr }),
+            Err(message) => Ok(RdvResponse::Error { message: message.into() }),
+        },
+        RdvRequest::Locate => {
+            let loc = match (state.geo.get(), peer_addr(me)) {
+                (Some(geo), Ok(addr)) => geo.locate(addr.ip()),
+                _ => None,
+            };
+            Ok(RdvResponse::Located { loc })
+        }
+    }
+}
+
+/// 服务器看到的设备外网地址：UDP 进来的读连接的路径，WebSocket 进来的读 TCP 对端（或者反代给的头）
+fn peer_addr(me: &Peer) -> Result<SocketAddr, &'static str> {
+    match me {
+        Peer::Quic(conn) => {
+            let paths = conn.paths();
+            paths
+                .iter()
+                .filter(|p| p.is_selected())
+                .find_map(|p| match p.remote_addr() {
+                    iroh::TransportAddr::Ip(a) => Some(SocketAddr::new(a.ip(), a.port())),
+                    _ => None,
+                })
+                .or_else(|| {
+                    paths.iter().find_map(|p| match p.remote_addr() {
                         iroh::TransportAddr::Ip(a) => Some(SocketAddr::new(a.ip(), a.port())),
                         _ => None,
                     })
-                    .or_else(|| {
-                        paths.iter().find_map(|p| match p.remote_addr() {
-                            iroh::TransportAddr::Ip(a) => Some(SocketAddr::new(a.ip(), a.port())),
-                            _ => None,
-                        })
-                    });
-                match addr {
-                    Some(addr) => Ok(RdvResponse::Reflected { addr }),
-                    None => Ok(RdvResponse::Error {
-                        message: "当前通过中继连接服务器，无法直接观测直连外网地址".into(),
-                    }),
-                }
-            }
-            Peer::Ws {
-                peer_addr: Some(addr),
-                ..
-            } => Ok(RdvResponse::Reflected { addr: *addr }),
-            Peer::Ws {
-                peer_addr: None, ..
-            } => Ok(RdvResponse::Error {
-                message: "无法获取客户端外网地址".into(),
-            }),
-        },
+                })
+                .ok_or("当前通过中继连接服务器，无法直接观测直连外网地址")
+        }
+        Peer::Ws { peer_addr: Some(addr), .. } => Ok(*addr),
+        Peer::Ws { peer_addr: None, .. } => Err("无法获取客户端外网地址"),
     }
 }
 

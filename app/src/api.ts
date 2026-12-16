@@ -424,6 +424,19 @@ export interface Overview {
   inbox_dir: string;
   /** 正在看本机画面的设备 */
   screen_viewers?: ScreenViewer[];
+  /** 本机大概在哪个城市（牵线服务器按外网 IP 查的），设备地图用；还没查到是 null */
+  location?: GeoLoc | null;
+  /** 本机位置给不给配对过的设备看 */
+  location_share?: boolean;
+}
+
+/** IP 归属地，城市一级。名字照服务器给的原样：国内的是中文，国外的多是英文 */
+export interface GeoLoc {
+  country: string;
+  region?: string;
+  city?: string;
+  lat: number;
+  lng: number;
 }
 
 /** 正在看本机画面的一台设备 */
@@ -800,6 +813,8 @@ export interface DeviceStatus {
   sessions_at: number | null;
   /** 本机记住的对方壁纸的标记：变了就重新读小图；没有就显示按系统区分的渐变 */
   wallpaper?: string | null;
+  /** 对方大概在哪个城市（对方告诉本机、本机记住的），设备地图用 */
+  location?: GeoLoc | null;
 }
 
 export interface NearbyDevice {
@@ -1791,6 +1806,8 @@ export const api = {
     normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_set_wallpaper_share", { enabled })),
   /** 记住的某台设备的壁纸小图（JPEG）；没有就是空的 */
   deviceWallpaper: (endpointId: string) => invoke<ArrayBuffer>("device_wallpaper", { endpointId }),
+  /** 设备地图上的开关：本机所在城市给不给配对过的设备看 */
+  setLocationShare: (enabled: boolean) => invoke<void>("set_location_share", { enabled }),
   screenSetTabbedMode: async (enabled: boolean) =>
     normalizeScreenSettingsView(await invoke<ScreenSettings>("screen_set_tabbed_mode", { enabled })),
   setScreenPrivacy: async (privacy: PrivacySettings) =>
