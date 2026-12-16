@@ -141,7 +141,9 @@ fun TerminalScreen(core: Core, key: Int) {
         Column(Modifier.background(Hero.Background).statusBarsPadding()) {
             NavBar(
                 title = {
-                    agent?.let { AgentIcon(it.kind, 16.dp) }
+                    // 和列表里一样：跑着 AI 显示它的图标，普通终端显示终端图标
+                    val icon = list.firstOrNull { it.id == term.sessionId }?.agent
+                    if (icon != null) AgentIcon(icon.kind, 16.dp) else Icon(Lucide.SquareTerminal, null, Modifier.size(15.dp), tint = Hero.Foreground)
                     NavTitle(title)
                 },
                 subtitle = {

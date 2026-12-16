@@ -45,13 +45,21 @@ struct DeviceScreen: View {
                         Text(t("连接断开了，后台会话还在对方电脑上运行，重新连上就能接着用。"))
                     } actions: {
                         let busy = core.connecting == endpointId
+                        // 文字只排一行、按钮按内容定宽：不然在列表里被压窄，“等待对方同意…”一字一行把按钮撑成竖条。
+                        // 等待时不禁用（禁用后玻璃按钮变灰、字淡得看不见），改成转圈，点了也不会重复连
                         Button {
-                            if let device { core.openDevice(device) }
+                            if let device, core.connecting == nil { core.openDevice(device) }
                         } label: {
-                            Label { Text(busy ? t("等待对方同意…") : t("重新连接")) } icon: { Icon("plug", size: 18) }
+                            HStack(spacing: 8) {
+                                if busy { ProgressView().controlSize(.small).tint(.white) } else { Icon("plug", size: 18) }
+                                Text(busy ? t("等待对方同意…") : t("重新连接")).lineLimit(1)
+                            }
+                            .fixedSize()
+                            .padding(.horizontal, 6)
                         }
                         .heroProminent()
-                        .disabled(device == nil || core.connecting != nil)
+                        .controlSize(.large)
+                        .disabled(device == nil || (core.connecting != nil && !busy))
                     }
                     .listRowBackground(Color.clear)
                 }
