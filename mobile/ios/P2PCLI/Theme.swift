@@ -125,7 +125,7 @@ struct AgentIcon: View {
 
     var body: some View {
         if UIImage(named: "agent.\(kind)") != nil {
-            Image("agent.\(kind)").resizable().scaledToFit().frame(width: size, height: size)
+            Image("agent.\(kind)").renderingMode(.original).resizable().scaledToFit().frame(width: size, height: size)
         } else {
             Icon("bot", size: size).foregroundStyle(Hero.foreground)
         }
@@ -200,9 +200,9 @@ extension View {
     }
 }
 
-/// 一组玻璃控件放一起：iOS 26 以上靠得近时会融在一起
+/// 一组玻璃控件放一起：iOS 26 以上靠得近时会融在一起；不传 spacing 时交给系统按默认间距适配
 struct GlassGroup<Content: View>: View {
-    var spacing: CGFloat = 6
+    var spacing: CGFloat? = nil
     @ViewBuilder var content: Content
 
     var body: some View {

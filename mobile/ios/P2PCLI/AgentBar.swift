@@ -23,18 +23,34 @@ struct AgentBar: View {
         }
     }
 
+    // MARK: 横向悬浮胶囊栏
+
+    /// 终端上方的横向液态玻璃胶囊栏：
+    /// 1. GlassEffectContainer（GlassGroup）包在 ScrollView 外面，避免嵌套在滚动裁剪层内导致左右折射失效或异常粘连
+    /// 2. 开启 scrollClipDisabled() 并保留内部留白，按住胶囊放大、出现液态玻璃高光与阴影时上下左右都不会被截断
+    private func pillBar<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        GlassGroup {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    content()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollClipDisabled()
+        }
+        .padding(.top, 2)
+        .padding(.bottom, -6)
+        .zIndex(1)
+    }
+
     // MARK: 模型、思考强度、权限
 
     private func settings(_ controls: [AgentControlView]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            GlassGroup(spacing: 6) {
-                HStack(spacing: 6) {
-                    ForEach(controls, id: \.what) { c in control(c) }
-                }
-                .padding(.horizontal, 8)
-            }
+        pillBar {
+            ForEach(controls, id: \.what) { c in control(c) }
         }
-        .padding(.top, 8)
     }
 
     /// 一项设置：有选项的点开菜单直接切；没选项的打开 AI 自己的选择框；现在切不了的变灰，点了说原因
@@ -42,8 +58,7 @@ struct AgentBar: View {
     private func control(_ c: AgentControlView) -> some View {
         if c.disabled || switching != nil {
             Button { if c.disabled, let r = c.reason { core.notify(t(r)) } } label: { chip(c) }
-                .buttonStyle(.plain)
-                .heroCapsuleGlass(interactive: true)
+                .agentGlassCapsule()
                 .accessibilityLabel(t(c.title))
                 .accessibilityValue(c.reason.map { t($0) } ?? c.value.map { t($0) } ?? "")
         } else if !c.choices.isEmpty {
@@ -62,14 +77,12 @@ struct AgentBar: View {
                 }
             } label: { chip(c) }
             .menuOrder(.fixed)
-            .buttonStyle(.plain)
-            .heroCapsuleGlass(interactive: true)
+            .agentGlassCapsule()
             .accessibilityLabel(t(c.title))
             .accessibilityValue(c.value.map { t($0) } ?? "")
         } else if let picker = c.picker {
             Button { core.openAgentPicker(term, picker) } label: { chip(c) }
-                .buttonStyle(.plain)
-                .heroCapsuleGlass(interactive: true)
+                .agentGlassCapsule()
                 .accessibilityLabel(t(c.title))
                 .accessibilityValue(c.value.map { t($0) } ?? "")
         }
@@ -86,8 +99,7 @@ struct AgentBar: View {
         }
         .foregroundStyle(c.disabled ? Hero.muted : Hero.foreground)
         .opacity(c.disabled ? 0.6 : 1)
-        .padding(.horizontal, 12).frame(height: 34)
-        .contentShape(Capsule())
+        .frame(minHeight: 20)
     }
 
     private func pick(_ c: AgentControlView, _ choice: AgentChoiceView) {
@@ -102,29 +114,23 @@ struct AgentBar: View {
     // MARK: 工作目录、启动 AI
 
     private func row(state: AgentsState?, idle: Bool, path: String) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            GlassGroup(spacing: 6) {
+        pillBar {
+            Button(action: onPickDir) {
                 HStack(spacing: 6) {
-                    Button(action: onPickDir) {
-                        HStack(spacing: 6) {
-                            Icon("folder-open", size: 15).foregroundStyle(Hero.muted)
-                            Text(path.isEmpty ? "~" : path)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .lineLimit(1).truncationMode(.head)
-                                .frame(maxWidth: 180, alignment: .leading)
-                        }
-                        .padding(.horizontal, 12).frame(height: 34)
-                    }
-                    .buttonStyle(.plain)
-                    .heroCapsuleGlass(interactive: true)
-                    .accessibilityLabel(t("当前目录：{{path}}，点击选择目录", ["path": path.isEmpty ? "~" : path]))
-
-                    if idle { agents(state) }
+                    Icon("folder-open", size: 15).foregroundStyle(Hero.muted)
+                    Text(path.isEmpty ? "~" : path)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(Hero.foreground)
+                        .lineLimit(1).truncationMode(.head)
+                        .frame(maxWidth: 180, alignment: .leading)
                 }
-                .padding(.horizontal, 8)
+                .frame(minHeight: 20)
             }
+            .agentGlassCapsule()
+            .accessibilityLabel(t("当前目录：{{path}}，点击选择目录", ["path": path.isEmpty ? "~" : path]))
+
+            if idle { agents(state) }
         }
-        .padding(.top, 8)
         .task(id: term.connId) { core.scanAgents(term.connId) }
     }
 
@@ -133,9 +139,11 @@ struct AgentBar: View {
         if state == nil || (state?.scanning == true && state?.list == nil) {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
-                Text(t("正在检测 AI")).font(.system(size: 12.5)).foregroundStyle(Hero.muted)
+                Text(t("正在检测 AI")).font(.system(size: 12.5)).foregroundStyle(Hero.muted).lineLimit(1)
             }
-            .padding(.horizontal, 6)
+            .frame(minHeight: 20)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .heroCapsuleGlass()
         } else if let list = state?.list {
             if list.isEmpty {
                 pill(t("未检测到 AI，点击重新检测")) {
@@ -151,38 +159,46 @@ struct AgentBar: View {
                         if state?.scanning == true { ProgressView().controlSize(.small) } else { Icon("refresh-cw", size: 15) }
                     }
                     .foregroundStyle(Hero.muted)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 20, height: 20)
                 }
-                .buttonStyle(.plain)
+                .agentGlassCapsule(circle: true)
                 .disabled(launching != nil || state?.scanning == true)
                 .accessibilityLabel(t("刷新已安装的 AI"))
             }
         } else {
             pill(t("AI 检测失败，重试")) {
-                Icon("refresh-cw", size: 15)
+                Icon("refresh-cw", size: 15).foregroundStyle(Hero.muted)
                 Text(t("检测失败 · 重试"))
             } action: { core.scanAgents(term.connId, refresh: true) }
         }
     }
 
+    @ViewBuilder
     private func agentButton(_ a: InstalledAgentView) -> some View {
-        Button { launch(a, bypass: false) } label: {
+        let button = Button { launch(a, bypass: false) } label: {
             HStack(spacing: 6) {
                 if launching == a.kind { ProgressView().controlSize(.small) } else { AgentIcon(kind: a.kind, size: 16) }
-                Text(a.name).font(.system(size: 12.5)).lineLimit(1)
+                Text(a.name)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Hero.foreground)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 12).frame(height: 34)
+            .frame(minHeight: 20)
         }
-        .buttonStyle(.plain)
-        .heroCapsuleGlass(interactive: true)
+        .agentGlassCapsule()
         .disabled(launching != nil)
         .accessibilityLabel(t("启动 {{name}}", ["name": a.name]))
-        // Claude Code 长按可以选“允许之后切换全部放行”，和桌面的右键菜单一样
-        .contextMenu {
-            if a.kind == "claude" {
-                Button { launch(a, bypass: false) } label: { lucideLabel(t("正常启动"), "play") }
-                Button { launch(a, bypass: true) } label: { lucideLabel(t("启动并允许之后切换全部放行"), "play") }
-            }
+
+        if a.kind == "claude" {
+            // Claude Code 长按可以选“允许之后切换全部放行”，和桌面的右键菜单一样
+            button
+                .contentShape(.contextMenuPreview, Capsule())
+                .contextMenu {
+                    Button { launch(a, bypass: false) } label: { lucideLabel(t("正常启动"), "play") }
+                    Button { launch(a, bypass: true) } label: { lucideLabel(t("启动并允许之后切换全部放行"), "play") }
+                }
+        } else {
+            button
         }
     }
 
@@ -190,10 +206,10 @@ struct AgentBar: View {
         Button(action: action) {
             HStack(spacing: 6) { content() }
                 .font(.system(size: 12.5))
-                .padding(.horizontal, 12).frame(height: 34)
+                .foregroundStyle(Hero.foreground)
+                .frame(minHeight: 20)
         }
-        .buttonStyle(.plain)
-        .heroCapsuleGlass(interactive: true)
+        .agentGlassCapsule()
         .accessibilityLabel(label)
     }
 
@@ -311,5 +327,25 @@ struct DirPickerSheet: View {
     private func join(_ dir: String, _ name: String) -> String {
         let sep = dir.contains("\\") && !dir.contains("/") ? "\\" : "/"
         return dir.hasSuffix(sep) ? dir + name : dir + sep + name
+    }
+}
+
+private extension View {
+    /// 终端上方的浮动胶囊按钮：iOS 26 以上采用系统原生 .glass 按钮样式，
+    /// 由系统统一处理胶囊四周的液态玻璃光学折射、按压弹性与 Menu 交互；旧系统退回胶囊边框按钮
+    @ViewBuilder
+    func agentGlassCapsule(circle: Bool = false) -> some View {
+        if #available(iOS 26.0, *) {
+            self
+                .buttonStyle(.glass)
+                .buttonBorderShape(circle ? .circle : .capsule)
+                .controlSize(.small)
+        } else {
+            self
+                .buttonStyle(.bordered)
+                .buttonBorderShape(circle ? .circle : .capsule)
+                .controlSize(.small)
+                .tint(Hero.tile)
+        }
     }
 }
