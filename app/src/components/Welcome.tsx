@@ -74,9 +74,10 @@ export function Welcome({
     </Alert>
   );
   if (cards) {
+    const mapActive = Boolean(showMap && map);
     return (
-      <div className="welcome-scroll">
-        <section className="home-devices" aria-labelledby="home-devices-title">
+      <div className={mapActive ? "welcome-scroll is-map" : "welcome-scroll"}>
+        <section className={mapActive ? "home-devices is-map" : "home-devices"} aria-labelledby="home-devices-title">
           <header className="home-devices-head">
             <div className="flex items-center gap-1">
               <h2 id="home-devices-title">{t("我的设备")}</h2>
@@ -108,7 +109,7 @@ export function Welcome({
             <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div>
           </header>
           {serverAlert}
-          {showMap && map ? map : cards}
+          {mapActive ? map : cards}
         </section>
       </div>
     );

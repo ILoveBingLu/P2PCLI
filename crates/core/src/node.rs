@@ -80,7 +80,8 @@ pub struct NodeConfig {
     pub custom_transport: Option<Arc<dyn iroh::endpoint::transports::CustomTransport>>,
 }
 
-/// 本机知道的一台设备：连接历史、配对过的、局域网里看到的合在一起，命令行列设备、按名字找设备用
+/// 本机知道的一台设备：连接历史、配对过的、局域网里看到的合在一起，命令行列设备、按名字找设备用。
+/// 注意：设备地理位置（GeoLoc）仅用于桌面端首页地图给人查看，不暴露给 CLI / MCP / Agent。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KnownDevice {
     pub endpoint_id: String,

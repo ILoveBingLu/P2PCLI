@@ -316,6 +316,7 @@ export function SettingsPage({
   const [permissions, setPermissions] = useState<SystemPermission[]>([]);
   const [permissionsLoading, setPermissionsLoading] = useState(true);
   const [permissionBusy, setPermissionBusy] = useState<string | null>(null);
+  const [locationShare, setLocationShare] = useState<boolean | null>(null);
   /** 保存一个接一个排队，前一次没存完时的改动不会丢 */
   const saveChain = useRef<Promise<unknown>>(Promise.resolve());
   const mac = ov.platform === "macos";
@@ -981,6 +982,18 @@ export function SettingsPage({
                     title={t("配对过的设备（{{count}}）", { count: ov.paired.length })}
                     description={t("连上过本机的设备。它们能在后台看到本机在不在线、延迟多少，以及它自己开在本机上的会话（只有编号、状态，和里面的 AI 在干活还是在等它，看不到目录、程序和屏幕内容）。打开终端照常要配对密码，受信设备除外。移除后就看不到了，下次它再连上本机时会重新加进来。")}
                   >
+                    <Switch
+                      isSelected={locationShare ?? ov.location_share ?? true}
+                      onChange={(enabled) => {
+                        setLocationShare(enabled);
+                        api.setLocationShare(enabled).then(() => onChanged()).catch(() => setLocationShare(null));
+                      }}
+                    >
+                      <Switch.Content>
+                        <Switch.Control><Switch.Thumb /></Switch.Control>
+                        <span className="text-sm">{t("让配对过的设备看到本机所在城市")}</span>
+                      </Switch.Content>
+                    </Switch>
                     {ov.paired.length === 0 ? (
                       <p className="text-xs text-muted-foreground">{t("暂无配对过的设备。")}</p>
                     ) : deviceList(ov.paired, true)}

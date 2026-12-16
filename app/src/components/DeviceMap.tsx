@@ -1,18 +1,18 @@
-import { useMemo, useState, type CSSProperties, type MouseEvent } from "react";
-import { Switch } from "@heroui/react";
-import { api, type GeoLoc, type NearbyDevice, type Overview } from "../api";
-import { Button } from "@/components/ui/button";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Tabs } from "@heroui/react";
+import type { GeoLoc, NearbyDevice, Overview } from "../api";
 import { PlatformIcon } from "./PlatformIcon";
 import { useRemarks } from "./Remarks";
 import { deviceMenuBridge } from "./ConnectionSidebar";
 import type { SessionTarget } from "./RemoteSessions";
 import type { HomeDevice } from "./DeviceCards";
 import dots from "./deviceMapDots.json";
-import { intlLocale, t } from "@/i18n";
+import { t } from "@/i18n";
 
 type Grid = typeof dots.land;
 /** 全球一张 0.25 度一格的点阵，见 scripts/gen-map-dots.py */
 const GRID: Grid = dots.land;
+const GRID_ASPECT = GRID.cols / GRID.rows;
 
 /** 墨卡托投影的 y，和 scripts/gen-map-dots.py 里的一样 */
 const merc = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
@@ -50,8 +50,7 @@ interface Frame {
   step: number;
 }
 
-/** 放大看时的宽高比；最少看 12 度经度那么宽（一格 0.25 度），免得只有一台设备时放得太大 */
-const ASPECT = 1.6;
+/** 最少看 12 度经度那么宽（一格 0.25 度），免得只有一台设备时放得太大 */
 const MIN_SPAN = 48;
 /** 一行最多画多少个点 */
 const MAX_DOTS_ACROSS = 120;
@@ -60,22 +59,39 @@ const AUTO_WORLD_SPAN = 720;
 /** 看的范围比这窄（40 度经度）算放大了：同城的几台散开摆；更宽时离得近的叠成一个 */
 const ZOOMED_SPAN = 160;
 
-function worldFrame(grid: Grid): Frame {
-  return { grid, x0: 0, y0: 0, w: grid.cols, h: grid.rows, step: Math.max(1, Math.round(grid.cols / MAX_DOTS_ACROSS)) };
+/** 按容器真实宽高比铺满全球视图，圆点保持 1:1 正圆且容器尺寸始终不变 */
+function worldFrame(grid: Grid, aspect: number): Frame {
+  const safeAspect = Number.isFinite(aspect) && aspect > 0.2 ? aspect : GRID_ASPECT;
+  let w: number;
+  let h: number;
+  let x0: number;
+  let y0: number;
+  if (safeAspect >= grid.cols / grid.rows) {
+    h = grid.rows;
+    w = h * safeAspect;
+    x0 = (grid.cols - w) / 2;
+    y0 = 0;
+  } else {
+    w = grid.cols;
+    h = w / safeAspect;
+    x0 = 0;
+    y0 = (grid.rows - h) / 2;
+  }
+  return { grid, x0, y0, w, h, step: Math.max(1, Math.round(grid.cols / MAX_DOTS_ACROSS)) };
 }
 
-/** 刚好框住这些点的一块，四周留点边；一个点都没有就看全球 */
-function fitFrame(grid: Grid, points: { x: number; y: number }[]): Frame {
-  if (!points.length) return worldFrame(grid);
+/** 刚好框住这些点的一块，四周留点边，宽高比始终贴合地图容器；铺太开或无点时看全球 */
+function fitFrame(grid: Grid, points: { x: number; y: number }[], aspect: number): Frame {
+  const safeAspect = Number.isFinite(aspect) && aspect > 0.2 ? aspect : GRID_ASPECT;
+  if (!points.length) return worldFrame(grid, safeAspect);
   const xs = points.map((p) => p.x);
   const ys = points.map((p) => p.y);
   const [minX, maxX, minY, maxY] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
   let w = Math.max((maxX - minX) * 1.5, MIN_SPAN);
-  let h = Math.max((maxY - minY) * 1.5, MIN_SPAN / ASPECT);
-  if (w / h < ASPECT) w = h * ASPECT;
-  else h = w / ASPECT;
-  if (w > grid.cols) [w, h] = [grid.cols, grid.cols / ASPECT];
-  if (h > grid.rows) [w, h] = [grid.rows * ASPECT, grid.rows];
+  let h = Math.max((maxY - minY) * 1.5, MIN_SPAN / safeAspect);
+  if (w / h < safeAspect) w = h * safeAspect;
+  else h = w / safeAspect;
+  if (w >= grid.cols || h >= grid.rows) return worldFrame(grid, safeAspect);
   const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
   const x0 = clamp((minX + maxX) / 2 - w / 2, 0, grid.cols - w);
   const y0 = clamp((minY + maxY) / 2 - h / 2, 0, grid.rows - h);
@@ -88,11 +104,16 @@ function dotPath({ grid, x0, y0, w, h, step }: Frame) {
   const land = landOf(grid);
   const parts: string[] = [];
   const half = Math.floor(step / 2);
-  for (let r = Math.floor(y0 / step) * step; r < y0 + h; r += step) {
-    for (let c = Math.floor(x0 / step) * step; c < x0 + w; c += step) {
-      const rr = r + half;
+  const rStart = Math.max(0, Math.floor(y0 / step) * step);
+  const rEnd = Math.min(grid.rows, y0 + h);
+  const cStart = Math.max(0, Math.floor(x0 / step) * step);
+  const cEnd = Math.min(grid.cols, x0 + w);
+  for (let r = rStart; r < rEnd; r += step) {
+    const rr = r + half;
+    if (rr < 0 || rr >= grid.rows) continue;
+    for (let c = cStart; c < cEnd; c += step) {
       const cc = c + half;
-      if (rr < grid.rows && cc < grid.cols && land[rr * grid.cols + cc]) parts.push(`M${c + step / 2} ${r + step / 2}h0`);
+      if (cc >= 0 && cc < grid.cols && land[rr * grid.cols + cc]) parts.push(`M${c + step / 2} ${r + step / 2}h0`);
     }
   }
   return parts.join("");
@@ -115,8 +136,8 @@ interface Pin {
 }
 
 /**
- * 首页的设备地图：每台设备按对方告诉本机的城市画一个点。位置是牵线服务器按外网 IP 查的，只到城市，
- * 开着代理的设备显示的是代理出口的位置。点一下和点卡片一样：连上了看会话，没连上就去连
+ * 首页的设备地图（仅用于桌面端人工查看，不向 CLI / MCP / Agent 暴露位置能力）：
+ * 地图区域固定铺满首页剩余空间，切自动/全球时尺寸不变，点一下设备即可连接或查看会话。
  */
 export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan, onShowSessions }: {
   ov: Overview | null;
@@ -128,21 +149,35 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
   onShowSessions: (target: SessionTarget) => void;
 }) {
   const remarks = useRemarks();
+  const mapRef = useRef<HTMLDivElement | null>(null);
+  const [boxAspect, setBoxAspect] = useState(GRID_ASPECT);
   // auto：设备挤在一片就放大到那一片，分散在各大洲就看全球；world：看全球；focus：点了叠在一起的那几台，放大看它们
   const [view, setView] = useState<"auto" | "world" | { focus: string[] }>("auto");
-  const [sharing, setSharing] = useState<boolean | null>(null);
   const statuses = new Map((ov?.devices ?? []).map((d) => [d.endpoint_id, d]));
   const lanOnline = new Set((ov?.nearby ?? []).filter((d) => d.online).map((d) => d.endpoint_id));
 
+  useEffect(() => {
+    const el = mapRef.current;
+    if (!el) return;
+    const update = () => {
+      const { width, height } = el.getBoundingClientRect();
+      if (width > 10 && height > 10) {
+        const next = Math.round((width / height) * 1000) / 1000;
+        setBoxAspect((prev) => (Math.abs(prev - next) > 0.002 ? next : prev));
+      }
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const pins: Pin[] = [];
   if (ov?.location) pins.push({ id: ov.endpoint_id, name: ov.name, platform: ov.platform, loc: ov.location, kind: "self" });
-  const missing: HomeDevice[] = [];
   for (const device of devices) {
     const loc = statuses.get(device.endpoint_id)?.location;
-    if (!loc) {
-      missing.push(device);
-      continue;
-    }
+    if (!loc) continue;
     const online = targets.has(device.endpoint_id) || lanOnline.has(device.endpoint_id) || statuses.get(device.endpoint_id)?.state === "online";
     pins.push({
       id: device.endpoint_id,
@@ -158,14 +193,14 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
   const viewKey = typeof view === "string" ? view : view.focus.join(",");
   const frame = useMemo<Frame>(() => {
     const points = (list: Pin[]) => list.filter((p) => inGrid(GRID, p.loc)).map((p) => toGrid(GRID, p.loc.lat, p.loc.lng));
-    if (view === "world") return worldFrame(GRID);
+    if (view === "world") return worldFrame(GRID, boxAspect);
     if (typeof view === "object") {
       const focused = pins.filter((p) => view.focus.includes(p.id));
-      if (focused.length) return fitFrame(GRID, points(focused));
+      if (focused.length) return fitFrame(GRID, points(focused), boxAspect);
     }
-    const fit = fitFrame(GRID, points(pins));
-    return fit.w >= AUTO_WORLD_SPAN ? worldFrame(GRID) : fit;
-  }, [viewKey, pinKey]);
+    const fit = fitFrame(GRID, points(pins), boxAspect);
+    return fit.w >= AUTO_WORLD_SPAN ? worldFrame(GRID, boxAspect) : fit;
+  }, [viewKey, pinKey, boxAspect]);
   const path = useMemo(() => dotPath(frame), [frame]);
   const zoomed = frame.w <= ZOOMED_SPAN;
 
@@ -195,7 +230,7 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
       else out.push({ ...p, pins: [p.pin] });
     }
     return out;
-  }, [placed, zoomed]);
+  }, [placed, zoomed, frame.h, frame.w]);
 
   const open = (device: HomeDevice) => {
     const target = targets.get(device.endpoint_id);
@@ -208,15 +243,9 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
     }
   };
 
-  const shareOn = sharing ?? ov?.location_share ?? true;
-  const setShare = (on: boolean) => {
-    setSharing(on);
-    api.setLocationShare(on).catch(() => setSharing(null));
-  };
-
   return (
     <div className="device-map-wrap">
-      <div className="device-map" style={{ aspectRatio: `${frame.w} / ${frame.h}`, "--map-ratio": frame.w / frame.h } as CSSProperties}>
+      <div ref={mapRef} className="device-map">
         <svg viewBox={`${frame.x0} ${frame.y0} ${frame.w} ${frame.h}`} preserveAspectRatio="none" aria-hidden="true">
           <path d={path} className="device-map-dots" style={{ strokeWidth: 0.46 * frame.step }} />
         </svg>
@@ -258,33 +287,25 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
             <span key={pin.id} className="device-map-pin" data-side={left > 0.72 ? "left" : undefined} data-kind={pin.kind} style={style} title={title}>{body}</span>
           );
         })}
-        <div className="device-map-views" role="group" aria-label={t("地图范围")}>
-          {(["auto", "world"] as const).map((name) => (
-            <Button key={name} size="sm" variant={view === name ? "secondary" : "ghost"} aria-pressed={view === name}
-              title={name === "auto" ? t("设备挤在一片时放大到那一片，分散在各大洲时看全球") : t("看整个世界")}
-              onPress={() => setView(name)}>
-              {name === "auto" ? t("自动") : t("全球")}
-            </Button>
-          ))}
+        <div className="device-map-views">
+          <Tabs
+            selectedKey={typeof view === "string" ? view : ""}
+            onSelectionChange={(key) => setView(key === "world" ? "world" : "auto")}
+          >
+            <Tabs.ListContainer>
+              <Tabs.List aria-label={t("地图范围")}>
+                <Tabs.Tab id="auto">
+                  {t("自动")}
+                  <Tabs.Indicator />
+                </Tabs.Tab>
+                <Tabs.Tab id="world">
+                  {t("全球")}
+                  <Tabs.Indicator />
+                </Tabs.Tab>
+              </Tabs.List>
+            </Tabs.ListContainer>
+          </Tabs>
         </div>
-      </div>
-      <div className="device-map-foot">
-        <p className="device-map-note">
-          {ov?.location
-            ? t("位置按外网 IP 估算，只到城市；开着代理的设备显示的是代理出口的位置。")
-            : t("还没查到本机的位置：要连上牵线服务器，而且服务器装了 IP 归属地库。")}
-          {missing.length > 0 && (
-            <> {t("没有位置的设备：{{names}}。对方要更新到新版、开着位置分享，而且和本机配对过。", {
-              names: new Intl.ListFormat(intlLocale(), { type: "unit" }).format(missing.map((d) => remarks.device(d.endpoint_id) || d.name)),
-            })}</>
-          )}
-        </p>
-        <Switch isSelected={shareOn} onChange={setShare}>
-          <Switch.Content>
-            <Switch.Control><Switch.Thumb /></Switch.Control>
-            <span className="text-sm">{t("让配对过的设备看到本机所在城市")}</span>
-          </Switch.Content>
-        </Switch>
       </div>
     </div>
   );
