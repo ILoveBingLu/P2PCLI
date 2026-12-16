@@ -135,6 +135,12 @@ struct TerminalScreen: View {
                 Button { showStatus = true } label: {
                     VStack(spacing: 1) {
                         HStack(spacing: 4) {
+                            // 和列表里一样：跑着 AI 显示它的图标，普通终端显示终端图标
+                            if let a = currentSession?.agent {
+                                AgentIcon(kind: a.kind, size: 15)
+                            } else {
+                                Icon("square-terminal", size: 14).foregroundStyle(Hero.foreground)
+                            }
                             Text(title)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Hero.foreground)

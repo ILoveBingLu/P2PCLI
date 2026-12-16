@@ -3,7 +3,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { Core, TermCommand, TermModel } from '../common/Core';
-import { Hero } from '../common/Hero';
+import { agentIcon, Hero } from '../common/Hero';
 import { t } from '../common/I18n';
 import { AgentView, ApprovalChoice, SessionView } from '../common/Model';
 import { pathText, sessionTitles } from '../common/Format';
@@ -92,6 +92,23 @@ export struct TerminalPage {
   title(): string {
     const sid = this.term()?.sessionId ?? null;
     return sid !== null ? (sessionTitles(this.sessions()).get(sid) ?? t('新终端')) : t('新终端');
+  }
+
+  /** 标题前和列表里一样：跑着 AI 显示它的图标，普通终端显示终端图标 */
+  @Builder
+  titleBar() {
+    Row({ space: 8 }) {
+      Image(this.titleIcon()).width(18).height(18)
+      Text(this.title()).fontSize(20).fontWeight(FontWeight.Bold).fontColor(Hero.foreground)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+    }
+    .height('100%')
+  }
+
+  titleIcon(): Resource {
+    const sid = this.term()?.sessionId ?? null;
+    const agent = sid !== null ? (this.sessions().find((s: SessionView) => s.id === sid)?.agent ?? null) : null;
+    return agent !== null ? agentIcon(agent.kind) : $r('app.media.lucide_square_terminal');
   }
 
   subtitle(): string {
@@ -259,7 +276,7 @@ export struct TerminalPage {
         })
       }
     }
-    .title(this.title(), { systemMaterial: barGlass() })
+    .title(this.titleBar(), { systemMaterial: barGlass() })
     // 终端的底色延伸到状态栏、手势条下面，标题和按键条仍然在安全区里
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .menus([
