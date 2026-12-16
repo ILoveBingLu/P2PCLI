@@ -576,6 +576,45 @@ mod tests {
         println!("中继地址 {}", alloc.relayed);
     }
 
+    /// 经 TURN 发各种长度的包（对齐 4 字节的、不对齐的），看哪些到得了。凭据从牵线服务器要：
+    /// `P2PCLI_TEST_RDV_URL=wss://…/v1/ws cargo test -p p2pcli-core turn::tests::live_sizes -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_sizes() {
+        use crate::rendezvous::{RdvRequest, RdvResponse};
+        let url = std::env::var("P2PCLI_TEST_RDV_URL").expect("要设 P2PCLI_TEST_RDV_URL");
+        let proxy = std::env::var("HTTPS_PROXY").ok().and_then(|p| p.parse::<url::Url>().ok());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let link = crate::rdv_ws::WsLink::connect(&url, &iroh::SecretKey::generate(), tx, proxy.as_ref()).await.unwrap();
+        let RdvResponse::IceServers { servers, .. } = link.request(&RdvRequest::IceServers).await.unwrap() else { panic!("没拿到凭据") };
+        let server = TurnServer::pick(&servers).await.unwrap();
+        let a = TurnAlloc::allocate(&server).await.unwrap();
+        let b = TurnAlloc::allocate(&server).await.unwrap();
+        // 先互相加许可，等它生效
+        let _ = a.send_to(b"x", b.relayed);
+        let _ = b.send_to(b"x", a.relayed);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let mut buf = vec![0u8; 2048];
+        for len in [4usize, 5, 6, 7, 64, 101, 150, 151, 152, 153, 300, 301, 600, 1000, 1001, 1100, 1101, 1102, 1103, 1150] {
+            let mut got = 0;
+            for round in 0..3u8 {
+                let payload: Vec<u8> = (0..len).map(|i| (i as u8) ^ round).collect();
+                a.send_to(&payload, b.relayed).unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
+                while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, b.sock.recv_from(&mut buf)).await {
+                    if from == b.server
+                        && let Some((_, data)) = b.on_packet(&buf[..n])
+                        && data == payload
+                    {
+                        got += 1;
+                        break;
+                    }
+                }
+            }
+            println!("{len:>5} 字节：3 个到了 {got} 个");
+        }
+    }
+
     #[test]
     fn signed_message_parses_back() {
         let auth = Auth { username: "u".into(), realm: "r".into(), nonce: "n".into(), key: long_term_key("u", "r", "p") };
