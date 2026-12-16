@@ -2,6 +2,10 @@ import { BAKED_VERSION, REPO, type Release } from "../lib/github";
 
 export type Os = "mac" | "win" | "linux" | "mobile";
 
+/** iPhone 的 TestFlight 公开测试链接：它不是发布页上的文件，每个版本都放这个 */
+const TESTFLIGHT = "testflight";
+const TESTFLIGHT_URL = "https://testflight.apple.com/join/USFdXGGn";
+
 /** 一种安装包：文件名最后那段（版本号后面的部分）和怎么叫它 */
 export interface AssetSpec {
   suffix: string;
@@ -26,7 +30,8 @@ export const ASSET_SPECS: AssetSpec[] = [
   { suffix: "arm64.deb", os: "linux", zh: "ARM64", en: "ARM64", ext: ".deb" },
   { suffix: "arm64.rpm", os: "linux", zh: "ARM64", en: "ARM64", ext: ".rpm" },
   { suffix: "android-arm64.apk", os: "mobile", zh: "Android", en: "Android", ext: ".apk" },
-  { suffix: "ios-unsigned.ipa", os: "mobile", zh: "iPhone", en: "iPhone", ext: ".ipa" },
+  // iPhone 不在发布页发安装包，走 TestFlight 公开测试
+  { suffix: TESTFLIGHT, os: "mobile", zh: "iPhone（TestFlight）", en: "iPhone (TestFlight)", ext: "" },
 ];
 
 /** 一个版本能下的东西：文件名最后那段 → 下载地址 */
@@ -46,6 +51,7 @@ export function buildFromRelease(rel: Release): Build {
     const m = NAME.exec(a.name);
     if (m) files.set(m[1], a.browser_download_url);
   }
+  files.set(TESTFLIGHT, TESTFLIGHT_URL);
   return {
     version: rel.tag_name.replace(/^canary-v|^v/, ""),
     tag: rel.tag_name,
@@ -59,7 +65,7 @@ export function buildFromRelease(rel: Release): Build {
 export function bakedStable(): Build {
   const files = new Map<string, string>();
   for (const s of ASSET_SPECS) {
-    files.set(s.suffix, `https://github.com/${REPO}/releases/download/v${BAKED_VERSION}/P2PCLI_${BAKED_VERSION}_${s.suffix}`);
+    files.set(s.suffix, s.suffix === TESTFLIGHT ? TESTFLIGHT_URL : `https://github.com/${REPO}/releases/download/v${BAKED_VERSION}/P2PCLI_${BAKED_VERSION}_${s.suffix}`);
   }
   return { version: BAKED_VERSION, tag: `v${BAKED_VERSION}`, url: `https://github.com/${REPO}/releases/latest`, files };
 }
@@ -82,7 +88,7 @@ export async function detectPlatform(): Promise<Platform | null> {
   const arch = (h.architecture || "").toLowerCase();
   if (/Android/i.test(ua)) return { os: "mobile", asset: "android-arm64.apk", label: ["下载 Android 版", "Download for Android"], sub: ["预览版", "Preview"] };
   if (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) {
-    return { os: "mobile", asset: null, label: ["iPhone 预览版", "iPhone preview"], sub: ["需自签", "Unsigned"] };
+    return { os: "mobile", asset: TESTFLIGHT, label: ["iPhone 测试版", "iPhone beta"], sub: ["TestFlight", "TestFlight"] };
   }
   if (/Mac/.test(ua)) {
     const intel = arch === "x86";

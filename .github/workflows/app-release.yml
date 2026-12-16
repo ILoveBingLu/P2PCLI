@@ -1,4 +1,4 @@
-# 推 vX.Y.Z 标签时，Mac 两种芯片、Windows 三种架构（安装包和便携版 zip）、Linux 两种架构的安装包，和手机的安卓 APK、iOS IPA 同时开编，
+# 推 vX.Y.Z 标签时，Mac 两种芯片、Windows 三种架构（安装包和便携版 zip）、Linux 两种架构的安装包，和手机的安卓 APK 同时开编，
 # 编完由“发布”汇总，连同在线更新用的 latest.json 一起发到发布页，并标成最新版本。
 # 推 ci/ 开头的分支只编不发，改了打包配置先用它试，编出来的包在这次运行的 Artifacts 里。
 # 各平台共用的步骤在 .github/actions/build-app。
@@ -7,9 +7,9 @@
 # 每个版本都要用同一张证书，换了证书，用户给过的录屏、辅助功能权限就失效，得重新授权。
 # 安卓 APK 要用正式密钥签名，Secrets 里要有 ANDROID_KEYSTORE_BASE64（密钥文件转 base64）、ANDROID_KEYSTORE_PASSWORD、
 # ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD。以后每个版本都要用同一份密钥，换了用户就没法覆盖升级。
-# 正式发布时所有平台的包（桌面 7 种、安卓、iOS）必须都打出来才发布：没配安卓密钥、哪个包打失败，这次就不发，
+# 正式发布时所有平台的包（桌面 7 种、安卓）必须都打出来才发布：没配安卓密钥、哪个包打失败，这次就不发，
 # 补好以后在这次运行里点 Re-run failed jobs。不会发调试密钥签的安卓包。
-# iOS 发不签名的 IPA，用户自己签名后安装（苹果不允许自签分发）。
+# iPhone 走 TestFlight（在 1的MacBook Pro 上打包上传），发布页不再放不签名的 IPA：省一台 Mac 打包机，那台常排不上。
 name: 安装包发布
 
 on:
@@ -33,7 +33,7 @@ jobs:
           # Intel 版在 Apple 芯片的机器上交叉编。GitHub 的 Intel Mac 机器（macos-15-intel）慢得多（0.1.37 编了 40 多分钟，
           # Apple 芯片版 22 分钟），2027 年 8 月也要停了。
           # 2026-11 曾经改到 Intel 机器上：当时和 Apple 芯片版抢同一批机器，Intel 那个常排不上（“not acquired by Runner”），
-          # 整个发布卡住。现在同时跑的 Mac 任务只有这个、Apple 芯片版和 iOS。再遇到排不上，把 os 改回 macos-15-intel
+          # 整个发布卡住。现在同时跑的 Mac 任务只有这个和 Apple 芯片版。再遇到排不上，把 os 改回 macos-15-intel
           - { name: Mac（Intel）, os: macos-latest, target: x86_64-apple-darwin, bundles: "app,dmg", arch: x64 }
           - { name: Windows（x64）, os: windows-latest, target: x86_64-pc-windows-msvc, bundles: nsis, arch: x64 }
           - { name: Windows（ARM64）, os: windows-latest, target: aarch64-pc-windows-msvc, bundles: nsis, arch: arm64 }
@@ -111,52 +111,11 @@ jobs:
           path: out/*
           if-no-files-found: error
 
-  ios:
-    name: iOS（不签名）
-    # 要 Xcode 27.1 以上编，iPhone Duo 上才会铺满屏幕、跟着折叠调整
-    runs-on: xcode-27
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 选 Xcode
-        run: |
-          # 有正式版用正式版，只有测试版时用测试版（发的是不签名的包，给用户自己签名安装）
-          xc=$(ls -d /Applications/Xcode_27*.app | grep -v -i beta | sort -V | tail -1)
-          [ -n "$xc" ] || xc=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
-          sudo xcode-select -s "$xc"
-          xcodebuild -version
-
-      - name: 装 Rust、XcodeGen、Metal 工具链
-        run: |
-          # 打包机一般自带 Rust；没有才装
-          if ! command -v rustup >/dev/null; then
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-            export PATH="$HOME/.cargo/bin:$PATH"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rustup target add aarch64-apple-ios
-          brew install xcodegen
-          # 终端控件 SwiftTerm 带 Metal 着色器
-          xcodebuild -downloadComponent MetalToolchain
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref_type != 'tag' }}
-
-      - name: 打包
-        run: sh mobile/ios/build-ipa.sh
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ios
-          path: mobile/ios/build/*.ipa
-          if-no-files-found: error
-
   release:
     name: 发布
-    # 桌面、安卓、iOS 的包必须都打成功才发布
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' && needs.build.result == 'success' && needs.android.result == 'success' && needs.ios.result == 'success' }}
-    needs: [build, android, ios]
+    # 桌面、安卓的包必须都打成功才发布
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' && needs.build.result == 'success' && needs.android.result == 'success' }}
+    needs: [build, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -182,7 +141,7 @@ jobs:
           # 手机包：和桌面包一样必须都在，缺了 app-release.mjs 会报错不发布
           mobile="
           - 安卓手机（含鸿蒙 4 及更早能装安卓应用的机型）：\`P2PCLI_${ver}_android-arm64.apk\`
-          - iPhone、iPad：\`P2PCLI_${ver}_ios-unsigned.ipa\`（不签名，需要用 AltStore、SideStore 或自己的开发者证书签名后安装）"
+          - iPhone、iPad：TestFlight 公开测试 https://testflight.apple.com/join/USFdXGGn"
           RELEASE_NOTES="$notes" node scripts/app-release.mjs
           cat dist/latest.json
           body="${notes}
