@@ -1060,9 +1060,6 @@ html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
   display: inline-flex;
   gap: 2px;
   margin-left: 6px;
-  padding: 2px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--foreground) 5%, transparent);
 }
 /* 首页的设备地图：陆地画成点阵，设备是上面的点，铺满首页可用区域且尺寸固定 */
 .device-map-wrap {
@@ -1153,11 +1150,6 @@ button.device-map-pin:focus-visible .device-map-label {
   right: 12px;
   top: 12px;
   z-index: 3;
-}
-.device-map-views .tabs__list {
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  border: 1px solid var(--border);
-  backdrop-filter: blur(8px);
 }
 .device-map-views .tabs__tab {
   min-height: 28px;
