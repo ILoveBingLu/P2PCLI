@@ -25,6 +25,8 @@ interface IceServer {
 }
 
 const WS_PATH = "/v1/ws";
+/** 转发生成 TURN 凭据：/v1/turn-proxy/keys/<Key ID>/credentials/generate-ice-servers */
+const TURN_PROXY = /^\/v1\/turn-proxy\/keys\/([0-9a-f]{32})\/credentials\/generate-ice-servers$/;
 const AUTH_HEADER = "x-p2pcli-auth";
 /** 鉴权时间戳允许的偏差（秒） */
 const AUTH_MAX_SKEW = 300;
@@ -49,6 +51,16 @@ export default {
     }
     if (url.pathname === "/") {
       return new Response("P2PCLI 牵线服务\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    // 国内的自建牵线服务器连不上 rtc.live.cloudflare.com：经这里转发“生成 TURN 临时凭据”这一个接口。
+    // 这里不存密钥，调用方自己带 TURN 令牌（Authorization 头），没有令牌的转过去也只会被 Cloudflare 拒绝
+    const turn = url.pathname.match(TURN_PROXY);
+    if (turn && req.method === "POST") {
+      return fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${turn[1]}/credentials/generate-ice-servers`, {
+        method: "POST",
+        headers: { Authorization: req.headers.get("authorization") ?? "", "Content-Type": "application/json" },
+        body: await req.text(),
+      });
     }
     return new Response("not found\n", { status: 404 });
   },

@@ -4,6 +4,9 @@
 //! 长期密钥（TURN Key ID 和 API Token）只放在服务器上，用环境变量 `P2PCLI_TURN_KEY_ID`、
 //! `P2PCLI_TURN_API_TOKEN` 给；客户端每次拿到的是几小时后过期的用户名、密码。没配就不发（回空列表）。
 //!
+//! 国内服务器常连不上 rtc.live.cloudflare.com：`P2PCLI_TURN_API_BASE` 换成转发地址，比如 Worker 版牵线服务的
+//! `https://p2pcli.yscopy.cn/v1/turn-proxy`（只转发这一个接口，不存密钥，见 cloudflare/src/index.ts）。
+//!
 //! 同一台设备在凭据还新鲜时来要，给它上次那一组，不再去问 Cloudflare；全局每分钟最多问 Cloudflare 这么多次，
 //! 防止有人刷接口。
 
@@ -24,7 +27,11 @@ const MIN_LEFT: Duration = Duration::from_secs(2 * 3600);
 /// 全局每分钟最多问 Cloudflare 几次
 const PER_MINUTE: usize = 60;
 
+/// 默认直接问 Cloudflare
+const DEFAULT_API_BASE: &str = "https://rtc.live.cloudflare.com/v1/turn";
+
 pub struct TurnIssuer {
+    api_base: String,
     key_id: String,
     token: String,
     http: reqwest::Client,
@@ -58,10 +65,11 @@ impl TurnIssuer {
     pub fn from_env() -> Option<Arc<Self>> {
         let get = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let (key_id, token) = (get("P2PCLI_TURN_KEY_ID")?, get("P2PCLI_TURN_API_TOKEN")?);
+        let api_base = get("P2PCLI_TURN_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.into()).trim_end_matches('/').to_string();
         match crate::push::http_client() {
             Ok(http) => {
-                info!(key = %&key_id[..key_id.len().min(8)], "TURN 凭据已开：远程画面打洞失败时经 Cloudflare 中继");
-                Some(Arc::new(Self { key_id, token, http, cache: Mutex::default(), recent: Mutex::default() }))
+                info!(key = %&key_id[..key_id.len().min(8)], %api_base, "TURN 凭据已开：远程画面打洞失败时经 Cloudflare 中继");
+                Some(Arc::new(Self { api_base, key_id, token, http, cache: Mutex::default(), recent: Mutex::default() }))
             }
             Err(e) => {
                 warn!("TURN 凭据没开：{e:#}");
@@ -95,7 +103,7 @@ impl TurnIssuer {
     }
 
     async fn generate(&self) -> Result<Vec<IceServer>> {
-        let url = format!("https://rtc.live.cloudflare.com/v1/turn/keys/{}/credentials/generate-ice-servers", self.key_id);
+        let url = format!("{}/keys/{}/credentials/generate-ice-servers", self.api_base, self.key_id);
         let resp = self
             .http
             .post(url)
