@@ -1,15 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, Download as DownloadIcon, Smartphone } from "lucide-react";
+import { ArrowUpRight, ChevronDown, Download as DownloadIcon } from "lucide-react";
 import windows from "../assets/brands/windows.svg?raw";
 import { RawSvg } from "./Ais";
-import { siApple, siLinux } from "simple-icons";
+import { siAndroid, siApple, siHarmonyos, siLinux } from "simple-icons";
 import { BrandIcon } from "../components/BrandIcon";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { cn } from "@/lib/utils";
 import { T, useLang } from "../lib/lang";
 import { RELEASES_URL, latestCanary } from "../lib/github";
-import { ASSET_SPECS, buildFromRelease, type Build, type Os, type Platform } from "./downloads";
+import { ASSET_SPECS, LINK_SPECS, buildFromRelease, type Build, type Os, type Platform } from "./downloads";
 import { Section, SectionHead } from "./Section";
 
 const OS_ROWS: { os: Os; icon: ReactNode; name: [string, string]; small: [string, string]; note: [ReactNode, ReactNode] }[] = [
@@ -19,7 +19,17 @@ const OS_ROWS: { os: Os; icon: ReactNode; name: [string, string]; small: [string
     os: "linux", icon: <BrandIcon icon={siLinux} mono />, name: ["Linux", "Linux"], small: ["x64 · ARM64", "x64 · ARM64"],
     note: [<>内置 tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">说明</a></>, <>Bundled tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">Notes</a></>],
   },
-  { os: "mobile", icon: <Smartphone />, name: ["手机", "Mobile"], small: ["预览版", "Preview"], note: ["iPhone 通过 TestFlight 公开测试安装", "iPhone installs via TestFlight public beta"] },
+  {
+    os: "mobile",
+    // 手机三种系统并排：安卓、iPhone、鸿蒙
+    icon: <><BrandIcon icon={siAndroid} mono /><BrandIcon icon={siApple} mono /><BrandIcon icon={siHarmonyos} mono /></>,
+    name: ["手机", "Mobile"],
+    small: ["预览版", "Preview"],
+    note: [
+      "安卓下载 APK（鸿蒙 4 及更早也装这个）；iPhone 通过 TestFlight 公开测试安装；鸿蒙 5.0 起需自己用电脑构建",
+      "Android: download the APK (also for HarmonyOS 4 and earlier). iPhone: TestFlight public beta. HarmonyOS 5.0+: build it yourself",
+    ],
+  },
 ];
 
 function BuildCards({ build, platform, only }: { build: Build; platform: Platform | null; only: boolean }) {
@@ -33,7 +43,7 @@ function BuildCards({ build, platform, only }: { build: Build; platform: Platfor
           <BlurFade inView delay={i * 0.05} key={row.os}>
             <div className={cn("relative h-full overflow-hidden rounded-2xl border border-border bg-card p-6 shadow-xs", current && "border-brand/40")}>
               <div className="flex items-center gap-3">
-                <span className="flex size-10 items-center justify-center rounded-xl bg-muted [&_svg]:size-5">{row.icon}</span>
+                <span className={cn("flex h-10 items-center justify-center rounded-xl bg-muted", row.os === "mobile" ? "gap-1.5 px-2.5 [&_svg]:size-4" : "w-10 [&_svg]:size-5")}>{row.icon}</span>
                 <div>
                   <div className="flex items-center gap-2 font-semibold">
                     <T zh={row.name[0]} en={row.name[1]} />
@@ -56,7 +66,7 @@ function BuildCards({ build, platform, only }: { build: Build; platform: Platfor
                         rec && "border-transparent bg-foreground text-background hover:bg-foreground/85",
                       )}
                     >
-                      <DownloadIcon className="size-3.5" />
+                      {LINK_SPECS.has(s.suffix) ? <ArrowUpRight className="size-3.5" /> : <DownloadIcon className="size-3.5" />}
                       <T zh={s.zh} en={s.en} />
                       <span className={cn("font-mono text-xs text-muted-foreground", rec && "text-background/60")}>{s.ext}</span>
                     </a>
