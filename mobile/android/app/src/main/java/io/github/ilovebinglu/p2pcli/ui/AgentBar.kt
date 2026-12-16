@@ -52,7 +52,7 @@ import uniffi.p2pcli_mobile.SessionView
 /**
  * 终端下面一行：最左边是当前工作目录（点开选目录），后面是对方电脑上装了的命令行 AI，点一下在这个会话里启动。
  * 和桌面一样，终端停在空闲的命令提示符、还没在跑 AI 时才能启动；跑着程序时目录只能看不能切。
- * 这个会话里在跑 AI 时换成这个 AI 能切的模型、思考强度、权限
+ * 这个会话里在跑 AI 时整行不显示（模型、思考强度、权限在输入框底下，见 AgentControlChips）
  */
 @Composable
 fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir: () -> Unit) {
@@ -69,11 +69,7 @@ fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir:
         }
     }
 
-    val running = session?.agent
-    if (running != null) {
-        AgentControls(core, term, running.controls)
-        return
-    }
+    if (session?.agent != null) return
 
     Row(
         Modifier.fillMaxWidth().background(Hero.Background).horizontalScroll(rememberScrollState())
@@ -137,41 +133,35 @@ fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir:
 }
 
 /**
- * 正在跑的 AI 能切的模型、思考强度、权限：一项一个小按钮，显示当前值。
- * 有选项的点开选（和桌面的菜单一样，底下一行说明切了影响到哪儿）；没有选项的打开 AI 自己的选择框。
+ * 正在跑的 AI 能切的模型、思考强度、权限：放在输入框底下那一行（“+”的右边），一项一个小按钮，图标加当前值。
+ * 调用的那一行负责左右滑。有选项的点开选（和桌面的菜单一样，底下一行说明切了影响到哪儿）；没有选项的打开 AI 自己的选择框。
  * 现在切不了的变灰，点了说原因；正在切的那个转圈，切完之前都不让点
  */
 @Composable
-private fun AgentControls(core: Core, term: RemoteTerminal, controls: List<AgentControlView>) {
+fun AgentControlChips(core: Core, term: RemoteTerminal, controls: List<AgentControlView>) {
     val switching by core.switching.collectAsStateWithLifecycle()
     var menuFor by remember { mutableStateOf<String?>(null) }
-    if (controls.isEmpty()) return
 
-    Row(
-        Modifier.fillMaxWidth().background(Hero.Background).horizontalScroll(rememberScrollState())
-            .padding(start = 8.dp, end = 8.dp, top = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        controls.forEach { c ->
-            val spinning = switching?.first == term.key && switching?.second == c.what
-            val picker = c.picker
-            Pill(
-                tr(c.title),
-                onClick = {
+    controls.forEach { c ->
+        val spinning = switching?.first == term.key && switching?.second == c.what
+        val picker = c.picker
+        Row(
+            Modifier.height(30.dp).alpha(if (c.disabled) 0.45f else 1f).clip(RoundedCornerShape(15.dp)).background(Hero.Tile)
+                .clickable(onClickLabel = tr(c.title)) {
                     when {
                         switching != null -> {}
                         c.disabled -> c.reason?.let { core.notices.tryEmit(tr(it)) }
                         picker != null -> core.openAgentPicker(term, picker)
                         c.choices.isNotEmpty() -> menuFor = c.what
                     }
-                },
-                dimmed = c.disabled,
-            ) {
-                if (spinning) Spinner(15.dp, Hero.Accent) else Icon(controlIcon(c.icon), null, Modifier.size(15.dp), tint = Hero.Muted)
-                Text(tr(c.value ?: c.title), color = Hero.Foreground, fontSize = 12.5.sp, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 150.dp))
-            }
+                }
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (spinning) Spinner(14.dp, Hero.Accent) else Icon(controlIcon(c.icon), null, Modifier.size(14.dp), tint = Hero.Muted)
+            Text(tr(c.value ?: c.title), color = Hero.Foreground, fontSize = 12.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 120.dp))
         }
     }
 
@@ -219,7 +209,7 @@ private fun controlIcon(name: String): ImageVector = when (name) {
     else -> Lucide.SlidersHorizontal
 }
 
-/** 一个圆角按钮：图标加内容；读屏念 label。dimmed 是看着变灰、还能点（点了说为什么不能用） */
+/** 一个圆角按钮：图标加内容；读屏念 label */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Pill(
@@ -229,11 +219,10 @@ private fun Pill(
     mono: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     enabled: Boolean = true,
-    dimmed: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     Row(
-        Modifier.height(34.dp).alpha(if (dimmed) 0.45f else 1f).clip(RoundedCornerShape(17.dp)).background(Hero.Tile)
+        Modifier.height(34.dp).clip(RoundedCornerShape(17.dp)).background(Hero.Tile)
             .combinedClickable(enabled = enabled, onClickLabel = label, onClick = onClick, onLongClick = onLongClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

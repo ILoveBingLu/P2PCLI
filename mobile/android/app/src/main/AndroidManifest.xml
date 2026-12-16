@@ -11,6 +11,15 @@
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <!-- 收到的文件放系统的“下载”文件夹：安卓 11 起不要权限，10 及以下要这个（10 还要下面的 requestLegacyExternalStorage） -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <!-- 连着电脑时开前台服务，切到后台、锁屏也不断开，AI 停下来时发通知（安卓没有推送，见 docs/push.md 第五节）。
+         类型是 connectedDevice：通过网络连着用户自己的电脑；它要求声明下面几种权限之一，上面的 CHANGE_WIFI_MULTICAST_STATE 就满足 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 安卓 16 的实时进度通知（Live Updates）：AI 干活时常驻通知升到状态栏胶囊、锁屏上 -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <!-- 有 AI 在干活、App 在后台时不让 CPU 睡，干完了才收得到提醒 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:name=".P2pApplication"
@@ -33,5 +42,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
     </application>
 </manifest>

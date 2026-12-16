@@ -4,11 +4,13 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -17,6 +19,7 @@ import io.github.ilovebinglu.p2pcli.terminal.RemoteTerminal
 import io.github.ilovebinglu.p2pcli.terminal.errorText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -24,7 +27,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.p2pcli_mobile.AgentControlView
+import uniffi.p2pcli_mobile.AgentState
 import uniffi.p2pcli_mobile.AppListener
 import uniffi.p2pcli_mobile.Connected
 import uniffi.p2pcli_mobile.DeviceView
@@ -126,6 +131,7 @@ class Core(private val app: Application) : AppListener {
 
     private var termSeq = 1
     private var multicast: WifiManager.MulticastLock? = null
+    private val prefs = app.getSharedPreferences("p2pcli", Context.MODE_PRIVATE)
 
     fun start() {
         start.value = StartState.Starting
@@ -212,14 +218,31 @@ class Core(private val app: Application) : AppListener {
 
     override fun onDisconnected(connId: ULong, reason: String) {
         scope.launch {
+            // 自己点的断开在 disconnect 里已经从 conns 拿掉了，这里还在的是对方关了或者网络断了。
+            // App 在后台时（多半是手机睡了、换了网络）过一会儿自己连回去；要先记下来再改 conns，前台服务才不会被停掉
+            val lost = conns.value.values.firstOrNull { it.connId == connId }
+            if (lost != null && !foreground && overview.value?.devices?.any { it.endpointId == lost.endpointId } == true) {
+                reconnects[lost.endpointId] = Retry(SystemClock.elapsedRealtime() + 2000)
+                startReconnect()
+            }
             conns.update { all -> all.filterValues { it.connId != connId } }
         }
     }
 
     override fun onTransfersChanged(transfers: List<TransferView>) {
+        // Rust 的线程来的：换到主线程，输入框上传的回调要改界面
+        scope.launch { transfersChanged(transfers) }
+    }
+
+    private fun transfersChanged(transfers: List<TransferView>) {
         val before = this.transfers.value.associateBy { it.id }
         this.transfers.value = transfers
         for (x in transfers) {
+            // 输入框里传的：传完把路径填进输入框，不另外弹“已发给”
+            if (uploads.containsKey(x.id)) {
+                settleUpload(x)
+                continue
+            }
             val old = before[x.id] ?: continue
             if (old.state == x.state || !x.outgoing) continue
             when (x.state) {
@@ -266,10 +289,12 @@ class Core(private val app: Application) : AppListener {
     /** 点了列表里的设备：连着就进会话页，没连着先连 */
     fun openDevice(device: DeviceView) {
         if (conns.value.containsKey(device.endpointId)) return push(Screen.Device(device.endpointId))
-        // 局域网里在线就按公钥直接连，不经过牵线服务器
-        val target = if (device.lanOnline || device.code == null) device.endpointId else device.code!!
-        connect(target, null, device.endpointId, device.remark ?: device.name)
+        connect(connectTarget(device), null, device.endpointId, device.remark ?: device.name)
     }
+
+    /** 连列表里的设备用什么：局域网里在线就按公钥直接连，不经过牵线服务器 */
+    private fun connectTarget(device: DeviceView): String =
+        if (device.lanOnline || device.code == null) device.endpointId else device.code!!
 
     /** 连接面板里点“连接”；mutual 是勾了“互相信任” */
     fun submitPrompt(target: String, password: String, mutual: Boolean = false) {
@@ -318,7 +343,10 @@ class Core(private val app: Application) : AppListener {
         scope.launch {
             try {
                 val c = p.connect(target, password)
+                reconnects.remove(c.endpointId)
                 conns.update { it + (c.endpointId to c) }
+                // 第一次连上时问通知权限：常驻通知、AI 提醒都要它
+                askNotificationsOnce()
                 prompt.value = null
                 push(Screen.Device(c.endpointId))
                 if (mutual) requestTrust(c, name ?: c.name)
@@ -366,6 +394,7 @@ class Core(private val app: Application) : AppListener {
     }
 
     fun disconnect(endpointId: String) {
+        reconnects.remove(endpointId)
         val c = conns.value[endpointId] ?: return
         p2p?.disconnect(c.connId)
         conns.update { it - endpointId }
@@ -378,6 +407,8 @@ class Core(private val app: Application) : AppListener {
     /** 从列表里删掉一台设备：连着的先断开，开着的终端也关掉。以后要再连得重新输入设备码 */
     fun forgetDevice(endpointId: String) {
         val p = p2p ?: return
+        reconnects.remove(endpointId)
+        seen.keys.removeAll { it.startsWith("$endpointId/") }
         if (conns.value.containsKey(endpointId)) disconnect(endpointId)
         terms.value.filter { it.endpointId == endpointId }.forEach { closeTerminal(it.key) }
         stack.update { all -> all.filter { it != Screen.Device(endpointId) }.ifEmpty { listOf(Screen.Home) } }
@@ -427,8 +458,7 @@ class Core(private val app: Application) : AppListener {
         val p = p2p ?: return
         val c = conns.value[endpointId] ?: return
         try {
-            val list = p.listSessions(c.connId)
-            sessions.update { it + (endpointId to SessionsState(list, null)) }
+            gotSessions(endpointId, p.listSessions(c.connId))
         } catch (e: Exception) {
             sessions.update { it + (endpointId to SessionsState(it[endpointId]?.list, errorText(e))) }
         }
@@ -536,7 +566,7 @@ class Core(private val app: Application) : AppListener {
         val p = p2p ?: return null
         return try {
             val list = p.listSessions(term.connId)
-            sessions.update { it + (term.endpointId to SessionsState(list, null)) }
+            gotSessions(term.endpointId, list)
             list.firstOrNull { it.id == term.sessionId }?.agent?.controls?.firstOrNull { it.what == what }
         } catch (_: Exception) {
             null
@@ -691,6 +721,38 @@ class Core(private val app: Application) : AppListener {
         }
     }
 
+    /** 输入框里正在传的：传输编号 → 传完、传失败了交给谁 */
+    private class Upload(val onDone: (List<String>) -> Unit, val onError: (String) -> Unit)
+    private val uploads = HashMap<String, Upload>()
+
+    /**
+     * 输入框里点“+”选的文件：和 sendFiles 一样先复制到缓存再发，传完把每一项在对方电脑上的路径交给 onDone
+     * （输入框把它们填进去），出错把原因交给 onError
+     */
+    fun uploadFiles(endpointId: String, uris: List<Uri>, onDone: (List<String>) -> Unit, onError: (String) -> Unit) {
+        val p = p2p ?: return onError(t("连接已断开"))
+        if (uris.isEmpty()) return onDone(emptyList())
+        scope.launch {
+            try {
+                val paths = withContext(Dispatchers.IO) { uris.mapIndexed { i, uri -> stage(uri, i) } }
+                val id = withContext(Dispatchers.IO) { p.sendFiles(endpointId, paths) }
+                uploads[id] = Upload(onDone, onError)
+                // 发得快的，回调可能已经先到了
+                transfers.value.firstOrNull { it.id == id }?.let { settleUpload(it) }
+            } catch (e: Exception) {
+                onError(errorText(e))
+            }
+        }
+    }
+
+    private fun settleUpload(x: TransferView) {
+        when (x.state) {
+            uniffi.p2pcli_mobile.TransferState.DONE -> uploads.remove(x.id)?.onDone?.invoke(x.paths)
+            uniffi.p2pcli_mobile.TransferState.FAILED -> uploads.remove(x.id)?.onError?.invoke(x.error?.let { tr(it) } ?: x.label)
+            else -> {}
+        }
+    }
+
     private fun stage(uri: Uri, index: Int): String {
         val resolver = app.contentResolver
         val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -824,6 +886,281 @@ class Core(private val app: Application) : AppListener {
         }
     }
 
+    // ---- 常驻连接、后台提醒 ----
+    // 安卓没有推送：连着电脑时开前台服务，App 到后台也不断开；每 3 秒读一次会话，AI 停下来就发本地通知（docs/push.md 第五节）
+
+    val alerts = AgentAlerts(app)
+    /** 设置里的“AI 停下来时提醒我”，默认开 */
+    val aiAlerts = MutableStateFlow(prefs.getBoolean(KEY_AI_ALERTS, true))
+
+    /** App 的界面在不在前台（MainActivity 的 onStart、onStop） */
+    @Volatile
+    var foreground = false
+        private set
+    /** 界面在前台时由 MainActivity 给：弹系统的通知权限框 */
+    private var askNotifications: (() -> Unit)? = null
+
+    private enum class KeepAlive { OFF, STARTING, ON }
+    private var keepAlive = KeepAlive.OFF
+    /** 常驻通知上次显示的，没变就不重发 */
+    private var shownLive: LiveState? = null
+
+    /** 每个会话上次看到的 AI 状态：公钥/会话编号 → 状态（没有 AI 是空）。第一次看到只记下来，不提醒 */
+    private val seen = HashMap<String, AgentState?>()
+    /** 各设备上次读到会话列表的时间：界面刚读过的这一轮就不重复读 */
+    private val loadedAt = HashMap<String, Long>()
+    private var watchJob: Job? = null
+
+    /** 有 AI 在干活、App 在后台时不让 CPU 睡：不然手机一锁屏就不轮询了，干完了也收不到提醒 */
+    private val wake = (app.getSystemService(Context.POWER_SERVICE) as PowerManager)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "p2pcli:agents").apply { setReferenceCounted(false) }
+
+    /** 在后台断开、要自己连回去的设备：公钥 → 下次什么时候试、试过几次 */
+    private class Retry(var at: Long, var tries: Int = 0)
+    private val reconnects = HashMap<String, Retry>()
+    private var reconnectJob: Job? = null
+
+    init {
+        // 连上、断开都会改 conns：跟着开、停前台服务，开始、停止盯 AI（放在最后，上面的都初始化好了才跑）
+        scope.launch { conns.collect { syncKeepAlive() } }
+    }
+
+    fun setAiAlerts(on: Boolean) {
+        aiAlerts.value = on
+        prefs.edit().putBoolean(KEY_AI_ALERTS, on).apply()
+        if (on) askNotificationsOnce(force = true)
+    }
+
+    /** MainActivity 的 onStart、onStop；回到前台时在重连的设备马上再试一次，前台服务没开成的再开 */
+    fun setForeground(on: Boolean, ask: (() -> Unit)?) {
+        foreground = on
+        askNotifications = ask
+        if (!on) return
+        reconnects.values.forEach { it.at = 0 }
+        syncKeepAlive()
+    }
+
+    /** 安卓 13 起发通知要权限：第一次连上时问一次；在设置里打开提醒时再问 */
+    private fun askNotificationsOnce(force: Boolean = false) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        if (!force && prefs.getBoolean(KEY_NOTIFY_ASKED, false)) return
+        val ask = askNotifications ?: return
+        prefs.edit().putBoolean(KEY_NOTIFY_ASKED, true).apply()
+        ask()
+    }
+
+    /** 刚给了通知权限：常驻通知重发一次才看得到 */
+    fun notificationsGranted() {
+        shownLive = null
+        updateOngoing()
+    }
+
+    /** 常驻通知上点了“断开全部” */
+    fun disconnectAll() {
+        reconnects.clear()
+        conns.value.keys.toList().forEach { disconnect(it) }
+        syncKeepAlive()
+    }
+
+    /** 点了通知：进那台设备的那个会话；没连着就停在设备页，那里有“重新连接” */
+    fun openFromNotification(endpointId: String, sessionId: String?) {
+        prompt.value = null
+        if (screen.value != null) closeScreen()
+        stack.value = listOf(Screen.Home, Screen.Device(endpointId))
+        if (sessionId != null && conns.value.containsKey(endpointId)) openTerminal(endpointId, sessionId)
+    }
+
+    /** 有连接或者在重连就开着前台服务；开前台服务要在 App 在前台时（安卓 12 起），所以连上时就开 */
+    private fun syncKeepAlive() {
+        if (conns.value.isNotEmpty()) startWatch()
+        val want = conns.value.isNotEmpty() || reconnects.isNotEmpty()
+        val intent = Intent(app, KeepAliveService::class.java)
+        if (want && keepAlive == KeepAlive.OFF) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) app.startForegroundService(intent) else app.startService(intent)
+                keepAlive = KeepAlive.STARTING
+            } catch (_: Exception) {
+                // 在后台开不了（安卓 12 起）：回到前台时再开
+            }
+        } else if (!want && keepAlive == KeepAlive.ON) {
+            keepAlive = KeepAlive.OFF
+            app.stopService(intent)
+        }
+        // 正在开（STARTING）时不用了：等服务起来进了前台再停，见 keepAliveStarted
+        updateOngoing()
+    }
+
+    /** 前台服务起来了；返回假是这会儿已经不用了，服务自己停 */
+    internal fun keepAliveStarted(): Boolean {
+        if (conns.value.isEmpty() && reconnects.isEmpty()) {
+            keepAlive = KeepAlive.OFF
+            return false
+        }
+        keepAlive = KeepAlive.ON
+        return true
+    }
+
+    internal fun keepAliveStopped() {
+        keepAlive = KeepAlive.OFF
+        shownLive = null
+    }
+
+    /** 前台服务进前台时用的通知 */
+    internal fun ongoingNotification(): android.app.Notification {
+        val s = liveState()
+        shownLive = s
+        return alerts.ongoing(s)
+    }
+
+    private fun updateOngoing() {
+        if (keepAlive != KeepAlive.ON) return
+        val s = liveState()
+        if (s == shownLive) return
+        shownLive = s
+        alerts.showOngoing(s)
+    }
+
+    private fun deviceLabel(endpointId: String): String {
+        val d = overview.value?.devices?.firstOrNull { it.endpointId == endpointId }
+        return d?.remark ?: d?.name ?: conns.value[endpointId]?.name ?: t("设备")
+    }
+
+    private fun liveState(): LiveState {
+        val working = mutableListOf<BusyAgent>()
+        val waiting = mutableListOf<BusyAgent>()
+        for (endpointId in conns.value.keys) {
+            val list = sessions.value[endpointId]?.list ?: continue
+            val device = deviceLabel(endpointId)
+            for (s in list) {
+                val a = s.agent ?: continue
+                val busy = BusyAgent(endpointId, s.id, a.name, device, a.approval?.context)
+                when (a.state) {
+                    AgentState.WORKING -> working += busy
+                    AgentState.WAITING -> waiting += busy
+                    AgentState.IDLE -> {}
+                }
+            }
+        }
+        return LiveState(conns.value.keys.map { deviceLabel(it) }, reconnects.size, working, waiting)
+    }
+
+    /** 读到了一台设备的会话列表（界面的定时刷新、切模型后的核对、后台轮询都走这里） */
+    private fun gotSessions(endpointId: String, list: List<SessionView>) {
+        sessions.update { it + (endpointId to SessionsState(list, null)) }
+        loadedAt[endpointId] = SystemClock.elapsedRealtime()
+        observe(endpointId, list)
+        updateOngoing()
+    }
+
+    /**
+     * 和上次比 AI 的状态，照 docs/push.md 第二节的表发提醒：干活 → 空闲是“干完了”；
+     * 变成等确认是“在等你确认”（从空闲、刚启动直接弹确认框的也算，确认框不点 AI 就一直停着）。
+     * 正在前台看着的那个会话不提醒
+     */
+    private fun observe(endpointId: String, list: List<SessionView>) {
+        val prefix = "$endpointId/"
+        val ids = list.map { prefix + it.id }.toSet()
+        seen.keys.removeAll { it.startsWith(prefix) && it !in ids }
+        for (s in list) {
+            val key = prefix + s.id
+            val now = s.agent?.state
+            val known = seen.containsKey(key)
+            val before = seen.put(key, now)
+            if (!known || before == now) continue
+            // 不等确认了（电脑上点过了）：收回那条提醒
+            if (before == AgentState.WAITING) alerts.cancel(key)
+            val agent = s.agent ?: continue
+            if (!aiAlerts.value || watching(endpointId, s.id)) continue
+            val device = deviceLabel(endpointId)
+            if (now == AgentState.WAITING) {
+                val question = agent.approval?.context?.trim()?.takeIf { it.isNotEmpty() }
+                alerts.alert(key, t("{{name}} 在等你确认", "name" to agent.name), question ?: device, endpointId, s.id)
+            } else if (now == AgentState.IDLE && before == AgentState.WORKING) {
+                val body = listOfNotNull(device, s.remark?.takeIf { it.isNotBlank() }).joinToString(" · ")
+                alerts.alert(key, t("{{name}} 干完了", "name" to agent.name), body, endpointId, s.id)
+            }
+        }
+    }
+
+    /** 用户正在前台看着这个会话的终端 */
+    private fun watching(endpointId: String, sessionId: String): Boolean {
+        if (!foreground || screen.value != null) return false
+        val current = stack.value.last() as? Screen.Term ?: return false
+        val term = terms.value.firstOrNull { it.key == current.key } ?: return false
+        return term.endpointId == endpointId && term.sessionId == sessionId
+    }
+
+    /** 有连接时每 3 秒读一次每台设备的会话；界面刚读过的（设备页、终端页自己也在刷）跳过 */
+    private fun startWatch() {
+        if (watchJob?.isActive == true) return
+        watchJob = scope.launch {
+            while (conns.value.isNotEmpty()) {
+                for (endpointId in conns.value.keys.toList()) {
+                    val last = loadedAt[endpointId] ?: 0L
+                    if (SystemClock.elapsedRealtime() - last >= 2500) loadSessions(endpointId)
+                }
+                updateOngoing()
+                // 每轮续 60 秒，轮询卡住了也会自己放开
+                if (!foreground && liveState().working.isNotEmpty()) wake.acquire(60_000) else if (wake.isHeld) wake.release()
+                delay(3000)
+            }
+            if (wake.isHeld) wake.release()
+        }
+    }
+
+    /** 在后台断开的设备隔一阵连一次（2 秒起，翻倍到 1 分钟），试几次不行就算了；不弹错误 */
+    private fun startReconnect() {
+        if (reconnectJob?.isActive == true) return
+        reconnectJob = scope.launch {
+            while (reconnects.isNotEmpty()) {
+                for (endpointId in reconnects.keys.toList()) {
+                    val r = reconnects[endpointId] ?: continue
+                    if (conns.value.containsKey(endpointId)) {
+                        reconnects.remove(endpointId)
+                        continue
+                    }
+                    if (SystemClock.elapsedRealtime() < r.at || connecting.value != null) continue
+                    if (reconnectQuietly(endpointId)) {
+                        reconnects.remove(endpointId)
+                    } else {
+                        r.tries++
+                        if (r.tries >= RECONNECT_TRIES) reconnects.remove(endpointId)
+                        else r.at = SystemClock.elapsedRealtime() + (2000L shl r.tries).coerceAtMost(60_000L)
+                    }
+                }
+                syncKeepAlive()
+                delay(1000)
+            }
+            syncKeepAlive()
+        }
+    }
+
+    /**
+     * 不出声地重连一台设备（和点列表里的设备一样连，不弹面板、不换页面）。
+     * 返回真是不用再试了：连上了，或者要密码、被拒了（再试只会让对方电脑一直弹窗）
+     */
+    private suspend fun reconnectQuietly(endpointId: String): Boolean {
+        val p = p2p ?: return false
+        val device = overview.value?.devices?.firstOrNull { it.endpointId == endpointId } ?: return true
+        return try {
+            val c = withTimeoutOrNull(20_000) { p.connect(connectTarget(device), null) } ?: return false
+            // 连的这会儿用户断开了、删了，或者自己点着连上了：这条不要
+            if (!reconnects.containsKey(endpointId) || conns.value.containsKey(c.endpointId)) {
+                p.disconnect(c.connId)
+                return true
+            }
+            conns.update { it + (c.endpointId to c) }
+            loadSessions(c.endpointId)
+            refreshOverview()
+            true
+        } catch (_: P2pException.Rejected) {
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     // ---- 杂项 ----
 
     private fun deviceName(): String {
@@ -856,6 +1193,13 @@ class Core(private val app: Application) : AppListener {
         app.packageManager.getPackageInfo(app.packageName, 0).versionName
     } catch (_: Exception) {
         null
+    }
+
+    private companion object {
+        const val KEY_AI_ALERTS = "ai_alerts"
+        const val KEY_NOTIFY_ASKED = "notify_asked"
+        /** 后台重连最多试几次（大约 4 分钟） */
+        const val RECONNECT_TRIES = 7
     }
 }
 

@@ -4,7 +4,11 @@ import io.github.ilovebinglu.p2pcli.t
 import io.github.ilovebinglu.p2pcli.tr
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.view.KeyEvent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -54,6 +58,7 @@ import io.github.ilovebinglu.p2pcli.terminal.TerminalCanvasView
 import kotlinx.coroutines.delay
 import uniffi.p2pcli_mobile.AgentState
 import uniffi.p2pcli_mobile.PathKind
+import uniffi.p2pcli_mobile.shellQuote
 
 @Composable
 fun TerminalScreen(core: Core, key: Int) {
@@ -73,6 +78,31 @@ fun TerminalScreen(core: Core, key: Int) {
     var composing by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     var panel by remember { mutableStateOf<String?>(null) }
+    var uploading by remember { mutableStateOf(false) }
+
+    // 输入框的“+”：选好的照片、文件传到对方电脑，传完把它们在对方电脑上的路径填进输入框（带空格的加引号）
+    val upload: (List<Uri>) -> Unit = { uris ->
+        if (uris.isNotEmpty() && !uploading) {
+            uploading = true
+            val platform = conns[term.endpointId]?.platform ?: overview?.devices?.firstOrNull { it.endpointId == term.endpointId }?.platform ?: ""
+            core.uploadFiles(
+                term.endpointId, uris,
+                onDone = { paths ->
+                    uploading = false
+                    if (paths.isNotEmpty()) {
+                        val gap = if (draft.isEmpty() || draft.endsWith(" ") || draft.endsWith("\n")) "" else " "
+                        draft = draft + gap + paths.joinToString(" ") { shellQuote(it, platform) } + " "
+                    }
+                },
+                onError = { e ->
+                    uploading = false
+                    core.notices.tryEmit(t("上传失败：{{error}}", "error" to e))
+                },
+            )
+        }
+    }
+    val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { upload(it) }
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { upload(it) }
 
     // AI 状态隔几秒刷新一次
     LaunchedEffect(term.endpointId) {
@@ -230,11 +260,35 @@ fun TerminalScreen(core: Core, key: Int) {
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                HeroTextField(
-                    draft, { draft = it }, agent?.let { t("发给 {{name}}", "name" to it.name) } ?: t("输入命令，发送后自动回车"),
-                    modifier = Modifier.weight(1f), imeAction = ImeAction.Send, onImeAction = send,
-                    singleLine = false, radius = 21.dp, background = Hero.Surface,
-                )
+                // 一整个圆角框：上面是输入框，下面一行是“+”（上传文件）和 AI 的模型、思考强度、权限
+                Column(Modifier.weight(1f).clip(RoundedCornerShape(21.dp)).background(Hero.Surface)) {
+                    HeroTextField(
+                        draft, { draft = it }, agent?.let { t("发给 {{name}}", "name" to it.name) } ?: t("输入命令，发送后自动回车"),
+                        modifier = Modifier.fillMaxWidth(), imeAction = ImeAction.Send, onImeAction = send,
+                        singleLine = false, radius = 21.dp, background = Hero.Surface,
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            Modifier.size(30.dp).clip(RoundedCornerShape(15.dp)).background(Hero.Tile)
+                                .clickable(enabled = !uploading, onClickLabel = t("上传文件")) { panel = "upload" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (uploading) Spinner(14.dp, Hero.Accent) else Icon(Lucide.Plus, t("上传文件"), Modifier.size(17.dp), tint = Hero.Foreground)
+                        }
+                        val controls = agent?.controls.orEmpty()
+                        if (controls.isNotEmpty()) {
+                            Row(
+                                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) { AgentControlChips(core, term, controls) }
+                        }
+                    }
+                }
                 Box(
                     Modifier.size(44.dp).clip(RoundedCornerShape(22.dp)).background(if (draft.isNotEmpty()) Hero.Accent else Hero.Default)
                         .clickable(enabled = draft.isNotEmpty(), onClick = send),
@@ -313,6 +367,15 @@ fun TerminalScreen(core: Core, key: Int) {
             RemarkSheet(core, term.endpointId, id, list.firstOrNull { it.id == id }?.remark) { panel = null }
         }
         "dir" -> DirPickerSheet(core, term, list.firstOrNull { it.id == term.sessionId }) { panel = null }
+        "upload" -> HeroSheet(onDismiss = { panel = null }, title = t("上传文件")) {
+            SheetAction(Lucide.Image, t("照片"), {
+                panel = null
+                pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+            })
+            SheetAction(Lucide.Folder, t("文件"), { panel = null; pickFiles.launch(arrayOf("*/*")) })
+            Text(t("传到 {{name}} 上，传完把路径填进输入框", "name" to deviceName(term.endpointId)), color = Hero.Muted, fontSize = 12.5.sp,
+                modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp))
+        }
         "more" -> HeroSheet(onDismiss = { panel = null }, title = title) {
             SheetAction(Lucide.Plus, t("新建终端"), { panel = null; core.openTerminal(term.endpointId, null) })
             if (term.sessionId != null) SheetAction(Lucide.Pencil, t("重命名"), { panel = "rename" })
