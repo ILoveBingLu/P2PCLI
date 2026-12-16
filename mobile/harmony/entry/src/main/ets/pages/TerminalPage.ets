@@ -1,5 +1,7 @@
 import { webview } from '@kit.ArkWeb';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { picker } from '@kit.CoreFileKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { Core, TermCommand, TermModel } from '../common/Core';
 import { Hero } from '../common/Hero';
 import { t } from '../common/I18n';
@@ -30,31 +32,37 @@ class KeyItem {
   }
 }
 
-/** 一个远程终端：上面是终端（ArkWeb 里的 xterm.js），下面是 AI 的确认选项、输入栏、按键条 */
+/** 一个远程终端：上面是终端（ArkWeb 里的 xterm.js），下面是 AI 的确认选项、输入栏（带上传和切模型）、按键条 */
 @ComponentV2
 export struct TerminalPage {
   @Param @Require termKey: number;
   @Local core: Core = Core.shared;
   @Local composing: boolean = false;
-  @Local draft: string = '';
   @Local showKeys: boolean = false;
   @Local showSwitch: boolean = false;
   @Local showDir: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
   private ports: webview.WebMessagePort[] = [];
-  private timer: number = -1;
+  /** 跑起 AI 时自动打开过一次输入栏：切模型、思考强度、权限都在输入栏里 */
+  private autoComposed: boolean = false;
 
   aboutToAppear(): void {
     const term = this.term();
     if (term !== undefined) {
-      // AI 状态隔几秒刷新一次
+      // 之后 AI 状态由 Core 在前台时隔几秒刷新（Core.setForeground）
       this.core.loadSessions(term.endpointId);
-      this.timer = setInterval(() => this.core.loadSessions(term.endpointId), 3000);
+    }
+  }
+
+  @Monitor('core.sessions')
+  onSessions(): void {
+    if (!this.autoComposed && (this.agent()?.controls.length ?? 0) > 0) {
+      this.autoComposed = true;
+      this.composing = true;
     }
   }
 
   aboutToDisappear(): void {
-    clearInterval(this.timer);
     this.term()?.detachView();
     this.ports.forEach((p: webview.WebMessagePort) => p.close());
   }
@@ -133,11 +141,48 @@ export struct TerminalPage {
 
   send(): void {
     const term = this.term();
-    if (term === undefined || this.draft.length === 0) {
+    if (term === undefined || term.draft.length === 0) {
       return;
     }
-    term.pasteAndEnter(this.draft);
-    this.draft = '';
+    term.pasteAndEnter(term.draft);
+    term.draft = '';
+    const agent = this.agent();
+    if (agent !== null) {
+      // 发给 AI 的：开实况窗，切到后台也能看到它干完没有
+      this.core.agentPrompted(term, agent);
+    }
+  }
+
+  /** “+”→ 照片：系统相册选（不用申请读相册的权限） */
+  pickPhotos(): void {
+    const options = new photoAccessHelper.PhotoSelectOptions();
+    options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
+    options.maxSelectNumber = 20;
+    new photoAccessHelper.PhotoViewPicker().select(options).then((r: photoAccessHelper.PhotoSelectResult) => {
+      this.upload(r.photoUris);
+    }).catch(() => {
+    });
+  }
+
+  /** “+”→ 文件：系统文件选择器 */
+  pickFiles(): void {
+    const ctx = this.core.ctx;
+    if (ctx === undefined) {
+      return;
+    }
+    const options = new picker.DocumentSelectOptions();
+    options.maxSelectNumber = 20;
+    new picker.DocumentViewPicker(ctx).select(options).then((uris: string[]) => {
+      this.upload(uris);
+    }).catch(() => {
+    });
+  }
+
+  upload(uris: string[]): void {
+    const term = this.term();
+    if (term !== undefined && uris.length > 0) {
+      this.core.uploadToTerminal(term, uris);
+    }
   }
 
   keys(term: TermModel): KeyItem[] {
@@ -193,10 +238,6 @@ export struct TerminalPage {
           this.approvalPanel()
           if (this.composing && this.term()?.state === 'open') {
             this.composeBar()
-          }
-          if (this.term()?.state === 'open' && (this.agent()?.controls.length ?? 0) > 0) {
-            // 跑着 AI 时：切模型、思考强度、权限（和没跑 AI 时的目录、启动 AI 那一行不会同时出现）
-            AgentControls({ term: this.term() as TermModel, agent: this.agent() as AgentView })
           }
           if (this.term()?.state === 'open') {
             AgentBar({ term: this.term() as TermModel, session: this.session(), onPickDir: () => {
@@ -306,25 +347,64 @@ export struct TerminalPage {
     }
   }
 
+  /**
+   * 输入栏：一个圆角框，上面打字，下面一排是“+”（传照片、文件到对方电脑，传完路径填进来）
+   * 和 AI 的模型、思考强度、权限（跑着能切的 AI 时才有）。发送键在框右边
+   */
   @Builder
   composeBar() {
     Row({ space: 8 }) {
-      TextArea({ placeholder: this.agent() !== null ? t('发给 {{name}}', ['name', this.agent()?.name ?? ''])
-        : t('输入命令，发送后自动回车'), text: this.draft })
-        .layoutWeight(1).constraintSize({ maxHeight: 120 }).backgroundColor(Hero.surface).borderRadius(21)
-        .fontColor(Hero.foreground)
-        .onChange((v: string) => {
-          this.draft = v;
-        })
+      Column() {
+        TextArea({ placeholder: this.agent() !== null ? t('发给 {{name}}', ['name', this.agent()?.name ?? ''])
+          : t('输入命令，发送后自动回车'), text: this.term()?.draft ?? '' })
+          .width('100%').constraintSize({ maxHeight: 120 }).backgroundColor(Color.Transparent)
+          .fontColor(Hero.foreground)
+          .onChange((v: string) => {
+            const term = this.term();
+            if (term !== undefined) {
+              term.draft = v;
+            }
+          })
+        Row({ space: 6 }) {
+          this.uploadButton()
+          if ((this.agent()?.controls.length ?? 0) > 0) {
+            Column() {
+              AgentControls({ term: this.term() as TermModel, agent: this.agent() as AgentView })
+            }.layoutWeight(1)
+          }
+        }
+        .width('100%').padding({ left: 6, right: 6, bottom: 6 })
+      }
+      .layoutWeight(1).backgroundColor(Hero.surface).borderRadius(21)
       Button() {
         Image($r('app.media.lucide_send_horizontal')).width(20).height(20)
       }
-      .width(44).height(44).backgroundColor(this.draft.length > 0 ? Hero.accent : Hero.tile)
-      .enabled(this.draft.length > 0)
+      .width(44).height(44).backgroundColor((this.term()?.draft.length ?? 0) > 0 ? Hero.accent : Hero.tile)
+      .enabled((this.term()?.draft.length ?? 0) > 0)
       .accessibilityText(t('发送'))
       .onClick(() => this.send())
     }
     .alignItems(VerticalAlign.Bottom).padding({ left: 8, right: 8, top: 8 })
+  }
+
+  /** 输入栏左下角的“+”：选照片还是文件；正在传时转圈 */
+  @Builder
+  uploadButton() {
+    Button({ type: ButtonType.Circle, stateEffect: true }) {
+      if ((this.term()?.uploading ?? null) !== null) {
+        LoadingProgress().width(18).height(18).color(Hero.accent)
+      } else {
+        Image($r('app.media.lucide_plus')).width(18).height(18)
+      }
+    }
+    .width(30).height(30)
+    .enabled(this.term() !== undefined && (this.term()?.uploading ?? null) === null)
+    .accessibilityText((this.term()?.uploading ?? null) !== null ? t('正在上传…') : t('上传文件'))
+    .bindMenu([
+      { value: t('照片'), action: () => this.pickPhotos() },
+      { value: t('文件'), action: () => this.pickFiles() }
+    ])
+    .attributeModifier(new GlassButton())
   }
 
   /** 终端下面一排最常用的键，一屏放得下，不用左右滑；不常用的在“⋯”里 */

@@ -299,6 +299,8 @@ impl Node {
             tokio::spawn(async move { node.share_relays_if_changed().await });
         }
         crate::collaboration::delivery::start(self);
+        #[cfg(feature = "host")]
+        crate::push::PushHub::start(&self.host);
     }
 
     #[cfg(feature = "host")]

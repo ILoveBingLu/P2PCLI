@@ -28,7 +28,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
-pub use pair::{PairInfo, parse_pair_link};
+pub use pair::{PairInfo, parse_pair_link, shell_quote};
 pub use relays::{MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSharedRelay, is_relay_link, parse_relay_link_text, relay_share_link};
 pub use screen::*;
 pub use settings::{MobileSettings, ServerPreset, SettingsView};
@@ -511,6 +511,12 @@ impl P2p {
     pub async fn request_trust(&self, conn_id: u64) -> Result<(), P2pError> {
         let remote = self.remote(conn_id)?;
         self.run(async move { remote.request_trust().await.map_err(P2pError::from_anyhow) }).await
+    }
+
+    /// 让连着的电脑在本机后台时推送 AI 的状态（None 是退订）。连上、开始或结束实时活动、推送标识变了都要再调一次
+    pub async fn push_subscribe(&self, conn_id: u64, sub: Option<MobilePushSubscription>) -> Result<(), P2pError> {
+        let remote = self.remote(conn_id)?;
+        self.run(async move { remote.push_subscribe(sub.map(Into::into)).await.map_err(P2pError::from_anyhow) }).await
     }
 
     /// 从连接历史里去掉一台设备

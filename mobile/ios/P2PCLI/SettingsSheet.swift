@@ -67,6 +67,7 @@ private struct SettingsForm: View {
 
     var body: some View {
         @Bindable var i18n = i18n
+        @Bindable var push = Push.shared
         let saving = core.savingSettings
         Form {
             // 改了马上生效，不用点保存（和桌面一样）
@@ -80,6 +81,26 @@ private struct SettingsForm: View {
                 }
             } footer: {
                 Text(t("跟随系统时，中文环境用简体中文，其他环境用英文。"))
+            }
+
+            // 改了马上生效：关了以后连着的电脑不再推送，灵动岛、锁屏上的实时活动也收起
+            Section {
+                Toggle(isOn: $push.enabled) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(t("AI 停下来时提醒我"))
+                        Text(t("AI 等你确认或干完了，手机在后台也会收到通知，灵动岛和锁屏上能看到它干到哪了。"))
+                            .font(.footnote).foregroundStyle(Hero.muted)
+                    }
+                }
+                if push.enabled && push.denied {
+                    Label { Text(t("没有通知权限，AI 停下来时没法提醒你。可以在系统设置里给 P2PCLI 打开通知")) } icon: { Icon("triangle-alert", size: 18) }
+                        .font(.footnote).foregroundStyle(Hero.warning)
+                    Button(t("打开系统设置")) {
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) { UIApplication.shared.open(url) }
+                    }
+                }
+            } header: {
+                Text(t("通知"))
             }
 
             Section {

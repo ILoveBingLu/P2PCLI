@@ -51,5 +51,8 @@ TEST_RUNNER_P2PCLI_CODE=123456789 TEST_RUNNER_P2PCLI_PASSWORD=xxxx TEST_RUNNER_P
 ## 上架前还要做的
 
 - 在 Apple Developer 里建 App ID（`io.github.ilovebinglu.p2pcli`），在 Xcode 里选开发团队签名。
+- 推送和实时活动（docs/push.md）：App ID 要开 Push Notifications；小组件扩展是另一个 App ID（`io.github.ilovebinglu.p2pcli.widgets`），
+  自动签名会自己建。推送服务用的 APNs 密钥（.p8）放在牵线服务器上。
+  导出时要确认 App 签进了 `aps-environment`（`codesign -d --entitlements - Payload/P2PCLI.app`），没有的话收不到推送。
 - 局域网发现用组播：真机上要向苹果申请 `com.apple.developer.networking.multicast` 权限，批下来之前只能用设备码连。
 - App Store Connect 里的出口合规：只用了系统和 Rust 里标准的加密（QUIC/TLS），按“豁免”填。

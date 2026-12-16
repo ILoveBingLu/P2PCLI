@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @main
 struct P2PCLIApp: App {
@@ -15,26 +16,69 @@ struct P2PCLIApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Hero.accent)
                 .onAppear { if core.start == .starting { core.startCore() } }
+                // 点灵动岛、锁屏上的实时活动：p2pcli://session?endpoint=…&id=…，打开那个会话的终端
+                .onOpenURL { url in
+                    if let s = AgentActivityAttributes.parse(url) { core.openSession(endpointId: s.endpointId, sessionId: s.sessionId) }
+                }
         }
         .onChange(of: phase) { _, now in
             switch now {
             case .background: core.enteredBackground()
-            case .active: core.becameActive()
+            case .active:
+                core.becameActive()
+                Task { await Push.shared.refreshDenied() }
             default: break
             }
         }
     }
 }
 
-/// 只为管界面方向：平时按 Info.plist（iPhone 竖屏、横屏都行，iPad 四个方向）；
-/// 远程画面点“旋转屏幕”时临时锁到横屏，SwiftUI 没有别的地方能告诉系统“现在只许横屏”
-final class AppDelegate: NSObject, UIApplicationDelegate {
+/// SwiftUI 没有地方接的几件事：
+/// - 界面方向：平时按 Info.plist（iPhone 竖屏、横屏都行，iPad 四个方向）；
+///   远程画面点“旋转屏幕”时临时锁到横屏，SwiftUI 没有别的地方能告诉系统“现在只许横屏”
+/// - 推送：系统给的推送标识；点了通知打开那个会话（通知的 thread-id 是会话编号）
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     /// 临时锁定的方向；nil 是没锁，按平时的来
     @MainActor static var orientationLock: UIInterfaceOrientationMask?
 
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         MainActor.assumeIsolated { Self.orientationLock ?? Orientation.normal }
+    }
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        MainActor.assumeIsolated { Push.shared.launched() }
+        return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        MainActor.assumeIsolated { Push.shared.gotToken(deviceToken) }
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        // 没有推送权限（自己签名装的包没开推送）：照常用，只是收不到提醒
+        print("推送注册失败：\(error)")
+    }
+
+    /// App 在前台：正看着的那个会话就不弹横幅，别的照常弹
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let thread = notification.request.content.threadIdentifier
+        DispatchQueue.main.async {
+            let watching = MainActor.assumeIsolated { !thread.isEmpty && Core.shared.visibleSessionId == thread }
+            completionHandler(watching ? [] : [.banner, .list, .sound])
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let thread = response.notification.request.content.threadIdentifier
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { Core.shared.openSession(endpointId: nil, sessionId: thread) }
+            completionHandler()
+        }
     }
 }
 

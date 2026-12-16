@@ -174,8 +174,8 @@ function controlIcon(name: string): Resource {
 }
 
 /**
- * 终端下面一行（跑着 AI 时）：模型、思考强度、权限，和桌面输入框上面那一排一样。
- * 有选项的点开面板直接切；没选项的打开 AI 自己的选择框；切不了的变灰，点了说原因
+ * 输入栏底下那一排（跑着 AI 时，在“+”右边）：模型、思考强度、权限，和桌面输入框里那一排一样。
+ * 小按钮，放不下左右滑。有选项的点开面板直接切；没选项的打开 AI 自己的选择框；切不了的变灰，点了说原因
  */
 @ComponentV2
 export struct AgentControls {
@@ -223,20 +223,20 @@ export struct AgentControls {
       Row({ space: 6 }) {
         ForEach(this.agent.controls, (c: AgentControlView) => {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
-            Row({ space: 6 }) {
+            Row({ space: 4 }) {
               if (this.term.switching === c.what) {
-                LoadingProgress().width(15).height(15).color(Hero.accent)
+                LoadingProgress().width(13).height(13).color(Hero.accent)
               } else {
-                Image(controlIcon(c.icon)).width(15).height(15)
+                Image(controlIcon(c.icon)).width(13).height(13)
               }
-              Text(t(c.value ?? c.title)).fontSize(12.5).fontColor(Hero.foreground).maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 150 })
+              Text(t(c.value ?? c.title)).fontSize(12).fontColor(Hero.foreground).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 120 })
               if (c.choices.length > 0) {
-                Image($r('app.media.lucide_chevrons_up_down_muted')).width(12).height(12)
+                Image($r('app.media.lucide_chevrons_up_down_muted')).width(11).height(11)
               }
             }
           }
-          .height(34).padding({ left: 12, right: 12 })
+          .height(30).padding({ left: 10, right: 10 })
           .attributeModifier(new GlassButton())
           .opacity(c.disabled || (this.term.switching !== null && this.term.switching !== c.what) ? 0.45 : 1)
           .accessibilityText(t(c.title))
@@ -244,12 +244,10 @@ export struct AgentControls {
         // 键带上当前值：切完了按钮上的字跟着换
         }, (c: AgentControlView) => `${c.what}|${c.value ?? ''}|${c.current ?? ''}|${c.disabled}|${c.picker ?? ''}`)
       }
-      .padding({ left: 8, right: 8 })
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
     .width('100%')
-    .padding({ top: 8 })
     .bindSheet(this.showMenu!!, this.menuSheet(), {
       height: SheetSize.FIT_CONTENT,
       backgroundColor: sheetBackground(),

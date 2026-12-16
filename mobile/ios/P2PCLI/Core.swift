@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -92,6 +93,12 @@ final class Core {
     var probingRelays = false
     var savingRelays = false
     var notice: Notice?
+    /// 输入栏上传文件：终端 → 传输编号（还在复制、没拿到编号时是空字符串），“+”按钮转圈
+    var uploading: [Int: String] = [:]
+    /// 输入栏上传完的文件在对方电脑上的路径（已经按对方的命令行加好引号）：终端 → 要填进输入框的字，输入栏取走
+    var uploaded: [Int: String] = [:]
+    /// 从通知、实时活动点进来要打开的会话：App 还没启动好、设备还没连上时先记着
+    @ObservationIgnored private var pendingOpen: (endpointId: String?, sessionId: String)?
 
     // MARK: 启动
 
@@ -121,6 +128,10 @@ final class Core {
                 p2p = p
                 start = .ready
                 await refreshOverview()
+                if let o = pendingOpen {
+                    pendingOpen = nil
+                    openSession(endpointId: o.endpointId, sessionId: o.sessionId)
+                }
             } catch {
                 start = .failed(errorText(error))
             }
@@ -175,8 +186,11 @@ final class Core {
     fileprivate func onTransfers(_ list: [TransferView]) {
         let before = Dictionary(uniqueKeysWithValues: transfers.map { ($0.id, $0) })
         transfers = list
+        settleUploads(list)
+        let mine = Set(uploading.values)
         for x in list {
-            guard let old = before[x.id], old.state != x.state, x.outgoing else { continue }
+            // 输入栏上传的不提示“已发给”：路径填进输入框就是结果
+            guard let old = before[x.id], old.state != x.state, x.outgoing, !mine.contains(x.id) else { continue }
             if x.state == .done {
                 notify(t("已发给 {{name}}：{{label}}", ["name": x.peerName, "label": x.label]))
             } else if x.state == .failed {
@@ -276,16 +290,23 @@ final class Core {
                 selection = .device(c.endpointId)
                 path = []
                 if mutual { requestTrust(c) }
+                Push.shared.connected(c)
                 await loadSessions(c.endpointId)
+                if let o = pendingOpen, o.endpointId == c.endpointId {
+                    pendingOpen = nil
+                    openTerminal(c.endpointId, o.sessionId)
+                }
             } catch P2pError.Rejected(let reason, let detail) {
                 if reason == .needPassword || reason == .badPassword {
                     // 要密码：弹出面板填密码；密码不对时说一声
                     prompt = ConnectPrompt(endpointId: endpointId, name: name, target: target,
                                            error: reason == .badPassword ? tr(detail) : nil, mutual: mutual)
                 } else {
+                    pendingOpen = nil
                     showError(tr(detail))
                 }
             } catch {
+                pendingOpen = nil
                 showError(errorText(error))
             }
         }
@@ -369,7 +390,9 @@ final class Core {
         guard let p = p2p, let c = conns[endpointId] else { return }
         do {
             let list = try await p.listSessions(connId: c.connId)
+            let before = sessions[endpointId]?.list
             sessions[endpointId] = SessionsState(list: list, error: nil)
+            Push.shared.sessionsChanged(endpointId, before: before, after: list)
         } catch {
             sessions[endpointId] = SessionsState(list: sessions[endpointId]?.list, error: errorText(error))
         }
@@ -401,6 +424,33 @@ final class Core {
         }
         await loadSessions(endpointId)
         await refreshOverview()
+    }
+
+    /// 从通知、实时活动点进来：打开这个会话的终端。没给设备就按会话编号在读到过的会话列表里找；
+    /// 设备没连着先连，连上再开；App 还没启动好就等启动好
+    func openSession(endpointId: String?, sessionId: String) {
+        guard !sessionId.isEmpty else { return }
+        guard p2p != nil else {
+            pendingOpen = (endpointId, sessionId)
+            return
+        }
+        let found = endpointId
+            ?? sessions.first { $0.value.list?.contains { $0.id == sessionId } == true }?.key
+            ?? overview?.devices.first { $0.sessions.contains { $0.id == sessionId } }?.endpointId
+        guard let eid = found else { return }
+        if conns[eid] != nil {
+            openTerminal(eid, sessionId)
+        } else if let d = device(eid) {
+            pendingOpen = (eid, sessionId)
+            openDevice(d)
+        }
+    }
+
+    /// 现在屏幕上那个终端的会话：前台收到它的通知就不再弹横幅
+    var visibleSessionId: String? {
+        var key: Int?
+        if case .term(let k)? = path.last { key = k } else if path.isEmpty, case .term(let k)? = selection { key = k }
+        return key.flatMap { k in terms.first { $0.key == k }?.sessionId }
     }
 
     // MARK: 终端
@@ -451,6 +501,8 @@ final class Core {
     private func forget(_ key: Int) {
         terms.removeAll { $0.key == key }
         path.removeAll { $0 == .term(key) }
+        uploading[key] = nil
+        uploaded[key] = nil
     }
 
     /// 断开的终端重新连：连接还在就接回同一个会话，不然先重连设备
@@ -604,7 +656,62 @@ final class Core {
         }
     }
 
-    private nonisolated static func stage(_ url: URL, _ index: Int) throws -> String {
+    /// 输入栏的“+”：选好的文件、照片发到这个终端所在的电脑，传完把对方电脑上的路径填进输入框
+    func uploadToComposer(_ term: RemoteTerminal, files: [URL] = [], photos: [PhotosPickerItem] = []) {
+        guard let p = p2p, uploading[term.key] == nil, !(files.isEmpty && photos.isEmpty) else { return }
+        let key = term.key
+        let endpointId = term.endpointId
+        uploading[key] = ""
+        Task {
+            do {
+                var paths = try await Task.detached { try files.enumerated().map { try Self.stage($0.element, $0.offset) } }.value
+                for (i, item) in photos.enumerated() {
+                    if let m = try await item.loadTransferable(type: PickedMedia.self) {
+                        paths.append(try PickedMedia.rename(m.url, index: i))
+                    }
+                }
+                guard !paths.isEmpty else {
+                    uploading[key] = nil
+                    return
+                }
+                let id = try await Task.detached { try p.sendFiles(target: endpointId, paths: paths) }.value
+                uploading[key] = id
+                // 小文件可能在拿到编号之前就传完了：现在的列表也看一遍
+                settleUploads(p.transfers())
+            } catch {
+                uploading[key] = nil
+                notify(t("上传失败：{{error}}", ["error": errorText(error)]))
+            }
+        }
+    }
+
+    /// 输入栏上传的传完了：路径按对方的命令行加好引号，交给输入栏；失败了说一声
+    private func settleUploads(_ list: [TransferView]) {
+        for (key, id) in uploading where !id.isEmpty {
+            guard let x = list.first(where: { $0.id == id }) else { continue }
+            if x.state == .done {
+                uploading[key] = nil
+                guard !x.paths.isEmpty else {
+                    // 对方版本太旧不回路径：只能说一声发到了
+                    notify(t("已发给 {{name}}：{{label}}", ["name": x.peerName, "label": x.label]))
+                    continue
+                }
+                let platform = terms.first { $0.key == key }.map { device($0.endpointId)?.platform ?? conns[$0.endpointId]?.platform ?? "" } ?? ""
+                let text = x.paths.map { shellQuote(path: $0, platform: platform) }.joined(separator: " ") + " "
+                uploaded[key] = (uploaded[key] ?? "") + text
+            } else if x.state == .failed {
+                uploading[key] = nil
+                notify(t("上传失败：{{error}}", ["error": x.error.map(tr) ?? x.label]))
+            }
+        }
+    }
+
+    /// 输入栏取走上传完的路径
+    func takeUploaded(_ key: Int) -> String? {
+        uploaded.removeValue(forKey: key)
+    }
+
+    nonisolated static func stage(_ url: URL, _ index: Int) throws -> String {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         // 每个文件一个子目录：同名的各放各的，发过去还是原来的名字
@@ -615,6 +722,14 @@ final class Core {
         let dest = dir.appendingPathComponent(name)
         try FileManager.default.copyItem(at: url, to: dest)
         return dest.path
+    }
+
+    // MARK: 推送
+
+    /// 让连着的电脑在本机后台时推送 AI 的状态；nil 是退订。对方版本太旧不认时报错，调用的人不用管
+    func pushSubscribe(_ c: Connected, _ sub: MobilePushSubscription?) async throws {
+        guard let p = p2p else { return }
+        try await p.pushSubscribe(connId: c.connId, sub: sub)
     }
 
     // MARK: 收件目录

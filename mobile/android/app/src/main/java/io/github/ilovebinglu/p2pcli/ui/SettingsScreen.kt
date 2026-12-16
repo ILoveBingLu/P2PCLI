@@ -73,6 +73,7 @@ fun SettingsScreen(core: Core) {
 private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolean) {
     val context = LocalContext.current
     val relayPool by core.relayPool.collectAsStateWithLifecycle()
+    val aiAlerts by core.aiAlerts.collectAsStateWithLifecycle()
     val s = v.settings
     var name by remember(v) { mutableStateOf(s.deviceName ?: "") }
     // 牵线服务器：选了预设就是它的地址；不在预设里的算“自定义”
@@ -190,6 +191,24 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
                         HeroTextField(proxy, { proxy = it; error = null }, "http://127.0.0.1:7890", keyboardType = KeyboardType.Uri, enabled = !saving)
                         SubText(t("填 http:// 开头的地址；暂不支持 SOCKS5 和账号密码认证。"), size = 12.5.sp, maxLines = 3)
                     }
+                }
+            }
+        }
+
+        item { SectionHeader(t("通知")) }
+        item {
+            // 改了马上生效，不用点保存
+            Group {
+                Row(
+                    Modifier.fillMaxWidth().clickable { core.setAiAlerts(!aiAlerts) }.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        RowTitle(t("AI 停下来时提醒我"))
+                        SubText(t("连着电脑时，AI 等你确认或者干完了，手机上弹通知。App 在后台也保持连接。"), maxLines = 3)
+                    }
+                    HeroSwitch(aiAlerts)
                 }
             }
         }

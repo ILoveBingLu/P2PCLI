@@ -122,6 +122,12 @@ pub async fn start(config: String, on_event: StrCallback) -> Result<P2p> {
 }
 
 /// 扫出来的不是 P2PCLI 的二维码时返回 null；是的话返回 PairInfo 的 JSON
+/// 把对方电脑上的路径变成能直接贴进命令行的样子；platform 是对方的系统
+#[napi]
+pub fn shell_quote(path: String, platform: String) -> String {
+    ffi::shell_quote(path, platform)
+}
+
 #[napi]
 pub fn parse_pair_link(text: String) -> Option<String> {
     ffi::parse_pair_link(text).map(|p| to_json(&p))
@@ -269,6 +275,16 @@ impl P2p {
     #[napi]
     pub async fn request_trust(&self, conn_id: i64) -> Result<()> {
         self.inner.request_trust(conn_id as u64).await.map_err(err)
+    }
+
+    /// 订阅推送：sub 是 MobilePushSubscription 的 JSON（{service, token, live, lang}），空着是退订
+    #[napi]
+    pub async fn push_subscribe(&self, conn_id: i64, sub: Option<String>) -> Result<()> {
+        let sub = match sub {
+            Some(s) => Some(serde_json::from_str::<ffi::MobilePushSubscription>(&s).map_err(bad_input)?),
+            None => None,
+        };
+        self.inner.push_subscribe(conn_id as u64, sub).await.map_err(err)
     }
 
     #[napi]

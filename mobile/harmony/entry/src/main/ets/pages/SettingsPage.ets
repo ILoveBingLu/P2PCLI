@@ -3,6 +3,7 @@ import { Core } from '../common/Core';
 import { Hero } from '../common/Hero';
 import { I18n, t } from '../common/I18n';
 import { MobileSettings, ServerPreset, SettingsView } from '../common/Model';
+import { PushModel } from '../common/Push';
 import { sectionHeader } from '../common/Widgets';
 import { barGlass } from '../common/Glass';
 
@@ -16,6 +17,7 @@ const REPO_URL = 'https://github.com/ILoveBingLu/P2PCLI';
 export struct SettingsPage {
   @Local core: Core = Core.shared;
   @Local i18n: I18n = I18n.shared;
+  @Local push: PushModel = PushModel.shared;
   @Local name: string = '';
   @Local server: string = '';
   @Local custom: boolean = false;
@@ -93,6 +95,31 @@ export struct SettingsPage {
                   o[0] === 'system' ? [t('跟随系统时，中文环境用简体中文，其他环境用英文。')] : [], null, () => this.i18n.setLanguage(o[0]))
               }
             }, (o: string[]) => o[0])
+          }
+          // 卡片：标题在外面，组和组之间靠标题上方的留白隔开（和安卓、iOS 一样）
+          .divider({ strokeWidth: 0.5, color: '#28282C', startMargin: 14, endMargin: 12 })
+          .backgroundColor(Hero.surface).borderRadius(16).clip(true)
+
+          ListItem() {
+            sectionHeader(t('通知'))
+          }
+          ListItemGroup() {
+            // 和界面语言一样点了马上生效，不用点保存
+            ListItem() {
+              Row({ space: 12 }) {
+                Column({ space: 3 }) {
+                  Text(t('AI 停下来时提醒我')).fontSize(16).fontColor(Hero.foreground)
+                  Text(t('AI 等你确认或干完了，手机在后台也会收到通知，锁屏和状态栏的实况窗上能看到它干到哪了。'))
+                    .fontSize(12).fontColor(Hero.muted)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.push.enabled }).selectedColor(Hero.accent)
+                  .onChange((on: boolean) => {
+                    if (on !== this.push.enabled) {
+                      this.push.setEnabled(on);
+                    }
+                  })
+              }.padding(14)
+            }
           }
           // 卡片：标题在外面，组和组之间靠标题上方的留白隔开（和安卓、iOS 一样）
           .divider({ strokeWidth: 0.5, color: '#28282C', startMargin: 14, endMargin: 12 })

@@ -33,6 +33,7 @@ pub mod ports;
 pub mod presence;
 pub mod proto;
 pub mod proxy;
+pub mod push;
 pub mod quic;
 pub mod remote_fs;
 pub mod remote_ops;

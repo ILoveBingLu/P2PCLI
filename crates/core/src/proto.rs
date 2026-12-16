@@ -41,6 +41,8 @@ pub const RELAY_OFFER_V1: &str = "relay_offer_v1";
 pub const CLIPBOARD_SYNC_V1: &str = "clipboard_sync_v1";
 /// 连接方能请对方把自己记成受信设备（Msg::TrustMe）
 pub const TRUST_ME_V1: &str = "trust_me_v1";
+/// 手机能订阅推送（Msg::PushSubscribe），见 docs/push.md
+pub const PUSH_V1: &str = "push_v1";
 /// 桌面受控端无条件支持的能力列表（握手时由 `client::handshake` 宣告、`host::serves` 匹配，避免两端清单漂移）
 pub const HOST_CAPABILITIES: &[&str] = &[
     COLLABORATION_V1,
@@ -59,6 +61,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     WEB_IDE_V1,
     WEB_WINDOW_V1,
     TRUST_ME_V1,
+    PUSH_V1,
 ];
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
@@ -153,6 +156,9 @@ pub enum Msg {
     /// 只认这次输对配对密码连进来的；旧版本不认这条，读不出来就直接关流
     TrustMe,
     Trusted,
+    /// 手机订阅推送：AI 停下来等确认、干完了，电脑经推送服务告诉它（None 是退订），见 docs/push.md
+    PushSubscribe { sub: Option<crate::push::PushSubscription> },
+    PushSubscribed,
     EndTerminal { session_id: String },
     TerminalEnded,
     ListInstalledAgents { refresh: bool },
