@@ -12,6 +12,7 @@ import { DevicePage } from './DevicePage';
 import { TerminalPage } from './TerminalPage';
 import { SettingsPage } from './SettingsPage';
 import { RelayPage } from './RelayPage';
+import { PermissionsPage } from './PermissionsPage';
 import { RemoteScreenPage } from './RemoteScreenPage';
 import { barGlass, sheetBackground } from '../common/Glass';
 
@@ -72,6 +73,8 @@ struct Index {
       SettingsPage()
     } else if (name === 'relays') {
       RelayPage()
+    } else if (name === 'permissions') {
+      PermissionsPage()
     }
   }
 

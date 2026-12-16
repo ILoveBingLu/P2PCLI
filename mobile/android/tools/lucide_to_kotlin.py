@@ -24,6 +24,8 @@ NAMES = {
     "Gamepad2": "gamepad-2", "PanelBottomClose": "panel-bottom-close",
     # AI 的模型、思考强度、权限；会话改名
     "Box": "box", "Brain": "brain", "ShieldCheck": "shield-check", "Pencil": "pencil",
+    # 设置里的“权限”页：相机、通知、电池、存储
+    "Camera": "camera", "Bell": "bell", "BatteryCharging": "battery-charging", "HardDrive": "hard-drive",
 }
 OUT = "mobile/android/app/src/main/java/io/github/ilovebinglu/p2pcli/ui/Lucide.kt"
 

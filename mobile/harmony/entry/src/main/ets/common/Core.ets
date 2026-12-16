@@ -1395,6 +1395,10 @@ export class Core {
     this.stack.pushPathByName('relays', null);
   }
 
+  openPermissions(): void {
+    this.stack.pushPathByName('permissions', null);
+  }
+
   /** 测一遍自己的和共享来的中继。又测了一遍的话只认最后一次的结果 */
   probeRelays(): void {
     const p = this.p2p;

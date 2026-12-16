@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 private let repoURL = "https://github.com/ILoveBingLu/P2PCLI"
 
 /// 设置：只放手机用得上的。手机只当连接的一方，桌面上给“被连的电脑”用的设置
-/// （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机、系统权限）这里都没有。
+/// （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机）这里都没有；手机自己的系统权限在“权限”页。
 struct SettingsSheet: View {
     @Environment(Core.self) private var core
 
@@ -34,6 +34,11 @@ private struct SettingsForm: View {
     @State private var proxy: String
     @State private var error: String?
     @State private var pickingInbox = false
+    private let permissions = Permissions.shared
+
+    private var permissionSummary: String {
+        permissions.missing == 0 ? t("都已允许") : t("{{count}} 项未允许", ["count": permissions.missing])
+    }
 
     init(v: SettingsView) {
         self.v = v
@@ -101,6 +106,21 @@ private struct SettingsForm: View {
                 }
             } header: {
                 Text(t("通知"))
+            }
+
+            // 相机、通知、实时活动、本地网络：开没开、去哪开
+            Section {
+                NavigationLink {
+                    PermissionsScreen()
+                } label: {
+                    LabeledContent {
+                        Text(permissionSummary).foregroundStyle(permissions.missing > 0 ? Hero.warning : Hero.muted)
+                    } label: {
+                        Label { Text(t("权限")) } icon: { Icon("shield-check", size: 18) }
+                    }
+                }
+            } footer: {
+                Text(t("扫码、通知、灵动岛、局域网发现要用到的系统权限。"))
             }
 
             Section {
@@ -227,6 +247,8 @@ private struct SettingsForm: View {
         }
         .disabled(saving)
         .navigationTitle(t("设置"))
+        // 权限那一行要显示几项没开：打开设置、从权限页或系统设置回来都重新看
+        .task { await permissions.refresh() }
         // 选收件文件夹（一般是“我的 iPhone › 下载”）
         .fileImporter(isPresented: $pickingInbox, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result { core.chooseInbox(url) }
