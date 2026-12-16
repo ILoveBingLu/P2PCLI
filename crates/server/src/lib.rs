@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -29,6 +29,7 @@ use p2pcli_core::store::now_secs;
 use rusqlite::{Connection as Db, OptionalExtension, params};
 use tracing::{debug, info, warn};
 
+pub mod push;
 pub mod relay;
 pub mod rescue;
 
@@ -88,6 +89,8 @@ pub struct State {
     db: Mutex<Db>,
     online: Mutex<HashMap<EndpointId, Online>>,
     lookups: Mutex<HashMap<EndpointId, VecDeque<Instant>>>,
+    /// 推送转发（`POST /v1/push`），没设就回 503
+    push: OnceLock<Arc<push::PushService>>,
 }
 
 impl State {
@@ -108,7 +111,13 @@ impl State {
             db: Mutex::new(db),
             online: Mutex::new(HashMap::new()),
             lookups: Mutex::new(HashMap::new()),
+            push: OnceLock::new(),
         }))
+    }
+
+    /// 开推送转发，只能设一次
+    pub fn set_push(&self, svc: Arc<push::PushService>) {
+        let _ = self.push.set(svc);
     }
 }
 
@@ -203,7 +212,7 @@ pub async fn serve_ws(listener: TcpListener, state: Arc<State>) {
     serve_ws_with_rescue(listener, state, hub).await;
 }
 
-/// 同端口托管牵线 WebSocket (`/v1/ws`)、浏览器救援隧道 (`/v1/rescue/{host,viewer}`) 与救援静态资源 (`/rescue/`)
+/// 同端口托管牵线 WebSocket (`/v1/ws`)、浏览器救援隧道 (`/v1/rescue/{host,viewer}`)、救援静态资源 (`/rescue/`) 与推送转发 (`POST /v1/push`)
 pub async fn serve_ws_with_rescue(listener: TcpListener, state: Arc<State>, hub: Arc<rescue::RescueHub>) {
     while let Ok((tcp, from)) = listener.accept().await {
         let state = state.clone();
@@ -260,6 +269,9 @@ where
         }
         rescue::IncomingRoute::WsRescueViewer(prefixed, peer_ip) => {
             rescue::serve_viewer_ws(hub, prefixed, peer_ip).await
+        }
+        rescue::IncomingRoute::HttpPush(prefixed, head) => {
+            push::serve_http(state.push.get().cloned(), prefixed, head).await
         }
         rescue::IncomingRoute::Handled => Ok(()),
     }

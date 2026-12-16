@@ -5357,17 +5357,22 @@ name = "p2pcli-server"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "futures-util",
  "hex",
  "iroh",
  "iroh-relay",
+ "p256",
  "p2pcli-core",
  "qrcode",
  "rand 0.10.3",
  "rcgen",
+ "reqwest",
+ "rsa",
  "rusqlite",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "socket2",
@@ -5377,6 +5382,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -6206,6 +6212,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

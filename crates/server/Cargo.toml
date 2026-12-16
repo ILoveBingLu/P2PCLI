@@ -26,6 +26,15 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 socket2 = "0.6"
+serde.workspace = true
+# 推送：发苹果 / 华为用 HTTP/2；TLS 用 ring（和 iroh 一样），不让 reqwest 带 aws-lc
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider"] }
+webpki-roots = "1"
+base64 = "0.22"
+# 苹果推送令牌 ES256
+p256 = { version = "0.14", features = ["pkcs8"] }
+# 华为服务账号令牌 PS256
+rsa = "0.10"
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }

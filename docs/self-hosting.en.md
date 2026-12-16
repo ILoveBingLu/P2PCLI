@@ -77,3 +77,55 @@ To let emergency helpers connect from any modern browser without installing P2PC
   - Optionally cap active rescue rooms with `--rescue-max-rooms <N>` (default 32) and max passcode TTL with `--rescue-max-ttl <secs>` (default/max 600s);
   - Endpoints: `GET /v1/rescue/health` and `GET /rescue/`.
 - **Standalone static deployment**: Because all crypto runs in browser WebCrypto using ephemeral P-256 + AES-256-GCM keys and the passcode is passed strictly via `#code=` URL fragment, you may also deploy `app/dist-rescue/` to GitHub Pages, Cloudflare Pages, or Nginx and point it at your self-hosted `p2pcli-server` `https://` / `wss://` URL.
+
+---
+
+## Mobile push relay (`POST /v1/push`)
+
+When an AI agent on a computer stops to ask for confirmation or finishes, the computer posts to `/v1/push` on the rendezvous server, which forwards to Apple (APNs, including Live Activities) or Huawei (HarmonyOS Push Kit). It shares the `--ws-port` listener. Protocol: [push.md](push.md).
+
+Keys stay on the server, referenced by environment variables. A service without keys answers 503; the startup log lists the enabled services.
+
+| Variable | Meaning |
+| --- | --- |
+| `P2PCLI_APNS_KEY_FILE` | Path to the APNs key `AuthKey_XXXXXXXXXX.p8` |
+| `P2PCLI_APNS_KEY_ID` | Key ID (the 10 characters in the file name) |
+| `P2PCLI_APNS_TEAM_ID` | Team ID, default `M3JSCZ5X23` |
+| `P2PCLI_APNS_TOPIC` | App bundle ID, default `io.github.ilovebinglu.p2pcli` |
+| `P2PCLI_HMS_SERVICE_ACCOUNT_FILE` | Path to the Huawei service-account key JSON (AppGallery Connect → Project settings → Service account) |
+| `P2PCLI_HMS_PROJECT_ID` | Huawei project ID; defaults to `project_id` in the key file |
+| `P2PCLI_HMS_CATEGORY` | HarmonyOS notification category, default `MARKETING` (silent, daily cap); switch to `WORK` once the self-classification entitlement is approved |
+| `P2PCLI_HMS_TEST_MESSAGE` | `1` sends test messages (debugging, 1000/day) |
+
+Keep the key files readable by root only. The one-line installer's unit uses `DynamicUser=yes`, so hand the files to the service with systemd `LoadCredential`:
+
+```sh
+sudo install -d -m 700 /etc/p2pcli/push
+sudo install -m 600 AuthKey_ABC123DEFG.p8 agc-service-account.json /etc/p2pcli/push/
+sudo systemctl edit p2pcli-server
+```
+
+```ini
+[Service]
+LoadCredential=apns.p8:/etc/p2pcli/push/AuthKey_ABC123DEFG.p8
+LoadCredential=hms.json:/etc/p2pcli/push/agc-service-account.json
+Environment=P2PCLI_APNS_KEY_FILE=/run/credentials/p2pcli-server.service/apns.p8
+Environment=P2PCLI_APNS_KEY_ID=ABC123DEFG
+Environment=P2PCLI_HMS_SERVICE_ACCOUNT_FILE=/run/credentials/p2pcli-server.service/hms.json
+```
+
+Then `sudo systemctl restart p2pcli-server`; the log should say the push endpoint `/v1/push` is enabled.
+
+Behind nginx, add this to the `server` block that proxies `/v1/ws`. Pass `Host` through unchanged (the computer signs the host name); bodies are capped at 16 KB:
+
+```nginx
+location = /v1/push {
+    proxy_pass http://127.0.0.1:7789;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    client_max_body_size 16k;
+}
+```
+
+The server needs outbound access to `api.push.apple.com:443`, `api.sandbox.push.apple.com:443` (Xcode debug builds) and `push-api.cloud.huawei.com:443`. Computers post to `https://p2pcli.aiqji.cn/v1/push` by default; for a self-hosted server set `P2PCLI_PUSH_URL=https://your-host/v1/push` on the computer.

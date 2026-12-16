@@ -15,7 +15,9 @@
 
 - `service`：`apns`（正式环境）、`apns_sandbox`（Xcode 直接装的调试包）、`hms`（鸿蒙华为推送）
 - `token`：设备的推送标识（APNs device token 的十六进制 / 华为 Push Token）
-- `live`：正在显示的实时活动（iOS 灵动岛）或实况窗（鸿蒙）：会话编号 → 这个活动自己的推送标识。没有就是空的
+- `live`：正在显示的实时活动（iOS 灵动岛）或实况窗（鸿蒙）：会话编号 → 这个活动自己的推送标识。没有就是空的。
+  鸿蒙的实况窗没有单独的推送标识，写成 `<实况窗 id>:<华为 Push Token>`（华为更新实况窗要这两样）；
+  AI 进度这类实况窗只能手机自己创建，服务器只能更新和结束
 - `lang`：`zh` 或 `en`，通知文字用哪种语言
 - `sub` 为 `null` 是退订
 
@@ -86,7 +88,10 @@ x-p2pcli-auth: <设备公钥>.<时间戳>.<签名十六进制>
   - `live`：`apns-push-type: liveactivity`，topic 是 `<包名>.push-type.liveactivity`，
     `{"aps":{"timestamp","event","content-state":<state>,"dismissal-date"?,"alert"?}}`
   - `apns_sandbox` 发到 `api.sandbox.push.apple.com`，`apns` 发到 `api.push.apple.com`
-- 华为 Push Kit（鸿蒙）：服务账号鉴权，`alert` 发通知消息，`live` 发实况窗更新消息。
+- 华为 Push Kit（鸿蒙）：`POST https://push-api.cloud.huawei.com/v3/{projectId}/messages:send`，服务账号 PS256 JWT 直接当 Bearer。
+  `alert` 发通知消息（`push-type: 0`）；`live` 发实况窗更新（`push-type: 7`，`activityId`、`operation` 1 更新 2 结束、递增的 `version`）。
+  通知分类默认 MARKETING（不用审批，但静默、每台设备每天只有几条）；要正常响铃得向华为申请 WORK 等分类。
+  实况窗权限按事件类型申请，只在中国大陆，每个窗口 5 分钟最多更新 10 次。
 
 密钥放在服务器上（环境变量指到文件），不进仓库、不给电脑端。
 

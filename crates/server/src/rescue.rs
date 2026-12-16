@@ -187,6 +187,8 @@ pub(crate) enum IncomingRoute<S> {
     WsRendezvous(PrefixedStream<S>, Option<SocketAddr>),
     WsRescueHost(PrefixedStream<S>, Option<IpAddr>),
     WsRescueViewer(PrefixedStream<S>, Option<IpAddr>),
+    /// `/v1/push`：流的开头是已经读进来的那部分请求体
+    HttpPush(PrefixedStream<S>, crate::push::PushHttpHead),
     Handled,
 }
 
@@ -200,6 +202,10 @@ struct ParsedHead {
     query: String,
     is_ws: bool,
     forwarded_ip: Option<IpAddr>,
+    host: Option<String>,
+    push_auth: Option<String>,
+    content_length: Option<usize>,
+    chunked: bool,
 }
 
 fn parse_http_head(raw: &[u8]) -> Result<ParsedHead> {
@@ -217,6 +223,10 @@ fn parse_http_head(raw: &[u8]) -> Result<ParsedHead> {
     let mut is_ws = false;
     let mut cf_ip: Option<IpAddr> = None;
     let mut xff_ip: Option<IpAddr> = None;
+    let mut host = None;
+    let mut push_auth = None;
+    let mut content_length = None;
+    let mut chunked = false;
     for line in lines {
         if line.is_empty() {
             break;
@@ -233,6 +243,15 @@ fn parse_http_head(raw: &[u8]) -> Result<ParsedHead> {
                     .split(',')
                     .next()
                     .and_then(|s| s.trim().parse::<IpAddr>().ok());
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case(AUTH_HEADER) {
+                push_auth = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("content-length") {
+                // 写不对就当没写，后面回 411
+                content_length = value.parse::<usize>().ok();
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = true;
             }
         }
     }
@@ -242,6 +261,10 @@ fn parse_http_head(raw: &[u8]) -> Result<ParsedHead> {
         query: query.to_string(),
         is_ws,
         forwarded_ip: cf_ip.or(xff_ip),
+        host,
+        push_auth,
+        content_length,
+        chunked,
     })
 }
 
@@ -317,6 +340,19 @@ where
             RESCUE_VIEWER_WS_PATH => IncomingRoute::WsRescueViewer(prefixed, effective_ip),
             _ => IncomingRoute::WsRendezvous(prefixed, effective_addr),
         });
+    }
+
+    if head.path == crate::push::PUSH_PATH {
+        let push_head = crate::push::PushHttpHead {
+            method: head.method,
+            host: head.host,
+            auth: head.push_auth,
+            content_length: head.content_length,
+            chunked: head.chunked,
+            client_ip: effective_ip,
+        };
+        let rest = buf[head_end..].to_vec();
+        return Ok(IncomingRoute::HttpPush(PrefixedStream::new(rest, stream), push_head));
     }
 
     if !matches!(head.method.as_str(), "GET" | "HEAD") {
@@ -570,7 +606,7 @@ async fn serve_rescue_static<S: AsyncWrite + Unpin>(
     .await
 }
 
-async fn write_http_response<S: AsyncWrite + Unpin>(
+pub(crate) async fn write_http_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
     status: u16,
     reason: &str,

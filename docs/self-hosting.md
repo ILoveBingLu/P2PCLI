@@ -79,3 +79,55 @@ docker compose -f crates/server/docker-compose.yml logs -f
   - 可用 `--rescue-max-rooms <N>`（默认 32）与 `--rescue-max-ttl <秒>`（默认/上限 600 秒）限制并发与有效期；
   - 健康检查：`GET /v1/rescue/health`；静态入口：`GET /rescue/`。
 - **独立静态站部署**：也可把 `app/dist-rescue/` 直接部署到 Cloudflare Pages、GitHub Pages 或任意 HTTPS 静态托管服务；访问者打开 `#code=XXXX-XXXX-XXXX` 后展开高级设置填写你的 `p2pcli-server` `https://` / `wss://` 地址即可建立端到端 WebCrypto 加密救援连接，服务器全程只看见密文。
+
+---
+
+## 手机推送转发（`POST /v1/push`）
+
+电脑上的 AI 停下来等确认、干完了，电脑把消息发到牵线服务器的 `/v1/push`，服务器再转给苹果（APNs，含灵动岛实时活动）或华为（鸿蒙 Push Kit）。和 `--ws-port` 是同一个端口，不用另开。协议见 [push.md](push.md)。
+
+密钥只放服务器上，用环境变量指到文件；哪家没配，发给它的请求回 503，启动日志会说开了哪几家。
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `P2PCLI_APNS_KEY_FILE` | 苹果推送密钥 `AuthKey_XXXXXXXXXX.p8` 的路径 |
+| `P2PCLI_APNS_KEY_ID` | 这把密钥的编号（文件名里那 10 位） |
+| `P2PCLI_APNS_TEAM_ID` | 开发者团队编号，默认 `M3JSCZ5X23` |
+| `P2PCLI_APNS_TOPIC` | App 包名，默认 `io.github.ilovebinglu.p2pcli` |
+| `P2PCLI_HMS_SERVICE_ACCOUNT_FILE` | 华为服务账号密钥 JSON（AppGallery Connect → 项目设置 → 服务账号）的路径 |
+| `P2PCLI_HMS_PROJECT_ID` | 华为项目编号，不填用密钥文件里的 `project_id` |
+| `P2PCLI_HMS_CATEGORY` | 鸿蒙通知分类，默认 `MARKETING`（静音、每天有条数上限）；申请到自分类权益后改成 `WORK` |
+| `P2PCLI_HMS_TEST_MESSAGE` | 设成 `1` 发测试消息（调试用，每天 1000 条） |
+
+密钥文件只给 root 读。一键安装的服务用的是 `DynamicUser=yes`（临时用户），用 systemd 的 `LoadCredential` 把文件交给服务：
+
+```sh
+sudo install -d -m 700 /etc/p2pcli/push
+sudo install -m 600 AuthKey_ABC123DEFG.p8 agc-service-account.json /etc/p2pcli/push/
+sudo systemctl edit p2pcli-server
+```
+
+```ini
+[Service]
+LoadCredential=apns.p8:/etc/p2pcli/push/AuthKey_ABC123DEFG.p8
+LoadCredential=hms.json:/etc/p2pcli/push/agc-service-account.json
+Environment=P2PCLI_APNS_KEY_FILE=/run/credentials/p2pcli-server.service/apns.p8
+Environment=P2PCLI_APNS_KEY_ID=ABC123DEFG
+Environment=P2PCLI_HMS_SERVICE_ACCOUNT_FILE=/run/credentials/p2pcli-server.service/hms.json
+```
+
+改完 `sudo systemctl restart p2pcli-server`，日志里有“推送入口 /v1/push 已开”就好了。
+
+放在 nginx 后面时，在 `/v1/ws` 那个 `server` 里加一段。`Host` 要原样转过去（电脑签名里带主机名），请求体不超过 16 KB：
+
+```nginx
+location = /v1/push {
+    proxy_pass http://127.0.0.1:7789;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    client_max_body_size 16k;
+}
+```
+
+服务器要能连出到 `api.push.apple.com:443`、`api.sandbox.push.apple.com:443`（Xcode 直接装的调试包）和 `push-api.cloud.huawei.com:443`。电脑端默认发到 `https://p2pcli.aiqji.cn/v1/push`，自建时在电脑上设 `P2PCLI_PUSH_URL=https://你的域名/v1/push`。

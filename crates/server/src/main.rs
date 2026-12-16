@@ -316,6 +316,10 @@ async fn main() -> Result<()> {
 
     let key = load_or_create_key(&args.data_dir)?;
     let state = p2pcli_server::State::open(&args.data_dir.join("devices.db"))?;
+    // 推送转发和牵线 WebSocket 同一个端口（POST /v1/push），密钥从环境变量指的文件读
+    let push = p2pcli_server::push::PushService::new(p2pcli_server::push::PushConfig::from_env())?;
+    push.log_enabled();
+    state.set_push(push);
     let relays = args
         .relay
         .iter()
