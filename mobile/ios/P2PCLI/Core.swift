@@ -62,6 +62,11 @@ final class Core {
     @ObservationIgnored private lazy var bridge = Bridge(core: self)
     @ObservationIgnored private var termSeq = 1
     @ObservationIgnored private var background: UIBackgroundTaskIdentifier = .invalid
+    /// 界面在前台；回到前台的时间：刚回来那一会儿断的也算在后台断的
+    @ObservationIgnored private var active = true
+    @ObservationIgnored private var activeAt = ContinuousClock.now
+    /// 在后台断了、回到前台要自己连回去的设备（公钥）
+    @ObservationIgnored private var lost: Set<String> = []
 
     var start: StartState = .starting
     var overview: Overview?
@@ -79,6 +84,8 @@ final class Core {
     var connecting: String?
     /// 正在连的设备叫什么：扫码连的新设备列表里还没有，首页顶上显示一张卡片
     var connectingName: String?
+    /// 回到前台后正在自己连回去的设备（公钥）：设备页、终端页显示“正在重新连接…”
+    var reconnecting: Set<String> = []
     var prompt: ConnectPrompt?
     var scanning = false
     /// 正在看的远程画面（全屏盖在最上面）
@@ -180,7 +187,14 @@ final class Core {
     // MARK: Rust 的回调（Bridge 已经切到主线程）
 
     fileprivate func onDisconnected(_ connId: UInt64) {
+        // 自己点的断开在 disconnect 里已经从 conns 拿掉了，这里还在的是对方关了或者网络断了。
+        // 在后台断的（多半是被系统挂起了），回到前台自己连回去
+        if let eid = conns.first(where: { $0.value.connId == connId })?.key,
+           device(eid) != nil, !active || ContinuousClock.now - activeAt < .seconds(15) {
+            lost.insert(eid)
+        }
         conns = conns.filter { $0.value.connId != connId }
+        if active { reconnectLost() }
     }
 
     fileprivate func onTransfers(_ list: [TransferView]) {
@@ -232,7 +246,7 @@ final class Core {
 
     /// 点了列表里的设备：连着就进会话页，没连着先连
     func openDevice(_ d: DeviceView) {
-        if conns[d.endpointId] != nil {
+        if conns[d.endpointId] != nil || reconnecting.contains(d.endpointId) {
             selection = .device(d.endpointId)
             path = []
             return
@@ -283,7 +297,9 @@ final class Core {
             }
             do {
                 let c = try await p.connect(target: target, password: password)
+                lost.remove(c.endpointId)
                 conns[c.endpointId] = c
+                reviveTerminals(c)
                 prompt = nil
                 // 新设备要先进列表，列表的选中才对得上
                 await refreshOverview()
@@ -334,6 +350,7 @@ final class Core {
     /// 从设备列表里删掉一台设备：连着的先断开。以后要再连得重新输入设备码
     func forgetDevice(_ endpointId: String) {
         guard let p = p2p else { return }
+        lost.remove(endpointId)
         if conns[endpointId] != nil { disconnect(endpointId) }
         do {
             try p.forgetDevice(endpointId: endpointId)
@@ -350,6 +367,7 @@ final class Core {
     }
 
     func disconnect(_ endpointId: String) {
+        lost.remove(endpointId)
         guard let c = conns[endpointId] else { return }
         p2p?.disconnect(connId: c.connId)
         conns[endpointId] = nil
@@ -438,7 +456,10 @@ final class Core {
             ?? sessions.first { $0.value.list?.contains { $0.id == sessionId } == true }?.key
             ?? overview?.devices.first { $0.sessions.contains { $0.id == sessionId } }?.endpointId
         guard let eid = found else { return }
-        if conns[eid] != nil {
+        if reconnecting.contains(eid) {
+            // 回到前台正在自己连回去：连上了再开
+            pendingOpen = (eid, sessionId)
+        } else if conns[eid] != nil {
             openTerminal(eid, sessionId)
         } else if let d = device(eid) {
             pendingOpen = (eid, sessionId)
@@ -874,6 +895,7 @@ final class Core {
 
     /// 切到后台时向系统多要一点时间，刚切出去又切回来连接不会断
     func enteredBackground() {
+        active = false
         guard background == .invalid else { return }
         background = UIApplication.shared.beginBackgroundTask(withName: "p2pcli") { [weak self] in
             MainActor.assumeIsolated { self?.endBackground() }
@@ -881,9 +903,116 @@ final class Core {
     }
 
     func becameActive() {
+        let wasActive = active
+        active = true
+        activeAt = .now
         endBackground()
         screen?.resume()
-        Task { await refreshOverview() }
+        Task {
+            await refreshOverview()
+            // 在后台被挂起过：连接看着还在，其实可能早就不通了，先问一句
+            if !wasActive { await dropDeadConnections() }
+            reconnectLost()
+        }
+    }
+
+    /// 每个连接读一次会话列表，几秒内没回的当作断了：断开，记下来重连
+    private func dropDeadConnections() async {
+        guard let p = p2p else { return }
+        let snapshot = conns.map { (endpointId: $0.key, connId: $0.value.connId) }
+        let dead = await withTaskGroup(of: (String, UInt64)?.self) { group in
+            for c in snapshot {
+                group.addTask { await Self.alive(p, c.connId) ? nil : (c.endpointId, c.connId) }
+            }
+            var out: [(String, UInt64)] = []
+            for await x in group { if let x { out.append(x) } }
+            return out
+        }
+        for (eid, connId) in dead where conns[eid]?.connId == connId {
+            lost.insert(eid)
+            conns[eid] = nil
+            p.disconnect(connId: connId)
+        }
+    }
+
+    /// 连接通不通：6 秒内读到会话列表算通。Rust 那边的调用取消不了，超时了就不等它
+    private nonisolated static func alive(_ p: P2p, _ connId: UInt64) async -> Bool {
+        let (stream, cont) = AsyncStream.makeStream(of: Bool.self)
+        let call = Task { cont.yield((try? await p.listSessions(connId: connId)) != nil) }
+        let timer = Task {
+            try? await Task.sleep(for: .seconds(6))
+            cont.yield(false)
+        }
+        defer {
+            call.cancel()
+            timer.cancel()
+        }
+        for await ok in stream { return ok }
+        return false
+    }
+
+    private func reconnectLost() {
+        for eid in lost where conns[eid] == nil { reconnectQuietly(eid) }
+    }
+
+    /// 不出声地连回一台设备：不弹面板、不换页面，连上后断掉的终端原地接回。
+    /// 网络可能刚恢复，隔 2、4、8 秒再试；要密码、被拒了就不试了（再试只会让对方电脑一直弹窗），
+    /// 留着终端页上的“重新连接”让用户自己点
+    private func reconnectQuietly(_ eid: String) {
+        guard let p = p2p, !reconnecting.contains(eid), connecting != eid else { return }
+        reconnecting.insert(eid)
+        Task {
+            defer { reconnecting.remove(eid) }
+            for wait in [0, 2, 4, 8] {
+                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+                // 又切到后台了：留着，下次回来再连
+                guard active else { return }
+                // 用户自己断开、删了，或者已经连上了
+                guard lost.contains(eid), conns[eid] == nil, let d = device(eid) else {
+                    lost.remove(eid)
+                    return
+                }
+                let target = d.lanOnline || d.code == nil ? d.endpointId : d.code!
+                do {
+                    let c = try await p.connect(target: target, password: nil)
+                    guard lost.contains(eid), conns[eid] == nil else {
+                        p.disconnect(connId: c.connId)
+                        return
+                    }
+                    lost.remove(eid)
+                    conns[eid] = c
+                    reviveTerminals(c)
+                    Push.shared.connected(c)
+                    await refreshOverview()
+                    await loadSessions(eid)
+                    if let o = pendingOpen, o.endpointId == eid {
+                        pendingOpen = nil
+                        openTerminal(eid, o.sessionId)
+                    }
+                    return
+                } catch P2pError.Rejected {
+                    break
+                } catch {
+                    continue
+                }
+            }
+            lost.remove(eid)
+            if pendingOpen?.endpointId == eid { pendingOpen = nil }
+        }
+    }
+
+    /// 设备连回来了：旧连接上的终端换到新连接，原地接回同一个会话
+    private func reviveTerminals(_ c: Connected) {
+        guard let p = p2p else { return }
+        let connId = c.connId
+        for term in terms where term.endpointId == c.endpointId && term.connId != connId && !term.exited {
+            let sessionId = term.sessionId
+            // 没打开过的新终端（没有会话编号）开不成就算了，不替用户新建一个
+            if term.state == .closed && sessionId == nil { continue }
+            term.revive(connId: connId) { cols, rows, listener in
+                try await p.openTerminal(connId: connId, sessionId: sessionId, cols: cols, rows: rows, listener: listener)
+            }
+        }
     }
 
     private func endBackground() {

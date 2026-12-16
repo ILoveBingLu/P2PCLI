@@ -238,6 +238,11 @@ export struct TerminalPage {
                 LoadingProgress().width(20).height(20).color(Hero.muted)
                 Text(t('正在打开终端…')).fontSize(14).fontColor(Hero.muted)
               }
+            } else if (this.term()?.state === 'closed' && this.core.reconnecting.has(this.term()?.endpointId ?? '')) {
+              Row({ space: 10 }) {
+                LoadingProgress().width(20).height(20).color(Hero.muted)
+                Text(t('正在重新连接…')).fontSize(14).fontColor(Hero.muted)
+              }
             } else if (this.term()?.state === 'closed') {
               this.closedCard()
             }

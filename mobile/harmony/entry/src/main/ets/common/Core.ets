@@ -63,7 +63,8 @@ const HISTORY_LIMIT = 512 * 1024;
 export class TermModel {
   readonly key: number;
   readonly endpointId: string;
-  readonly connId: number;
+  /** 断线后在原地接回（revive）时换成新连接的编号 */
+  connId: number;
   @Trace sessionId: string | null;
   /** opening | open | closed */
   @Trace state: string = 'opening';
@@ -84,10 +85,13 @@ export class TermModel {
   private history: ArrayBuffer[] = [];
   private historySize: number = 0;
   private opening: boolean = false;
-  private opener: (cols: number, rows: number, term: TermModel) => Promise<Terminal>;
+  private opener: TermOpener;
+  /** 第几次打开：原地接回一次加一，旧连接上迟到的输出、关闭通知都不认 */
+  private gen: number = 0;
+  /** 网页上次量到的大小（列、行）：原地接回时按它打开 */
+  private size: number[] | null = null;
 
-  constructor(key: number, endpointId: string, connId: number, sessionId: string | null,
-    opener: (cols: number, rows: number, term: TermModel) => Promise<Terminal>) {
+  constructor(key: number, endpointId: string, connId: number, sessionId: string | null, opener: TermOpener) {
     this.key = key;
     this.endpointId = endpointId;
     this.connId = connId;
@@ -97,6 +101,7 @@ export class TermModel {
 
   /** 终端页的网页量好了大小：第一次就打开终端，之后改尺寸 */
   onSize(cols: number, rows: number): void {
+    this.size = [cols, rows];
     if (this.handle !== undefined) {
       this.handle.resize(cols, rows);
       return;
@@ -104,15 +109,59 @@ export class TermModel {
     if (this.opening || this.state !== 'opening') {
       return;
     }
+    this.open(cols, rows);
+  }
+
+  private open(cols: number, rows: number): void {
     this.opening = true;
-    this.opener(cols, rows, this).then((h: Terminal) => {
+    const gen = this.gen;
+    this.opener(cols, rows, (data: Uint8Array) => {
+      if (gen === this.gen) {
+        this.output(data);
+      }
+    }, (info: string) => {
+      if (gen === this.gen) {
+        this.closed(info);
+      }
+    }).then((h: Terminal) => {
+      // 打开的这会儿又在原地接回了一次：这个作废
+      if (gen !== this.gen) {
+        h.detach();
+        return;
+      }
       this.handle = h;
       this.sessionId = h.sessionId();
       this.state = 'open';
     }).catch((e: Error) => {
+      if (gen !== this.gen) {
+        return;
+      }
       this.state = 'closed';
       this.note = tr(parseError(e).detail);
     });
+  }
+
+  /** 连接断了又连回来：换上新连接，在原地接回同一个会话，页面不跳。屏幕先清掉，接上后对方会重新画 */
+  revive(connId: number, opener: TermOpener): void {
+    this.gen++;
+    if (this.handle !== undefined) {
+      this.handle.detach();
+    }
+    this.handle = undefined;
+    this.connId = connId;
+    this.opener = opener;
+    this.state = 'opening';
+    this.note = null;
+    this.exited = false;
+    this.opening = false;
+    this.history = [];
+    this.historySize = 0;
+    // ESC c：终端整个复位
+    this.output(new Uint8Array([0x1b, 0x63]));
+    // 还没量过大小的等 onSize 再开
+    if (this.size !== null) {
+      this.open(this.size[0], this.size[1]);
+    }
   }
 
   /** 网页换了（重新进终端页）：接上新的消息端口，把之前的输出重放进去 */
@@ -202,6 +251,10 @@ export class TermModel {
   }
 }
 
+/** 在对方电脑上打开终端：输出、关闭各给一个回调 */
+type TermOpener = (cols: number, rows: number, output: (data: Uint8Array) => void,
+  closed: (info: string) => void) => Promise<Terminal>;
+
 interface ClosedInfo {
   exit_code?: number | null;
   reason?: string | null;
@@ -253,6 +306,8 @@ export class Core {
   /** 正在连哪台设备（公钥）；手输设备码时是 "new" */
   @Trace connecting: string | null = null;
   @Trace connectingName: string | null = null;
+  /** 回到前台后正在自己连回去的设备（公钥）：设备页、终端页显示“正在重新连接…” */
+  @Trace reconnecting: Set<string> = new Set<string>();
   @Trace prompt: ConnectPrompt | null = null;
   @Trace fileRequest: FileRequestView | null = null;
   @Trace settings: SettingsView | null = null;
@@ -270,6 +325,10 @@ export class Core {
   private termSeq: number = 1;
   /** App 在前台：这时才隔几秒读会话列表、新开实况窗 */
   private foreground: boolean = false;
+  /** 回到前台的时间：刚回来那一会儿断的也算在后台断的 */
+  private foregroundAt: number = 0;
+  /** 在后台断了、回到前台要自己连回去的设备（公钥） */
+  private lost: Set<string> = new Set<string>();
   private watchTimer: number = -1;
   private pendingOpen: PendingOpen | null = null;
   private hooked: boolean = false;
@@ -392,13 +451,21 @@ export class Core {
         this.refreshOverview();
         break;
       case 'disconnected': {
+        // 自己点的断开在 disconnect 里已经从 conns 拿掉了，这里还在的是对方关了或者网络断了。
+        // 在后台断的（多半是被系统冻结了），回到前台自己连回去
+        const inBackground = !this.foreground || Date.now() - this.foregroundAt < 15000;
         const next = new Map<string, Connected>();
         this.conns.forEach((c: Connected, id: string) => {
           if (c.conn_id !== ev.conn_id) {
             next.set(id, c);
+          } else if (inBackground && this.device(id) !== undefined) {
+            this.lost.add(id);
           }
         });
         this.conns = next;
+        if (this.foreground) {
+          this.reconnectLost();
+        }
         break;
       }
       case 'transfers':
@@ -475,7 +542,7 @@ export class Core {
 
   /** 点了列表里的设备：连着就进会话页，没连着先连 */
   openDevice(d: DeviceView): void {
-    if (this.conns.has(d.endpoint_id)) {
+    if (this.conns.has(d.endpoint_id) || this.reconnecting.has(d.endpoint_id)) {
       this.showDevice(d.endpoint_id);
       return;
     }
@@ -519,9 +586,11 @@ export class Core {
     this.connectingName = name;
     p.connect(target, password).then((text: string) => {
       const c = JSON.parse(text) as Connected;
+      this.lost.delete(c.endpoint_id);
       const next = new Map<string, Connected>(this.conns);
       next.set(c.endpoint_id, c);
       this.conns = next;
+      this.reviveTerminals(c);
       this.prompt = null;
       this.refreshOverview();
       const pending = this.pendingOpen;
@@ -567,6 +636,7 @@ export class Core {
   }
 
   disconnect(endpointId: string): void {
+    this.lost.delete(endpointId);
     const c = this.conns.get(endpointId);
     if (c === undefined) {
       return;
@@ -602,6 +672,7 @@ export class Core {
     if (p === undefined) {
       return;
     }
+    this.lost.delete(endpointId);
     if (this.conns.has(endpointId)) {
       this.disconnect(endpointId);
     }
@@ -818,6 +889,7 @@ export class Core {
 
   /** 切前台、后台（EntryAbility 经 eventHub 转过来）。前台时隔 3 秒读一次开着终端的电脑上的会话：AI 状态、实况窗都跟着它 */
   setForeground(on: boolean): void {
+    const back = on && !this.foreground;
     this.foreground = on;
     clearInterval(this.watchTimer);
     this.watchTimer = -1;
@@ -825,6 +897,146 @@ export class Core {
       this.watchTimer = setInterval(() => this.watchSessions(), 3000);
       this.watchSessions();
     }
+    if (back) {
+      this.foregroundAt = Date.now();
+      // 在后台被冻结过：连接看着还在，其实可能早就不通了，先问一句
+      this.dropDeadConnections().then(() => this.reconnectLost());
+    }
+  }
+
+  // ---- 回到前台自己连回去 ----
+
+  /** 每个连接读一次会话列表，几秒内没回的当作断了：断开，记下来重连 */
+  private async dropDeadConnections(): Promise<void> {
+    const p = this.p2p;
+    if (p === undefined) {
+      return;
+    }
+    const list: Connected[] = [];
+    this.conns.forEach((c: Connected) => list.push(c));
+    const ok = await Promise.all(list.map((c: Connected) => this.alive(p, c.conn_id)));
+    list.forEach((c: Connected, i: number) => {
+      if (ok[i] || this.conns.get(c.endpoint_id)?.conn_id !== c.conn_id) {
+        return;
+      }
+      this.lost.add(c.endpoint_id);
+      const next = new Map<string, Connected>(this.conns);
+      next.delete(c.endpoint_id);
+      this.conns = next;
+      p.disconnect(c.conn_id);
+    });
+  }
+
+  /** 连接通不通：6 秒内读到会话列表算通 */
+  private alive(p: P2p, connId: number): Promise<boolean> {
+    const call = p.listSessions(connId).then(() => true).catch(() => false);
+    const timeout = sleep(6000).then(() => false);
+    return Promise.race([call, timeout]);
+  }
+
+  private reconnectLost(): void {
+    this.lost.forEach((id: string) => {
+      if (!this.conns.has(id)) {
+        this.reconnectQuietly(id);
+      }
+    });
+  }
+
+  private setReconnecting(id: string, on: boolean): void {
+    const next = new Set<string>(this.reconnecting);
+    if (on) {
+      next.add(id);
+    } else {
+      next.delete(id);
+    }
+    this.reconnecting = next;
+  }
+
+  /**
+   * 不出声地连回一台设备：不弹面板、不换页面，连上后断掉的终端原地接回。
+   * 网络可能刚恢复，隔 2、4、8 秒再试；要密码、被拒了就不试了（再试只会让对方电脑一直弹窗），
+   * 留着终端页上的“重新连接”让用户自己点
+   */
+  private async reconnectQuietly(eid: string): Promise<void> {
+    const p = this.p2p;
+    if (p === undefined || this.reconnecting.has(eid) || this.connecting === eid) {
+      return;
+    }
+    this.setReconnecting(eid, true);
+    try {
+      const waits = [0, 2000, 4000, 8000];
+      for (let i = 0; i < waits.length; i++) {
+        if (waits[i] > 0) {
+          await sleep(waits[i]);
+        }
+        // 又切到后台了：留着，下次回来再连
+        if (!this.foreground) {
+          return;
+        }
+        // 用户自己断开、删了，或者已经连上了
+        const d = this.device(eid);
+        if (!this.lost.has(eid) || this.conns.has(eid) || d === undefined) {
+          this.lost.delete(eid);
+          return;
+        }
+        const target = d.lan_online || d.code === null ? d.endpoint_id : d.code;
+        let text: string = '';
+        try {
+          text = await p.connect(target, null);
+        } catch (e) {
+          if (parseError(e as Error).kind === 'rejected') {
+            break;
+          }
+          continue;
+        }
+        const c = JSON.parse(text) as Connected;
+        if (!this.lost.has(eid) || this.conns.has(eid)) {
+          p.disconnect(c.conn_id);
+          return;
+        }
+        this.lost.delete(eid);
+        const next = new Map<string, Connected>(this.conns);
+        next.set(eid, c);
+        this.conns = next;
+        this.reviveTerminals(c);
+        this.refreshOverview();
+        this.syncPush(eid);
+        this.loadSessions(eid);
+        const pending = this.pendingOpen;
+        if (pending !== null && pending.endpointId === eid) {
+          this.pendingOpen = null;
+          this.openTerminal(eid, pending.sessionId, false);
+        }
+        return;
+      }
+      this.lost.delete(eid);
+      if (this.pendingOpen !== null && this.pendingOpen.endpointId === eid) {
+        this.pendingOpen = null;
+      }
+    } finally {
+      this.setReconnecting(eid, false);
+    }
+  }
+
+  /** 设备连回来了：旧连接上的终端换到新连接，原地接回同一个会话 */
+  private reviveTerminals(c: Connected): void {
+    const p = this.p2p;
+    if (p === undefined) {
+      return;
+    }
+    const connId = c.conn_id;
+    this.terms.forEach((term: TermModel) => {
+      if (term.endpointId !== c.endpoint_id || term.connId === connId || term.exited) {
+        return;
+      }
+      const sessionId = term.sessionId;
+      // 没打开过的新终端（没有会话编号）开不成就算了，不替用户新建一个
+      if (term.state === 'closed' && sessionId === null) {
+        return;
+      }
+      term.revive(connId, (cols: number, rows: number, output: (data: Uint8Array) => void,
+        closed: (info: string) => void) => p.openTerminal(connId, sessionId, cols, rows, output, closed));
+    });
   }
 
   private watchSessions(): void {
@@ -893,6 +1105,11 @@ export class Core {
     if (eid === null) {
       return;
     }
+    if (this.reconnecting.has(eid)) {
+      // 回到前台正在自己连回去：连上了再开
+      this.pendingOpen = { endpointId: eid, sessionId: sessionId };
+      return;
+    }
     if (this.conns.has(eid)) {
       this.openTerminal(eid, sessionId, false);
       return;
@@ -926,8 +1143,8 @@ export class Core {
     }
     const connId = c.conn_id;
     const term = new TermModel(this.termSeq++, endpointId, connId, sessionId,
-      (cols: number, rows: number, m: TermModel) => p.openTerminal(connId, sessionId, cols, rows,
-        (data: Uint8Array) => m.output(data), (info: string) => m.closed(info)));
+      (cols: number, rows: number, output: (data: Uint8Array) => void, closed: (info: string) => void) =>
+        p.openTerminal(connId, sessionId, cols, rows, output, closed));
     // 同一个会话之前断开的那个换掉
     if (sessionId !== null) {
       this.terms.filter((x: TermModel) => x.endpointId === endpointId && x.sessionId === sessionId)
