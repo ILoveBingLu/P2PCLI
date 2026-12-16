@@ -208,7 +208,7 @@ impl P2p {
         let nearby = node
             .nearby()
             .into_iter()
-            .filter(|d| !seen.contains(&d.endpoint_id))
+            .filter(|d| seen.insert(d.endpoint_id.clone()))
             .map(|d| DeviceView {
                 remark: remark_of(&d.endpoint_id),
                 endpoint_id: d.endpoint_id,

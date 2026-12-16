@@ -8,13 +8,20 @@ struct HomeScreen: View {
 
     var body: some View {
         let overview = core.overview
-        let devices = overview?.devices ?? []
-        let nearby = overview?.nearby ?? []
+        let devices = Self.uniqueDevices(overview?.devices ?? [])
+        let deviceIds = Set(devices.map(\.endpointId))
+        let nearby = Self.uniqueDevices((overview?.nearby ?? []).filter { !deviceIds.contains($0.endpointId) })
+        let activeTransfers = TransfersRows.active(core.transfers)
         let empty = overview != nil && devices.isEmpty && nearby.isEmpty
         let selection = Binding<Selection?>(get: { core.selection }, set: { core.select($0) })
 
         List(selection: selection) {
-            TransfersSection()
+            if !activeTransfers.isEmpty {
+                Section {
+                    TransfersRows(items: activeTransfers)
+                }
+                .id("transfers")
+            }
 
             // 扫码连的设备列表里还没有：顶上放一张“正在连接”的卡片
             if let pending = core.connecting, !devices.contains(where: { $0.endpointId == pending }),
@@ -30,6 +37,7 @@ struct HomeScreen: View {
                     }
                     .listRowBackground(Hero.surface)
                 }
+                .id("pending")
             }
 
             if let server = overview?.server, Self.serverDown(server) {
@@ -43,6 +51,7 @@ struct HomeScreen: View {
                     .foregroundStyle(Hero.warning)
                     .listRowBackground(Hero.warning.opacity(0.12))
                 }
+                .id("server-down")
             }
 
             if empty {
@@ -51,6 +60,7 @@ struct HomeScreen: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets())
                 }
+                .id("empty")
             } else {
                 if !core.terms.isEmpty {
                     Section(t("正在使用")) {
@@ -58,6 +68,7 @@ struct HomeScreen: View {
                             TermRow(term: term).tag(Selection.term(term.key))
                         }
                     }
+                    .id("terms")
                 }
                 if !devices.isEmpty {
                     Section(t("我的设备")) {
@@ -71,15 +82,16 @@ struct HomeScreen: View {
                                 }
                         }
                     }
+                    .id("devices")
                 }
                 Section {
                     if nearby.isEmpty {
                         Text(t("同一个局域网里没找到别的设备")).font(.subheadline).foregroundStyle(Hero.muted)
                             .listRowBackground(Hero.surface)
-                    } else {
-                        ForEach(nearby, id: \.endpointId) { d in
-                            DeviceRow(device: d, live: nil).tag(Selection.device(d.endpointId))
-                        }
+                            .id("nearby-empty")
+                    }
+                    ForEach(nearby, id: \.endpointId) { d in
+                        DeviceRow(device: d, live: nil).tag(Selection.device(d.endpointId))
                     }
                 } header: {
                     HStack {
@@ -89,8 +101,10 @@ struct HomeScreen: View {
                             .accessibilityLabel(t("刷新附近设备"))
                     }
                 }
+                .id("nearby")
             }
         }
+        .transaction { $0.animation = nil }
         .listStyle(.insetGrouped)
         .modifier(ForgetDeviceAlert(device: $removing))
         .refreshable {
@@ -193,6 +207,11 @@ extension HomeScreen {
         case .none, .offline: true
         case .connecting, .online: false
         }
+    }
+
+    static func uniqueDevices(_ list: [DeviceView]) -> [DeviceView] {
+        var seen = Set<String>()
+        return list.filter { seen.insert($0.endpointId).inserted }
     }
 }
 
@@ -299,30 +318,30 @@ private struct DeviceRow: View {
     }
 }
 
-/// 正在收发的文件和进度
-struct TransfersSection: View {
-    @Environment(Core.self) private var core
+/// 正在收发的文件和进度（行内容；外层 Section 由调用方 List 直接控制，避免子视图条件开关 Section 引发 UICollectionView 计数错位）
+struct TransfersRows: View {
+    let items: [TransferView]
+
+    static func active(_ list: [TransferView]) -> [TransferView] {
+        var seen = Set<String>()
+        return list.filter { $0.state != .done && $0.state != .failed && seen.insert($0.id).inserted }
+    }
 
     var body: some View {
-        let active = core.transfers.filter { $0.state != .done && $0.state != .failed }
-        if !active.isEmpty {
-            Section {
-                ForEach(active, id: \.id) { x in
-                    let progress = x.total > 0 ? min(1, Double(x.done) / Double(x.total)) : 0
-                    HStack(spacing: 12) {
-                        Icon(x.outgoing ? "arrow-up" : "arrow-down", size: 18)
-                            .foregroundStyle(Hero.accent)
-                            .frame(width: 36, height: 36)
-                            .background(Circle().fill(Hero.accent.opacity(0.16)))
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(x.label).font(.body.weight(.medium)).lineLimit(1)
-                            Text(Self.status(x, progress)).font(.footnote).foregroundStyle(Hero.muted)
-                            ProgressView(value: progress).tint(Hero.accent)
-                        }
-                    }
-                    .listRowBackground(Hero.surface)
+        ForEach(items, id: \.id) { x in
+            let progress = x.total > 0 ? min(1, Double(x.done) / Double(x.total)) : 0
+            HStack(spacing: 12) {
+                Icon(x.outgoing ? "arrow-up" : "arrow-down", size: 18)
+                    .foregroundStyle(Hero.accent)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(Hero.accent.opacity(0.16)))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(x.label).font(.body.weight(.medium)).lineLimit(1)
+                    Text(Self.status(x, progress)).font(.footnote).foregroundStyle(Hero.muted)
+                    ProgressView(value: progress).tint(Hero.accent)
                 }
             }
+            .listRowBackground(Hero.surface)
         }
     }
 

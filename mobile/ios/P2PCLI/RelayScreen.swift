@@ -16,8 +16,10 @@ struct RelayScreen: View {
 
     var body: some View {
         let pool = core.relayPool
-        let entries = pool?.entries ?? []
-        let shared = pool?.shared ?? []
+        var seenEntryIds = Set<String>()
+        let entries = (pool?.entries ?? []).filter { seenEntryIds.insert($0.id).inserted }
+        var seenSharedUrls = Set<String>()
+        let shared = (pool?.shared ?? []).filter { seenSharedUrls.insert($0.relay.url).inserted }
         let busy = core.savingRelays || importing
         List {
             Section {
@@ -93,17 +95,21 @@ struct RelayScreen: View {
                 } footer: {
                     Text(t("连过的设备会把它们的中继自动共享给这台手机，连不上直连时也能经它找到对方。"))
                 }
+                .id("shared-relays")
             }
 
             Section {
                 if let error {
                     Label { Text(error) } icon: { Icon("triangle-alert", size: 16) }
                         .foregroundStyle(Hero.danger)
+                        .id("relay-error")
                 }
             } footer: {
                 Text(t("改了马上生效：会重新连网络，开着的终端会断开，对方电脑上的会话还在。"))
             }
+            .id("relay-footer")
         }
+        .transaction { $0.animation = nil }
         .listStyle(.insetGrouped)
         .disabled(busy)
         .navigationTitle(t("中继服务器"))

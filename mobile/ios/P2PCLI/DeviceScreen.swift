@@ -16,12 +16,21 @@ struct DeviceScreen: View {
         let name = device.map { $0.remark ?? $0.name } ?? conn?.name ?? t("设备")
         let platform = device?.platform ?? conn?.platform ?? ""
         let state = core.sessions[endpointId]
-        let list = (state?.list ?? []).sorted { $0.createdAt > $1.createdAt }
+        var seenSessionIds = Set<String>()
+        let list = (state?.list ?? [])
+            .sorted { $0.createdAt > $1.createdAt }
+            .filter { seenSessionIds.insert($0.id).inserted }
         let titles = Format.sessionTitles(state?.list ?? [])
         let openIds = Set(core.terms.filter { $0.endpointId == endpointId && $0.state != .closed }.compactMap(\.sessionId))
+        let activeTransfers = TransfersRows.active(core.transfers)
 
         List {
-            TransfersSection()
+            if !activeTransfers.isEmpty {
+                Section {
+                    TransfersRows(items: activeTransfers)
+                }
+                .id("transfers")
+            }
             Section {
                 VStack(spacing: 10) {
                     PlatformTile(platform: platform, connected: conn != nil, size: 76)
@@ -36,6 +45,7 @@ struct DeviceScreen: View {
                 .padding(.vertical, 6)
                 .listRowBackground(Color.clear)
             }
+            .id("header")
 
             if conn == nil {
                 Section {
@@ -64,6 +74,7 @@ struct DeviceScreen: View {
                     }
                     .listRowBackground(Color.clear)
                 }
+                .id("disconnected")
             } else {
                 // 远程控制、新建终端放在一起，都是连上以后最常用的两件事
                 Section {
@@ -72,16 +83,20 @@ struct DeviceScreen: View {
                             core.openScreen(endpointId)
                         }
                         .accessibilityIdentifier("remote-control")
+                        .id("action-screen")
                     }
                     actionRow(icon: "square-terminal", title: t("新建终端"), subtitle: t("在对方电脑上开一个新的终端会话")) {
                         core.openTerminal(endpointId, nil)
                     }
                     .accessibilityIdentifier("new-terminal")
+                    .id("action-terminal")
                 }
+                .id("actions")
                 Section {
                     if let err = state?.error {
                         Text(t("读不到会话列表：{{error}}", ["error": tr(err)])).font(.footnote).foregroundStyle(Hero.danger)
                             .listRowBackground(Hero.surface)
+                            .id("sessions-error")
                     }
                     if state?.list == nil && state?.error == nil {
                         HStack(spacing: 10) {
@@ -89,9 +104,11 @@ struct DeviceScreen: View {
                             Text(t("正在读取会话…")).foregroundStyle(Hero.muted)
                         }
                         .listRowBackground(Hero.surface)
+                        .id("sessions-loading")
                     } else if list.isEmpty {
                         Text(t("这台设备上还没有会话，新建一个终端开始用。")).font(.subheadline).foregroundStyle(Hero.muted)
                             .listRowBackground(Hero.surface)
+                            .id("sessions-empty")
                     }
                     ForEach(list, id: \.id) { s in
                         Button { core.openTerminal(endpointId, s.id) } label: {
@@ -115,6 +132,7 @@ struct DeviceScreen: View {
                 } header: {
                     Text(t("会话"))
                 }
+                .id("sessions")
 
                 Section {
                     Button(role: .destructive) { core.disconnect(endpointId) } label: {
@@ -124,8 +142,10 @@ struct DeviceScreen: View {
                     }
                     .listRowBackground(Hero.surface)
                 }
+                .id("disconnect")
             }
         }
+        .transaction { $0.animation = nil }
         .listStyle(.insetGrouped)
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)

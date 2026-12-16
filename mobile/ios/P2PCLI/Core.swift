@@ -134,8 +134,8 @@ final class Core {
                 // 启动要等网络起来，会阻塞一会儿：放到后台线程
                 let p = try await Task.detached { try P2p.start(config: config, listener: listener) }.value
                 p2p = p
-                start = .ready
                 await refreshOverview()
+                start = .ready
                 if let r = pendingRoute ?? WidgetStore.consumePendingRoute() {
                     pendingRoute = nil
                     handleRoute(r)
@@ -156,7 +156,8 @@ final class Core {
                 selection = value
                 path = []
             } else if let d = device(id) {
-                openDevice(d)
+                // 避开在 UICollectionView didSelectItemAt 回调里同步改 connecting 触发列表重排
+                Task { @MainActor in self.openDevice(d) }
             }
         case .term?:
             selection = value
@@ -229,7 +230,10 @@ final class Core {
 
     func refreshOverview() async {
         guard let p = p2p else { return }
-        overview = await Task.detached { p.overview() }.value
+        let next = await Task.detached { p.overview() }.value
+        if next != overview {
+            overview = next
+        }
         syncWidgetSnapshot()
     }
 
