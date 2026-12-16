@@ -1634,6 +1634,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn frames_over_turn() {
+        let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
         let url = std::env::var("P2PCLI_TEST_RDV_URL").expect("要设 P2PCLI_TEST_RDV_URL");
         // SAFETY: 只在这个测试里设，测试开头、别的线程还没读环境变量
         unsafe { std::env::set_var("P2PCLI_SCREEN_TURN", "only") };
