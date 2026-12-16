@@ -4,6 +4,9 @@ import SwiftUI
 /// 只有 iPhone Duo 半折（像笔记本那样立着）时换一种排法：上半屏是终端和输入栏；折痕下面是按键条，
 /// 再往下是键盘或 AI 面板（FoldDeck）。合上、全展开、别的设备都是平常的排法
 struct TerminalScreen: View {
+    /// 输入栏一行字时的高度，右边的发送圆钮也是这么高
+    static let composerHeight: CGFloat = 42
+
     @Environment(Core.self) private var core
     let key: Int
     @State private var composing = false
@@ -201,14 +204,18 @@ struct TerminalScreen: View {
                 .submitLabel(.send)
                 .onSubmit { send(term) }
                 .padding(.horizontal, 14).padding(.vertical, 10)
-                .heroGlass(cornerRadius: 21)
-            // 系统的玻璃按钮（iOS 26 以上带颜色的液态玻璃，旧系统是实心的圆钮），没字时系统自己变灰
+                .frame(minHeight: Self.composerHeight)
+                .heroGlass(cornerRadius: Self.composerHeight / 2)
+            // 圆钮和一行字时的输入框一样高。系统的按钮样式会按 controlSize 自己加边距，高度对不齐，所以自己画：
+            // iOS 26 以上是带颜色的液态玻璃，旧系统是实心的圆钮；没字时变灰
             Button { send(term) } label: {
-                Icon("send-horizontal").frame(width: 28, height: 28)
+                Icon("send-horizontal")
+                    .foregroundStyle(draft.isEmpty ? Hero.muted : .white)
+                    .frame(width: Self.composerHeight, height: Self.composerHeight)
+                    .sendButtonFill(active: !draft.isEmpty)
+                    .contentShape(Circle())
             }
-            .heroProminent()
-            .buttonBorderShape(.circle)
-            .controlSize(.large)
+            .buttonStyle(.plain)
             .disabled(draft.isEmpty)
             .accessibilityLabel(t("发送"))
         }
@@ -496,6 +503,16 @@ private struct SwitchPanel: View {
 }
 
 extension View {
+    /// 发送圆钮的底：能发时是主题色（iOS 26 以上是带颜色的液态玻璃），没字时是灰的
+    @ViewBuilder
+    fileprivate func sendButtonFill(active: Bool) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(active ? Glass.regular.tint(Hero.accent).interactive() : Glass.regular, in: .circle)
+        } else {
+            self.background(active ? Hero.accent : Hero.tile, in: .circle)
+        }
+    }
+
     /// 导航栏标题下面的一行小字（iOS 26 以上）
     @ViewBuilder
     func heroSubtitle(_ text: String) -> some View {

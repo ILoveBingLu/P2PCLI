@@ -9,10 +9,13 @@
     <!-- 扫电脑上显示的二维码连接；没有相机的设备也能装，手输设备码 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <!-- 收到的文件放系统的“下载”文件夹：安卓 11 起不要权限，10 及以下要这个（10 还要下面的 requestLegacyExternalStorage） -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
     <application
         android:name=".P2pApplication"
         android:allowBackup="false"
+        android:requestLegacyExternalStorage="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"

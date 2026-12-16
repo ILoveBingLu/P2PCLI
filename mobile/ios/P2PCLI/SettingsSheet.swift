@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 private let repoURL = "https://github.com/ILoveBingLu/P2PCLI"
 
@@ -32,6 +33,7 @@ private struct SettingsForm: View {
     @State private var proxyOn: Bool
     @State private var proxy: String
     @State private var error: String?
+    @State private var pickingInbox = false
 
     init(v: SettingsView) {
         self.v = v
@@ -149,15 +151,26 @@ private struct SettingsForm: View {
                 if proxyOn { Text(t("填 http:// 开头的地址；暂不支持 SOCKS5 和账号密码认证。")) }
             }
 
-            Section(t("文件")) {
+            Section {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(t("收到的文件放在"))
-                    Text(t("“文件” App › 我的 iPhone › P2PCLI › Inbox")).font(.footnote).foregroundStyle(Hero.muted)
+                    Text(core.inboxFolder.map { t("“文件” App 里的“{{name}}”文件夹", ["name": $0]) }
+                         ?? t("“文件” App › 我的 iPhone › P2PCLI › Inbox"))
+                        .font(.footnote).foregroundStyle(Hero.muted)
+                }
+                Button { pickingInbox = true } label: {
+                    Label { Text(core.inboxFolder == nil ? t("改放到“下载”文件夹") : t("换一个文件夹")) } icon: { Icon("folder", size: 18) }
                 }
                 if let url = URL(string: "shareddocuments://" + v.inboxDir) {
                     Button { UIApplication.shared.open(url) } label: {
                         Label { Text(t("在“文件”里打开")) } icon: { Icon("folder-open", size: 18) }
                     }
+                }
+            } header: {
+                Text(t("文件"))
+            } footer: {
+                if core.inboxFolder == nil {
+                    Text(t("iPhone 不让 App 自己往“下载”里放文件：点上面的按钮，在“我的 iPhone”里选“下载”，选一次就行。"))
                 }
             }
 
@@ -193,6 +206,10 @@ private struct SettingsForm: View {
         }
         .disabled(saving)
         .navigationTitle(t("设置"))
+        // 选收件文件夹（一般是“我的 iPhone › 下载”）
+        .fileImporter(isPresented: $pickingInbox, allowedContentTypes: [.folder]) { result in
+            if case .success(let url) = result { core.chooseInbox(url) }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {

@@ -34,7 +34,7 @@ export function platformIcon(platform: string): Resource | null {
   }
 }
 
-const AGENTS: string[] = ['amp', 'claude', 'codebuddy', 'codex', 'copilot', 'cursor', 'gemini', 'goose', 'kimi', 'kiro',
+const AGENTS: string[] = ['amp', 'antigravity', 'claude', 'codebuddy', 'codex', 'copilot', 'cursor', 'gemini', 'goose', 'kimi', 'kiro',
   'opencode', 'qoder', 'qwen', 'trae', 'zcode'];
 
 /** 命令行 AI 的图标；没收录的用机器人图标 */

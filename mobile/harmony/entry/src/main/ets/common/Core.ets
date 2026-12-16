@@ -4,7 +4,7 @@ import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import p2pcli from 'libp2pcli.so';
 import { P2p, Terminal } from 'libp2pcli.so';
 import {
@@ -245,18 +245,44 @@ export class Core {
 
   // ---- 启动 ----
 
+  /**
+   * 收到的文件放系统的“下载”文件夹：鸿蒙只给 App 在“下载”里建一个自己名字的文件夹（DOWNLOAD 模式，
+   * 不弹选择界面，权限一直有效）。拿不到时放 App 自己的目录
+   */
+  private async inboxDir(ctx: common.UIAbilityContext): Promise<string> {
+    try {
+      const options = new picker.DocumentSaveOptions();
+      options.pickerMode = picker.DocumentPickerMode.DOWNLOAD;
+      const uris: string[] = await new picker.DocumentViewPicker(ctx).save(options);
+      if (uris.length > 0) {
+        return new fileUri.FileUri(uris[0]).path;
+      }
+    } catch (e) {
+      hilog.warn(0x0001, 'p2pcli', 'start: no download dir: %{public}s', JSON.stringify(e));
+    }
+    try {
+      fs.mkdirSync(ctx.filesDir + '/inbox', true);
+    } catch (_) {
+    }
+    return ctx.filesDir + '/inbox';
+  }
+
   startCore(ctx: common.UIAbilityContext): void {
     this.ctx = ctx;
     this.startState = 'starting';
     hilog.info(0x0001, 'p2pcli', 'start: data dir %{public}s', ctx.filesDir);
     try {
       fs.mkdirSync(ctx.filesDir + '/p2pcli', true);
-      fs.mkdirSync(ctx.filesDir + '/inbox', true);
     } catch (_) {
     }
+    this.inboxDir(ctx).catch((): string => ctx.filesDir + '/inbox').then((inbox: string) => this.startWith(ctx, inbox));
+  }
+
+  private startWith(ctx: common.UIAbilityContext, inbox: string): void {
+    hilog.info(0x0001, 'p2pcli', 'start: inbox %{public}s', inbox);
     const config: MobileConfig = {
       data_dir: ctx.filesDir + '/p2pcli',
-      inbox_dir: ctx.filesDir + '/inbox',
+      inbox_dir: inbox,
       device_name: deviceInfo.marketName,
       server: null,
       relay: null,

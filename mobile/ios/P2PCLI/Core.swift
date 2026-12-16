@@ -97,8 +97,8 @@ final class Core {
         start = .starting
         let fm = FileManager.default
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("p2pcli")
-        // 收到的文件放在“文件”App 里能看到的地方（Info.plist 开了 UIFileSharingEnabled）
-        let inbox = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Inbox")
+        // 收到的文件放在用户选的文件夹（一般是“下载”）；没选过就放“文件”App 里 P2PCLI 自己的文件夹（Info.plist 开了 UIFileSharingEnabled）
+        let inbox = resolveInbox() ?? fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Inbox")
         try? fm.createDirectory(at: support, withIntermediateDirectories: true)
         try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
         let config = MobileConfig(
@@ -504,6 +504,52 @@ final class Core {
         let dest = dir.appendingPathComponent(name)
         try FileManager.default.copyItem(at: url, to: dest)
         return dest.path
+    }
+
+    // MARK: 收件目录
+
+    /// 用户在“文件”里选的收件文件夹，名字给设置页显示；没选过是 nil，文件放 App 自己的文件夹
+    var inboxFolder: String?
+    /// 正拿着读写权限的收件文件夹：权限要一直拿着，Rust 那边才能往里写
+    @ObservationIgnored private var inboxAccess: URL?
+    private static let inboxBookmarkKey = "inboxBookmark"
+
+    /// iOS 不让 App 直接写系统的“下载”文件夹，只能用户在“文件”里选一次，存成书签，
+    /// 以后每次启动凭书签拿回读写权限。没选过、书签失效（文件夹删了）时返回 nil
+    private func resolveInbox() -> URL? {
+        guard let data = UserDefaults.standard.data(forKey: Self.inboxBookmarkKey) else { return nil }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
+              url.startAccessingSecurityScopedResource() else {
+            return nil
+        }
+        if stale, let fresh = try? url.bookmarkData() {
+            UserDefaults.standard.set(fresh, forKey: Self.inboxBookmarkKey)
+        }
+        inboxAccess = url
+        inboxFolder = url.lastPathComponent
+        return url
+    }
+
+    /// 用户在“文件”里选了收件文件夹：马上生效，下次启动也用它
+    func chooseInbox(_ url: URL) {
+        guard url.startAccessingSecurityScopedResource() else {
+            notify(t("没有拿到这个文件夹的读写权限，换一个试试"))
+            return
+        }
+        do {
+            let bookmark = try url.bookmarkData()
+            try p2p?.setInboxDir(dir: url.path)
+            UserDefaults.standard.set(bookmark, forKey: Self.inboxBookmarkKey)
+            inboxAccess?.stopAccessingSecurityScopedResource()
+            inboxAccess = url
+            inboxFolder = url.lastPathComponent
+            settings = p2p?.settings()
+            notify(t("收到的文件会放到“{{name}}”", ["name": url.lastPathComponent]))
+        } catch {
+            url.stopAccessingSecurityScopedResource()
+            notify(errorText(error))
+        }
     }
 
     // MARK: 设置

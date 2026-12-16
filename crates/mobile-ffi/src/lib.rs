@@ -508,6 +508,15 @@ impl P2p {
         Ok(())
     }
 
+    /// 换收件目录，马上生效（正在收的那批还放原来的地方）。
+    /// iOS 用户选了“下载”文件夹、安卓拿到写“下载”的权限以后调；不存进设置，每次启动由 App 重新给
+    pub fn set_inbox_dir(&self, dir: String) -> Result<(), P2pError> {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).map_err(|e| P2pError::failed(format!("建收件目录失败：{}（{e}）", dir.display())))?;
+        self.node().files.set_inbox_root(dir);
+        Ok(())
+    }
+
     /// 后台重新探测一遍设备在不在线
     pub fn refresh_devices(&self) {
         let _guard = self.rt.enter();
