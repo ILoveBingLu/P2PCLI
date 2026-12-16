@@ -1,11 +1,14 @@
 package io.github.ilovebinglu.p2pcli
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.provider.OpenableColumns
 import android.provider.Settings
 import io.github.ilovebinglu.p2pcli.screen.RemoteScreen
@@ -132,7 +135,7 @@ class Core(private val app: Application) : AppListener {
             try {
                 val config = MobileConfig(
                     dataDir = File(app.filesDir, "p2pcli").absolutePath,
-                    inboxDir = File(app.getExternalFilesDir(null) ?: app.filesDir, "inbox").absolutePath,
+                    inboxDir = inboxDir().absolutePath,
                     deviceName = deviceName(),
                     server = null,
                     relay = null,
@@ -142,11 +145,39 @@ class Core(private val app: Application) : AppListener {
                 )
                 // 启动要等网络起来，不能在主线程
                 p2p = withContext(Dispatchers.IO) { P2p.start(config, this@Core) }
+                // 启动途中刚给了存储权限：这时才换到“下载”
+                if (inboxDir().absolutePath != config.inboxDir) useDownloads()
                 start.value = StartState.Ready
                 refreshOverview()
             } catch (e: Exception) {
                 start.value = StartState.Failed(errorText(e))
             }
+        }
+    }
+
+    // ---- 收件目录 ----
+
+    /**
+     * 收到的文件放系统的“下载”文件夹。安卓 11 起不要权限就能往里放自己的文件；
+     * 10 及以下要存储权限（MainActivity 启动时问），没给之前先放 App 自己的文件夹
+     */
+    fun downloadsWritable(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ||
+        app.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    @Suppress("DEPRECATION")
+    private fun downloadsDir(): File = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+
+    private fun inboxDir(): File =
+        if (downloadsWritable()) downloadsDir() else File(app.getExternalFilesDir(null) ?: app.filesDir, "inbox")
+
+    /** 安卓 10 及以下刚给了存储权限：收件目录马上换到“下载”（还没启动完的，启动时自己会用“下载”） */
+    fun useDownloads() {
+        val p = p2p ?: return
+        try {
+            p.setInboxDir(downloadsDir().absolutePath)
+            settings.value?.let { settings.value = p.settings() }
+        } catch (e: Exception) {
+            notices.tryEmit(errorText(e))
         }
     }
 
