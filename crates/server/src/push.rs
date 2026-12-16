@@ -530,7 +530,7 @@ pub struct PushService {
 }
 
 /// 发苹果、华为用的 HTTP 客户端：TLS 用 ring，根证书用内置的 webpki 列表，能走 HTTP/2
-fn http_client() -> Result<reqwest::Client> {
+pub(crate) fn http_client() -> Result<reqwest::Client> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))

@@ -10,6 +10,10 @@
 //! 隧道候选是「中继」类型，优先级最低：能直连时 ICE 选直连那对。WebRTC 怎么都建不起来、或者中途断了，
 //! 视频自动回到 QUIC 流上，和没有 WebRTC 时一样。
 //!
+//! iroh 连接本身在走中继时（多半两边都打不通），隧道就是绕我们自己的中继服务器，带宽有限。这时再向
+//! Cloudflare 的 TURN 要一个中继地址（凭据由牵线服务器发，见 [`set_ice_source`]），排在隧道前面，ICE 先选它。
+//! 只在本机位于海外时自动这样做（[`set_location`]）：国内到 Cloudflare 丢包严重，反而不如隧道。
+//!
 //! 信令（SDP、候选）借画面那条 QUIC 流传；观看方握完手回一个 Ready，被连方这才换路。
 //!
 //! 每个 RTP 包带一个自定义头扩展：帧序号、整帧字节数、关键帧标记、解码配置代号、时间戳。
@@ -173,6 +177,8 @@ pub(crate) struct RtcState {
     bwe_bps: AtomicU64,
     /// 视频这会儿经隧道走（iroh 连接，直连或中继），不是 UDP 直连
     via_tunnel: AtomicBool,
+    /// 视频这会儿经 TURN 中继（Cloudflare）走
+    via_turn: AtomicBool,
 }
 
 impl RtcState {
@@ -188,6 +194,10 @@ impl RtcState {
     /// 视频经隧道走（直连打不通，WebRTC 经 iroh 连接、多半是经中继转发）
     pub fn via_tunnel(&self) -> bool {
         self.via_tunnel.load(Ordering::Relaxed)
+    }
+    /// 视频经 TURN 中继（Cloudflare）走
+    pub fn via_turn(&self) -> bool {
+        self.via_turn.load(Ordering::Relaxed)
     }
     pub fn take_keyframe_request(&self) -> bool {
         self.keyframe_wanted.swap(false, Ordering::AcqRel)
@@ -261,8 +271,21 @@ impl RtcLink {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let task_state = state.clone();
         let task = tokio::spawn(async move {
-            let mut sockets: Vec<Sock> = if udp { bind_sockets().await.into_iter().map(Sock::Udp).collect() } else { Vec::new() };
-            let tunnel = tunnel.and_then(Tunnel::open);
+            let turn_mode = TurnMode::from_env();
+            let want_turn = udp
+                && match turn_mode {
+                    TurnMode::Off => false,
+                    TurnMode::Force | TurnMode::Only => true,
+                    TurnMode::Auto => turn_allowed_here() && tunnel.as_ref().is_some_and(conn_is_relayed),
+                };
+            let bind = async { if udp && turn_mode != TurnMode::Only { bind_sockets().await } else { Vec::new() } };
+            let (bound, turn) = tokio::join!(bind, async { if want_turn { allocate_turn().await } else { None } });
+            let mut sockets: Vec<Sock> = bound.into_iter().map(Sock::Udp).collect();
+            // TURN 排在隧道前面：同是中继候选时先加的优先级高，ICE 先选它
+            if let Some(t) = turn {
+                sockets.push(Sock::Turn(t));
+            }
+            let tunnel = if turn_mode == TurnMode::Only { None } else { tunnel.and_then(Tunnel::open) };
             if let Some(t) = &tunnel {
                 sockets.push(Sock::Tunnel(t.clone()));
             }
@@ -382,7 +405,7 @@ impl Driver {
         let locals: Vec<SocketAddr> = sockets.iter().map(Sock::local_addr).collect();
         let udp: Vec<Arc<UdpSocket>> = sockets.iter().filter_map(|s| match s {
             Sock::Udp(u) => Some(u.clone()),
-            Sock::Tunnel(_) => None,
+            Sock::Tunnel(_) | Sock::Turn(_) => None,
         }).collect();
         let mut cands = Vec::new();
         for (sock, addr) in sockets.iter().zip(&locals) {
@@ -390,6 +413,7 @@ impl Driver {
                 Sock::Udp(_) => Candidate::host(*addr, "udp"),
                 // 隧道当成 TURN 分配的「中继」候选：优先级最低，直连通了 ICE 就不选它
                 Sock::Tunnel(_) => Candidate::relayed(*addr, *addr, "udp"),
+                Sock::Turn(_) => Candidate::relayed(*addr, *addr, "udp"),
             };
             match cand {
                 Ok(c) => {
@@ -447,6 +471,35 @@ impl Driver {
         for (i, s) in self.sockets.iter().enumerate() {
             let s = match s {
                 Sock::Udp(u) => u.clone(),
+                Sock::Turn(t) => {
+                    // 中继口收到的是服务器转来的包：拆开交出对方地址和内容；顺带按时续期
+                    let t = t.clone();
+                    let tx = pkt_tx.clone();
+                    readers.push(tokio::spawn(async move {
+                        let mut buf = vec![0u8; 2048];
+                        let mut tick = tokio::time::interval(Duration::from_secs(20));
+                        loop {
+                            tokio::select! {
+                                r = t.sock.recv_from(&mut buf) => match r {
+                                    Ok((n, from)) if from == t.server => {
+                                        if let Some((from, data)) = t.on_packet(&buf[..n])
+                                            && tx.send(Packet { sock: i, from, data }).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        debug!("TURN 收包出错：{e}");
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                    }
+                                },
+                                _ = tick.tick() => t.tick(),
+                            }
+                        }
+                    }));
+                    continue;
+                }
                 Sock::Tunnel(t) => {
                     // 隧道收到的包从连接的数据报里分出来
                     let Some(mut rx) = t.take_receiver() else { continue };
@@ -570,7 +623,12 @@ impl Driver {
                     };
                     // 接通以后的媒体包从哪条路出去，就是视频走的路（打洞检查包小，不算）
                     if self.ever_connected && t.contents.len() > 300 {
-                        self.state.via_tunnel.store(matches!(self.sockets.get(i), Some(Sock::Tunnel(_))), Ordering::Relaxed);
+                        let sock = self.sockets.get(i);
+                        self.state.via_tunnel.store(matches!(sock, Some(Sock::Tunnel(_))), Ordering::Relaxed);
+                        let turn = matches!(sock, Some(Sock::Turn(_)));
+                        if self.state.via_turn.swap(turn, Ordering::Relaxed) != turn {
+                            info!("WebRTC 视频{}", if turn { "改走 TURN 中继（Cloudflare）" } else { "不再走 TURN 中继" });
+                        }
                     }
                     self.pacer.push(i, t.destination, t.contents.to_vec());
                 }
@@ -770,8 +828,8 @@ impl Driver {
 
     fn handle_packet(&mut self, p: Packet) {
         let Some(&local) = self.locals.get(p.sock) else { return };
-        let from_tunnel = matches!(self.sockets.get(p.sock), Some(Sock::Tunnel(_)));
-        if !from_tunnel && let Some(mapped) = self.stun.on_packet(&p.data) {
+        let from_udp = matches!(self.sockets.get(p.sock), Some(Sock::Udp(_)));
+        if from_udp && let Some(mapped) = self.stun.on_packet(&p.data) {
             match Candidate::server_reflexive(mapped, local, "udp") {
                 Ok(c) => {
                     if let Some(c) = self.rtc.add_local_candidate(c) {
@@ -914,6 +972,8 @@ impl Pacer {
 enum Sock {
     Udp(Arc<UdpSocket>),
     Tunnel(Arc<Tunnel>),
+    /// TURN 服务器上申请的中继地址
+    Turn(Arc<crate::turn::TurnAlloc>),
 }
 
 impl Sock {
@@ -922,6 +982,7 @@ impl Sock {
             // 绑定成功的口一定有地址
             Sock::Udp(u) => u.local_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0))),
             Sock::Tunnel(t) => t.local,
+            Sock::Turn(t) => t.relayed,
         }
     }
 
@@ -929,6 +990,7 @@ impl Sock {
         match self {
             Sock::Udp(u) => u.try_send_to(data, to),
             Sock::Tunnel(t) => t.send(to, data),
+            Sock::Turn(t) => t.send_to(data, to),
         }
     }
 }
@@ -1078,6 +1140,108 @@ impl Drop for TunnelHub {
 }
 
 // ---------------------------------------------------------------- 本机地址
+
+// ---------------------------------------------------------------- TURN 中继（Cloudflare）兜底
+
+/// `P2PCLI_SCREEN_TURN`：不设是自动（本机在海外、画面的 iroh 连接走中继时才要）；`0` 关掉；
+/// `force` 总要一个；`only` 只用 TURN（不绑网卡、不走隧道，测试中继本身用）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnMode {
+    Auto,
+    Off,
+    Force,
+    Only,
+}
+
+impl TurnMode {
+    fn from_env() -> Self {
+        match std::env::var("P2PCLI_SCREEN_TURN").as_deref() {
+            Ok("0") | Ok("off") | Ok("false") => TurnMode::Off,
+            Ok("force") | Ok("1") => TurnMode::Force,
+            Ok("only") => TurnMode::Only,
+            _ => TurnMode::Auto,
+        }
+    }
+}
+
+/// 本机在不在中国大陆：0 还不知道，1 不在，2 在（见 [`set_location`]）
+static REGION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// 查到本机所在地时告诉这里：在中国大陆就不自动用 TURN。实测国内到 Cloudflare 的 TURN 丢包两成左右、
+/// 接通要十几秒、大的关键帧几秒都收不全，比走自己的中继还差；海外用它兜底才划算
+pub fn set_location(loc: &crate::rendezvous::GeoLoc) {
+    REGION.store(if loc.in_mainland_china() { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// 自动模式下这里能不能用 TURN：知道本机在海外才用；还没查到位置（服务器没装 IP 库、刚启动）也不用
+fn turn_allowed_here() -> bool {
+    REGION.load(Ordering::Relaxed) == 1
+}
+
+/// iroh 连接这会儿走的是中继（不是直连）：多半两边都打不通，WebRTC 直连也够呛，值得要一个 TURN 地址
+fn conn_is_relayed(conn: &Connection) -> bool {
+    let paths = conn.paths();
+    let selected = paths.iter().find(|p| p.is_selected());
+    selected.is_some_and(|p| !matches!(p.remote_addr(), iroh::TransportAddr::Ip(_)))
+}
+
+/// 去牵线服务器要 TURN 凭据的办法（节点启动时登记，见 [`crate::node`]）
+pub type IceSource = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<crate::rendezvous::IceServer>, u64)>> + Send>>
+        + Send
+        + Sync,
+>;
+
+static ICE_SOURCE: std::sync::Mutex<Option<IceSource>> = std::sync::Mutex::new(None);
+/// 要到的凭据先留着（几小时有效），下次开画面不再问
+static ICE_CACHE: std::sync::Mutex<Option<(Vec<crate::rendezvous::IceServer>, Instant)>> = std::sync::Mutex::new(None);
+
+/// 登记要 TURN 凭据的办法；换了牵线服务器（改设置）时再登记一次，旧的缓存作废
+pub fn set_ice_source(source: IceSource) {
+    *ICE_SOURCE.lock().unwrap() = Some(source);
+    *ICE_CACHE.lock().unwrap() = None;
+}
+
+/// 要到凭据、挑一个 UDP 的 TURN 地址、申请中继。哪一步不成都是 None（画面照样能用，只是少一条兜底）
+async fn allocate_turn() -> Option<Arc<crate::turn::TurnAlloc>> {
+    let cached = ICE_CACHE.lock().unwrap().clone();
+    let servers = match cached {
+        Some((servers, expires)) if expires > Instant::now() => servers,
+        _ => {
+            let source = ICE_SOURCE.lock().unwrap().clone()?;
+            match tokio::time::timeout(Duration::from_secs(5), source()).await {
+                Ok(Ok((servers, ttl))) if !servers.is_empty() => {
+                    // 提前十分钟当过期，免得用到一半凭据失效续不了期
+                    let keep = Duration::from_secs(ttl.saturating_sub(600));
+                    if !keep.is_zero() {
+                        *ICE_CACHE.lock().unwrap() = Some((servers.clone(), Instant::now() + keep));
+                    }
+                    servers
+                }
+                Ok(Ok(_)) => {
+                    debug!("牵线服务器没配 TURN，画面不走 TURN 中继");
+                    return None;
+                }
+                Ok(Err(e)) => {
+                    debug!("要不到 TURN 凭据：{e:#}");
+                    return None;
+                }
+                Err(_) => {
+                    debug!("要 TURN 凭据超时");
+                    return None;
+                }
+            }
+        }
+    };
+    let server = crate::turn::TurnServer::pick(&servers).await?;
+    match crate::turn::TurnAlloc::allocate(&server).await {
+        Ok(a) => Some(a),
+        Err(e) => {
+            info!("TURN 中继申请不到，画面不走 TURN：{e:#}");
+            None
+        }
+    }
+}
 
 fn usable_ip(ip: &IpAddr) -> bool {
     match ip {
@@ -1479,7 +1643,63 @@ mod tests {
         server.close().await;
     }
 
+    /// 两边都只走 TURN（不绑网卡、不走隧道）：视频帧经 Cloudflare 中继两次才到，打洞检查、DTLS、发收帧全走 TURN。
+    /// 凭据从牵线服务器要（`P2PCLI_TEST_RDV_URL`，国内要连 Worker 可设 `HTTPS_PROXY`），平时不跑：
+    /// `cargo test -p p2pcli-core --lib frames_over_turn -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn frames_over_turn() {
+        let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
+        let url = std::env::var("P2PCLI_TEST_RDV_URL").expect("要设 P2PCLI_TEST_RDV_URL");
+        // SAFETY: 只在这个测试里设，测试开头、别的线程还没读环境变量
+        unsafe { std::env::set_var("P2PCLI_SCREEN_TURN", "only") };
+        let proxy = std::env::var("HTTPS_PROXY").ok().and_then(|p| p.parse::<url::Url>().ok());
+        let key = iroh::SecretKey::generate();
+        let (push_tx, _push_rx) = mpsc::unbounded_channel();
+        let link = crate::rdv_ws::WsLink::connect(&url, &key, push_tx, proxy.as_ref()).await.expect("连不上牵线服务器");
+        set_ice_source(Arc::new(move || {
+            let link = link.clone();
+            Box::pin(async move {
+                match link.request(&crate::rendezvous::RdvRequest::IceServers).await? {
+                    crate::rendezvous::RdvResponse::IceServers { servers, ttl } => Ok((servers, ttl)),
+                    other => Err(anyhow!("牵线服务器回的不对：{other:?}")),
+                }
+            })
+        }));
+
+        let started = Instant::now();
+        let (host, viewer, mut f_rx) = connected_pair_within(8_000_000, Duration::from_secs(30)).await;
+        println!("经 TURN 接通用时 {:?}", started.elapsed());
+        let mut seq = 0u64;
+        let mut lat = Vec::new();
+        // 帧从一个包大小逐步加到关键帧大小：哪一档开始收不到，一眼能看出来
+        let sizes = [800usize, 800, 3_000, 10_000, 30_000, 60_000, 120_000];
+        for i in 0..40u64 {
+            seq += 1;
+            let size = sizes[(i as usize).min(sizes.len() - 1)];
+            let key = i == 0 || size >= 60_000;
+            let data = frame(&[nal(if key { &[0x65] } else { &[0x41] }, size)]);
+            println!("发第 {i} 帧 {size} 字节");
+            let tag = FrameTag { seq, ts_us: seq * 16_667, key, cfg_gen: 1, len: 0 };
+            let sent = Instant::now();
+            host.send_frame(tag, VideoCodec::H264, &data);
+            let got = tokio::time::timeout(Duration::from_secs(5), f_rx.recv()).await.expect("5 秒内要收到").unwrap();
+            assert_eq!(got.tag.seq, seq, "帧号对不上");
+            assert_eq!(crate::screen::annexb_to_lengths_any(&got.data), data, "第 {i} 帧内容对不上");
+            lat.push(sent.elapsed());
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        assert!(host.state.via_turn(), "被连方的视频应该走 TURN");
+        lat.sort();
+        println!("40 帧都对，单帧延迟中位 {:?}、最慢 {:?}；往返 {:?}", lat[lat.len() / 2], lat.last().unwrap(), host.state.link().map(|l| l.1));
+        drop(viewer);
+    }
+
     async fn connected_pair(start_bitrate: u32) -> (Arc<RtcLink>, Arc<RtcLink>, mpsc::Receiver<RtcFrame>) {
+        connected_pair_within(start_bitrate, Duration::from_secs(10)).await
+    }
+
+    async fn connected_pair_within(start_bitrate: u32, within: Duration) -> (Arc<RtcLink>, Arc<RtcLink>, mpsc::Receiver<RtcFrame>) {
         let (hs_tx, mut hs_rx) = mpsc::unbounded_channel();
         let (vs_tx, mut vs_rx) = mpsc::unbounded_channel();
         let (f_tx, f_rx) = mpsc::channel(FRAME_QUEUE);
@@ -1495,9 +1715,10 @@ mod tests {
                 }
             }
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + within;
         while !(host.state.connected() && viewer.state.connected()) {
-            assert!(Instant::now() < deadline, "10 秒内要打通");
+            assert!(Instant::now() < deadline, "{within:?} 内要打通");
+            assert!(!host.state.is_dead() && !viewer.state.is_dead(), "WebRTC 放弃了（打不通）");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         (host, viewer, f_rx)

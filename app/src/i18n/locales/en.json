@@ -2678,6 +2678,7 @@
   "关闭本机显示": "Turn off local display",
   "本机屏幕整个变黑，像关了显示器，通知、弹窗也看不见。": "This computer's screen goes completely black, like the monitor is off. Notifications and pop-ups aren't visible either.",
   "WebRTC（经中继）": "WebRTC (via relay)",
+  "WebRTC（经 Cloudflare 中继）": "WebRTC (via Cloudflare relay)",
   "画面视频这会儿走哪条路。先试 WebRTC 直连；打不通时 WebRTC 经中继转发；对方是老版本或 WebRTC 建不起来时走 QUIC": "Which path the video is taking right now. WebRTC direct is tried first; if that can't connect, WebRTC goes through the relay; QUIC is used when the other side is on an old version or WebRTC can't be set up",
   "两台设备连不上直连时，经中继转发加密数据，中继看不到内容。远程画面只走自己的、开了“允许画面”的中继。": "When two devices can't connect directly, a relay forwards the encrypted data — it can't see what's inside. Remote screen only goes through your own relays with \"Screen allowed\" on.",
   "官方公共中继保底": "Official public relays as fallback",

@@ -33,6 +33,7 @@ use tracing::{debug, info, warn};
 pub mod push;
 pub mod relay;
 pub mod rescue;
+pub mod turn;
 
 /// 每台设备每分钟最多查几次设备码（含请求发包），防被人挨个试
 const LOOKUPS_PER_MINUTE: usize = 20;
@@ -94,6 +95,8 @@ pub struct State {
     push: OnceLock<Arc<push::PushService>>,
     /// IP 归属地库，没装是空的，见 [`geo`]
     geo: OnceLock<geo::Geo>,
+    /// 发 TURN 临时凭据，没配是空的，见 [`turn`]
+    turn: OnceLock<Arc<turn::TurnIssuer>>,
 }
 
 impl State {
@@ -116,6 +119,7 @@ impl State {
             lookups: Mutex::new(HashMap::new()),
             push: OnceLock::new(),
             geo: OnceLock::new(),
+            turn: OnceLock::new(),
         }))
     }
 
@@ -127,6 +131,11 @@ impl State {
     /// 装上 IP 归属地库，设备就能查自己大概在哪个城市
     pub fn set_geo(&self, geo: geo::Geo) {
         let _ = self.geo.set(geo);
+    }
+
+    /// 开 TURN 凭据发放，只能设一次
+    pub fn set_turn(&self, turn: Arc<turn::TurnIssuer>) {
+        let _ = self.turn.set(turn);
     }
 }
 
@@ -482,6 +491,16 @@ async fn handle(state: &State, remote: EndpointId, me: &Peer, req: RdvRequest) -
             };
             Ok(RdvResponse::Located { loc })
         }
+        RdvRequest::IceServers => match state.turn.get() {
+            None => Ok(RdvResponse::IceServers { servers: Vec::new(), ttl: 0 }),
+            Some(turn) => match turn.issue(remote).await {
+                Ok((servers, ttl)) => Ok(RdvResponse::IceServers { servers, ttl }),
+                Err(e) => {
+                    warn!(remote = %remote.fmt_short(), "发 TURN 凭据失败：{e:#}");
+                    Ok(RdvResponse::Error { message: format!("{e:#}") })
+                }
+            },
+        },
     }
 }
 
