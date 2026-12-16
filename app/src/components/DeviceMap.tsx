@@ -51,8 +51,10 @@ interface Frame {
 
 /** 自动框住设备时最少看 12 度经度那么宽（一格 0.25 度），免得只有一台设备时放得太大 */
 const MIN_SPAN = 48;
-/** 手动放大最多看到 4 度经度那么宽 */
-const MANUAL_MIN_SPAN = 16;
+/** 手动放大最多看到 12 度经度那么宽：点阵是 0.25 度一格，再放大一排就剩不了几个点 */
+const MANUAL_MIN_SPAN = 48;
+/** 点阵的点在屏幕上多大（像素），放大缩小都一样 */
+const DOT_PX = 3.2;
 /** 一行最多画多少个点 */
 const MAX_DOTS_ACROSS = 120;
 /** 自动时设备铺得比这还宽（半个地球）就直接看全球 */
@@ -170,6 +172,7 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
   const remarks = useRemarks();
   const mapRef = useRef<HTMLDivElement | null>(null);
   const [boxAspect, setBoxAspect] = useState(GRID_ASPECT);
+  const [boxWidth, setBoxWidth] = useState(0);
   // 手动缩放、拖动过的那一块（左上角和宽度，格子）；null 是自动：设备挤在一片就放大到那一片，分散在各大洲就看全球
   const [manual, setManual] = useState<{ x0: number; y0: number; w: number } | null>(null);
   const statuses = new Map((ov?.devices ?? []).map((d) => [d.endpoint_id, d]));
@@ -183,6 +186,7 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
       if (width > 10 && height > 10) {
         const next = Math.round((width / height) * 1000) / 1000;
         setBoxAspect((prev) => (Math.abs(prev - next) > 0.002 ? next : prev));
+        setBoxWidth(Math.round(width));
       }
     };
     update();
@@ -229,7 +233,7 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
       const rect = el.getBoundingClientRect();
       const fx = (e.clientX - rect.left) / rect.width;
       const fy = (e.clientY - rect.top) / rect.height;
-      const factor = Math.exp(e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
+      const factor = Math.exp(e.deltaY * (e.ctrlKey ? 0.01 : 0.001));
       const w = f.w * factor;
       const h = w * (f.h / f.w);
       setManual({ x0: f.x0 + fx * f.w - fx * w, y0: f.y0 + fy * f.h - fy * h, w });
@@ -328,7 +332,8 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
         onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest(".device-map-pin")) setManual(null); }}
         title={t("滚轮缩放，拖动平移，双击回到自动范围")}>
         <svg viewBox={`${frame.x0} ${frame.y0} ${frame.w} ${frame.h}`} preserveAspectRatio="none" aria-hidden="true">
-          <path d={path} className="device-map-dots" style={{ strokeWidth: 0.46 * frame.step }} />
+          <path d={path} className="device-map-dots"
+            style={{ strokeWidth: boxWidth > 0 ? Math.min(0.46 * frame.step, (DOT_PX * frame.w) / boxWidth) : 0.46 * frame.step }} />
         </svg>
         {links.length > 0 && (
           <svg className="device-map-links" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
