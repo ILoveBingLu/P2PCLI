@@ -23,6 +23,8 @@ struct TerminalScreen: View {
     @State private var page: CGRect = .zero
     /// 半折时折痕下面那一排（AI 栏 + 按键条）的高度
     @State private var barsHeight: CGFloat = 100
+    /// 正在起备注的会话
+    @State private var renaming: SessionView?
     @FocusState private var draftFocused: Bool
 
     enum Panel: String, Identifiable {
@@ -122,9 +124,14 @@ struct TerminalScreen: View {
                     .disabled(core.conns[term.endpointId] == nil)
             }
             ToolbarItem(placement: .secondaryAction) {
+                Button { renaming = sessions(term).first { $0.id == term.sessionId } } label: { lucideLabel(t("重命名"), "pencil-line") }
+                    .disabled(term.sessionId == nil || !sessions(term).contains { $0.id == term.sessionId })
+            }
+            ToolbarItem(placement: .secondaryAction) {
                 Button(role: .destructive) { core.closeTerminal(term.key) } label: { lucideLabel(t("关闭这个终端"), "x") }
             }
         }
+        .modifier(SessionRemarkAlert(endpointId: term.endpointId, session: $renaming))
         .sheet(item: $panel) { p in
             switch p {
             case .keys: KeysPanel(term: term).presentationDetents([.height(320)])
@@ -272,8 +279,8 @@ private struct KeyBar: View {
         GeometryReader { geo in
             let keys = items
             if let gap = Fold.vertical(geo) {
-                let left = keys.filter { $0.order < 5 }
-                let right = keys.filter { $0.order >= 5 }
+                let left = keys.filter { $0.order < 6 }
+                let right = keys.filter { $0.order >= 6 }
                 HStack(spacing: 0) {
                     row(left).frame(width: max(0, gap.lowerBound - 6))
                     Spacer(minLength: 0).frame(width: gap.upperBound - gap.lowerBound + 12)
@@ -307,11 +314,13 @@ private struct KeyBar: View {
             KeyItem(order: 5, label: "↓", icon: "arrow-down") { term.arrow("B") },
             KeyItem(order: 6, label: "←", icon: "arrow-left") { term.arrow("D") },
             KeyItem(order: 7, label: "→", icon: "arrow-right") { term.arrow("C") },
-            KeyItem(order: 8, label: t("粘贴"), icon: "clipboard-paste") { term.pasteClipboard() },
-            KeyItem(order: 9, label: t("更多按键"), icon: "ellipsis", action: onMore),
+            // 回车放在方向键后面：选完 AI 的选项、翻完历史命令顺手就按
+            KeyItem(order: 8, label: t("回车"), icon: "corner-down-left") { term.send("\r") },
+            KeyItem(order: 9, label: t("粘贴"), icon: "clipboard-paste") { term.pasteClipboard() },
+            KeyItem(order: 10, label: t("更多按键"), icon: "ellipsis", action: onMore),
         ]
         // 键盘弹着时最后多一个“收起键盘”：苹果的键盘很多时候没有收起的键
-        + (keyboardUp ? [KeyItem(order: 10, label: t("收起键盘"), icon: "keyboard-off", action: onHideKeyboard)] : [])
+        + (keyboardUp ? [KeyItem(order: 11, label: t("收起键盘"), icon: "keyboard-off", action: onHideKeyboard)] : [])
     }
 
     private func row(_ keys: [KeyItem]) -> some View {

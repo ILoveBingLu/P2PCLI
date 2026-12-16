@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,11 +24,15 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -61,6 +67,9 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
         is Screen.Term -> terms.firstOrNull { it.key == selected.key }?.endpointId
         else -> null
     }
+    /** 长按了哪台设备：弹出它的操作 */
+    var menuFor by remember { mutableStateOf<DeviceView?>(null) }
+    var confirmForget by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().background(Hero.Background).statusBarsPadding()) {
         // 大标题
@@ -143,7 +152,8 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
                     Group {
                         devices.forEachIndexed { i, d ->
                             if (i > 0) GroupDivider()
-                            DeviceRow(d, conns.containsKey(d.endpointId), connecting, sessions[d.endpointId]?.list, d.endpointId == selectedDevice && selectedTerm == null) { core.openDevice(d) }
+                            DeviceRow(d, conns.containsKey(d.endpointId), connecting, sessions[d.endpointId]?.list, d.endpointId == selectedDevice && selectedTerm == null,
+                                onLongClick = { menuFor = d; confirmForget = false }) { core.openDevice(d) }
                         }
                     }
                 }
@@ -174,16 +184,49 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
             }
         }
     }
+
+    menuFor?.let { d ->
+        if (confirmForget) {
+            ForgetDeviceSheet(core, d.endpointId, d.remark ?: d.name) { menuFor = null }
+        } else {
+            HeroSheet(onDismiss = { menuFor = null }, title = d.remark ?: d.name) {
+                SheetAction(Lucide.SquareArrowOutUpRight, t("打开"), { menuFor = null; core.openDevice(d) }, enabled = connecting == null)
+                if (conns.containsKey(d.endpointId)) SheetAction(Lucide.Unplug, t("断开连接"), { menuFor = null; core.disconnect(d.endpointId) })
+                SheetAction(Lucide.Trash2, t("删除这台设备"), { confirmForget = true }, danger = true)
+            }
+        }
+    }
+}
+
+/** 删一台设备前问一句：删了以后要再连得重新输入设备码（首页长按、设备页底下都能删） */
+@Composable
+fun ForgetDeviceSheet(core: Core, endpointId: String, name: String, onDismiss: () -> Unit) {
+    HeroSheet(onDismiss = onDismiss, title = t("删除这台设备")) {
+        Text(t("从列表里删掉 {{name}}？以后要再连得重新输入设备码。", "name" to name), color = Hero.Muted, fontSize = 14.sp,
+            modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp), textAlign = TextAlign.Center)
+        HeroButton(t("删除"), { onDismiss(); core.forgetDevice(endpointId) }, Modifier.fillMaxWidth(), kind = ButtonKind.Danger, icon = Lucide.Trash2)
+        Spacer(Modifier.height(10.dp))
+        HeroButton(t("取消"), onDismiss, Modifier.fillMaxWidth(), kind = ButtonKind.Ghost)
+    }
 }
 
 @Composable
-private fun DeviceRow(d: DeviceView, connected: Boolean, connecting: String?, live: List<SessionView>?, selected: Boolean, onClick: () -> Unit) {
+private fun DeviceRow(
+    d: DeviceView,
+    connected: Boolean,
+    connecting: String?,
+    live: List<SessionView>?,
+    selected: Boolean,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     val busy = connecting == d.endpointId
     val (status, color) = presenceOf(d, connected)
     val sessions = live ?: d.sessions
     val waiting = sessions.count { it.agent?.state == AgentState.WAITING }
     HeroRow(
         onClick = onClick,
+        onLongClick = onLongClick,
         selected = selected,
         enabled = connecting == null || busy,
         leading = { PlatformTile(d.platform, connected) },

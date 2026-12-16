@@ -39,6 +39,8 @@ pub const SMART_DROP_V1: &str = "smart_drop_v1";
 pub const RELAY_OFFER_V1: &str = "relay_offer_v1";
 /// 不开远程画面，仅经由低开销控制流独立双向同步剪贴板
 pub const CLIPBOARD_SYNC_V1: &str = "clipboard_sync_v1";
+/// 连接方能请对方把自己记成受信设备（Msg::TrustMe）
+pub const TRUST_ME_V1: &str = "trust_me_v1";
 /// 桌面受控端无条件支持的能力列表（握手时由 `client::handshake` 宣告、`host::serves` 匹配，避免两端清单漂移）
 pub const HOST_CAPABILITIES: &[&str] = &[
     COLLABORATION_V1,
@@ -56,6 +58,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     SSH_V1,
     WEB_IDE_V1,
     WEB_WINDOW_V1,
+    TRUST_ME_V1,
 ];
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
@@ -146,6 +149,10 @@ pub enum Msg {
     },
     ListTerminals,
     Terminals { sessions: Vec<TerminalSession> },
+    /// 连接方请对方把自己记成受信设备（手机连电脑时勾了“互相信任”）。
+    /// 只认这次输对配对密码连进来的；旧版本不认这条，读不出来就直接关流
+    TrustMe,
+    Trusted,
     EndTerminal { session_id: String },
     TerminalEnded,
     ListInstalledAgents { refresh: bool },

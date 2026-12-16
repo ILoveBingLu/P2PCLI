@@ -27,12 +27,45 @@ export interface ApprovalView {
   options: ApprovalChoice[];
 }
 
+/** 模型、思考强度、权限里的一档 */
+export interface AgentChoiceView {
+  /** 切换时用的值，比如 opus、high、acceptEdits */
+  id: string;
+  label: string;
+  hint: string | null;
+}
+
+/**
+ * 终端下面能切的一项（模型、思考强度、权限）：Rust 照桌面的规矩算好（crates/mobile-ffi/src/agent_controls.rs）。
+ * 文字都是中文原文，显示时用 t() 翻译
+ */
+export interface AgentControlView {
+  what: string; // model | effort | mode
+  title: string;
+  icon: string; // lucide 图标名：box | brain | shield-check
+  /** 按钮上显示的当前值；没有就显示标题 */
+  value: string | null;
+  /** 当前选中的档（choices 里的 id） */
+  current: string | null;
+  /** 能直接切的档；空的是打开 AI 自己的选择框（picker） */
+  choices: AgentChoiceView[];
+  /** “/model”这种粘贴进去再回车；“palette:permissions”是按 Ctrl+P 打开命令面板再粘贴 permissions（不回车） */
+  picker: string | null;
+  /** 菜单底下的一行说明：切了影响到哪儿 */
+  note: string | null;
+  /** 现在切不了，reason 是原因 */
+  disabled: boolean;
+  reason: string | null;
+}
+
 export interface AgentView {
   kind: string;
   name: string;
   state: string; // working | waiting | idle
   stalled: boolean;
   approval: ApprovalView | null;
+  /** 能切的模型、思考强度、权限；这种 AI 不支持时是空的 */
+  controls: AgentControlView[];
 }
 
 export interface SessionView {

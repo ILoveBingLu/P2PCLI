@@ -259,6 +259,18 @@ impl P2p {
         self.inner.set_device_remark(endpoint_id, remark).map_err(err)
     }
 
+    /// 给会话起备注，空字符串是去掉备注
+    #[napi]
+    pub fn set_session_remark(&self, endpoint_id: String, session_id: String, remark: String) -> Result<()> {
+        self.inner.set_session_remark(endpoint_id, session_id, remark).map_err(err)
+    }
+
+    /// 请连着的电脑把本机记成受信设备（互相信任）
+    #[napi]
+    pub async fn request_trust(&self, conn_id: i64) -> Result<()> {
+        self.inner.request_trust(conn_id as u64).await.map_err(err)
+    }
+
     #[napi]
     pub fn forget_device(&self, endpoint_id: String) -> Result<()> {
         self.inner.forget_device(endpoint_id).map_err(err)

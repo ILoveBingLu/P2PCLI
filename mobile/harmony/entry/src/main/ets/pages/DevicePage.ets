@@ -12,7 +12,13 @@ import { barGlass, sheetBackground } from '../common/Glass';
 export struct DevicePage {
   @Param @Require endpointId: string;
   @Local core: Core = Core.shared;
-  @Local ending: SessionView | null = null;
+  /** 弹出面板：actions（长按会话）| rename | end | forget；一个组件只能挂一个 bindSheet，几种共用 */
+  @Local sheet: string = '';
+  @Local showSheet: boolean = false;
+  /** 面板对着的会话 */
+  @Local target: SessionView | null = null;
+  /** 改名面板里正在填的备注 */
+  @Local remark: string = '';
   private timer: number = -1;
 
   aboutToAppear(): void {
@@ -39,6 +45,28 @@ export struct DevicePage {
 
   list(): SessionView[] {
     return (this.state()?.list ?? []).slice().sort((a: SessionView, b: SessionView) => b.created_at - a.created_at);
+  }
+
+  openSheet(sheet: string, s: SessionView | null): void {
+    this.target = s;
+    this.remark = s?.remark ?? '';
+    this.sheet = sheet;
+    this.showSheet = true;
+  }
+
+  sheetTitle(): string {
+    if (this.sheet === 'rename') {
+      return t('会话备注');
+    }
+    if (this.sheet === 'forget') {
+      return t('删除这台设备');
+    }
+    const s = this.target;
+    return s !== null ? (sessionTitles(this.state()?.list ?? []).get(s.id) ?? t('会话')) : '';
+  }
+
+  deviceTitle(): string {
+    return this.device()?.remark ?? this.device()?.name ?? this.conn()?.name ?? t('设备');
   }
 
   pickFiles(): void {
@@ -130,8 +158,10 @@ export struct DevicePage {
                   open: this.core.terms.some((x: TermModel) => x.endpointId === this.endpointId && x.sessionId === s.id && x.state !== 'closed') })
               }
               .onClick(() => this.core.openTerminal(this.endpointId, s.id, true))
-              .swipeAction({ end: this.endButton(s) })
-            }, (s: SessionView) => s.id + (s.agent?.state ?? '') + (s.current_path ?? ''))
+              // 长按：重命名、结束会话；左滑也有这两个按钮
+              .gesture(LongPressGesture().onAction(() => this.openSheet('actions', s)))
+              .swipeAction({ end: this.swipeButtons(s) })
+            }, (s: SessionView) => s.id + (s.agent?.state ?? '') + (s.current_path ?? '') + '|' + (s.remark ?? ''))
           }
           // 卡片：标题在外面，组和组之间靠标题上方的留白隔开（和安卓、iOS 一样）
           .divider({ strokeWidth: 0.5, color: '#28282C', startMargin: 66, endMargin: 12 })
@@ -148,6 +178,19 @@ export struct DevicePage {
             .onClick(() => this.core.disconnect(this.endpointId))
           }
         }
+        // 连过的设备才能从列表里删；附近设备本来就不在列表里
+        if (this.device()?.known) {
+          ListItem() {
+            Button() {
+              Row({ space: 8 }) {
+                Image($r('app.media.lucide_trash_danger')).width(18).height(18)
+                Text(t('删除这台设备')).fontSize(15).fontColor(Hero.danger)
+              }
+            }
+            .width('100%').height(48).backgroundColor(Hero.surface).margin({ top: this.conn() !== undefined ? 12 : 24 })
+            .onClick(() => this.openSheet('forget', null))
+          }
+        }
       }
       .width('100%').height('100%').padding({ left: 16, right: 16 }).scrollBar(BarState.Off)
       // 列表延伸到底部手势条下面，内容从手势条后面滚过去，不留一条空的底色；
@@ -155,7 +198,7 @@ export struct DevicePage {
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       .contentEndOffset(36)
     }
-    .title(this.device()?.remark ?? this.device()?.name ?? this.conn()?.name ?? t('设备'), { systemMaterial: barGlass() })
+    .title(this.deviceTitle(), { systemMaterial: barGlass() })
     // 页面背景延伸到顶部状态栏、底部手势条下面（系统的安全区），不留窗口的黑底
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .menus(this.conn() !== undefined ? [
@@ -163,12 +206,13 @@ export struct DevicePage {
       { value: t('刷新会话'), icon: $r('app.media.menu_refresh_cw'), action: () => this.core.loadSessions(this.endpointId) }
     ] : [])
     .backgroundColor(Hero.background)
-    .bindSheet(this.ending !== null, this.endSheet(), {
+    .bindSheet(this.showSheet!!, this.sheetContent(), {
       height: SheetSize.FIT_CONTENT,
       backgroundColor: sheetBackground(),
-      title: { title: this.ending !== null ? (sessionTitles(this.state()?.list ?? []).get(this.ending.id) ?? t('会话')) : '' },
+      title: { title: this.sheetTitle() },
       onDisappear: () => {
-        this.ending = null;
+        this.target = null;
+        this.sheet = '';
       }
     })
   }
@@ -190,15 +234,90 @@ export struct DevicePage {
     .onClick(action)
   }
 
+  /** 左滑出来的两个按钮：改名、结束会话 */
   @Builder
-  endButton(s: SessionView) {
+  swipeButtons(s: SessionView) {
     Row() {
-      Image($r('app.media.lucide_trash')).width(20).height(20)
+      Row() {
+        Image($r('app.media.lucide_pencil')).width(20).height(20)
+      }
+      .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.tile)
+      .accessibilityText(t('重命名'))
+      .onClick(() => this.openSheet('rename', s))
+      Row() {
+        Image($r('app.media.lucide_trash')).width(20).height(20)
+      }
+      .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.danger)
+      .accessibilityText(t('结束会话'))
+      .onClick(() => this.openSheet('end', s))
     }
-    .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.danger)
-    .onClick(() => {
-      this.ending = s;
-    })
+    .height('100%')
+  }
+
+  @Builder
+  sheetContent() {
+    if (this.sheet === 'actions') {
+      this.actionsSheet()
+    } else if (this.sheet === 'rename') {
+      this.renameSheet()
+    } else if (this.sheet === 'end') {
+      this.endSheet()
+    } else if (this.sheet === 'forget') {
+      this.forgetSheet()
+    }
+  }
+
+  /** 长按会话：重命名、结束会话 */
+  @Builder
+  actionsSheet() {
+    Column({ space: 4 }) {
+      Row({ space: 12 }) {
+        Image($r('app.media.lucide_pencil')).width(20).height(20)
+        Text(t('重命名')).fontSize(16).fontColor(Hero.foreground).layoutWeight(1)
+      }
+      .width('100%').padding(14)
+      .onClick(() => {
+        this.remark = this.target?.remark ?? '';
+        this.sheet = 'rename';
+      })
+      Row({ space: 12 }) {
+        Image($r('app.media.lucide_trash_danger')).width(20).height(20)
+        Text(t('结束会话')).fontSize(16).fontColor(Hero.danger).layoutWeight(1)
+      }
+      .width('100%').padding(14)
+      .onClick(() => {
+        this.sheet = 'end';
+      })
+    }
+    .padding({ left: 12, right: 12, bottom: 24 })
+  }
+
+  /** 会话备注：手机上显示成这个会话的名字，空着是去掉 */
+  @Builder
+  renameSheet() {
+    Column({ space: 12 }) {
+      TextInput({ placeholder: t('起个好认的名字，空着就是去掉'), text: this.remark })
+        .height(48).backgroundColor(Hero.tile).borderRadius(12).fontColor(Hero.foreground)
+        .defaultFocus(true)
+        .enterKeyType(EnterKeyType.Done)
+        .onChange((v: string) => {
+          this.remark = v;
+        })
+        .onSubmit(() => this.saveRemark())
+      Row({ space: 10 }) {
+        Button(t('取消')).layoutWeight(1).height(46).backgroundColor(Hero.tile).fontColor(Hero.foreground).onClick(() => {
+          this.showSheet = false;
+        })
+        Button(t('保存')).layoutWeight(1).height(46).backgroundColor(Hero.accent).onClick(() => this.saveRemark())
+      }.width('100%')
+    }.padding({ left: 20, right: 20, bottom: 24 })
+  }
+
+  saveRemark(): void {
+    const s = this.target;
+    if (s !== null && this.core.setSessionRemark(this.endpointId, s.id, this.remark)) {
+      this.showSheet = false;
+    }
   }
 
   @Builder
@@ -206,14 +325,30 @@ export struct DevicePage {
     Column({ space: 12 }) {
       Text(t('结束后里面运行的程序会被关掉，没保存的内容会丢失。')).fontSize(14).fontColor(Hero.muted).textAlign(TextAlign.Center)
       Button(t('结束会话')).width('100%').height(46).backgroundColor(Hero.danger).onClick(() => {
-        const s = this.ending;
-        this.ending = null;
+        const s = this.target;
+        this.showSheet = false;
         if (s !== null) {
           this.core.endSession(this.endpointId, s.id);
         }
       })
       Button(t('取消')).width('100%').height(46).backgroundColor(Hero.tile).fontColor(Hero.foreground).onClick(() => {
-        this.ending = null;
+        this.showSheet = false;
+      })
+    }.padding({ left: 20, right: 20, bottom: 24 })
+  }
+
+  /** 删除这台设备：从列表里删掉，连着的先断开 */
+  @Builder
+  forgetSheet() {
+    Column({ space: 12 }) {
+      Text(t('从列表里删掉 {{name}}？以后要再连得重新输入设备码。', ['name', this.deviceTitle()])).fontSize(14).fontColor(Hero.muted)
+        .textAlign(TextAlign.Center)
+      Button(t('删除')).width('100%').height(46).backgroundColor(Hero.danger).onClick(() => {
+        this.showSheet = false;
+        this.core.forgetDevice(this.endpointId);
+      })
+      Button(t('取消')).width('100%').height(46).backgroundColor(Hero.tile).fontColor(Hero.foreground).onClick(() => {
+        this.showSheet = false;
       })
     }.padding({ left: 20, right: 20, bottom: 24 })
   }

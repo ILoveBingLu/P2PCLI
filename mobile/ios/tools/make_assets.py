@@ -35,6 +35,8 @@ LUCIDE = [
     "app-window", "activity", "panel-bottom-close",
     # 中继页：节点、分享、二维码
     "server", "share-2", "qr-code",
+    # 终端下面切模型、思考强度、权限
+    "box", "brain", "shield-check",
 ]
 PLATFORMS = ["apple", "windows", "linux", "android", "harmonyos"]
 

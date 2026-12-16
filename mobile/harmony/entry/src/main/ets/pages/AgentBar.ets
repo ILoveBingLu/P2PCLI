@@ -1,7 +1,9 @@
 import { AgentsState, Core, TermModel } from '../common/Core';
 import { agentIcon, Hero } from '../common/Hero';
 import { t, tr } from '../common/I18n';
-import { DirListingView, InstalledAgentView, parseError, SessionView } from '../common/Model';
+import {
+  AgentChoiceView, AgentControlView, AgentView, DirListingView, InstalledAgentView, parseError, SessionView
+} from '../common/Model';
 import { shortPath } from '../common/Format';
 import { GlassButton, sheetBackground } from '../common/Glass';
 
@@ -154,6 +156,132 @@ export struct AgentBar {
       }, (o: string[]) => o[1])
     }
     .padding({ left: 12, right: 12, bottom: 24 })
+  }
+}
+
+/** 切换按钮上的图标：Rust 给的是 lucide 的名字 */
+function controlIcon(name: string): Resource {
+  switch (name) {
+    case 'box':
+      return $r('app.media.lucide_box');
+    case 'brain':
+      return $r('app.media.lucide_brain');
+    case 'shield-check':
+      return $r('app.media.lucide_shield_check');
+    default:
+      return $r('app.media.lucide_bot');
+  }
+}
+
+/**
+ * 终端下面一行（跑着 AI 时）：模型、思考强度、权限，和桌面输入框上面那一排一样。
+ * 有选项的点开面板直接切；没选项的打开 AI 自己的选择框；切不了的变灰，点了说原因
+ */
+@ComponentV2
+export struct AgentControls {
+  @Param @Require term: TermModel;
+  @Param @Require agent: AgentView;
+  @Local core: Core = Core.shared;
+  /** 面板开着的是哪一项（model、effort、mode） */
+  @Local menuWhat: string = '';
+  @Local showMenu: boolean = false;
+
+  /** 面板里的那一项：每次按最新的会话列表取，切完了对勾跟着动 */
+  menuControl(): AgentControlView | null {
+    return this.agent.controls.find((c: AgentControlView) => c.what === this.menuWhat) ?? null;
+  }
+
+  tap(c: AgentControlView): void {
+    if (this.term.switching !== null) {
+      return;
+    }
+    if (c.disabled) {
+      if (c.reason !== null) {
+        this.core.notify(t(c.reason));
+      }
+      return;
+    }
+    if (c.choices.length > 0) {
+      this.menuWhat = c.what;
+      this.showMenu = true;
+    } else if (c.picker !== null) {
+      this.core.openAgentPicker(this.term, c.picker);
+    }
+  }
+
+  choose(choice: AgentChoiceView): void {
+    const c = this.menuControl();
+    this.showMenu = false;
+    if (c === null || c.current === choice.id) {
+      return;
+    }
+    this.core.switchAgent(this.term, c.what, choice.id);
+  }
+
+  build() {
+    Scroll() {
+      Row({ space: 6 }) {
+        ForEach(this.agent.controls, (c: AgentControlView) => {
+          Button({ type: ButtonType.Capsule, stateEffect: true }) {
+            Row({ space: 6 }) {
+              if (this.term.switching === c.what) {
+                LoadingProgress().width(15).height(15).color(Hero.accent)
+              } else {
+                Image(controlIcon(c.icon)).width(15).height(15)
+              }
+              Text(t(c.value ?? c.title)).fontSize(12.5).fontColor(Hero.foreground).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 150 })
+              if (c.choices.length > 0) {
+                Image($r('app.media.lucide_chevrons_up_down_muted')).width(12).height(12)
+              }
+            }
+          }
+          .height(34).padding({ left: 12, right: 12 })
+          .attributeModifier(new GlassButton())
+          .opacity(c.disabled || (this.term.switching !== null && this.term.switching !== c.what) ? 0.45 : 1)
+          .accessibilityText(t(c.title))
+          .onClick(() => this.tap(c))
+        // 键带上当前值：切完了按钮上的字跟着换
+        }, (c: AgentControlView) => `${c.what}|${c.value ?? ''}|${c.current ?? ''}|${c.disabled}|${c.picker ?? ''}`)
+      }
+      .padding({ left: 8, right: 8 })
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .width('100%')
+    .padding({ top: 8 })
+    .bindSheet(this.showMenu!!, this.menuSheet(), {
+      height: SheetSize.FIT_CONTENT,
+      backgroundColor: sheetBackground(),
+      title: { title: t(this.menuControl()?.title ?? '') }
+    })
+  }
+
+  /** 一项的所有档：当前那档打勾，下面一行小字是说明 */
+  @Builder
+  menuSheet() {
+    Column({ space: 2 }) {
+      ForEach(this.menuControl()?.choices ?? [], (choice: AgentChoiceView) => {
+        Row({ space: 12 }) {
+          Column({ space: 2 }) {
+            Text(t(choice.label)).fontSize(16).fontColor(Hero.foreground)
+            if (choice.hint !== null) {
+              Text(t(choice.hint)).fontSize(12).fontColor(Hero.muted)
+            }
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          if (this.menuControl()?.current === choice.id) {
+            Image($r('app.media.lucide_check_accent')).width(18).height(18)
+          }
+        }
+        .width('100%').padding({ left: 14, right: 14, top: 11, bottom: 11 })
+        .onClick(() => this.choose(choice))
+      }, (choice: AgentChoiceView) => choice.id + (this.menuControl()?.current === choice.id ? '|on' : ''))
+      if (this.menuControl()?.note) {
+        Text(t(this.menuControl()?.note ?? '')).fontSize(12).fontColor(Hero.muted).width('100%')
+          .padding({ left: 14, right: 14, top: 8 })
+      }
+    }
+    .padding({ left: 6, right: 6, bottom: 24 })
   }
 }
 

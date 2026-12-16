@@ -18,7 +18,7 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, HOST_CAPABILITIES, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, WEB_IDE_V1, WEB_WINDOW_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, HOST_CAPABILITIES, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, TRUST_ME_V1, WEB_IDE_V1, WEB_WINDOW_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
 use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
 use crate::web_window::{WebWindowReadyInfo, WebWindowStartRequest, WebWindowStatus};
 #[cfg(feature = "host")]
@@ -284,6 +284,21 @@ impl RemoteHost {
         match self.session_request(Msg::ListTerminals).await? {
             Msg::Terminals { sessions } => Ok(sessions),
             other => bail!("读取会话失败：{other:?}"),
+        }
+    }
+
+    /// 请对方把本机记成受信设备，以后连它不用密码、不用点同意（见 Msg::TrustMe）
+    pub async fn request_trust(&self) -> Result<()> {
+        match &self.link {
+            Link::Local { .. } => return Ok(()),
+            Link::Net { capabilities, .. } if !capabilities.iter().any(|c| c == TRUST_ME_V1) => {
+                bail!("对方电脑上的 P2PCLI 版本较旧，不支持互相信任，请更新对方的 P2PCLI")
+            }
+            _ => {}
+        }
+        match self.session_request(Msg::TrustMe).await? {
+            Msg::Trusted => Ok(()),
+            other => bail!("对方没记下信任：{other:?}"),
         }
     }
 
@@ -1591,6 +1606,36 @@ mod collaboration_tests {
         updated.shutdown().await;
         let _ = std::fs::remove_dir_all(host_config.data_dir);
         let _ = std::fs::remove_dir_all(guest_config.data_dir);
+    }
+
+    /// 互相信任：输对配对密码连上的可以请对方记成受信设备；主人点同意进来的不行
+    #[cfg(feature = "host")]
+    #[tokio::test]
+    async fn trust_me_only_after_password() {
+        let host_config = config();
+        let guest_config = config();
+        let other_config = config();
+        let host = Node::start(host_config.clone(), Arc::new(Allow)).await.unwrap();
+        let guest = Node::start(guest_config.clone(), Arc::new(Allow)).await.unwrap();
+        let other = Node::start(other_config.clone(), Arc::new(Allow)).await.unwrap();
+
+        let remote = guest.connect_addr(address(&host.endpoint), Some(host.host.password())).await.unwrap();
+        assert!(!host.host.trust.contains(&guest.id()));
+        remote.request_trust().await.unwrap();
+        assert!(host.host.trust.contains(&guest.id()));
+
+        // 本机连过的设备不带密码反过来连，主人点了同意（Allow 不勾信任）进来的，不能自己要信任
+        host.host.connected.add(&other.id(), "other", "test").unwrap();
+        let approved = other.connect_addr(address(&host.endpoint), None).await.unwrap();
+        assert!(approved.request_trust().await.is_err());
+        assert!(!host.host.trust.contains(&other.id()));
+
+        guest.shutdown().await;
+        other.shutdown().await;
+        host.shutdown().await;
+        for c in [host_config, guest_config, other_config] {
+            let _ = std::fs::remove_dir_all(c.data_dir);
+        }
     }
 
     /// 手机端（关掉 host）只能连别人：带着正确的密码来连，握手时也直接回绝，不弹窗

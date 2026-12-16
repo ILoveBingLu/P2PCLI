@@ -13,7 +13,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -125,14 +127,24 @@ fun HeroTheme(content: @Composable () -> Unit) {
     )
 }
 
-/** 按下时缩一点，和 HeroUI 的按钮一样 */
+/** 按下时缩一点，和 HeroUI 的按钮一样；给了 onLongClick 的还能长按 */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Modifier.pressable(enabled: Boolean, onClick: () -> Unit, pressedColor: Color? = null, shape: RoundedCornerShape? = null): Modifier {
+private fun Modifier.pressable(
+    enabled: Boolean,
+    onClick: () -> Unit,
+    pressedColor: Color? = null,
+    shape: RoundedCornerShape? = null,
+    onLongClick: (() -> Unit)? = null,
+): Modifier {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed && enabled) 0.97f else 1f, tween(120), label = "press")
     var m = this.scale(scale)
     if (pressed && pressedColor != null) m = m.background(pressedColor, shape ?: RoundedCornerShape(0.dp))
+    if (onLongClick != null) {
+        return m.combinedClickable(interactionSource = source, indication = null, enabled = enabled, onLongClick = onLongClick, onClick = onClick)
+    }
     return m.clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
 }
 
@@ -269,10 +281,12 @@ fun HeroRow(
     selected: Boolean = false,
     subtitle: (@Composable ColumnScope.() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = { Icon(Lucide.ChevronRight, null, Modifier.size(18.dp), tint = Hero.Muted.copy(alpha = 0.7f)) },
+    /** 长按：弹出这一行的操作 */
+    onLongClick: (() -> Unit)? = null,
 ) {
     val base = modifier.fillMaxWidth().heightIn(min = 64.dp).then(if (selected) Modifier.background(Hero.AccentSoft.copy(alpha = 0.14f)) else Modifier)
     Row(
-        (if (onClick != null) base.pressable(enabled, onClick, Hero.Press) else base)
+        (if (onClick != null) base.pressable(enabled, onClick, Hero.Press, onLongClick = onLongClick) else base)
             .alpha(if (enabled) 1f else 0.45f)
             .padding(start = 14.dp, end = 12.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,

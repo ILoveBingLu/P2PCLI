@@ -6,7 +6,7 @@ import { t } from '../common/I18n';
 import { AgentView, ApprovalChoice, SessionView } from '../common/Model';
 import { pathText, sessionTitles } from '../common/Format';
 import { AgentStateLabel, SessionTile } from '../common/Widgets';
-import { AgentBar, DirPicker } from './AgentBar';
+import { AgentBar, AgentControls, DirPicker } from './AgentBar';
 import { barGlass, GlassButton, sheetBackground } from '../common/Glass';
 
 /** 网页（终端）发回来的消息 */
@@ -136,10 +136,8 @@ export struct TerminalPage {
     if (term === undefined || this.draft.length === 0) {
       return;
     }
-    term.command({ cmd: 'paste', text: this.draft } as TermCommand);
+    term.pasteAndEnter(this.draft);
     this.draft = '';
-    // 粘贴和回车分开发：有的程序（Claude Code 这些）一起收到会把回车当成粘贴内容
-    setTimeout(() => term.send('\r'), 80);
   }
 
   keys(term: TermModel): KeyItem[] {
@@ -155,7 +153,9 @@ export struct TerminalPage {
       new KeyItem('↑', $r('app.media.lucide_arrow_up'), () => term.command({ cmd: 'arrow', dir: 'A' } as TermCommand)),
       new KeyItem('↓', $r('app.media.lucide_arrow_down'), () => term.command({ cmd: 'arrow', dir: 'B' } as TermCommand)),
       new KeyItem('←', $r('app.media.lucide_arrow_left'), () => term.command({ cmd: 'arrow', dir: 'D' } as TermCommand)),
-      new KeyItem('→', $r('app.media.lucide_arrow_right'), () => term.command({ cmd: 'arrow', dir: 'C' } as TermCommand))
+      new KeyItem('→', $r('app.media.lucide_arrow_right'), () => term.command({ cmd: 'arrow', dir: 'C' } as TermCommand)),
+      // 回车单独一个键：AI 问选项、终端里确认都要按，不用先打开输入栏
+      new KeyItem(t('回车'), $r('app.media.lucide_corner_down_left'), () => term.send('\r'))
     ];
   }
 
@@ -193,6 +193,10 @@ export struct TerminalPage {
           this.approvalPanel()
           if (this.composing && this.term()?.state === 'open') {
             this.composeBar()
+          }
+          if (this.term()?.state === 'open' && (this.agent()?.controls.length ?? 0) > 0) {
+            // 跑着 AI 时：切模型、思考强度、权限（和没跑 AI 时的目录、启动 AI 那一行不会同时出现）
+            AgentControls({ term: this.term() as TermModel, agent: this.agent() as AgentView })
           }
           if (this.term()?.state === 'open') {
             AgentBar({ term: this.term() as TermModel, session: this.session(), onPickDir: () => {
@@ -360,7 +364,8 @@ export struct TerminalPage {
       if (icon !== null) {
         Image(icon).width(18).height(18)
       } else {
-        Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontFamily('monospace').maxLines(1)
+        // 一排键多了窄屏放不下：字跟着按钮宽度缩小，不截断
+        Text(label).maxFontSize(13).minFontSize(9).fontWeight(FontWeight.Medium).fontFamily('monospace').maxLines(1)
           .fontColor(active ? Hero.accent : Hero.foreground)
       }
     }

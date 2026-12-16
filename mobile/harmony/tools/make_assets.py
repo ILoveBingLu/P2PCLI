@@ -29,6 +29,8 @@ LUCIDE = [
     # 远程画面的工具栏、操作面板、浮动鼠标按键
     "layout-grid", "sliders-horizontal", "log-out", "rotate-cw", "volume-2", "volume-x", "eye", "picture-in-picture-2",
     "mouse-left", "mouse-right", "chevrons-up-down",
+    # 终端下面切模型、思考强度、权限的按钮；会话改名
+    "box", "brain", "shield-check", "pencil",
 ]
 COLORS = {"": "#FCFCFC", "_accent": "#0485F7", "_muted": "#9F9FA9", "_danger": "#DB3B3E", "_warning": "#F5A524"}
 PLATFORMS = ["apple", "windows", "linux", "android", "harmonyos"]

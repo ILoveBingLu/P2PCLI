@@ -9,6 +9,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import io.github.ilovebinglu.p2pcli.screen.RemoteScreen
@@ -17,11 +18,13 @@ import io.github.ilovebinglu.p2pcli.terminal.errorText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.p2pcli_mobile.AgentControlView
 import uniffi.p2pcli_mobile.AppListener
 import uniffi.p2pcli_mobile.Connected
 import uniffi.p2pcli_mobile.DeviceView
@@ -268,10 +271,10 @@ class Core(private val app: Application) : AppListener {
         connect(target, null, device.endpointId, device.remark ?: device.name)
     }
 
-    /** 连接面板里点“连接” */
-    fun submitPrompt(target: String, password: String) {
+    /** 连接面板里点“连接”；mutual 是勾了“互相信任” */
+    fun submitPrompt(target: String, password: String, mutual: Boolean = false) {
         val p = prompt.value ?: return
-        connect(target.ifBlank { p.target }, password, p.endpointId, p.name)
+        connect(target.ifBlank { p.target }, password, p.endpointId, p.name, mutual)
     }
 
     fun connectPair(pair: PairInfo) = connect(pair.code ?: pair.id, pair.password, pair.id, pair.name.ifBlank { null })
@@ -307,7 +310,7 @@ class Core(private val app: Application) : AppListener {
         connectPair(pair)
     }
 
-    private fun connect(target: String, password: String?, endpointId: String?, name: String?) {
+    private fun connect(target: String, password: String?, endpointId: String?, name: String?, mutual: Boolean = false) {
         val p = p2p ?: return
         if (connecting.value != null) return
         connecting.value = endpointId ?: "new"
@@ -318,6 +321,7 @@ class Core(private val app: Application) : AppListener {
                 conns.update { it + (c.endpointId to c) }
                 prompt.value = null
                 push(Screen.Device(c.endpointId))
+                if (mutual) requestTrust(c, name ?: c.name)
                 loadSessions(c.endpointId)
                 refreshOverview()
             } catch (e: P2pException.Rejected) {
@@ -347,6 +351,20 @@ class Core(private val app: Application) : AppListener {
         if (p != null) prompt.value = p.copy(error = message) else notices.tryEmit(message)
     }
 
+    /** 连上以后请这台电脑也信任本机（连接面板里勾了“互相信任”）：以后连它不用密码、不用它那边点同意 */
+    private fun requestTrust(c: Connected, name: String) {
+        val p = p2p ?: return
+        scope.launch {
+            try {
+                p.requestTrust(c.connId)
+                notices.tryEmit(t("已和 {{name}} 互相信任，以后连它不用密码", "name" to name))
+                refreshOverview()
+            } catch (e: Exception) {
+                notices.tryEmit(t("没记下互相信任：{{error}}", "error" to errorText(e)))
+            }
+        }
+    }
+
     fun disconnect(endpointId: String) {
         val c = conns.value[endpointId] ?: return
         p2p?.disconnect(c.connId)
@@ -355,6 +373,24 @@ class Core(private val app: Application) : AppListener {
         terms.value.filter { it.endpointId == endpointId }.forEach { it.close() }
         terms.update { all -> all.filter { it.endpointId != endpointId } }
         home()
+    }
+
+    /** 从列表里删掉一台设备：连着的先断开，开着的终端也关掉。以后要再连得重新输入设备码 */
+    fun forgetDevice(endpointId: String) {
+        val p = p2p ?: return
+        if (conns.value.containsKey(endpointId)) disconnect(endpointId)
+        terms.value.filter { it.endpointId == endpointId }.forEach { closeTerminal(it.key) }
+        stack.update { all -> all.filter { it != Screen.Device(endpointId) }.ifEmpty { listOf(Screen.Home) } }
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { p.forgetDevice(endpointId) }
+                sessions.update { it - endpointId }
+                notices.tryEmit(t("已删除"))
+            } catch (e: Exception) {
+                notices.tryEmit(errorText(e))
+            }
+            refreshOverview()
+        }
     }
 
     // ---- 远程画面 ----
@@ -418,6 +454,20 @@ class Core(private val app: Application) : AppListener {
         }
     }
 
+    /** 给会话起备注（手机上显示的名字），空着是去掉备注 */
+    fun setSessionRemark(endpointId: String, sessionId: String, remark: String) {
+        val p = p2p ?: return
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { p.setSessionRemark(endpointId, sessionId, remark.trim()) }
+                notices.tryEmit(t("会话备注已保存"))
+            } catch (e: Exception) {
+                notices.tryEmit(t("保存失败：{{error}}", "error" to errorText(e)))
+            }
+            loadSessions(endpointId)
+        }
+    }
+
     // ---- 终端 ----
 
     /** 打开一个会话；sessionId 为空是新建。已经开着就切过去 */
@@ -472,6 +522,98 @@ class Core(private val app: Application) : AppListener {
                 notices.tryEmit(errorText(e))
             } finally {
                 loadSessions(term.endpointId)
+            }
+        }
+    }
+
+    // ---- AI 的模型、思考强度、权限 ----
+
+    /** 正在切哪个终端的哪一项（终端编号 to model、effort、mode）；切的时候那个按钮转圈，别的也不让点 */
+    val switching = MutableStateFlow<Pair<Int, String>?>(null)
+
+    /** 重新读一次会话列表，返回这个终端里 AI 的那一项；读不到是空 */
+    private suspend fun readControl(term: RemoteTerminal, what: String): AgentControlView? {
+        val p = p2p ?: return null
+        return try {
+            val list = p.listSessions(term.connId)
+            sessions.update { it + (term.endpointId to SessionsState(list, null)) }
+            list.firstOrNull { it.id == term.sessionId }?.agent?.controls?.firstOrNull { it.what == what }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 隔 250 毫秒读一次，直到 ok 或者超时；超时是空 */
+    private suspend fun waitControl(term: RemoteTerminal, what: String, ms: Long, ok: (AgentControlView?) -> Boolean): AgentControlView? {
+        val started = SystemClock.elapsedRealtime()
+        while (SystemClock.elapsedRealtime() - started < ms) {
+            delay(250)
+            val c = readControl(term, what)
+            if (ok(c)) return c
+        }
+        return null
+    }
+
+    /**
+     * 没有选项的那种（Codex、OpenCode）：打开 AI 自己的选择框。“/model”这种粘贴进去再回车；
+     * “palette:permissions”是按 Ctrl+P 打开命令面板再粘贴 permissions，不回车，让用户自己确认
+     */
+    fun openAgentPicker(term: RemoteTerminal, picker: String) {
+        scope.launch {
+            if (picker.startsWith("palette:")) {
+                term.send("\u0010")
+                delay(120)
+                term.paste(picker.removePrefix("palette:"))
+            } else {
+                term.paste(picker)
+                delay(80)
+                term.send("\r")
+            }
+        }
+    }
+
+    /**
+     * 切模型、思考强度、权限模式，照桌面的 switchAgent：模型、强度粘贴“/model 档位”再回车；
+     * 权限模式按 Shift+Tab 轮换，每按一下等它真变了再按下一下，回到起点说明这一档这次启动没开。
+     * 切完马上重新读会话列表核对，不等下一轮刷新；到点没变就说一声，让用户看终端里的提示
+     */
+    fun switchAgent(term: RemoteTerminal, control: AgentControlView, id: String) {
+        if (switching.value != null || term.sessionId == null) return
+        val what = control.what
+        val label = tr(control.choices.firstOrNull { it.id == id }?.label ?: id)
+        val agent = sessions.value[term.endpointId]?.list?.firstOrNull { it.id == term.sessionId }?.agent
+        switching.value = term.key to what
+        scope.launch {
+            try {
+                if (what == "mode") {
+                    var mode = control.current
+                    val start = mode
+                    // 轮一圈最多五档
+                    var i = 0
+                    while (mode != null && mode != id && i < 6) {
+                        term.send("\u001b[Z")
+                        val before = mode
+                        mode = waitControl(term, what, 2000) { c -> val now = c?.current; now != null && now != before }?.current
+                        if (mode == start) break
+                        i++
+                    }
+                    if (mode != id) {
+                        val hint = if (agent?.kind == "claude" && id == "bypassPermissions") t("启动 Claude Code 时没加 --dangerously-skip-permissions，这一档不在轮换里")
+                        else t("终端里看看现在是什么情况")
+                        notices.tryEmit(t("切不到{{label}}", "label" to label) + "\n" + hint)
+                    }
+                } else {
+                    term.paste("/$what $id")
+                    delay(80)
+                    term.send("\r")
+                    if (waitControl(term, what, 4000) { c -> c?.current == id } == null) {
+                        val main = if (what == "model") t("没切到 {{value}}", "value" to label.substringAfterLast('/'))
+                        else t("思考强度没切到{{value}}", "value" to label)
+                        notices.tryEmit(main + "\n" + t("终端里看看 {{name}} 的提示，可能这个账号或模型不支持", "name" to (agent?.name ?: "AI")))
+                    }
+                }
+            } finally {
+                switching.value = null
             }
         }
     }
