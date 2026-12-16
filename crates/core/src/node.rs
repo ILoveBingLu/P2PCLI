@@ -304,6 +304,19 @@ impl Node {
         if !self.config.offline && self.rdv.is_some() {
             tokio::spawn(locate_loop(Arc::downgrade(self)));
         }
+        // 远程画面打洞失败时的 TURN 中继兜底：凭据找牵线服务器要
+        if let Some(rdv) = &self.rdv {
+            let rdv = Arc::downgrade(rdv);
+            crate::screen_rtc::set_ice_source(Arc::new(move || {
+                let rdv = rdv.clone();
+                Box::pin(async move {
+                    match rdv.upgrade() {
+                        Some(rdv) => rdv.ice_servers().await,
+                        None => Ok((Vec::new(), 0)),
+                    }
+                })
+            }));
+        }
     }
 
     #[cfg(feature = "host")]

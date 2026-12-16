@@ -53,6 +53,8 @@ noq-proto = "=1.4.0"
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 # WebRTC 的 UDP 口要把收发缓冲调大（Windows 默认 64 KB，高码率关键帧一下就溢出）
 socket2 = "0.6"
+# 远程画面的 TURN 中继兜底：长期凭据的密钥是 MD5(用户名:realm:密码)（签名用 ring 的 HMAC-SHA1）
+md5 = { package = "md-5", version = "0.10" }
 # 控制口里命令输出的原始字节用 base64 装进 JSON
 base64 = "0.22"
 # 系统“下载”文件夹的真实位置：Windows 上能挪到别的盘，要问系统（SHGetKnownFolderPath）

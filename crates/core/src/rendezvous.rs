@@ -54,6 +54,18 @@ pub enum RdvRequest {
     Reflect,
     /// 按服务器看到的本机外网 IP 查大概在哪个城市（设备地图用）。旧服务器不认，回错或不回
     Locate,
+    /// 要一组 TURN 中继的临时凭据（远程画面打洞失败时兜底）。服务器没配是空列表，旧服务器回错
+    IceServers,
+}
+
+/// 一组 ICE 服务器（和浏览器 RTCIceServer 一样的形状）：STUN 只有地址，TURN 带临时用户名、密码
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
 
 /// IP 归属地，城市一级。名字照服务器给的原样（国内的是中文，国外的多是英文），没有的那级是 None
@@ -115,6 +127,11 @@ pub enum RdvResponse {
     /// 回 [`RdvRequest::Locate`]：查不到（局域网地址、库里没有、服务器没装 IP 库）是 None
     Located {
         loc: Option<GeoLoc>,
+    },
+    /// 回 [`RdvRequest::IceServers`]：`ttl` 是凭据还能用几秒
+    IceServers {
+        servers: Vec<IceServer>,
+        ttl: u64,
     },
     Error {
         message: String,
@@ -538,6 +555,15 @@ impl RdvSlot {
             other => bail!("牵线服务器不支持查归属地：{other:?}"),
         }
     }
+
+    async fn ice_servers(&self) -> Result<(Vec<IceServer>, u64)> {
+        let link = self.current_link(true).await?;
+        match link.request(&RdvRequest::IceServers).await? {
+            RdvResponse::IceServers { servers, ttl } => Ok((servers, ttl)),
+            RdvResponse::Error { message } => bail!("{message}"),
+            other => bail!("牵线服务器不发 TURN 凭据：{other:?}"),
+        }
+    }
 }
 
 pub struct RdvClient {
@@ -951,6 +977,27 @@ impl RdvClient {
         match last_err {
             Some(e) => Err(e),
             None => Ok(None),
+        }
+    }
+
+    /// TURN 中继的临时凭据：按顺序问在线的牵线服务器，第一台给了的为准。都没配（或者旧服务器）是空列表
+    pub async fn ice_servers(&self) -> Result<(Vec<IceServer>, u64)> {
+        let online: Vec<&Arc<RdvSlot>> = self.slots.iter().filter(|s| matches!(s.status(), RdvStatus::Online)).collect();
+        if online.is_empty() {
+            bail!("牵线服务器还没连上");
+        }
+        let mut last_err = None;
+        for slot in online {
+            match timeout(Duration::from_secs(5), slot.ice_servers()).await {
+                Ok(Ok((servers, ttl))) if !servers.is_empty() => return Ok((servers, ttl)),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => last_err = Some(anyhow!("牵线服务器没回应")),
+            }
+        }
+        match last_err {
+            Some(e) => Err(e),
+            None => Ok((Vec::new(), 0)),
         }
     }
 }

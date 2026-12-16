@@ -8,6 +8,20 @@ import { DurableObject } from "cloudflare:workers";
 
 interface Env {
   RDV: DurableObjectNamespace<Rendezvous>;
+  /** Cloudflare Realtime TURN 的密钥（后台“TURN Server”里建），用 wrangler secret 或后台的“加密变量”配；没配就不发 TURN 凭据 */
+  TURN_KEY_ID?: string;
+  TURN_API_TOKEN?: string;
+}
+
+/** TURN 凭据有效期（秒）、剩不到多久就换一组、全局每分钟最多问 Cloudflare 几次：和 Rust 版（crates/server/src/turn.rs）一致 */
+const TURN_TTL = 6 * 3600;
+const TURN_MIN_LEFT = 2 * 3600;
+const TURN_PER_MINUTE = 60;
+
+interface IceServer {
+  urls: string[];
+  username?: string;
+  credential?: string;
 }
 
 const WS_PATH = "/v1/ws";
@@ -122,10 +136,14 @@ type Resp =
   | { t: "not_found" }
   | { t: "reflected"; addr: string }
   | { t: "located"; loc: GeoLoc | null }
+  | { t: "ice_servers"; servers: IceServer[]; ttl: number }
   | { t: "error"; message: string };
 
 export class Rendezvous extends DurableObject<Env> {
   private sql: SqlStorage;
+  /** 发过的 TURN 凭据：设备 → (凭据, 过期时间毫秒)；Durable Object 被回收时丢了也没关系，再要一组 */
+  private turnCache = new Map<string, { servers: IceServer[]; expires: number }>();
+  private turnRecent: number[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -173,7 +191,7 @@ export class Rendezvous extends DurableObject<Env> {
     if (typeof frame.id !== "number" || !frame.req || typeof frame.req !== "object") return;
     let resp: Resp;
     try {
-      resp = this.handle(ws, frame.req);
+      resp = frame.req.t === "ice_servers" ? await this.iceServers(ws) : this.handle(ws, frame.req);
     } catch (e) {
       console.error("处理请求出错", e);
       resp = { t: "error", message: "服务器出错" };
@@ -183,6 +201,39 @@ export class Rendezvous extends DurableObject<Env> {
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
     ws.close(code, reason);
+  }
+
+  /** 远程画面打洞失败时兜底用的 TURN 临时凭据。长期密钥只在这里，客户端拿到的几小时后过期 */
+  private async iceServers(ws: WebSocket): Promise<Resp> {
+    const { TURN_KEY_ID: keyId, TURN_API_TOKEN: token } = this.env;
+    if (!keyId || !token) return { t: "ice_servers", servers: [], ttl: 0 };
+    const att = ws.deserializeAttachment() as Attachment;
+    const now = Date.now();
+    const cached = this.turnCache.get(att.id);
+    if (cached && cached.expires - now > TURN_MIN_LEFT * 1000) {
+      return { t: "ice_servers", servers: cached.servers, ttl: Math.floor((cached.expires - now) / 1000) };
+    }
+    this.turnRecent = this.turnRecent.filter((t) => now - t < 60_000);
+    if (this.turnRecent.length >= TURN_PER_MINUTE) return { t: "error", message: "TURN 凭据要得太频繁，稍后再试" };
+    this.turnRecent.push(now);
+    const res = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${keyId}/credentials/generate-ice-servers`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ttl: TURN_TTL }),
+    });
+    if (!res.ok) {
+      console.warn("Cloudflare 拒绝发 TURN 凭据", res.status, (await res.text()).slice(0, 200));
+      return { t: "error", message: `Cloudflare 拒绝发 TURN 凭据（${res.status}）` };
+    }
+    const body = (await res.json()) as { iceServers?: { urls: string | string[]; username?: string; credential?: string }[] };
+    const servers: IceServer[] = (body.iceServers ?? []).map((s) => ({
+      urls: Array.isArray(s.urls) ? s.urls : [s.urls],
+      ...(s.username ? { username: s.username } : {}),
+      ...(s.credential ? { credential: s.credential } : {}),
+    }));
+    for (const [id, v] of this.turnCache) if (v.expires <= now) this.turnCache.delete(id);
+    this.turnCache.set(att.id, { servers, expires: now + TURN_TTL * 1000 });
+    return { t: "ice_servers", servers, ttl: TURN_TTL };
   }
 
   /** 这台设备当前登记着的连接；没有就是不在线 */

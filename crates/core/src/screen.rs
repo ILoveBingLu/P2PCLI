@@ -1005,6 +1005,9 @@ pub enum HostMsg {
         /// WebRTC 经隧道走（直连打不通，经 iroh 连接、多半是中继转发）。老版本不带
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         webrtc_relay: bool,
+        /// WebRTC 经 TURN 中继（Cloudflare）走。老版本不带
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        webrtc_turn: bool,
     },
     /// 指针挪了：相对当前屏幕的 0~1
     Cursor { x: f64, y: f64, visible: bool },
@@ -3522,6 +3525,7 @@ where
                         scale_percent: adaptive_scale.tier().percent(),
                         webrtc: rtc_route,
                         webrtc_relay: rtc_route && rtc.as_ref().is_some_and(|l| l.state.via_tunnel()),
+                        webrtc_turn: rtc_route && rtc.as_ref().is_some_and(|l| l.state.via_turn()),
                     };
                     let _ = out_tx.try_send(json(&Wire::Host { msg }));
                 }
@@ -4621,7 +4625,7 @@ mod tests {
         let legacy_started: ScreenStarted = serde_json::from_str(r#"{"displays":[],"display":"1","control":true}"#).unwrap();
         assert!(!legacy_started.adaptive_quality);
 
-        let full_stats = HostMsg::Stats { bitrate: 1_000_000, fps: 60, target_fps: 60, encoder: None, encode_us: 0, scale_percent: 100, webrtc: false, webrtc_relay: false };
+        let full_stats = HostMsg::Stats { bitrate: 1_000_000, fps: 60, target_fps: 60, encoder: None, encode_us: 0, scale_percent: 100, webrtc: false, webrtc_relay: false, webrtc_turn: false };
         let s = serde_json::to_string(&full_stats).unwrap();
         assert!(!s.contains("scale_percent"));
         let decoded: HostMsg = serde_json::from_str(r#"{"t":"stats","bitrate":1000000,"fps":60}"#).unwrap();

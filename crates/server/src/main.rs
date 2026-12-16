@@ -336,6 +336,9 @@ async fn main() -> Result<()> {
     let push = p2pcli_server::push::PushService::new(p2pcli_server::push::PushConfig::from_env())?;
     push.log_enabled();
     state.set_push(push);
+    if let Some(turn) = p2pcli_server::turn::TurnIssuer::from_env() {
+        state.set_turn(turn);
+    }
     match load_geo(&args) {
         Some(geo) => state.set_geo(geo),
         None => info!("没有 IP 归属地库，设备地图查不到位置（见 --geoip-dir）"),
