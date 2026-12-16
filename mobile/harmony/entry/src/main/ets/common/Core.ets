@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -8,13 +8,14 @@ import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import p2pcli from 'libp2pcli.so';
 import { P2p, Terminal } from 'libp2pcli.so';
 import {
-  AgentChoiceView, AgentControlView, AppEvent, Connected, DeviceView, DirListingView, FileRequestView, InstalledAgentView,
+  AgentChoiceView, AgentControlView, AgentView, AppEvent, Connected, DeviceView, DirListingView, FileRequestView, InstalledAgentView,
   MobileConfig, MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSettings, Overview, PairInfo, parseError, SessionView,
   SettingsView, TransferView
 } from './Model';
 import { t, tr } from './I18n';
 import { relayHost, relayKey } from './Format';
 import { RemoteScreenModel } from './RemoteScreen';
+import { PushModel } from './Push';
 
 /** 一台设备的会话列表；list 为空是还没读到 */
 export class SessionsState {
@@ -74,6 +75,10 @@ export class TermModel {
   @Trace alt: boolean = false;
   /** 正在切 AI 的哪一项（model、effort、mode）：那个按钮转圈，别的不让点 */
   @Trace switching: string | null = null;
+  /** 输入栏里还没发的字：离开终端页再回来还在，上传完的文件路径也填在这里 */
+  @Trace draft: string = '';
+  /** 输入栏“+”正在传的那一批（传输编号）；传完把对方电脑上的路径填进输入栏 */
+  @Trace uploading: string | null = null;
   handle?: Terminal;
   port?: webview.WebMessagePort;
   private history: ArrayBuffer[] = [];
@@ -209,6 +214,12 @@ export interface TermCommand {
   size?: number;
 }
 
+/** 点通知、实况窗要打开的会话：还没连上那台电脑时先记着，连上了再开 */
+interface PendingOpen {
+  endpointId: string;
+  sessionId: string;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve: (value: void) => void) => {
     setTimeout(() => resolve(), ms);
@@ -257,6 +268,13 @@ export class Core {
   /** 正在看的远程画面（全屏盖在最上面） */
   @Trace screen: RemoteScreenModel | null = null;
   private termSeq: number = 1;
+  /** App 在前台：这时才隔几秒读会话列表、新开实况窗 */
+  private foreground: boolean = false;
+  private watchTimer: number = -1;
+  private pendingOpen: PendingOpen | null = null;
+  private hooked: boolean = false;
+  /** 各会话里 AI 上次的状态（公钥|会话 → working、waiting、done、none）：看它是不是刚开始干活 */
+  private agentStates: Map<string, string> = new Map();
 
   // ---- 启动 ----
 
@@ -291,6 +309,22 @@ export class Core {
     } catch (_) {
     }
     this.inboxDir(ctx).catch((): string => ctx.filesDir + '/inbox').then((inbox: string) => this.startWith(ctx, inbox));
+    if (!this.hooked) {
+      // 重试启动时又会进来：这些只做一次
+      this.hooked = true;
+      // 推送：拿到 Token、实况窗开了或结束了，给连着的电脑重新订阅
+      PushModel.shared.onChange = (endpointId: string | null) => this.syncPush(endpointId);
+      // EntryAbility 转过来的：切前台后台、点通知或实况窗
+      ctx.eventHub.on('p2pcli.open', (want: Want) => this.openFromWant(want));
+      ctx.eventHub.on('p2pcli.foreground', (on: boolean) => this.setForeground(on));
+      // 页面加载时 App 就在前台（onForeground 比这里早）
+      this.setForeground(true);
+      const launch = AppStorage.get<Want>('launchWant');
+      if (launch !== undefined) {
+        AppStorage.delete('launchWant');
+        this.openFromWant(launch);
+      }
+    }
   }
 
   private startWith(ctx: common.UIAbilityContext, inbox: string): void {
@@ -312,6 +346,16 @@ export class Core {
       this.p2p = p;
       this.startState = 'ready';
       this.refreshOverview();
+      // 首页出来了再请用户允许通知、拿推送标识（窗口还没好时系统弹不出询问框）
+      if (PushModel.shared.token === null) {
+        PushModel.shared.init(ctx);
+      }
+      // 冷启动时点的通知、实况窗：这会儿才能去连
+      const pending = this.pendingOpen;
+      if (pending !== null) {
+        this.pendingOpen = null;
+        this.openSession(pending.endpointId, pending.sessionId);
+      }
     }).catch((e: Error) => {
       hilog.error(0x0001, 'p2pcli', 'start failed: %{public}s', e.message);
       this.startState = 'failed';
@@ -378,6 +422,18 @@ export class Core {
     this.transfers.forEach((x: TransferView) => before.set(x.id, x));
     this.transfers = list;
     list.forEach((x: TransferView) => {
+      // 输入栏“+”传的：传完把路径填进输入栏，不另外提示
+      const term = this.terms.find((m: TermModel) => m.uploading === x.id);
+      if (term !== undefined) {
+        if (x.state === 'done') {
+          term.uploading = null;
+          this.fillPaths(term, x);
+        } else if (x.state === 'failed') {
+          term.uploading = null;
+          this.notify(t('上传失败：{{error}}', ['error', x.error !== null ? tr(x.error) : x.label]));
+        }
+        return;
+      }
       const old = before.get(x.id);
       if (old === undefined || old.state === x.state || !x.outgoing) {
         return;
@@ -468,11 +524,19 @@ export class Core {
       this.conns = next;
       this.prompt = null;
       this.refreshOverview();
-      this.showDevice(c.endpoint_id);
+      const pending = this.pendingOpen;
+      if (pending !== null && pending.endpointId === c.endpoint_id) {
+        // 点通知、实况窗连的：直接进那个会话
+        this.pendingOpen = null;
+        this.openTerminal(c.endpoint_id, pending.sessionId, false);
+      } else {
+        this.showDevice(c.endpoint_id);
+      }
       this.loadSessions(c.endpoint_id);
       if (mutual) {
         this.requestTrust(c);
       }
+      this.syncPush(c.endpoint_id);
     }).catch((e: Error) => {
       const err = parseError(e);
       if (err.kind === 'rejected' && (err.reason === 'need_password' || err.reason === 'bad_password')) {
@@ -484,6 +548,7 @@ export class Core {
         prompt.error = err.reason === 'bad_password' ? tr(err.detail) : null;
         this.prompt = prompt;
       } else {
+        this.pendingOpen = null;
         this.showError(tr(err.detail));
       }
     }).finally(() => {
@@ -600,9 +665,11 @@ export class Core {
       return Promise.resolve();
     }
     return p.listSessions(c.conn_id).then((text: string) => {
+      const list = JSON.parse(text) as SessionView[];
       const next = new Map<string, SessionsState>(this.sessions);
-      next.set(endpointId, new SessionsState(JSON.parse(text) as SessionView[], null));
+      next.set(endpointId, new SessionsState(list, null));
       this.sessions = next;
+      this.watchAgents(endpointId, list);
     }).catch((e: Error) => {
       const next = new Map<string, SessionsState>(this.sessions);
       next.set(endpointId, new SessionsState(this.sessions.get(endpointId)?.list ?? null, tr(parseError(e).detail)));
@@ -720,6 +787,121 @@ export class Core {
       }
     }
     return null;
+  }
+
+  // ---- 推送、实况窗、点通知打开会话 ----
+
+  /** 给连着的电脑订阅推送（endpointId 为空是全部）：开关关了是退订，还没拿到推送标识时先不订 */
+  syncPush(endpointId: string | null): void {
+    const p = this.p2p;
+    if (p === undefined) {
+      return;
+    }
+    const push = PushModel.shared;
+    this.conns.forEach((c: Connected, id: string) => {
+      if (endpointId !== null && id !== endpointId) {
+        return;
+      }
+      let sub: string | null = null;
+      if (push.enabled) {
+        sub = push.subJson(id);
+        if (sub === null) {
+          return;
+        }
+      }
+      // 老版本的电脑不支持推送：订不上就算了
+      p.pushSubscribe(c.conn_id, sub).catch((e: Error) => {
+        hilog.info(0x0001, 'p2pcli', 'push subscribe failed: %{public}s', e.message);
+      });
+    });
+  }
+
+  /** 切前台、后台（EntryAbility 经 eventHub 转过来）。前台时隔 3 秒读一次开着终端的电脑上的会话：AI 状态、实况窗都跟着它 */
+  setForeground(on: boolean): void {
+    this.foreground = on;
+    clearInterval(this.watchTimer);
+    this.watchTimer = -1;
+    if (on) {
+      this.watchTimer = setInterval(() => this.watchSessions(), 3000);
+      this.watchSessions();
+    }
+  }
+
+  private watchSessions(): void {
+    const ids = new Set<string>();
+    this.terms.forEach((x: TermModel) => {
+      if (x.state === 'open' && this.conns.has(x.endpointId)) {
+        ids.add(x.endpointId);
+      }
+    });
+    ids.forEach((id: string) => {
+      this.loadSessions(id);
+    });
+  }
+
+  /** 读到会话列表：本机开着的终端里 AI 的状态交给实况窗。AI 刚开始干活、App 在前台时新开一个 */
+  private watchAgents(endpointId: string, list: SessionView[]): void {
+    const push = PushModel.shared;
+    const device = this.deviceName(endpointId);
+    this.terms.forEach((x: TermModel) => {
+      const sid = x.sessionId;
+      if (x.endpointId !== endpointId || sid === null) {
+        return;
+      }
+      const a: AgentView | null = list.find((v: SessionView) => v.id === sid)?.agent ?? null;
+      const status: string | null = a === null ? null : (a.state === 'working' ? 'working' : (a.state === 'waiting' ? 'waiting' : 'done'));
+      const key = endpointId + '|' + sid;
+      const prev = this.agentStates.get(key);
+      this.agentStates.set(key, status ?? 'none');
+      push.agentChanged(endpointId, sid, a !== null ? a.name : null, status, device,
+        this.foreground && status === 'working' && prev !== 'working');
+    });
+  }
+
+  /** 从输入栏给 AI 发了话：马上开实况窗（AI 要过一会儿才变成干活中） */
+  agentPrompted(term: TermModel, agent: AgentView): void {
+    if (term.sessionId === null || !this.foreground) {
+      return;
+    }
+    PushModel.shared.prompted(term.endpointId, term.sessionId, agent.name, this.deviceName(term.endpointId));
+  }
+
+  /** 点了通知或实况窗（EntryAbility 的 onCreate、onNewWant 转过来）：参数里有会话就打开它 */
+  openFromWant(want: Want): void {
+    const params = want.parameters;
+    if (params === undefined) {
+      return;
+    }
+    const session: Object | undefined = params['session'];
+    const endpoint: Object | undefined = params['endpoint'];
+    if (typeof session !== 'string' || (session as string).length === 0) {
+      return;
+    }
+    const eid = typeof endpoint === 'string' && (endpoint as string).length > 0 ? endpoint as string : null;
+    this.openSession(eid, session as string);
+  }
+
+  /** 打开某台电脑上的某个会话：连着就直接开，没连先连（连上了再开）；不知道是哪台时在开着的终端里找 */
+  openSession(endpointId: string | null, sessionId: string): void {
+    const eid = endpointId ?? this.terms.find((x: TermModel) => x.sessionId === sessionId)?.endpointId ?? null;
+    if (this.p2p === undefined) {
+      if (eid !== null) {
+        this.pendingOpen = { endpointId: eid, sessionId: sessionId };
+      }
+      return;
+    }
+    if (eid === null) {
+      return;
+    }
+    if (this.conns.has(eid)) {
+      this.openTerminal(eid, sessionId, false);
+      return;
+    }
+    const d = this.device(eid);
+    if (d !== undefined) {
+      this.pendingOpen = { endpointId: eid, sessionId: sessionId };
+      this.openDevice(d);
+    }
   }
 
   // ---- 终端 ----
@@ -885,7 +1067,25 @@ export class Core {
 
   // ---- 传文件 ----
 
-  /** 选文件给的是 file:// 地址：先复制到缓存目录，再按路径发 */
+  /** 选文件给的是 file:// 地址（相册的也是）：先复制到缓存目录，返回复制出来的路径。复制失败抛错 */
+  private stageFiles(ctx: common.UIAbilityContext, uris: string[]): string[] {
+    const paths: string[] = [];
+    uris.forEach((uri: string, i: number) => {
+      // 每个文件一个子目录：同名的各放各的，发过去还是原来的名字
+      const dir = `${ctx.cacheDir}/outgoing/${Date.now()}-${i}`;
+      fs.mkdirSync(dir, true);
+      let name = decodeURIComponent(uri.substring(uri.lastIndexOf('/') + 1));
+      if (name.length === 0) {
+        name = `file-${i}`;
+      }
+      const src = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+      fs.copyFileSync(src.fd, `${dir}/${name}`);
+      fs.closeSync(src);
+      paths.push(`${dir}/${name}`);
+    });
+    return paths;
+  }
+
   sendFiles(endpointId: string, uris: string[]): void {
     const p = this.p2p;
     const ctx = this.ctx;
@@ -893,26 +1093,40 @@ export class Core {
       return;
     }
     try {
-      const paths: string[] = [];
-      uris.forEach((uri: string, i: number) => {
-        // 每个文件一个子目录：同名的各放各的，发过去还是原来的名字
-        const dir = `${ctx.cacheDir}/outgoing/${Date.now()}-${i}`;
-        fs.mkdirSync(dir, true);
-        let name = decodeURIComponent(uri.substring(uri.lastIndexOf('/') + 1));
-        if (name.length === 0) {
-          name = `file-${i}`;
-        }
-        const src = fs.openSync(uri, fs.OpenMode.READ_ONLY);
-        fs.copyFileSync(src.fd, `${dir}/${name}`);
-        fs.closeSync(src);
-        paths.push(`${dir}/${name}`);
-      });
+      const paths = this.stageFiles(ctx, uris);
       p.sendFiles(endpointId, paths);
       this.notify(t('开始发送 {{count}} 个文件', ['count', paths.length]));
     } catch (e) {
       const err = e as Error;
       this.notify(t('发不了：{{error}}', ['error', tr(parseError(err).detail)]));
     }
+  }
+
+  /** 输入栏的“+”：传到终端那台电脑，传完（onTransfers）把对方电脑上的路径填进输入栏 */
+  uploadToTerminal(term: TermModel, uris: string[]): void {
+    const p = this.p2p;
+    const ctx = this.ctx;
+    if (p === undefined || ctx === undefined || uris.length === 0 || term.uploading !== null) {
+      return;
+    }
+    try {
+      term.uploading = p.sendFiles(term.endpointId, this.stageFiles(ctx, uris));
+    } catch (e) {
+      this.notify(t('上传失败：{{error}}', ['error', tr(parseError(e as Error).detail)]));
+    }
+  }
+
+  /** 路径照对方的系统加引号（带空格的也能直接用），空格隔开，末尾留个空格接着打字 */
+  private fillPaths(term: TermModel, x: TransferView): void {
+    const platform = this.device(term.endpointId)?.platform ?? this.conns.get(term.endpointId)?.platform ?? '';
+    const text = (x.paths ?? []).map((path: string) => p2pcli.shellQuote(path, platform)).join(' ');
+    if (text.length === 0) {
+      // 老版本的电脑不回路径：只说一声发过去了
+      this.notify(t('已发给 {{name}}：{{label}}', ['name', x.peer_name], ['label', x.label]));
+      return;
+    }
+    const d = term.draft;
+    term.draft = d + (d.length > 0 && !d.endsWith(' ') ? ' ' : '') + text + ' ';
   }
 
   // ---- 设置 ----

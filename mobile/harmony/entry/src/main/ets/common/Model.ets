@@ -141,6 +141,8 @@ export interface TransferView {
   state: string; // connecting | waiting | running | done | failed
   error: string | null;
   dir: string | null;
+  /** 传完以后每一项在目标电脑上的路径（发出去的是对方电脑上的）：输入框上传文件后填进去 */
+  paths: string[];
 }
 
 export interface FileRequestView {

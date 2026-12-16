@@ -11,6 +11,9 @@
     // 系统的沉浸光感材质（HarmonyOS 7 / API 26 起）：面板、弹窗、Toast 自动用上；自己的按钮在代码里挂（common/Glass.ets）
     "metadata": [
       { "name": "ohos.arkui.UIMaterial.state", "value": "enable" }
+      // 华为推送（AI 停下来时提醒、实况窗更新）：AppGallery Connect → 项目设置 → 常规 → 应用的 Client ID，填好后去掉注释。
+      // 没填时拿不到 Push Token，只是收不到提醒，别的照常
+      // , { "name": "client_id", "value": "<AppGallery Connect 里的 Client ID>" }
     ],
     "abilities": [
       {

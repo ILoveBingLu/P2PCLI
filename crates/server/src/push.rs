@@ -604,7 +604,7 @@ impl PushService {
         }
         let outcome = match req.service {
             Service::Apns | Service::ApnsSandbox => self.send_apns(&req, now).await,
-            Service::Hms => self.send_hms(&req, now).await,
+            Service::Hms => self.send_hms(&req, &sender.to_string(), now).await,
         };
         match outcome {
             Ok(Outcome::Sent) => {
@@ -677,11 +677,11 @@ impl PushService {
         v
     }
 
-    async fn send_hms(&self, req: &PushRequest, now: u64) -> Result<Outcome> {
+    async fn send_hms(&self, req: &PushRequest, sender: &str, now: u64) -> Result<Outcome> {
         let cfg = self.config.hms.as_ref().ok_or_else(|| anyhow!("没配华为推送"))?;
         let jwt = self.hms_jwt.get(|| hms_jwt(&cfg.key, &cfg.key_id, &cfg.sub_account, now))?;
         let (push_type, payload) = match &req.msg {
-            Message::Alert(a) => (0, hms_alert_payload(a, &req.token, &cfg.category, cfg.test_message)),
+            Message::Alert(a) => (0, hms_alert_payload(a, &req.token, sender, &cfg.category, cfg.test_message)),
             Message::Live { .. } => {
                 let Some((activity_id, token)) = split_hms_live_token(&req.token) else {
                     bail!("实况窗标识格式不对");
@@ -782,7 +782,8 @@ fn notify_id(thread: Option<&str>) -> i64 {
     (h.finish() & 0x7fff_ffff) as i64
 }
 
-fn hms_alert_payload(a: &AlertText, token: &str, category: &str, test: bool) -> Value {
+/// sender 是发这条推送的电脑公钥：点通知时 App 凭它和会话编号打开那个终端
+fn hms_alert_payload(a: &AlertText, token: &str, sender: &str, category: &str, test: bool) -> Value {
     let mut options = json!({"ttl": 3600});
     if test {
         options["testMessage"] = json!(true);
@@ -792,7 +793,7 @@ fn hms_alert_payload(a: &AlertText, token: &str, category: &str, test: bool) -> 
             "category": category,
             "title": a.title,
             "body": a.body,
-            "clickAction": {"actionType": 0},
+            "clickAction": {"actionType": 0, "data": {"endpoint": sender, "session": a.thread.clone().unwrap_or_default()}},
             // App 在前台时连着电脑，自己看得到，不用再弹
             "foregroundShow": false,
             "notifyId": notify_id(a.thread.as_deref()),
@@ -1118,7 +1119,7 @@ mod tests {
             body: "b".into(),
             thread: Some("s1".into()),
         };
-        let p = hms_alert_payload(&alert, "tok", "MARKETING", true);
+        let p = hms_alert_payload(&alert, "tok", "pc", "MARKETING", true);
         assert_eq!(p["payload"]["notification"]["category"], "MARKETING");
         assert_eq!(p["payload"]["notification"]["clickAction"]["actionType"], 0);
         assert_eq!(p["payload"]["notification"]["notifyId"], notify_id(Some("s1")));
