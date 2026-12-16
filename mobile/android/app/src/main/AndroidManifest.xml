@@ -20,6 +20,8 @@
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <!-- 有 AI 在干活、App 在后台时不让 CPU 睡，干完了才收得到提醒 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 权限页里“后台不受省电限制”直接弹系统确认框要它；不上应用市场，不受这条政策限制 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:name=".P2pApplication"

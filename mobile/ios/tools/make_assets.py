@@ -39,6 +39,8 @@ LUCIDE = [
     "server", "share-2", "qr-code",
     # 终端下面切模型、思考强度、权限
     "box", "brain", "shield-check",
+    # 设置里的“权限”页：相机、通知、本地网络
+    "camera", "bell", "wifi",
 ]
 PLATFORMS = ["apple", "windows", "linux", "android", "harmonyos"]
 

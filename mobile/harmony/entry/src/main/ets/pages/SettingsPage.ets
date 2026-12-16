@@ -6,18 +6,20 @@ import { MobileSettings, ServerPreset, SettingsView } from '../common/Model';
 import { PushModel } from '../common/Push';
 import { sectionHeader } from '../common/Widgets';
 import { barGlass } from '../common/Glass';
+import { PermissionState } from './PermissionsPage';
 
 const REPO_URL = 'https://github.com/ILoveBingLu/P2PCLI';
 
 /**
  * 设置：只放手机用得上的。手机只当连接的一方，桌面上给“被连的电脑”用的设置
- * （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机、系统权限）这里都没有。
+ * （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机）这里都没有；手机自己的系统权限在“权限”页。
  */
 @ComponentV2
 export struct SettingsPage {
   @Local core: Core = Core.shared;
   @Local i18n: I18n = I18n.shared;
   @Local push: PushModel = PushModel.shared;
+  @Local perms: PermissionState = PermissionState.shared;
   @Local name: string = '';
   @Local server: string = '';
   @Local custom: boolean = false;
@@ -29,6 +31,8 @@ export struct SettingsPage {
   @Local error: string | null = null;
 
   aboutToAppear(): void {
+    // 权限那一行要显示几项没开
+    this.perms.refresh();
     const v = this.core.settings;
     if (v === null) {
       return;
@@ -184,6 +188,28 @@ export struct SettingsPage {
             Text(t('两台设备要选同一台牵线服务器才能用设备码互相找到：各服务器的登记不互通，换服务器后本机的设备码也会变。'))
               .fontSize(12).fontColor(Hero.muted).padding({ left: 4, right: 4, top: 8 })
           }
+
+          ListItem() {
+            sectionHeader(t('权限'))
+          }
+          ListItemGroup() {
+            // 通知、实况窗开没开：单独一页，点进去能去开
+            ListItem() {
+              Row({ space: 10 }) {
+                Column({ space: 3 }) {
+                  Text(t('权限')).fontSize(16).fontColor(Hero.foreground)
+                  Text(t('通知、实况窗要用到的系统权限。')).fontSize(12).fontColor(Hero.muted)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(this.perms.missing === 0 ? t('都已允许') : t('{{count}} 项未允许', ['count', this.perms.missing]))
+                  .fontSize(13).fontColor(this.perms.missing === 0 ? Hero.muted : Hero.warning)
+                Image($r('app.media.lucide_chevron_right_muted')).width(16).height(16)
+              }
+              .width('100%').padding(14)
+              .onClick(() => this.core.openPermissions())
+            }
+          }
+          .divider({ strokeWidth: 0.5, color: '#28282C', startMargin: 14, endMargin: 12 })
+          .backgroundColor(Hero.surface).borderRadius(16).clip(true)
 
           ListItem() {
             sectionHeader(t('中继'))

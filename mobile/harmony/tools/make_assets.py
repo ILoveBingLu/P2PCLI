@@ -31,6 +31,8 @@ LUCIDE = [
     "mouse-left", "mouse-right", "chevrons-up-down",
     # 终端下面切模型、思考强度、权限的按钮；会话改名
     "box", "brain", "shield-check", "pencil",
+    # 设置里的“权限”页：通知、实况窗
+    "bell", "activity",
 ]
 COLORS = {"": "#FCFCFC", "_accent": "#0485F7", "_muted": "#9F9FA9", "_danger": "#DB3B3E", "_warning": "#F5A524"}
 PLATFORMS = ["apple", "windows", "linux", "android", "harmonyos"]

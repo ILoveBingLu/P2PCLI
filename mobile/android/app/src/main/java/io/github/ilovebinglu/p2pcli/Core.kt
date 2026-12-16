@@ -59,6 +59,8 @@ sealed interface Screen {
     data object Settings : Screen
     /** 中继页：从设置页点进来 */
     data object Relays : Screen
+    /** 权限页：从设置页点进来 */
+    data object Permissions : Screen
     /** 扫码页：全屏盖在最上面，宽屏时也一样 */
     data object Scan : Screen
 }
@@ -795,6 +797,8 @@ class Core(private val app: Application) : AppListener {
     }
 
     // ---- 中继 ----
+
+    fun openPermissions() = push(Screen.Permissions)
 
     fun openRelays() {
         relayPool.value = p2p?.relayPool()

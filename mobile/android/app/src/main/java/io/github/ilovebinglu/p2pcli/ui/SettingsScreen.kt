@@ -28,7 +28,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,6 +43,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.I18n
@@ -52,7 +57,7 @@ private const val REPO_URL = "https://github.com/ILoveBingLu/P2PCLI"
 
 /**
  * 设置：只放手机用得上的。手机只当连接的一方，桌面上给“被连的电脑”用的设置
- * （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机、系统权限）这里都没有。
+ * （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机）这里都没有；手机自己的系统权限在“权限”页。
  */
 @Composable
 fun SettingsScreen(core: Core) {
@@ -211,6 +216,32 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
                     HeroSwitch(aiAlerts)
                 }
             }
+        }
+
+        item { SectionHeader(t("权限")) }
+        item {
+            // 从权限页、系统设置回来时重新数一遍
+            var tick by remember { mutableIntStateOf(0) }
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            DisposableEffect(lifecycle) {
+                val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) tick++ }
+                lifecycle.addObserver(observer)
+                onDispose { lifecycle.removeObserver(observer) }
+            }
+            val missing = remember(tick) { permissions(context).count { it.state == PermState.Missing } }
+            Group {
+                HeroRow(
+                    onClick = { core.openPermissions() },
+                    leading = { Icon(Lucide.ShieldCheck, null, Modifier.size(22.dp), tint = Hero.Accent) },
+                    title = {
+                        RowTitle(t("权限"), modifier = Modifier.weight(1f, fill = false))
+                        Chip(if (missing == 0) t("都已允许") else t("{{count}} 项未允许", "count" to missing), accent = missing == 0)
+                    },
+                )
+            }
+        }
+        item {
+            Text(t("扫码、通知、后台保持连接要用到的系统权限。"), color = Hero.Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 8.dp))
         }
 
         item { SectionHeader(t("文件")) }
