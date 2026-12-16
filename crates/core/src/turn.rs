@@ -562,7 +562,9 @@ mod tests {
         let url = std::env::var("P2PCLI_TEST_RDV_URL").expect("要设 P2PCLI_TEST_RDV_URL");
         let key = iroh::SecretKey::generate();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let link = crate::rdv_ws::WsLink::connect(&url, &key, tx, None).await.expect("连不上牵线服务器");
+        // 国内连 Cloudflare 常被重置：有 HTTPS_PROXY 就走代理（只管 WebSocket，TURN 的 UDP 还是直连）
+        let proxy = std::env::var("HTTPS_PROXY").ok().and_then(|p| p.parse::<url::Url>().ok());
+        let link = crate::rdv_ws::WsLink::connect(&url, &key, tx, proxy.as_ref()).await.expect("连不上牵线服务器");
         let (servers, ttl) = match link.request(&RdvRequest::IceServers).await.expect("请求失败") {
             RdvResponse::IceServers { servers, ttl } => (servers, ttl),
             other => panic!("牵线服务器回的不对：{other:?}"),
