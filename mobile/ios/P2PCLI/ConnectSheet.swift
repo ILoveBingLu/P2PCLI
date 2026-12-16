@@ -6,6 +6,7 @@ struct ConnectSheet: View {
     let prompt: ConnectPrompt
     @State private var code = ""
     @State private var password = ""
+    @State private var mutual = false
     @FocusState private var focus: Field?
 
     enum Field { case code, password }
@@ -48,6 +49,14 @@ struct ConnectSheet: View {
                         .accessibilityIdentifier("password-field")
                         .listRowBackground(Hero.surface)
                 }
+                Section {
+                    Toggle(t("互相信任"), isOn: $mutual)
+                        .disabled(busy)
+                        .accessibilityIdentifier("mutual-trust")
+                        .listRowBackground(Hero.surface)
+                } footer: {
+                    Text(t("同时让这台电脑信任本机：以后连它不用配对密码，也不用它那边点同意。仅建议用于自己的电脑。"))
+                }
                 if let error = prompt.error {
                     Section {
                         Label { Text(error) } icon: { Icon("triangle-alert", size: 16) }
@@ -82,14 +91,17 @@ struct ConnectSheet: View {
                         .disabled(busy)
                 }
             }
-            .onAppear { focus = known ? .password : .code }
+            .onAppear {
+                focus = known ? .password : .code
+                mutual = prompt.mutual
+            }
         }
         .interactiveDismissDisabled(busy)
         .presentationDetents(known ? [.medium, .large] : [.large])
     }
 
     private func submit(_ known: Bool) {
-        core.submitPrompt(target: known ? prompt.target : code, password: password)
+        core.submitPrompt(target: known ? prompt.target : code, password: password, mutual: mutual)
     }
 }
 

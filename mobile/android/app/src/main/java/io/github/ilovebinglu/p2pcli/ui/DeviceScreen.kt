@@ -32,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,6 +60,10 @@ fun DeviceScreen(core: Core, endpointId: String) {
     val openIds = terms.filter { it.endpointId == endpointId && it.state != RemoteTerminal.State.CLOSED }.mapNotNull { it.sessionId }.toSet()
     var menuFor by remember { mutableStateOf<SessionView?>(null) }
     var confirmEnd by remember { mutableStateOf(false) }
+    var renameFor by remember { mutableStateOf<SessionView?>(null) }
+    var confirmForget by remember { mutableStateOf(false) }
+    // 只有“我的设备”里的才能删；附近设备本来就不在列表里
+    val known = overview?.devices?.any { it.endpointId == endpointId } == true
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris -> core.sendFiles(endpointId, uris) }
 
     // 会话列表和 AI 状态隔几秒刷新一次
@@ -92,6 +97,8 @@ fun DeviceScreen(core: Core, endpointId: String) {
                         val busy = connecting == endpointId
                         HeroButton(if (busy) t("等待对方同意…") else t("重新连接"), { device?.let { core.openDevice(it) } }, Modifier.fillMaxWidth(),
                             icon = Lucide.Plug, loading = busy, enabled = device != null && connecting == null)
+                        if (known) HeroButton(t("删除这台设备"), { confirmForget = true }, Modifier.fillMaxWidth(), kind = ButtonKind.Ghost,
+                            icon = Lucide.Trash2, enabled = connecting == null)
                     }
                 }
                 return@LazyColumn
@@ -169,6 +176,20 @@ fun DeviceScreen(core: Core, endpointId: String) {
                     }
                 }
             }
+            if (known) {
+                item {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                        Row(
+                            Modifier.clip(RoundedCornerShape(12.dp)).clickable { confirmForget = true }.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Lucide.Trash2, null, Modifier.size(16.dp), tint = Hero.Muted)
+                            Text(t("删除这台设备"), color = Hero.Muted, fontSize = 14.sp)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -177,6 +198,7 @@ fun DeviceScreen(core: Core, endpointId: String) {
         HeroSheet(onDismiss = { menuFor = null }, title = title) {
             if (!confirmEnd) {
                 SheetAction(Lucide.SquareArrowOutUpRight, t("打开"), { menuFor = null; core.openTerminal(endpointId, s.id) })
+                SheetAction(Lucide.Pencil, t("重命名"), { menuFor = null; renameFor = s })
                 SheetAction(Lucide.Trash2, t("结束会话"), { confirmEnd = true }, description = t("关掉对方电脑上的这个会话和里面运行的程序"), danger = true)
             } else {
                 Text(t("结束后里面运行的程序会被关掉，没保存的内容会丢失。"), color = Hero.Muted, fontSize = 14.sp,
@@ -185,6 +207,26 @@ fun DeviceScreen(core: Core, endpointId: String) {
                 Spacer(Modifier.height(10.dp))
                 HeroButton(t("取消"), { confirmEnd = false }, Modifier.fillMaxWidth(), kind = ButtonKind.Ghost)
             }
+        }
+    }
+
+    renameFor?.let { s -> RemarkSheet(core, endpointId, s.id, s.remark) { renameFor = null } }
+    if (confirmForget) ForgetDeviceSheet(core, endpointId, name) { confirmForget = false }
+}
+
+/** 给会话起备注：手机上显示成这个名字，空着是去掉备注（会话列表、终端的“更多”里都能改） */
+@Composable
+fun RemarkSheet(core: Core, endpointId: String, sessionId: String, current: String?, onDismiss: () -> Unit) {
+    var draft by remember(sessionId) { mutableStateOf(current ?: "") }
+    val save = {
+        onDismiss()
+        core.setSessionRemark(endpointId, sessionId, draft)
+    }
+    HeroSheet(onDismiss = onDismiss, title = t("会话备注")) {
+        HeroTextField(draft, { draft = it }, t("起个好认的名字，空着就是去掉"), imeAction = ImeAction.Done, onImeAction = save)
+        Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            HeroButton(t("取消"), onDismiss, Modifier.weight(1f), kind = ButtonKind.Secondary)
+            HeroButton(t("保存"), save, Modifier.weight(1f))
         }
     }
 }

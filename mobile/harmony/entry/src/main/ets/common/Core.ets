@@ -8,8 +8,9 @@ import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import p2pcli from 'libp2pcli.so';
 import { P2p, Terminal } from 'libp2pcli.so';
 import {
-  AppEvent, Connected, DeviceView, DirListingView, FileRequestView, InstalledAgentView, MobileConfig, MobileRelay,
-  MobileRelayPool, MobileRelayProbe, MobileSettings, Overview, PairInfo, parseError, SessionView, SettingsView, TransferView
+  AgentChoiceView, AgentControlView, AppEvent, Connected, DeviceView, DirListingView, FileRequestView, InstalledAgentView,
+  MobileConfig, MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSettings, Overview, PairInfo, parseError, SessionView,
+  SettingsView, TransferView
 } from './Model';
 import { t, tr } from './I18n';
 import { relayHost, relayKey } from './Format';
@@ -71,6 +72,8 @@ export class TermModel {
   /** 按键条上的 Ctrl、Alt：按一下，下一个键带上它 */
   @Trace ctrl: boolean = false;
   @Trace alt: boolean = false;
+  /** 正在切 AI 的哪一项（model、effort、mode）：那个按钮转圈，别的不让点 */
+  @Trace switching: string | null = null;
   handle?: Terminal;
   port?: webview.WebMessagePort;
   private history: ArrayBuffer[] = [];
@@ -173,6 +176,12 @@ export class TermModel {
     }
   }
 
+  /** 粘贴一段再补回车：分开发，有的程序（Claude Code 这些）一起收到会把回车当成粘贴内容 */
+  pasteAndEnter(text: string): void {
+    this.command({ cmd: 'paste', text: text } as TermCommand);
+    setTimeout(() => this.send('\r'), 80);
+  }
+
   /** 给网页发命令：粘贴、方向键、复制、聚焦 */
   command(cmd: TermCommand): void {
     if (this.port !== undefined) {
@@ -198,6 +207,12 @@ export interface TermCommand {
   text?: string;
   dir?: string;
   size?: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve: (value: void) => void) => {
+    setTimeout(() => resolve(), ms);
+  });
 }
 
 /** 整个 App 的状态和操作。Rust 那边的接口都在这里调；界面只读这里的状态、调这里的方法 */
@@ -410,7 +425,7 @@ export class Core {
     }
     // 局域网里在线就按公钥直接连，不经过牵线服务器
     const target = d.lan_online || d.code === null ? d.endpoint_id : d.code;
-    this.connect(target, null, d.endpoint_id, d.remark ?? d.name);
+    this.connect(target, null, d.endpoint_id, d.remark ?? d.name, false);
   }
 
   /** 设备页：宽屏时右边一栏直接换成它，不一层层叠 */
@@ -424,21 +439,22 @@ export class Core {
     this.prompt = p;
   }
 
-  /** 连接面板里点“连接” */
-  submitPrompt(target: string, password: string): void {
+  /** 连接面板里点“连接”。mutual：勾了“互相信任”，连上以后请那台电脑也信任本机 */
+  submitPrompt(target: string, password: string, mutual: boolean): void {
     const p = this.prompt;
     if (p === null) {
       return;
     }
     const tgt = target.trim();
-    this.connect(tgt.length > 0 ? tgt : p.target, password, p.endpointId, p.name);
+    this.connect(tgt.length > 0 ? tgt : p.target, password, p.endpointId, p.name, mutual);
   }
 
   connectPair(pair: PairInfo): void {
-    this.connect(pair.code ?? pair.id, pair.password, pair.id, pair.name.length > 0 ? pair.name : null);
+    this.connect(pair.code ?? pair.id, pair.password, pair.id, pair.name.length > 0 ? pair.name : null, false);
   }
 
-  private connect(target: string, password: string | null, endpointId: string | null, name: string | null): void {
+  private connect(target: string, password: string | null, endpointId: string | null, name: string | null,
+    mutual: boolean): void {
     const p = this.p2p;
     if (p === undefined || this.connecting !== null) {
       return;
@@ -454,6 +470,9 @@ export class Core {
       this.refreshOverview();
       this.showDevice(c.endpoint_id);
       this.loadSessions(c.endpoint_id);
+      if (mutual) {
+        this.requestTrust(c);
+      }
     }).catch((e: Error) => {
       const err = parseError(e);
       if (err.kind === 'rejected' && (err.reason === 'need_password' || err.reason === 'bad_password')) {
@@ -497,6 +516,47 @@ export class Core {
     this.terms.filter((x: TermModel) => x.endpointId === endpointId).forEach((x: TermModel) => x.close());
     this.terms = this.terms.filter((x: TermModel) => x.endpointId !== endpointId);
     this.stack.clear();
+  }
+
+  /** “互相信任”：请刚连上的电脑把本机记成受信设备，以后连它不用密码、不用它那边点同意 */
+  private requestTrust(c: Connected): void {
+    const p = this.p2p;
+    if (p === undefined) {
+      return;
+    }
+    p.requestTrust(c.conn_id).then(() => {
+      this.notify(t('已和 {{name}} 互相信任，以后连它不用密码', ['name', this.deviceName(c.endpoint_id)]));
+    }).catch((e: Error) => {
+      this.notify(t('没记下互相信任：{{error}}', ['error', tr(parseError(e).detail)]));
+    });
+  }
+
+  /** 从列表里删掉一台设备：连着的先断开，开着的终端一起关掉，正开着它的设备页退回首页 */
+  forgetDevice(endpointId: string): void {
+    const p = this.p2p;
+    if (p === undefined) {
+      return;
+    }
+    if (this.conns.has(endpointId)) {
+      this.disconnect(endpointId);
+    }
+    try {
+      p.forgetDevice(endpointId);
+    } catch (e) {
+      this.notify(tr(parseError(e as Error).detail));
+      return;
+    }
+    this.terms.filter((x: TermModel) => x.endpointId === endpointId).forEach((x: TermModel) => this.closeTerminal(x.key));
+    const names = this.stack.getAllPathName();
+    for (let i = names.length - 1; i >= 0; i--) {
+      if (names[i] === 'device' && this.stack.getParamByIndex(i) === endpointId) {
+        this.stack.removeByIndexes([i]);
+      }
+    }
+    const sessions = new Map<string, SessionsState>(this.sessions);
+    sessions.delete(endpointId);
+    this.sessions = sessions;
+    this.refreshOverview();
   }
 
   // ---- 远程画面 ----
@@ -564,6 +624,102 @@ export class Core {
     }).catch((e: Error) => {
       this.notify(t('结束会话失败：{{error}}', ['error', tr(parseError(e).detail)]));
     });
+  }
+
+  /** 给会话起备注（手机上显示的名字），空着是去掉；存好了返回真 */
+  setSessionRemark(endpointId: string, sessionId: string, remark: string): boolean {
+    const p = this.p2p;
+    if (p === undefined) {
+      return false;
+    }
+    try {
+      p.setSessionRemark(endpointId, sessionId, remark.trim());
+    } catch (e) {
+      this.notify(t('保存失败：{{error}}', ['error', tr(parseError(e as Error).detail)]));
+      return false;
+    }
+    this.notify(t('会话备注已保存'));
+    this.loadSessions(endpointId);
+    this.refreshOverview();
+    return true;
+  }
+
+  // ---- 切 AI 的模型、思考强度、权限 ----
+
+  /** 终端这个会话里 AI 的某一项（model、effort、mode）；AI 不支持、或者这会儿读不到时是空 */
+  agentControl(term: TermModel, what: string): AgentControlView | null {
+    const list = this.sessions.get(term.endpointId)?.list ?? [];
+    const s = list.find((x: SessionView) => x.id === term.sessionId);
+    if (s === undefined || s.agent === null) {
+      return null;
+    }
+    return s.agent.controls.find((c: AgentControlView) => c.what === what) ?? null;
+  }
+
+  /** 没有选项的那几项：打开 AI 自己的选择框。“palette:xxx”是按 Ctrl+P 打开命令面板再粘贴 xxx（不回车，让用户自己确认）；
+   *  别的是粘贴命令再回车 */
+  openAgentPicker(term: TermModel, command: string): void {
+    const prefix = 'palette:';
+    if (command.startsWith(prefix)) {
+      term.send('\u0010');
+      setTimeout(() => term.command({ cmd: 'paste', text: command.substring(prefix.length) } as TermCommand), 120);
+    } else {
+      term.pasteAndEnter(command);
+    }
+  }
+
+  /**
+   * 切模型、思考强度、权限模式，照用户自己在终端里的做法（和桌面一样）：模型、强度粘贴“/model 档位”再回车；
+   * 权限模式按 Shift+Tab 轮换。切完马上重新读会话列表核对，到点没变就说一声，让用户看终端里的提示
+   */
+  async switchAgent(term: TermModel, what: string, id: string): Promise<void> {
+    const before = this.agentControl(term, what);
+    if (term.switching !== null || term.sessionId === null || before === null) {
+      return;
+    }
+    const choice = before.choices.find((c: AgentChoiceView) => c.id === id);
+    const label = choice !== undefined ? t(choice.label) : id;
+    term.switching = what;
+    try {
+      if (what === 'mode') {
+        let mode: string | null = before.current;
+        const start = mode;
+        // 轮一圈最多五档；每按一下等它真变了再按下一下，回到起点说明这一档这次启动没开
+        for (let i = 0; mode !== null && mode !== id && i < 6; i++) {
+          term.send('\u001b[Z');
+          const prev: string = mode ?? '';
+          mode = await this.waitControl(term, what, (c: string | null): boolean => c !== null && c !== prev, 2000);
+          if (mode === start) {
+            break;
+          }
+        }
+        if (mode !== id) {
+          this.notify(t('切不到{{label}}', ['label', label]));
+        }
+      } else {
+        term.pasteAndEnter(`/${what} ${id}`);
+        const got = await this.waitControl(term, what, (c: string | null): boolean => c === id, 4000);
+        if (got !== id) {
+          this.notify(what === 'model' ? t('没切到 {{value}}', ['value', label]) : t('思考强度没切到{{value}}', ['value', label]));
+        }
+      }
+    } finally {
+      term.switching = null;
+    }
+  }
+
+  /** 每 250 毫秒重新读一次会话列表，直到这一项的 current 合 ok；到点了返回空 */
+  private async waitControl(term: TermModel, what: string, ok: (current: string | null) => boolean, ms: number): Promise<string | null> {
+    const started = Date.now();
+    while (Date.now() - started < ms) {
+      await sleep(250);
+      await this.loadSessions(term.endpointId);
+      const current = this.agentControl(term, what)?.current ?? null;
+      if (ok(current)) {
+        return current;
+      }
+    }
+    return null;
   }
 
   // ---- 终端 ----

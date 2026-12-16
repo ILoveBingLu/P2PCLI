@@ -42,6 +42,8 @@ struct ConnectPrompt: Identifiable, Equatable {
     /// 已知的设备码或公钥；手输时用户自己填
     var target = ""
     var error: String?
+    /// 勾了“互相信任”：密码填错重新弹面板时还勾着
+    var mutual = false
 }
 
 struct Notice: Identifiable, Equatable {
@@ -226,11 +228,11 @@ final class Core {
         connect(target, password: nil, endpointId: d.endpointId, name: d.remark ?? d.name)
     }
 
-    /// 连接面板里点“连接”
-    func submitPrompt(target: String, password: String) {
+    /// 连接面板里点“连接”；mutual 是连上以后再请对方电脑信任本机（“互相信任”）
+    func submitPrompt(target: String, password: String, mutual: Bool) {
         guard let p = prompt else { return }
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
-        connect(t.isEmpty ? p.target : t, password: password, endpointId: p.endpointId, name: p.name)
+        connect(t.isEmpty ? p.target : t, password: password, endpointId: p.endpointId, name: p.name, mutual: mutual)
     }
 
     func connectPair(_ pair: PairInfo) {
@@ -256,7 +258,7 @@ final class Core {
         connectPair(pair)
     }
 
-    private func connect(_ target: String, password: String?, endpointId: String?, name: String?) {
+    private func connect(_ target: String, password: String?, endpointId: String?, name: String?, mutual: Bool = false) {
         guard let p = p2p, connecting == nil else { return }
         connecting = endpointId ?? "new"
         connectingName = name
@@ -273,12 +275,13 @@ final class Core {
                 await refreshOverview()
                 selection = .device(c.endpointId)
                 path = []
+                if mutual { requestTrust(c) }
                 await loadSessions(c.endpointId)
             } catch P2pError.Rejected(let reason, let detail) {
                 if reason == .needPassword || reason == .badPassword {
                     // 要密码：弹出面板填密码；密码不对时说一声
                     prompt = ConnectPrompt(endpointId: endpointId, name: name, target: target,
-                                           error: reason == .badPassword ? tr(detail) : nil)
+                                           error: reason == .badPassword ? tr(detail) : nil, mutual: mutual)
                 } else {
                     showError(tr(detail))
                 }
@@ -291,6 +294,38 @@ final class Core {
     /// 面板开着时错误显示在面板里，不然弹一句提示
     private func showError(_ message: String) {
         if prompt != nil { prompt?.error = message } else { notify(message) }
+    }
+
+    /// 请刚连上的电脑也信任本机：以后连它不用配对密码、不用它那边点同意。
+    /// 只有这次是输对配对密码连上的才行，不然对方会拒绝
+    private func requestTrust(_ c: Connected) {
+        guard let p = p2p else { return }
+        Task {
+            do {
+                try await p.requestTrust(connId: c.connId)
+                notify(t("已和 {{name}} 互相信任，以后连它不用密码", ["name": deviceName(c.endpointId)]))
+            } catch {
+                notify(t("没记下互相信任：{{error}}", ["error": errorText(error)]))
+            }
+        }
+    }
+
+    /// 从设备列表里删掉一台设备：连着的先断开。以后要再连得重新输入设备码
+    func forgetDevice(_ endpointId: String) {
+        guard let p = p2p else { return }
+        if conns[endpointId] != nil { disconnect(endpointId) }
+        do {
+            try p.forgetDevice(endpointId: endpointId)
+        } catch {
+            notify(errorText(error))
+            return
+        }
+        sessions[endpointId] = nil
+        if selection == .device(endpointId) {
+            selection = nil
+            path = []
+        }
+        Task { await refreshOverview() }
     }
 
     func disconnect(_ endpointId: String) {
@@ -352,6 +387,20 @@ final class Core {
                 notify(t("结束会话失败：{{error}}", ["error": errorText(error)]))
             }
         }
+    }
+
+    /// 给会话起备注（手机上显示的名字），空着是去掉备注；只存在本机
+    func renameSession(_ endpointId: String, _ sessionId: String, remark: String) async {
+        guard let p = p2p else { return }
+        do {
+            try p.setSessionRemark(endpointId: endpointId, sessionId: sessionId,
+                                   remark: remark.trimmingCharacters(in: .whitespacesAndNewlines))
+            notify(t("会话备注已保存"))
+        } catch {
+            notify(t("保存失败：{{error}}", ["error": errorText(error)]))
+        }
+        await loadSessions(endpointId)
+        await refreshOverview()
     }
 
     // MARK: 终端
@@ -426,6 +475,68 @@ final class Core {
                 notify(errorText(error))
             }
             await loadSessions(term.endpointId)
+        }
+    }
+
+    // MARK: 切 AI 的模型、思考强度、权限
+
+    /// 这个终端的会话里，AI 的某一项（model、effort、mode）现在的样子
+    private func agentControl(_ term: RemoteTerminal, _ what: String) -> AgentControlView? {
+        sessions[term.endpointId]?.list?.first { $0.id == term.sessionId }?.agent?.controls.first { $0.what == what }
+    }
+
+    /// 隔 250 毫秒重新读一次会话列表，直到这一项的当前值满足 ok；超时返回 nil
+    private func waitControl(_ term: RemoteTerminal, _ what: String, ms: Int, until ok: (String?) -> Bool) async -> String? {
+        let deadline = Date().addingTimeInterval(Double(ms) / 1000)
+        while Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(250))
+            await loadSessions(term.endpointId)
+            let current = agentControl(term, what)?.current
+            if ok(current) { return current }
+        }
+        return nil
+    }
+
+    /// 切到某一档，照用户自己在终端里的做法（和桌面一样）：模型、思考强度粘贴“/model 档位”再回车；
+    /// 权限按 Shift+Tab 轮换，每按一下等它真变了再按下一下，回到起点说明这一档这次启动没开。
+    /// 切完重新读会话列表核对，到点没变就说一声
+    func switchAgent(_ term: RemoteTerminal, _ control: AgentControlView, to choice: AgentChoiceView) async {
+        let label = t(choice.label)
+        if control.what == "mode" {
+            var mode = control.current
+            let start = mode
+            var tries = 0
+            while let before = mode, before != choice.id, tries < 6 {
+                tries += 1
+                term.send("\u{1b}[Z")
+                mode = await waitControl(term, "mode", ms: 2000) { $0 != nil && $0 != before }
+                if mode == start { break }
+            }
+            if mode != choice.id { notify(t("切不到{{label}}", ["label": label])) }
+        } else {
+            // 粘贴和回车分开发：Claude Code 这些一起收到会把回车当成粘贴内容
+            term.paste("/\(control.what) \(choice.id)")
+            try? await Task.sleep(for: .milliseconds(80))
+            term.send("\r")
+            if await waitControl(term, control.what, ms: 4000, until: { $0 == choice.id }) == nil {
+                notify(control.what == "model" ? t("没切到 {{value}}", ["value": label]) : t("思考强度没切到{{value}}", ["value": label]))
+            }
+        }
+    }
+
+    /// 打开 AI 自己的选择框：“palette:xxx”是按 Ctrl+P 打开命令面板再粘贴 xxx（不回车，让用户自己确认）；
+    /// 别的是粘贴命令再回车
+    func openAgentPicker(_ term: RemoteTerminal, _ picker: String) {
+        Task {
+            if picker.hasPrefix("palette:") {
+                term.send("\u{10}")
+                try? await Task.sleep(for: .milliseconds(120))
+                term.paste(String(picker.dropFirst("palette:".count)))
+            } else {
+                term.paste(picker)
+                try? await Task.sleep(for: .milliseconds(80))
+                term.send("\r")
+            }
         }
     }
 

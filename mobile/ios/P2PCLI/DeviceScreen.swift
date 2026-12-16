@@ -7,6 +7,8 @@ struct DeviceScreen: View {
     let endpointId: String
     @State private var picking = false
     @State private var ending: SessionView?
+    @State private var renaming: SessionView?
+    @State private var removing: DeviceView?
 
     var body: some View {
         let conn = core.conns[endpointId]
@@ -91,8 +93,13 @@ struct DeviceScreen: View {
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) { ending = s } label: { lucideLabel(t("结束会话"), "trash") }
                         }
+                        .swipeActions(edge: .leading) {
+                            Button { renaming = s } label: { lucideLabel(t("重命名"), "pencil-line") }
+                                .tint(Hero.accent)
+                        }
                         .contextMenu {
                             Button { core.openTerminal(endpointId, s.id) } label: { lucideLabel(t("打开"), "square-arrow-out-up-right") }
+                            Button { renaming = s } label: { lucideLabel(t("重命名"), "pencil-line") }
                             Button(role: .destructive) { ending = s } label: { lucideLabel(t("结束会话"), "trash") }
                         }
                     }
@@ -123,7 +130,15 @@ struct DeviceScreen: View {
                     Button { Task { await core.loadSessions(endpointId) } } label: { lucideLabel(t("刷新会话"), "refresh-cw") }
                 }
             }
+            // 连过的设备（在“我的设备”里）才能删
+            if let known = core.overview?.devices.first(where: { $0.endpointId == endpointId }) {
+                ToolbarItem(placement: .secondaryAction) {
+                    Button(role: .destructive) { removing = known } label: { lucideLabel(t("删除这台设备"), "trash") }
+                }
+            }
         }
+        .modifier(SessionRemarkAlert(endpointId: endpointId, session: $renaming))
+        .modifier(ForgetDeviceAlert(device: $removing))
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { core.sendFiles(endpointId, urls: urls) }
         }
@@ -195,5 +210,45 @@ private struct SessionRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, 2)
+    }
+}
+
+/// 给会话起备注：弹一个输入框，空着保存就是去掉备注。备注会当成会话的名字显示
+struct SessionRemarkAlert: ViewModifier {
+    @Environment(Core.self) private var core
+    let endpointId: String
+    @Binding var session: SessionView?
+    @State private var draft = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert(t("会话备注"), isPresented: Binding(get: { session != nil }, set: { if !$0 { session = nil } }),
+                   presenting: session) { s in
+                TextField(t("起个好认的名字，空着就是去掉"), text: $draft)
+                Button(t("取消"), role: .cancel) {}
+                Button(t("保存")) {
+                    let remark = draft
+                    Task { await core.renameSession(endpointId, s.id, remark: remark) }
+                }
+            }
+            // 打开时填上原来的备注
+            .onChange(of: session?.id) { _, _ in draft = session?.remark ?? "" }
+    }
+}
+
+/// 从设备列表里删掉一台设备前问一下：以后要再连得重新输入设备码
+struct ForgetDeviceAlert: ViewModifier {
+    @Environment(Core.self) private var core
+    @Binding var device: DeviceView?
+
+    func body(content: Content) -> some View {
+        content
+            .alert(t("删除这台设备"), isPresented: Binding(get: { device != nil }, set: { if !$0 { device = nil } }),
+                   presenting: device) { d in
+                Button(t("取消"), role: .cancel) {}
+                Button(t("删除"), role: .destructive) { core.forgetDevice(d.endpointId) }
+            } message: { d in
+                Text(t("从列表里删掉 {{name}}？以后要再连得重新输入设备码。", ["name": d.remark ?? d.name]))
+            }
     }
 }

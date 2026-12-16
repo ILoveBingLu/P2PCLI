@@ -309,9 +309,13 @@ fun TerminalScreen(core: Core, key: Int) {
             Spacer(Modifier.height(8.dp))
             SheetAction(Lucide.Plus, t("在 {{name}} 上新建终端", "name" to deviceName(term.endpointId)), { panel = null; core.openTerminal(term.endpointId, null) })
         }
+        "rename" -> term.sessionId?.let { id ->
+            RemarkSheet(core, term.endpointId, id, list.firstOrNull { it.id == id }?.remark) { panel = null }
+        }
         "dir" -> DirPickerSheet(core, term, list.firstOrNull { it.id == term.sessionId }) { panel = null }
         "more" -> HeroSheet(onDismiss = { panel = null }, title = title) {
             SheetAction(Lucide.Plus, t("新建终端"), { panel = null; core.openTerminal(term.endpointId, null) })
+            if (term.sessionId != null) SheetAction(Lucide.Pencil, t("重命名"), { panel = "rename" })
             SheetAction(Lucide.X, t("关闭这个终端"), { panel = null; core.closeTerminal(term.key) }, description = t("会话在对方电脑上接着运行，之后还能打开"))
         }
     }
@@ -333,9 +337,9 @@ private fun KeyBar(
     onMore: () -> Unit,
 ) {
     Row(
-        // 先让开手势条，按键条的底色不画进安全区
-        Modifier.fillMaxWidth().navigationBarsPadding().background(Hero.Background).padding(horizontal = 6.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        // 先让开手势条，按键条的底色不画进安全区；放了 11 个键，窄屏上也要排得下
+        Modifier.fillMaxWidth().navigationBarsPadding().background(Hero.Background).padding(horizontal = 4.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         val m = Modifier.weight(1f).height(40.dp)
         Key(t("输入栏"), m, active = composing, icon = Lucide.Keyboard, onClick = onCompose)
@@ -347,6 +351,8 @@ private fun KeyBar(
         Key("←", m, icon = Lucide.ArrowLeft) { onKey(KeyEvent.KEYCODE_DPAD_LEFT) }
         Key("→", m, icon = Lucide.ArrowRight) { onKey(KeyEvent.KEYCODE_DPAD_RIGHT) }
         Key(t("粘贴"), m, icon = Lucide.ClipboardPaste, onClick = onPaste)
+        // 回车放右手边，和键盘上的位置一样
+        Key(t("回车"), m, icon = Lucide.CornerDownLeft) { onBytes("\r") }
         Key(t("更多按键"), m, icon = Lucide.Ellipsis, onClick = onMore)
     }
 }
@@ -370,6 +376,6 @@ private fun Key(
         contentAlignment = Alignment.Center,
     ) {
         if (icon != null) Icon(icon, label, Modifier.size(18.dp), tint = color)
-        else Text(label, color = color, fontFamily = Hero.Mono, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Clip)
+        else Text(label, color = color, fontFamily = Hero.Mono, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Clip)
     }
 }

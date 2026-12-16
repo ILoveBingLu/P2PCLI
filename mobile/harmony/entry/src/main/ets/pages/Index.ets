@@ -29,6 +29,9 @@ struct Index {
   @Local showFileRequest: boolean = false;
   /** 远程画面：跟着 core.screen 走，全屏盖在最上面 */
   @Local showScreen: boolean = false;
+  /** 要从列表里删掉的设备（左滑、长按“我的设备”里的一行） */
+  @Local forgetTarget: DeviceView | null = null;
+  @Local showForget: boolean = false;
 
   @Monitor('core.prompt')
   onPrompt(): void {
@@ -265,6 +268,9 @@ struct Index {
                 DeviceRow({ device: d, live: this.core.sessions.get(d.endpoint_id) ?? null })
               }
               .onClick(() => this.core.openDevice(d))
+              // 左滑、长按都能删掉这台设备
+              .gesture(LongPressGesture().onAction(() => this.askForget(d)))
+              .swipeAction({ end: this.forgetButton(d) })
             }, (d: DeviceView) => d.endpoint_id)
           }
           // 卡片：标题在外面，组和组之间靠标题上方的留白隔开（和安卓、iOS 一样）
@@ -298,6 +304,50 @@ struct Index {
     .padding({ left: 16, right: 16 })
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring)
+    // 一个组件只能挂一个模态：删设备的确认面板挂在列表上
+    .bindSheet(this.showForget!!, this.forgetSheet(), {
+      height: SheetSize.FIT_CONTENT,
+      backgroundColor: sheetBackground(),
+      title: { title: t('删除这台设备') },
+      onDisappear: () => {
+        this.forgetTarget = null;
+      }
+    })
+  }
+
+  askForget(d: DeviceView): void {
+    this.forgetTarget = d;
+    this.showForget = true;
+  }
+
+  @Builder
+  forgetButton(d: DeviceView) {
+    Row() {
+      Image($r('app.media.lucide_trash')).width(20).height(20)
+    }
+    .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.danger)
+    .accessibilityText(t('删除这台设备'))
+    .onClick(() => this.askForget(d))
+  }
+
+  @Builder
+  forgetSheet() {
+    Column({ space: 12 }) {
+      Text(t('从列表里删掉 {{name}}？以后要再连得重新输入设备码。',
+        ['name', this.forgetTarget !== null ? (this.forgetTarget.remark ?? this.forgetTarget.name) : '']))
+        .fontSize(14).fontColor(Hero.muted).textAlign(TextAlign.Center)
+      Button(t('删除')).width('100%').height(46).backgroundColor(Hero.danger).onClick(() => {
+        const d = this.forgetTarget;
+        this.showForget = false;
+        if (d !== null) {
+          this.core.forgetDevice(d.endpoint_id);
+        }
+      })
+      Button(t('取消')).width('100%').height(46).backgroundColor(Hero.tile).fontColor(Hero.foreground).onClick(() => {
+        this.showForget = false;
+      })
+    }
+    .padding({ left: 20, right: 20, bottom: 24 })
   }
 
   @Builder
@@ -501,6 +551,8 @@ struct ConnectSheet {
   @Local core: Core = Core.shared;
   @Local code: string = '';
   @Local password: string = '';
+  /** 互相信任：连上以后请那台电脑也信任本机 */
+  @Local mutual: boolean = false;
 
   build() {
     Column({ space: 16 }) {
@@ -532,6 +584,18 @@ struct ConnectSheet {
           this.password = v;
         })
         .onSubmit(() => this.submit())
+      Row({ space: 12 }) {
+        Column({ space: 3 }) {
+          Text(t('互相信任')).fontSize(15).fontColor(Hero.foreground)
+          Text(t('同时让这台电脑信任本机：以后连它不用配对密码，也不用它那边点同意。仅建议用于自己的电脑。'))
+            .fontSize(12).fontColor(Hero.muted)
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.mutual }).selectedColor(Hero.accent)
+          .enabled(this.core.connecting === null)
+          .onChange((on: boolean) => {
+            this.mutual = on;
+          })
+      }.width('100%')
       if (this.prompt.error !== null) {
         Text(this.prompt.error).fontSize(14).fontColor(Hero.danger).width('100%')
           .padding({ left: 14, right: 14, top: 10, bottom: 10 }).borderRadius(12).backgroundColor(Hero.dangerSoft)
@@ -556,6 +620,6 @@ struct ConnectSheet {
   }
 
   submit(): void {
-    this.core.submitPrompt(this.prompt.endpointId !== null ? this.prompt.target : this.code, this.password);
+    this.core.submitPrompt(this.prompt.endpointId !== null ? this.prompt.target : this.code, this.password, this.mutual);
   }
 }

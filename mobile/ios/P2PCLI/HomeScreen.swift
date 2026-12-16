@@ -3,6 +3,8 @@ import SwiftUI
 /// 首页（宽屏时是左边一栏）：开着的终端、连过的设备、局域网里的设备
 struct HomeScreen: View {
     @Environment(Core.self) private var core
+    /// 要删掉的设备：先弹窗确认
+    @State private var removing: DeviceView?
 
     var body: some View {
         let overview = core.overview
@@ -61,6 +63,12 @@ struct HomeScreen: View {
                     Section(t("我的设备")) {
                         ForEach(devices, id: \.endpointId) { d in
                             DeviceRow(device: d, live: core.sessions[d.endpointId]?.list).tag(Selection.device(d.endpointId))
+                                .swipeActions(edge: .trailing) {
+                                    Button(role: .destructive) { removing = d } label: { lucideLabel(t("删除这台设备"), "trash") }
+                                }
+                                .contextMenu {
+                                    Button(role: .destructive) { removing = d } label: { lucideLabel(t("删除这台设备"), "trash") }
+                                }
                         }
                     }
                 }
@@ -84,6 +92,7 @@ struct HomeScreen: View {
             }
         }
         .listStyle(.insetGrouped)
+        .modifier(ForgetDeviceAlert(device: $removing))
         .refreshable {
             core.scanNearby()
             await core.refreshOverview()

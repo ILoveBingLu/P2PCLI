@@ -22,6 +22,8 @@ NAMES = {
     "MouseLeft": "mouse-left", "MouseRight": "mouse-right", "ChevronsUpDown": "chevrons-up-down", "Undo2": "undo-2",
     "SquareDashedText": "square-dashed-text", "ArrowLeftRight": "arrow-left-right", "Lock": "lock", "Activity": "activity",
     "Gamepad2": "gamepad-2", "PanelBottomClose": "panel-bottom-close",
+    # AI 的模型、思考强度、权限；会话改名
+    "Box": "box", "Brain": "brain", "ShieldCheck": "shield-check", "Pencil": "pencil",
 }
 OUT = "mobile/android/app/src/main/java/io/github/ilovebinglu/p2pcli/ui/Lucide.kt"
 
@@ -30,10 +32,42 @@ def num(a, k):
     return float(a.get(k, 0))
 
 
+def spread_arc_flags(d):
+    """弧线的两个标志位 lucide 有时挤着写（a4 4 0 01-3-4），安卓的解析器认不出，拆开写成 0 1 -3 -4"""
+    out, i, cmd, argn, squeezed = [], 0, "", 0, False
+    num_re = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+    while i < len(d):
+        c = d[i]
+        if c.isalpha():
+            cmd, argn = c, 0
+            out.append(c)
+            i += 1
+        elif c in " ,\t\n":
+            i += 1
+        elif cmd in "aA" and argn % 7 in (3, 4):
+            out.append(c)
+            if i + 1 < len(d) and (d[i + 1].isdigit() or d[i + 1] == "."):
+                squeezed = True
+            argn += 1
+            i += 1
+        else:
+            m = num_re.match(d, i)
+            out.append(m.group(0))
+            argn += 1
+            i = m.end()
+    if not squeezed:
+        return d
+    # 字母后面直接跟数，其余用空格隔开
+    text = ""
+    for tok in out:
+        text += tok if (not text or text[-1].isalpha() or tok.isalpha()) else " " + tok
+    return text
+
+
 def to_path(tag, a):
     """lucide 的 rect、circle 这些都换成 path"""
     if tag == "path":
-        return a["d"]
+        return spread_arc_flags(a["d"])
     if tag in ("circle", "ellipse"):
         cx, cy = num(a, "cx"), num(a, "cy")
         rx = float(a.get("r", a.get("rx", 0)))

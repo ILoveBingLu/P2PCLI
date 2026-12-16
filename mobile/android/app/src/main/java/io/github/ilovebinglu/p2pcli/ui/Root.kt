@@ -17,6 +17,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -197,8 +198,10 @@ private fun ConnectSheet(core: Core, prompt: ConnectPrompt) {
     val knownDevice = prompt.endpointId != null
     var code by remember(prompt) { mutableStateOf("") }
     var password by remember(prompt) { mutableStateOf("") }
+    // 密码填错再弹出来时还记着勾没勾
+    var mutual by remember(prompt.endpointId, prompt.target) { mutableStateOf(false) }
     val canSubmit = !busy && (knownDevice || code.length == 9)
-    val submit = { if (canSubmit) core.submitPrompt(if (knownDevice) prompt.target else code, password) }
+    val submit = { if (canSubmit) core.submitPrompt(if (knownDevice) prompt.target else code, password, mutual) }
     HeroSheet(
         onDismiss = { if (!busy) core.prompt.value = null },
         title = if (knownDevice) t("连接 {{name}}", "name" to (prompt.name ?: t("设备"))) else t("连接新设备"),
@@ -225,6 +228,18 @@ private fun ConnectSheet(core: Core, prompt: ConnectPrompt) {
                     password, { password = it }, t("输入对方的配对密码"),
                     password = true, keyboardType = KeyboardType.Password, imeAction = ImeAction.Go, onImeAction = submit, enabled = !busy,
                 )
+            }
+            // 互相信任：连上以后请这台电脑也信任本机，和桌面连接面板里的同一个勾
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = !busy) { mutual = !mutual }.padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Label(t("互相信任"))
+                    Text(t("同时让这台电脑信任本机：以后连它不用配对密码，也不用它那边点同意。仅建议用于自己的电脑。"), color = Hero.Muted, fontSize = 12.5.sp)
+                }
+                HeroSwitch(mutual)
             }
             prompt.error?.let {
                 Text(it, color = Hero.Danger, fontSize = 14.sp, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))

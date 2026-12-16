@@ -9,6 +9,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,7 +32,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,6 +44,7 @@ import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.terminal.RemoteTerminal
 import io.github.ilovebinglu.p2pcli.terminal.errorText
 import kotlinx.coroutines.launch
+import uniffi.p2pcli_mobile.AgentControlView
 import uniffi.p2pcli_mobile.DirListingView
 import uniffi.p2pcli_mobile.InstalledAgentView
 import uniffi.p2pcli_mobile.SessionView
@@ -48,7 +52,7 @@ import uniffi.p2pcli_mobile.SessionView
 /**
  * 终端下面一行：最左边是当前工作目录（点开选目录），后面是对方电脑上装了的命令行 AI，点一下在这个会话里启动。
  * 和桌面一样，终端停在空闲的命令提示符、还没在跑 AI 时才能启动；跑着程序时目录只能看不能切。
- * 这个会话里在跑 AI 时整行不显示
+ * 这个会话里在跑 AI 时换成这个 AI 能切的模型、思考强度、权限
  */
 @Composable
 fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir: () -> Unit) {
@@ -65,7 +69,11 @@ fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir:
         }
     }
 
-    if (session?.agent != null) return
+    val running = session?.agent
+    if (running != null) {
+        AgentControls(core, term, running.controls)
+        return
+    }
 
     Row(
         Modifier.fillMaxWidth().background(Hero.Background).horizontalScroll(rememberScrollState())
@@ -128,7 +136,90 @@ fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir:
     }
 }
 
-/** 一个圆角按钮：图标加内容；读屏念 label */
+/**
+ * 正在跑的 AI 能切的模型、思考强度、权限：一项一个小按钮，显示当前值。
+ * 有选项的点开选（和桌面的菜单一样，底下一行说明切了影响到哪儿）；没有选项的打开 AI 自己的选择框。
+ * 现在切不了的变灰，点了说原因；正在切的那个转圈，切完之前都不让点
+ */
+@Composable
+private fun AgentControls(core: Core, term: RemoteTerminal, controls: List<AgentControlView>) {
+    val switching by core.switching.collectAsStateWithLifecycle()
+    var menuFor by remember { mutableStateOf<String?>(null) }
+    if (controls.isEmpty()) return
+
+    Row(
+        Modifier.fillMaxWidth().background(Hero.Background).horizontalScroll(rememberScrollState())
+            .padding(start = 8.dp, end = 8.dp, top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        controls.forEach { c ->
+            val spinning = switching?.first == term.key && switching?.second == c.what
+            val picker = c.picker
+            Pill(
+                tr(c.title),
+                onClick = {
+                    when {
+                        switching != null -> {}
+                        c.disabled -> c.reason?.let { core.notices.tryEmit(tr(it)) }
+                        picker != null -> core.openAgentPicker(term, picker)
+                        c.choices.isNotEmpty() -> menuFor = c.what
+                    }
+                },
+                dimmed = c.disabled,
+            ) {
+                if (spinning) Spinner(15.dp, Hero.Accent) else Icon(controlIcon(c.icon), null, Modifier.size(15.dp), tint = Hero.Muted)
+                Text(tr(c.value ?: c.title), color = Hero.Foreground, fontSize = 12.5.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 150.dp))
+            }
+        }
+    }
+
+    // 菜单开着时 AI 退出了，或者这一项没了：关掉
+    val open = menuFor?.let { w -> controls.firstOrNull { it.what == w } }
+    if (menuFor != null && open == null) LaunchedEffect(Unit) { menuFor = null }
+    open?.let { c ->
+        HeroSheet(onDismiss = { menuFor = null }, title = tr(c.title)) {
+            c.choices.forEach { choice ->
+                val selected = choice.id == c.current
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(RoundedCornerShape(14.dp))
+                        .background(if (selected) Hero.AccentSoft.copy(alpha = 0.12f) else Color.Transparent)
+                        .clickable {
+                            menuFor = null
+                            when {
+                                selected || switching != null -> {}
+                                c.disabled -> c.reason?.let { core.notices.tryEmit(tr(it)) }
+                                else -> core.switchAgent(term, c, choice.id)
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                        if (selected) Icon(Lucide.Check, null, Modifier.size(18.dp), tint = Hero.Accent)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(tr(choice.label), color = if (selected) Hero.Accent else Hero.Foreground, fontSize = 15.5.sp)
+                        choice.hint?.let { Text(tr(it), color = Hero.Muted, fontSize = 12.5.sp) }
+                    }
+                }
+            }
+            c.note?.let { Text(tr(it), color = Hero.Muted, fontSize = 12.5.sp, modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 10.dp)) }
+        }
+    }
+}
+
+/** Rust 给的 lucide 图标名换成图标 */
+private fun controlIcon(name: String): ImageVector = when (name) {
+    "box" -> Lucide.Box
+    "brain" -> Lucide.Brain
+    "shield-check" -> Lucide.ShieldCheck
+    else -> Lucide.SlidersHorizontal
+}
+
+/** 一个圆角按钮：图标加内容；读屏念 label。dimmed 是看着变灰、还能点（点了说为什么不能用） */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Pill(
@@ -138,10 +229,11 @@ private fun Pill(
     mono: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     enabled: Boolean = true,
+    dimmed: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     Row(
-        Modifier.height(34.dp).clip(RoundedCornerShape(17.dp)).background(Hero.Tile)
+        Modifier.height(34.dp).alpha(if (dimmed) 0.45f else 1f).clip(RoundedCornerShape(17.dp)).background(Hero.Tile)
             .combinedClickable(enabled = enabled, onClickLabel = label, onClick = onClick, onLongClick = onLongClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
