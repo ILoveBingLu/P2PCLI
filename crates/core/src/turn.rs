@@ -553,6 +553,27 @@ mod tests {
         assert!(got >= 15, "经 TURN 收到的包太少：{got}/20");
     }
 
+    /// 真连牵线服务器（WebSocket 版）要 TURN 凭据，再拿它去申请中继：服务器配置、Cloudflare、TURN 整条链路。
+    /// `P2PCLI_TEST_RDV_URL=wss://…/v1/ws cargo test -p p2pcli-core turn::tests::live_rdv -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_rdv_issues_turn() {
+        use crate::rendezvous::{RdvRequest, RdvResponse};
+        let url = std::env::var("P2PCLI_TEST_RDV_URL").expect("要设 P2PCLI_TEST_RDV_URL");
+        let key = iroh::SecretKey::generate();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let link = crate::rdv_ws::WsLink::connect(&url, &key, tx, None).await.expect("连不上牵线服务器");
+        let (servers, ttl) = match link.request(&RdvRequest::IceServers).await.expect("请求失败") {
+            RdvResponse::IceServers { servers, ttl } => (servers, ttl),
+            other => panic!("牵线服务器回的不对：{other:?}"),
+        };
+        println!("拿到 {} 组 ICE 服务器，{ttl} 秒有效", servers.len());
+        assert!(!servers.is_empty(), "牵线服务器没配 TURN");
+        let server = TurnServer::pick(&servers).await.expect("挑不出 UDP 的 TURN 地址");
+        let alloc = TurnAlloc::allocate(&server).await.expect("拿这组凭据申请中继失败");
+        println!("中继地址 {}", alloc.relayed);
+    }
+
     #[test]
     fn signed_message_parses_back() {
         let auth = Auth { username: "u".into(), realm: "r".into(), nonce: "n".into(), key: long_term_key("u", "r", "p") };
