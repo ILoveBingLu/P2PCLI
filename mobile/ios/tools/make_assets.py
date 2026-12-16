@@ -9,6 +9,7 @@
 - 软件里的 logo：Mac 版的液态玻璃图标（app/src-tauri/icons/AppIcon.icon），用 Xcode 的 ictool 渲染；
   没装 Xcode 的电脑上保留已经生成好的那张。
 App 图标不在这里：工程直接用 AppIcon.icon（见 project.yml），和 Mac 版同一个文件。
+各家 AI 的图标另外复制一份到小组件扩展（P2PCLIWidgets/Assets.xcassets），灵动岛、锁屏上用。
 """
 import json
 import os
@@ -19,6 +20,7 @@ import tempfile
 
 REPO = os.getcwd()
 OUT = os.path.join(REPO, "mobile/ios/P2PCLI/Assets.xcassets")
+WIDGET_OUT = os.path.join(REPO, "mobile/ios/P2PCLIWidgets/Assets.xcassets")
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 ICTOOL = "/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool"
 ICON = os.path.join(REPO, "app/src-tauri/icons/AppIcon.icon")
@@ -183,6 +185,14 @@ def main():
 
     color_set("AccentColor", "#0485F7")
     color_set("LaunchBackground", "#060607")
+
+    # 小组件扩展只要 AI 的图标
+    if os.path.isdir(WIDGET_OUT):
+        shutil.rmtree(WIDGET_OUT)
+    write_json(os.path.join(WIDGET_OUT, "Contents.json"), {"info": CONTENTS_INFO})
+    for d in sorted(os.listdir(OUT)):
+        if d.startswith("agent."):
+            shutil.copytree(os.path.join(OUT, d), os.path.join(WIDGET_OUT, d))
     print(f"{len(LUCIDE)} 个 lucide 图标、{len(PLATFORMS)} 个系统图标 → {OUT}")
 
 

@@ -139,6 +139,8 @@ struct TerminalScreen: View {
             case .dir: DirPickerSheet(term: term, session: sessions(term).first { $0.id == term.sessionId })
             }
         }
+        // 输入栏上传完的文件：路径填进输入框
+        .onChange(of: core.uploaded[term.key] != nil, initial: true) { _, ready in if ready { takeUploaded(term) } }
         // AI 状态隔几秒刷新一次
         .task(id: term.endpointId) {
             while !Task.isCancelled {
@@ -201,21 +203,32 @@ struct TerminalScreen: View {
         }
     }
 
-    /// 输入栏：打一段字（可以用输入法）一次发出去，发完自动回车
+    /// 输入栏：打一段字（可以用输入法）一次发出去，发完自动回车。
+    /// 一个圆角玻璃框：上面是字，下面一排是“+”（上传照片、文件）和这个会话里 AI 的模型、思考强度、权限（和桌面输入框一样）；
+    /// 发送圆钮在框外右边，贴着底
     private func composer(_ term: RemoteTerminal, agent: AgentView?) -> some View {
         HStack(alignment: .bottom, spacing: 8) {
-            TextField(agent.map { t("发给 {{name}}", ["name": $0.name]) } ?? t("输入命令，发送后自动回车"),
-                      text: $draft, axis: .vertical)
-                .lineLimit(1...5)
-                .focused($draftFocused)
-                .submitLabel(.send)
-                .onSubmit { send(term) }
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .frame(minHeight: Self.composerHeight)
-                .heroGlass(cornerRadius: Self.composerHeight / 2)
+            VStack(alignment: .leading, spacing: 2) {
+                TextField(agent.map { t("发给 {{name}}", ["name": $0.name]) } ?? t("输入命令，发送后自动回车"),
+                          text: $draft, axis: .vertical)
+                    .lineLimit(1...5)
+                    .focused($draftFocused)
+                    .submitLabel(.send)
+                    .onSubmit { send(term, agent: agent) }
+                    .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 4)
+                HStack(spacing: 6) {
+                    UploadButton(term: term)
+                    if let agent, !agent.controls.isEmpty {
+                        AgentChips(term: term, controls: agent.controls)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 6).padding(.bottom, 6)
+            }
+            .heroGlass(cornerRadius: Self.composerHeight / 2)
             // 圆钮和一行字时的输入框一样高。系统的按钮样式会按 controlSize 自己加边距，高度对不齐，所以自己画：
             // iOS 26 以上是带颜色的液态玻璃，旧系统是实心的圆钮；没字时变灰
-            Button { send(term) } label: {
+            Button { send(term, agent: agent) } label: {
                 Icon("send-horizontal")
                     .foregroundStyle(draft.isEmpty ? Hero.muted : .white)
                     .frame(width: Self.composerHeight, height: Self.composerHeight)
@@ -227,6 +240,14 @@ struct TerminalScreen: View {
             .accessibilityLabel(t("发送"))
         }
         .padding(.horizontal, 8).padding(.vertical, 8)
+    }
+
+    /// 上传完的文件路径填进输入框（前面的字没以空白结尾就先补一个空格），光标放进去
+    private func takeUploaded(_ term: RemoteTerminal) {
+        guard let text = core.takeUploaded(term.key) else { return }
+        if let last = draft.last, !last.isWhitespace { draft += " " }
+        draft += text
+        compose()
     }
 
     /// 收起键盘：不管现在是终端还是输入栏在打字
@@ -252,10 +273,12 @@ struct TerminalScreen: View {
         }
     }
 
-    private func send(_ term: RemoteTerminal) {
+    private func send(_ term: RemoteTerminal, agent: AgentView?) {
         guard !draft.isEmpty else { return }
         term.paste(draft)
         draft = ""
+        // 交给 AI 干活了：开一个实时活动，切到后台也能在灵动岛、锁屏上看到它干到哪了
+        if let agent, let session = term.sessionId { Push.shared.sentToAgent(term.endpointId, session, agent) }
         // 粘贴和回车分开发：有的程序（Claude Code 这些）一起收到会把回车当成粘贴内容
         Task {
             try? await Task.sleep(for: .milliseconds(80))

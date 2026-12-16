@@ -2768,5 +2768,8 @@
   "连着电脑时，AI 等你确认或者干完了，手机上弹通知。App 在后台也保持连接。": "While connected, get a notification when the AI needs confirmation or finishes. The app stays connected in the background.",
   "没有通知权限，AI 停下来时没法提醒你。可以在系统设置里给 P2PCLI 打开通知": "Notifications are off, so P2PCLI can't alert you when the AI stops. You can turn them on in system settings.",
   "照片": "Photos",
-  "传到 {{name}} 上，传完把路径填进输入框": "Uploads to {{name}}, then puts the paths in the input box"
+  "传到 {{name}} 上，传完把路径填进输入框": "Uploads to {{name}}, then puts the paths in the input box",
+  "正在上传…": "Uploading…",
+  "干完了": "Finished",
+  "AI 等你确认或干完了，手机在后台也会收到通知，灵动岛和锁屏上能看到它干到哪了。": "When the AI needs your confirmation or finishes, you'll get a notification even in the background, and can follow its progress in the Dynamic Island and on the Lock Screen."
 }
