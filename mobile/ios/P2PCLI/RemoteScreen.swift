@@ -992,16 +992,6 @@ final class KeyCatcher: UITextField, UITextFieldDelegate {
 
     @objc private func changed() { sync() }
 
-    override func unmarkText() {
-        super.unmarkText()
-        sync()
-    }
-
-    override func insertDictationResult(_ dictationResult: [UIDictationPhrase]) {
-        super.insertDictationResult(dictationResult)
-        sync()
-    }
-
     func textFieldDidChangeSelection(_ textField: UITextField) {
         sync()
     }
