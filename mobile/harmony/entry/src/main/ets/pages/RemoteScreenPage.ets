@@ -69,6 +69,38 @@ class SurfaceController extends XComponentController {
   }
 }
 
+/** 增量文字同步结果：先退格几个字（按码点计），再补发哪段新字 */
+class TextDiff {
+  deletes: number;
+  added: string;
+
+  constructor(deletes: number, added: string) {
+    this.deletes = deletes;
+    this.added = added;
+  }
+}
+
+/** 计算从 oldText 变成 newText 需要删几个字（按 Unicode 码点计，emoji 算 1 个）再补哪段文字 */
+function diffCodePoints(oldText: string, newText: string): TextDiff {
+  let i = 0;
+  const limit = Math.min(oldText.length, newText.length);
+  while (i < limit) {
+    const c1 = oldText.codePointAt(i) ?? 0;
+    const c2 = newText.codePointAt(i) ?? 0;
+    if (c1 !== c2) {
+      break;
+    }
+    i += c1 > 0xffff ? 2 : 1;
+  }
+  let deletes = 0;
+  for (let j = i; j < oldText.length; ) {
+    const cp = oldText.codePointAt(j) ?? 0;
+    j += cp > 0xffff ? 2 : 1;
+    deletes++;
+  }
+  return new TextDiff(deletes, newText.substring(i));
+}
+
 /** 一个方向上：画面比屏幕小就居中，大就按平移量挪，但不露出边 */
 function axis(size: number, bound: number, offset: number): number {
   if (size <= bound) {
@@ -136,8 +168,15 @@ export struct RemoteScreenPage {
   private gone: boolean = false;
   /** 滚轮条上手指上一次的位置 */
   private stripY: number = 0;
+  /** 已经同步发给被控端的文字；输入/语音过程中不重置 inputText，只发增量差异 */
+  private syncedText: string = '';
   private onKeyboard: (h: number) => void = (h: number) => {
-    this.keyboardUp = h > 0;
+    const up = h > 0;
+    if (this.keyboardUp && !up) {
+      this.syncedText = '';
+      this.inputText = SENTINEL;
+    }
+    this.keyboardUp = up;
   };
 
   // 手势的状态
@@ -501,27 +540,60 @@ export struct RemoteScreenPage {
   // ---- 键盘 ----
 
   showKeyboard(): void {
-    this.inputText = SENTINEL;
+    if (!this.keyboardUp) {
+      this.syncedText = '';
+      this.inputText = SENTINEL;
+    }
     focusControl.requestFocus('remote-screen-keys');
+    if (!this.keyboardUp) {
+      setTimeout(() => this.inputCtl.caretPosition(1), 0);
+    }
   }
 
   hideKeyboard(): void {
     this.getUIContext().getFocusController().clearFocus();
   }
 
-  /** 输入法打的字：拼音还在组字时不发，选好字才发；框里的字删光了是退格 */
+  /**
+   * 输入法打的字（含中文输入法、语音输入）：
+   * 绝不在输入/语音过程中把 inputText 重置回 SENTINEL（小艺等输入法检测到文本或光标被外部改写会直接打断语音输入），
+   * 而是保留框里的文字，和 syncedText 做增量对比，只发差异（退格 + 新字）。
+   * 只有在空框按退格把 SENTINEL 也删掉（value 为空）时才补回 SENTINEL。
+   */
   onInput(value: string, preview?: PreviewText): void {
+    const typed = value.split(SENTINEL).join('');
     if (preview !== undefined && preview.value.length > 0) {
+      // 拼音组字或语音预览中：已确认部分相对 syncedText 没新增就不动已发出的字，避免闪烁
+      if (this.syncedText.startsWith(typed)) {
+        return;
+      }
+      this.syncTyped(typed);
       return;
     }
-    if (value === SENTINEL) {
-      return;
-    }
+    const wasEmpty = this.syncedText.length === 0;
+    this.syncTyped(typed);
     if (value.length === 0) {
-      this.screen.tapKey('Backspace');
-    } else {
-      const typed = value.split(SENTINEL).join('');
-      const parts = typed.split('\n');
+      // 删之前只剩 SENTINEL：这次退格是要删被控端光标前面原本的字
+      if (wasEmpty) {
+        this.screen.tapKey('Backspace');
+      }
+      this.inputText = SENTINEL;
+      setTimeout(() => this.inputCtl.caretPosition(1), 0);
+    }
+  }
+
+  private syncTyped(target: string): void {
+    if (target === this.syncedText) {
+      return;
+    }
+    const diff = diffCodePoints(this.syncedText, target);
+    this.syncedText = target;
+    for (let i = 0; i < diff.deletes; i++) {
+      // 纯删除保留粘住的修饰键；语音纠错替换不消耗修饰键
+      this.screen.tapKey('Backspace', diff.added.length === 0);
+    }
+    if (diff.added.length > 0) {
+      const parts = diff.added.split('\n');
       parts.forEach((part: string, i: number) => {
         if (part.length > 0) {
           this.screen.typeText(part);
@@ -531,8 +603,6 @@ export struct RemoteScreenPage {
         }
       });
     }
-    this.inputText = SENTINEL;
-    setTimeout(() => this.inputCtl.caretPosition(1), 0);
   }
 
   keys(): KeyItem[] {

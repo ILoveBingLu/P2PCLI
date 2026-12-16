@@ -209,10 +209,11 @@ class RemoteScreen(
         handle?.typeText(text, takeModifiers())
     }
 
-    /** 按一个键；extra 是实体键盘上按着的修饰键 */
-    fun tapKey(code: String, extra: List<String> = emptyList()) {
+    /** 按一个键；extra 是实体键盘上按着的修饰键，useModifiers 为假时不消耗粘住的修饰键（比如语音纠错的退格） */
+    fun tapKey(code: String, extra: List<String> = emptyList(), useModifiers: Boolean = true) {
         if (!canInput) return
-        handle?.tapKey(code, (takeModifiers() + extra).distinct())
+        val mods = if (useModifiers) (takeModifiers() + extra).distinct() else extra
+        handle?.tapKey(code, mods)
     }
 
     /** 按一次组合键 */
@@ -350,6 +351,7 @@ class RemoteScreen(
     }
 
     private fun takeModifiers(): List<String> {
+        if (modifiers.isEmpty()) return emptyList()
         val m = modifiers.toList()
         modifiers.clear()
         return m

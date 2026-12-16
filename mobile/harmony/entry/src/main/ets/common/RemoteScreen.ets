@@ -360,11 +360,11 @@ export class RemoteScreenModel {
     this.session?.typeText(text, this.takeModifiers());
   }
 
-  tapKey(code: string): void {
+  tapKey(code: string, useModifiers: boolean = true): void {
     if (!this.canInput) {
       return;
     }
-    this.session?.tapKey(code, this.takeModifiers());
+    this.session?.tapKey(code, useModifiers ? this.takeModifiers() : []);
   }
 
   toggleModifier(code: string): void {
@@ -376,6 +376,9 @@ export class RemoteScreenModel {
   }
 
   private takeModifiers(): string[] {
+    if (this.modifiers.length === 0) {
+      return [];
+    }
     const m = this.modifiers;
     this.modifiers = [];
     return m;

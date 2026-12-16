@@ -296,6 +296,7 @@ final class RemoteScreen: Identifiable {
     }
 
     private func takeModifiers() -> [String] {
+        guard !modifiers.isEmpty else { return [] }
         let m = modifiers
         modifiers = []
         return m
@@ -946,13 +947,22 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
 
     // MARK: 键盘
 
-    func showKeyboard() { keyCatcher.becomeFirstResponder() }
+    func showKeyboard() {
+        if !keyCatcher.isFirstResponder { keyCatcher.reset() }
+        keyCatcher.becomeFirstResponder()
+    }
     func hideKeyboard() { keyCatcher.resignFirstResponder() }
 }
 
-/// 藏起来的输入框：系统键盘（包括中文输入法）打的字从这里拿。拼音还在组字时不发，选好字才发
+/// 藏起来的输入框：系统键盘（包括中文输入法、语音听写）打的字从这里拿。
+/// 输入过程中绝不清空 text（iOS 听写和第三方键盘的语音输入遇到程序改写 text 会立刻中止），
+/// 而是保留框里的文字、和上次已发给被控端的 synced 做增量对比，只发差异（退格 + 新字），收起键盘时再清空
 final class KeyCatcher: UITextField, UITextFieldDelegate {
     weak var canvas: ScreenCanvas?
+    /// 已经同步发给被控端的文字；和框里当前已确认的文字做差，算出退格和新增
+    private var synced = ""
+    /// 正在清空本地缓冲区，忽略回调免得当成用户删除
+    private var resetting = false
 
     override init(frame: CGRect) {
         super.init(frame: CGRect(x: -1000, y: -1000, width: 10, height: 10))
@@ -972,15 +982,81 @@ final class KeyCatcher: UITextField, UITextFieldDelegate {
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
 
-    @objc private func changed() {
-        guard markedTextRange == nil, let s = text, !s.isEmpty else { return }
+    /// 清空本地缓冲区：只在键盘收起或重新打开前调，不在打字、语音听写过程中调
+    func reset() {
+        resetting = true
+        synced = ""
         text = ""
-        MainActor.assumeIsolated { canvas?.screen?.typeText(s) }
+        resetting = false
     }
 
-    /// 框里空着时按删除：发退格
+    @objc private func changed() { sync() }
+
+    override func unmarkText() {
+        super.unmarkText()
+        sync()
+    }
+
+    override func insertDictationResult(_ dictationResult: [UIDictationPhrase]) {
+        super.insertDictationResult(dictationResult)
+        sync()
+    }
+
+    func textFieldDidChangeSelection(_ textField: UITextField) {
+        sync()
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        sync()
+        reset()
+    }
+
+    /// 把框里已确认的文字同步给被控端：算出和 synced 的最长公共前缀，先补退格再发新字
+    private func sync() {
+        guard !resetting else { return }
+        let target: String
+        if let marked = markedTextRange, !marked.isEmpty {
+            // 拼音组字或语音候选中：只看 marked 之前已经确定的部分
+            let before = textRange(from: beginningOfDocument, to: marked.start).flatMap { text(in: $0) } ?? ""
+            let clean = before.replacingOccurrences(of: "\u{FFFC}", with: "")
+            // 还在末尾拼字、或输入法把刚发出的末尾回标成候选时先按兵不动，免得被控端闪退格
+            if synced.hasPrefix(clean) { return }
+            target = clean
+        } else {
+            target = (text ?? "").replacingOccurrences(of: "\u{FFFC}", with: "")
+        }
+        guard target != synced else { return }
+        let oldChars = Array(synced)
+        let newChars = Array(target)
+        var common = 0
+        while common < oldChars.count && common < newChars.count && oldChars[common] == newChars[common] {
+            common += 1
+        }
+        let deletes = oldChars.count - common
+        let added = common < newChars.count ? String(newChars[common...]) : ""
+        synced = target
+        MainActor.assumeIsolated {
+            guard let screen = canvas?.screen else { return }
+            if deletes > 0 {
+                // 纯删除带上粘住的修饰键（比如 ⌘+退格）；语音纠错替换不消耗修饰键
+                for _ in 0..<deletes {
+                    if added.isEmpty { screen.tapKey("Backspace") } else { screen.shortcut([], "Backspace") }
+                }
+            }
+            if !added.isEmpty {
+                screen.typeText(added)
+            }
+        }
+    }
+
+    /// 框里空着（或光标在最开头、删不动框里的字）时按删除：发退格给被控端
     override func deleteBackward() {
-        if (text ?? "").isEmpty {
+        let atStart: Bool = {
+            if (text ?? "").isEmpty { return true }
+            guard let sel = selectedTextRange, sel.isEmpty else { return false }
+            return compare(sel.start, to: beginningOfDocument) == .orderedSame
+        }()
+        if markedTextRange == nil && atStart {
             MainActor.assumeIsolated { canvas?.screen?.tapKey("Backspace") }
         }
         super.deleteBackward()

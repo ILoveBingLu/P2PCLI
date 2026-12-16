@@ -9,7 +9,9 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.text.Editable
 import android.text.InputType
+import android.text.Selection
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -545,39 +547,142 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
     override fun onCheckIsTextEditor() = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        // 普通文字框（中文输入法能用），不要联想、自动更正，也不要全屏的输入界面
+        // 普通文字框（中文输入法、语音输入都能用），不要联想、自动更正，也不要全屏的输入界面
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
+        outAttrs.initialSelStart = 0
+        outAttrs.initialSelEnd = 0
         return object : BaseInputConnection(this, true) {
-            /** 选好的字发过去，框里清空；拼音还在组字（composing）时不发 */
-            private fun flush() {
+            /**
+             * 已经同步发给被控端的文字。
+             * 输入/语音过程中绝不调用 editable.clear()（清掉文本和 Selection 会让键盘的语音输入立刻中断），
+             * 而是保留 editable 让输入法连续追加、修正，再和 synced 做增量对比发退格 + 新字。
+             */
+            private var synced = ""
+            private var batchDepth = 0
+            /** 删除超出本地 editable 开头时，还要补发给被控端的退格次数 */
+            private var extraBackspaces = 0
+            private var lastSelStart = 0
+            private var lastSelEnd = 0
+            private var lastCompStart = -1
+            private var lastCompEnd = -1
+
+            private fun reportSelection(ed: Editable, cs: Int, ce: Int) {
+                val ss = Selection.getSelectionStart(ed)
+                val se = Selection.getSelectionEnd(ed)
+                if (ss != lastSelStart || se != lastSelEnd || cs != lastCompStart || ce != lastCompEnd) {
+                    lastSelStart = ss
+                    lastSelEnd = se
+                    lastCompStart = cs
+                    lastCompEnd = ce
+                    imm.updateSelection(this@ScreenCanvas, ss, se, cs, ce)
+                }
+            }
+
+            private fun sync() {
                 val ed = editable ?: return
-                if (getComposingSpanStart(ed) >= 0) return
-                val text = ed.toString()
-                ed.clear()
-                if (text.isNotEmpty()) sendText(text)
+                val cs = getComposingSpanStart(ed)
+                val ce = getComposingSpanEnd(ed)
+                reportSelection(ed, cs, ce)
+                val target = if (cs >= 0 && ce > cs) {
+                    val before = ed.subSequence(0, cs.coerceAtMost(ed.length)).toString()
+                    // 还在末尾拼字、或输入法只是把已发出的末尾回标成候选：先不动已发出的字，避免闪烁
+                    if (synced.startsWith(before) && extraBackspaces == 0) return
+                    before
+                } else {
+                    ed.toString()
+                }
+                val (deletes, added) = diffText(synced, target)
+                val totalDeletes = deletes + extraBackspaces
+                extraBackspaces = 0
+                synced = target
+                if (totalDeletes > 0) {
+                    // 纯删除带上粘住的修饰键（支持 Ctrl/Alt+退格）；语音纠错替换不消耗修饰键
+                    repeat(totalDeletes) { screen.tapKey("Backspace", useModifiers = added.isEmpty()) }
+                }
+                if (added.isNotEmpty()) sendText(added)
+            }
+
+            override fun beginBatchEdit(): Boolean {
+                batchDepth++
+                return super.beginBatchEdit()
+            }
+
+            override fun endBatchEdit(): Boolean {
+                val res = super.endBatchEdit()
+                if (batchDepth > 0) batchDepth--
+                if (batchDepth == 0) sync()
+                return res
             }
 
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                super.commitText(text, newCursorPosition)
-                flush()
-                return true
+                val ok = super.commitText(text, newCursorPosition)
+                if (batchDepth == 0) sync()
+                return ok
+            }
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val ok = super.setComposingText(text, newCursorPosition)
+                if (batchDepth == 0) sync()
+                return ok
+            }
+
+            override fun setComposingRegion(start: Int, end: Int): Boolean {
+                val ok = super.setComposingRegion(start, end)
+                if (batchDepth == 0) sync()
+                return ok
             }
 
             override fun finishComposingText(): Boolean {
-                super.finishComposingText()
-                flush()
-                return true
+                val ok = super.finishComposingText()
+                if (batchDepth == 0) sync()
+                return ok
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                // 框里空着时按删除：发退格
-                if (editable.isNullOrEmpty()) repeat(beforeLength) { screen.tapKey("Backspace") }
-                return super.deleteSurroundingText(beforeLength, afterLength)
+                val ed = editable
+                if (ed != null && beforeLength > 0) {
+                    val ss = Selection.getSelectionStart(ed).coerceAtLeast(0)
+                    val se = Selection.getSelectionEnd(ed).coerceAtLeast(0)
+                    val avail = min(ss, se)
+                    if (beforeLength > avail) extraBackspaces += beforeLength - avail
+                }
+                val ok = super.deleteSurroundingText(beforeLength, afterLength)
+                if (batchDepth == 0) sync()
+                return ok
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                val ed = editable
+                if (ed != null && beforeLength > 0) {
+                    val ss = Selection.getSelectionStart(ed).coerceAtLeast(0)
+                    val se = Selection.getSelectionEnd(ed).coerceAtLeast(0)
+                    val avail = Character.codePointCount(ed, 0, min(ss, se))
+                    if (beforeLength > avail) extraBackspaces += beforeLength - avail
+                }
+                val ok = super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+                if (batchDepth == 0) sync()
+                return ok
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN) onKeyDown(event.keyCode, event)
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    // 软键盘退格走 sendKeyEvent 时，顺带删本地 editable 保持和被控端一致
+                    val ed = editable
+                    if (event.keyCode == KeyEvent.KEYCODE_DEL && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && ed != null) {
+                        val ss = Selection.getSelectionStart(ed).coerceAtLeast(0)
+                        val se = Selection.getSelectionEnd(ed).coerceAtLeast(0)
+                        if (ss != se) {
+                            commitText("", 1)
+                            return true
+                        }
+                        if (ss > 0) {
+                            deleteSurroundingTextInCodePoints(1, 0)
+                            return true
+                        }
+                    }
+                    onKeyDown(event.keyCode, event)
+                }
                 return true
             }
 
@@ -586,6 +691,20 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
                 return true
             }
         }
+    }
+
+    /** 计算从 old 变成 new 需要删几个字（按 Unicode 码点计，emoji 算 1 个）再补发哪段文字 */
+    private fun diffText(old: String, new: String): Pair<Int, String> {
+        var i = 0
+        val limit = min(old.length, new.length)
+        while (i < limit) {
+            val cp1 = Character.codePointAt(old, i)
+            val cp2 = Character.codePointAt(new, i)
+            if (cp1 != cp2) break
+            i += Character.charCount(cp1)
+        }
+        val deletes = Character.codePointCount(old, i, old.length)
+        return deletes to new.substring(i)
     }
 
     /** 输入法给的一段字：换行单独按回车，其余整段打过去 */
