@@ -2772,5 +2772,8 @@
   "正在上传…": "Uploading…",
   "干完了": "Finished",
   "AI 等你确认或干完了，手机在后台也会收到通知，灵动岛和锁屏上能看到它干到哪了。": "When the AI needs your confirmation or finishes, you'll get a notification even in the background, and can follow its progress in the Dynamic Island and on the Lock Screen.",
-  "AI 等你确认或干完了，手机在后台也会收到通知，锁屏和状态栏的实况窗上能看到它干到哪了。": "When the AI needs your confirmation or finishes, you get a notification even with the app in the background, and the Live View on the lock screen and status bar shows how far it has got."
+  "AI 等你确认或干完了，手机在后台也会收到通知，锁屏和状态栏的实况窗上能看到它干到哪了。": "When the AI needs your confirmation or finishes, you get a notification even with the app in the background, and the Live View on the lock screen and status bar shows how far it has got.",
+  "连接方式": "Connection",
+  "当前目录": "Directory",
+  "查看连接状态": "View connection status"
 }

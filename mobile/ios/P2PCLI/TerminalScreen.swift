@@ -25,6 +25,8 @@ struct TerminalScreen: View {
     @State private var barsHeight: CGFloat = 100
     /// 正在起备注的会话
     @State private var renaming: SessionView?
+    /// 点击标题栏展开当前连接状态弹窗
+    @State private var showStatus = false
     @FocusState private var draftFocused: Bool
 
     enum Panel: String, Identifiable {
@@ -42,12 +44,26 @@ struct TerminalScreen: View {
 
     private func content(_ term: RemoteTerminal) -> some View {
         let list = core.sessions[term.endpointId]?.list ?? []
-        let agent = term.state == .open ? list.first { $0.id == term.sessionId }?.agent : nil
+        let currentSession = list.first { $0.id == term.sessionId }
+        let agent = term.state == .open ? currentSession?.agent : nil
         let title = term.sessionId.flatMap { Format.sessionTitles(list)[$0] } ?? t("新终端")
         let live = term.state == .open
         let path = core.conns[term.endpointId]?.path
         var subtitle = core.deviceName(term.endpointId)
         if !live { subtitle += " · " + t("已断开") } else if let path { subtitle += " · " + Format.path(path) }
+        let statusColor: Color = {
+            switch term.state {
+            case .closed: return Hero.danger
+            case .opening: return Hero.muted
+            case .open:
+                guard let path else { return Hero.muted }
+                switch path.kind {
+                case .relay: return Hero.warning
+                case .unknown: return Hero.muted
+                case .ipv6, .ipv4, .local: return Hero.success
+                }
+            }
+        }()
 
         // 半折时键盘高到会挡住按键条（下半屏太矮）：按键条贴着键盘顶上，终端让出这么多
         let keyboardOverlap = keyboardTop.map { max(0, page.maxY - $0) } ?? 0
@@ -114,7 +130,41 @@ struct TerminalScreen: View {
         .background(Hero.terminal.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .heroSubtitle(subtitle)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Button { showStatus = true } label: {
+                    VStack(spacing: 1) {
+                        HStack(spacing: 4) {
+                            Text(title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Hero.foreground)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Hero.muted)
+                        }
+                        HStack(spacing: 4) {
+                            Dot(color: statusColor, size: 6)
+                            Text(subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(Hero.muted)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityValue(subtitle)
+                .accessibilityHint(t("查看连接状态"))
+                .popover(isPresented: $showStatus, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+                    ConnectionStatusPopover(term: term, session: currentSession, title: title, statusColor: statusColor) {
+                        showStatus = false
+                    }
+                    .presentationCompactAdaptation(.popover)
+                }
+            }
+        }
         .heroToolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { panel = .switcher } label: { lucideLabel(t("开着的终端"), "square-terminal") }
@@ -153,6 +203,7 @@ struct TerminalScreen: View {
     private func terminalArea(_ term: RemoteTerminal) -> some View {
         ZStack {
             TerminalHost(term: term)
+                .transaction { $0.animation = nil }
             switch term.state {
             case .opening:
                 HStack(spacing: 10) {
@@ -197,7 +248,14 @@ struct TerminalScreen: View {
         if live {
             AgentBar(term: term, session: sessions(term).first { $0.id == term.sessionId }) { panel = .dir }
             KeyBar(term: term, composing: composing, keyboardUp: keyboardUp,
-                   onCompose: { composing.toggle() },
+                   onCompose: {
+                       if composing {
+                           draftFocused = false
+                           composing = false
+                       } else {
+                           composing = true
+                       }
+                   },
                    onHideKeyboard: hideKeyboard,
                    onMore: { panel = .keys })
         }
@@ -468,6 +526,133 @@ private struct KeysPanel: View {
             }
         }
         .heroSheetVerticalBars()
+    }
+}
+
+/// 点击终端标题栏弹出的连接状态浮窗：显示完整设备名、连接方式、延迟、设备码、会话与目录
+private struct ConnectionStatusPopover: View {
+    @Environment(Core.self) private var core
+    let term: RemoteTerminal
+    let session: SessionView?
+    let title: String
+    let statusColor: Color
+    let onClose: () -> Void
+
+    var body: some View {
+        let conn = core.conns[term.endpointId]
+        let device = core.device(term.endpointId)
+        let platform = device?.platform ?? conn?.platform ?? ""
+        let live = term.state == .open
+        let path = conn?.path
+        let code = conn?.code ?? device?.code
+        let dir = Format.shortPath(session?.currentPath)
+        let statusText: String = switch term.state {
+        case .opening: t("连接中")
+        case .open: t("已连接")
+        case .closed: term.exited ? t("这个终端已经结束") : t("已断开")
+        }
+        let pathKindText: String? = path.map { p in
+            switch p.kind {
+            case .ipv6: t("IPv6 直连")
+            case .ipv4: t("IPv4 直连")
+            case .relay: t("中继")
+            case .local: t("本机")
+            case .unknown: t("连接中")
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                PlatformTile(platform: platform, connected: live, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(core.deviceName(term.endpointId))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Hero.foreground)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 5) {
+                        Dot(color: statusColor, size: 7)
+                        Text(statusText)
+                            .font(.caption)
+                            .foregroundStyle(statusColor)
+                        if !platform.isEmpty {
+                            Text("· " + PlatformTile.label(platform))
+                                .font(.caption)
+                                .foregroundStyle(Hero.muted)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                if live, let pathKindText {
+                    row(t("连接方式")) {
+                        Text(pathKindText)
+                            .foregroundStyle(path?.kind == .relay ? Hero.warning : (path?.kind == .unknown ? Hero.muted : Hero.success))
+                    }
+                }
+                if live, let rtt = path?.rttMs {
+                    row(t("延迟")) {
+                        Text("\(rtt) ms").monospacedDigit().foregroundStyle(Hero.foreground)
+                    }
+                }
+                if let code, !code.isEmpty {
+                    row(t("设备码")) {
+                        Text(code).font(.system(size: 13, design: .monospaced)).foregroundStyle(Hero.foreground)
+                    }
+                }
+                row(t("会话")) {
+                    HStack(spacing: 6) {
+                        Text(title).foregroundStyle(Hero.foreground).lineLimit(1)
+                        if let agent = session?.agent, live {
+                            AgentStateLabel(agent: agent, size: 11)
+                        }
+                    }
+                }
+                if !dir.isEmpty {
+                    row(t("当前目录")) {
+                        Text(dir)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(Hero.muted)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
+                if term.state == .closed, let note = term.note {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(Hero.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if term.state == .closed {
+                Button {
+                    onClose()
+                    core.reopen(term)
+                } label: {
+                    Text(term.exited ? t("新建终端") : t("重新连接")).frame(maxWidth: .infinity)
+                }
+                .heroProminent()
+                .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .frame(width: 276)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func row<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(Hero.muted)
+            Spacer(minLength: 4)
+            value()
+                .font(.caption.weight(.medium))
+        }
     }
 }
 
