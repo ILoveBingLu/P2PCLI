@@ -8,7 +8,7 @@ import { t } from '../common/I18n';
 import { AgentView, ApprovalChoice, SessionView } from '../common/Model';
 import { pathText, sessionTitles } from '../common/Format';
 import { AgentStateLabel, SessionTile } from '../common/Widgets';
-import { AgentBar, AgentControls, DirPicker } from './AgentBar';
+import { AgentBar, AgentSettings, DirPicker } from './AgentBar';
 import { barGlass, GlassButton, sheetBackground } from '../common/Glass';
 
 /** 网页（终端）发回来的消息 */
@@ -32,7 +32,7 @@ class KeyItem {
   }
 }
 
-/** 一个远程终端：上面是终端（ArkWeb 里的 xterm.js），下面是 AI 的确认选项、输入栏（带上传和切模型）、按键条 */
+/** 一个远程终端：上面是终端（ArkWeb 里的 xterm.js），下面是 AI 的确认选项、输入栏（带上传和切模型的小按钮）、按键条 */
 @ComponentV2
 export struct TerminalPage {
   @Param @Require termKey: number;
@@ -348,16 +348,19 @@ export struct TerminalPage {
   }
 
   /**
-   * 输入栏：一个圆角框，上面打字，下面一排是“+”（传照片、文件到对方电脑，传完路径填进来）
-   * 和 AI 的模型、思考强度、权限（跑着能切的 AI 时才有）。发送键在框右边
+   * 输入栏，打一行字时整个就一行：左边“+”（传照片、文件到对方电脑，传完路径填进来），中间圆角框里打字，
+   * 跑着能切的 AI 时框里右下角一个小按钮（模型、思考强度、权限合在一起），右边发送键
    */
   @Builder
   composeBar() {
     Row({ space: 8 }) {
-      Column() {
+      this.uploadButton()
+      // 文字和小按钮并排，字不会跑到按钮底下；字多了框变高，按钮留在右下角
+      Row() {
         TextArea({ placeholder: this.agent() !== null ? t('发给 {{name}}', ['name', this.agent()?.name ?? ''])
           : t('输入命令，发送后自动回车'), text: this.term()?.draft ?? '' })
-          .width('100%').constraintSize({ maxHeight: 120 }).backgroundColor(Color.Transparent)
+          .layoutWeight(1).constraintSize({ minHeight: 44, maxHeight: 120 }).backgroundColor(Color.Transparent)
+          .padding({ left: 14, right: (this.agent()?.controls.length ?? 0) > 0 ? 6 : 14, top: 11, bottom: 11 })
           .fontColor(Hero.foreground)
           .onChange((v: string) => {
             const term = this.term();
@@ -365,17 +368,13 @@ export struct TerminalPage {
               term.draft = v;
             }
           })
-        Row({ space: 6 }) {
-          this.uploadButton()
-          if ((this.agent()?.controls.length ?? 0) > 0) {
-            Column() {
-              AgentControls({ term: this.term() as TermModel, agent: this.agent() as AgentView })
-            }.layoutWeight(1)
-          }
+        if ((this.agent()?.controls.length ?? 0) > 0) {
+          AgentSettings({ term: this.term() as TermModel, agent: this.agent() as AgentView })
+            .margin({ right: 7, bottom: 7 })
         }
-        .width('100%').padding({ left: 6, right: 6, bottom: 6 })
       }
-      .layoutWeight(1).backgroundColor(Hero.surface).borderRadius(21)
+      .layoutWeight(1).alignItems(VerticalAlign.Bottom).constraintSize({ minHeight: 44 })
+      .backgroundColor(Hero.surface).borderRadius(22)
       Button() {
         Image($r('app.media.lucide_send_horizontal')).width(20).height(20)
       }
@@ -387,17 +386,17 @@ export struct TerminalPage {
     .alignItems(VerticalAlign.Bottom).padding({ left: 8, right: 8, top: 8 })
   }
 
-  /** 输入栏左下角的“+”：选照片还是文件；正在传时转圈 */
+  /** 输入栏左边的“+”：和一行字的输入框一样高，选照片还是文件；正在传时转圈 */
   @Builder
   uploadButton() {
     Button({ type: ButtonType.Circle, stateEffect: true }) {
       if ((this.term()?.uploading ?? null) !== null) {
-        LoadingProgress().width(18).height(18).color(Hero.accent)
+        LoadingProgress().width(20).height(20).color(Hero.accent)
       } else {
-        Image($r('app.media.lucide_plus')).width(18).height(18)
+        Image($r('app.media.lucide_plus')).width(20).height(20)
       }
     }
-    .width(30).height(30)
+    .width(44).height(44)
     .enabled(this.term() !== undefined && (this.term()?.uploading ?? null) === null)
     .accessibilityText((this.term()?.uploading ?? null) !== null ? t('正在上传…') : t('上传文件'))
     .bindMenu([

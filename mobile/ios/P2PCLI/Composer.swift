@@ -2,11 +2,12 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 输入栏左下角的“+”：选照片或文件发到这个终端所在的电脑，传完把对方电脑上的路径填进输入框
-/// （和桌面把文件拖进终端一样）。正在传时转圈
+/// 输入栏最左边、框外的“+”圆钮：选照片或文件发到这个终端所在的电脑，传完把对方电脑上的路径填进输入框
+/// （和桌面把文件拖进终端一样）。正在传时转圈。和一行字时的输入框一样高
 struct UploadButton: View {
     @Environment(Core.self) private var core
     let term: RemoteTerminal
+    var size: CGFloat = 42
     @State private var pickingPhotos = false
     @State private var pickingFiles = false
     @State private var photos: [PhotosPickerItem] = []
@@ -21,8 +22,9 @@ struct UploadButton: View {
                 if busy { ProgressView().controlSize(.small) } else { Icon("plus", size: 18) }
             }
             .foregroundStyle(Hero.foreground)
-            .frame(width: 30, height: 30)
-            .background(Hero.foreground.opacity(0.08), in: Circle())
+            .frame(width: size, height: size)
+            // 在框外，和输入框、发送钮一样是玻璃（正方形上的胶囊就是圆）
+            .heroCapsuleGlass(interactive: true)
             .contentShape(Circle())
         }
         .menuOrder(.fixed)
@@ -42,6 +44,90 @@ struct UploadButton: View {
             case .success(let urls): core.uploadToComposer(term, files: urls)
             case .failure(let error): core.notify(t("上传失败：{{error}}", ["error": errorText(error)]))
             }
+        }
+    }
+}
+
+/// 输入框里右下角的小按钮：模型、思考强度、权限合成一个，显示滑杆图标加当前模型（没有模型就显示第一项的值），
+/// 点开一个菜单，每项一节：有选项的直接勾选切换；没选项的打开 AI 自己的选择框；现在切不了的变灰，节尾说原因
+struct AgentSettingsButton: View {
+    @Environment(Core.self) private var core
+    let term: RemoteTerminal
+    let controls: [AgentControlView]
+    /// 正在切哪一项（model、effort、mode）：按钮转圈，切完之前菜单里都不让点
+    @State private var switching: String?
+
+    var body: some View {
+        Menu {
+            ForEach(controls, id: \.what) { c in section(c) }
+        } label: {
+            HStack(spacing: 5) {
+                if switching != nil {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Icon("sliders-horizontal", size: 14).foregroundStyle(Hero.muted)
+                }
+                Text(summary).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
+            }
+            .foregroundStyle(Hero.foreground)
+            .padding(.horizontal, 10)
+            // 按字的长短取宽，最宽 90，放不下的字尾巴用省略号
+            .frame(maxWidth: 90)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(height: 30)
+            // 输入框本身是玻璃，里面的小按钮只垫一层淡底，不再叠玻璃
+            .background(Hero.foreground.opacity(0.08), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .menuOrder(.fixed)
+        .buttonStyle(.plain)
+        .accessibilityLabel(controls.map { t($0.title) }.joined(separator: ", "))
+        .accessibilityValue(summary)
+    }
+
+    /// 按钮上的字：当前模型；没有模型这一项就用第一项有值的；都没值就是第一项的名字
+    private var summary: String {
+        if let v = controls.first(where: { $0.what == "model" })?.value { return t(v) }
+        if let v = controls.lazy.compactMap(\.value).first { return t(v) }
+        return controls.first.map { t($0.title) } ?? ""
+    }
+
+    /// 菜单里的一节：标题是这一项的名字；切不了时选项变灰，节尾写原因，否则节尾写说明
+    @ViewBuilder
+    private func section(_ c: AgentControlView) -> some View {
+        let off = c.disabled || switching != nil
+        Section(t(c.title)) {
+            if !c.choices.isEmpty {
+                ForEach(c.choices, id: \.id) { choice in
+                    // 菜单里的开关画成对勾；第二行字是说明
+                    Toggle(isOn: Binding(get: { c.current == choice.id }, set: { _ in pick(c, choice) })) {
+                        Text(t(choice.label))
+                        if let hint = choice.hint { Text(t(hint)) }
+                    }
+                    .disabled(off)
+                }
+            } else if let picker = c.picker {
+                Button { core.openAgentPicker(term, picker) } label: {
+                    Text(t(c.title))
+                    if let value = c.value { Text(t(value)) }
+                }
+                .disabled(off)
+            }
+            // 系统菜单不画节尾，原因、说明放成这一节最后一行灰字
+            if c.disabled, let reason = c.reason {
+                Text(t(reason))
+            } else if let note = c.note {
+                Text(t(note))
+            }
+        }
+    }
+
+    private func pick(_ c: AgentControlView, _ choice: AgentChoiceView) {
+        guard switching == nil, !c.disabled, c.current != choice.id else { return }
+        switching = c.what
+        Task {
+            await core.switchAgent(term, c, to: choice)
+            switching = nil
         }
     }
 }

@@ -174,112 +174,133 @@ function controlIcon(name: string): Resource {
 }
 
 /**
- * 输入栏底下那一排（跑着 AI 时，在“+”右边）：模型、思考强度、权限，和桌面输入框里那一排一样。
- * 小按钮，放不下左右滑。有选项的点开面板直接切；没选项的打开 AI 自己的选择框；切不了的变灰，点了说原因
+ * 输入框里右下角的一个小按钮（跑着能切的 AI 时才有）：模型、思考强度、权限合在一起，按钮上只写当前模型。
+ * 点开一个面板，每项一段：有选项的直接点着切；没选项的打开 AI 自己的选择框；切不了的变灰，写着原因
  */
 @ComponentV2
-export struct AgentControls {
+export struct AgentSettings {
   @Param @Require term: TermModel;
   @Param @Require agent: AgentView;
   @Local core: Core = Core.shared;
-  /** 面板开着的是哪一项（model、effort、mode） */
-  @Local menuWhat: string = '';
   @Local showMenu: boolean = false;
 
-  /** 面板里的那一项：每次按最新的会话列表取，切完了对勾跟着动 */
-  menuControl(): AgentControlView | null {
-    return this.agent.controls.find((c: AgentControlView) => c.what === this.menuWhat) ?? null;
+  /** 按钮上的字：模型的当前值；没有就是第一项有值的；都没有就写第一项的标题 */
+  summary(): string {
+    const controls = this.agent.controls;
+    const model = controls.find((c: AgentControlView) => c.what === 'model' && c.value !== null);
+    if (model !== undefined) {
+      return tr(model.value ?? '');
+    }
+    const valued = controls.find((c: AgentControlView) => c.value !== null);
+    if (valued !== undefined) {
+      return tr(valued.value ?? '');
+    }
+    return controls.length > 0 ? tr(controls[0].title) : '';
   }
 
-  tap(c: AgentControlView): void {
-    if (this.term.switching !== null) {
-      return;
-    }
-    if (c.disabled) {
-      if (c.reason !== null) {
-        this.core.notify(t(c.reason));
-      }
-      return;
-    }
-    if (c.choices.length > 0) {
-      this.menuWhat = c.what;
-      this.showMenu = true;
-    } else if (c.picker !== null) {
-      this.core.openAgentPicker(this.term, c.picker);
-    }
+  /** 切换中、切不了的项不能点 */
+  usable(c: AgentControlView): boolean {
+    return !c.disabled && this.term.switching === null;
   }
 
-  choose(choice: AgentChoiceView): void {
-    const c = this.menuControl();
+  choose(c: AgentControlView, choice: AgentChoiceView): void {
+    if (!this.usable(c)) {
+      return;
+    }
     this.showMenu = false;
-    if (c === null || c.current === choice.id) {
+    if (c.current === choice.id) {
       return;
     }
     this.core.switchAgent(this.term, c.what, choice.id);
   }
 
+  openPicker(c: AgentControlView): void {
+    if (!this.usable(c) || c.picker === null) {
+      return;
+    }
+    this.showMenu = false;
+    this.core.openAgentPicker(this.term, c.picker);
+  }
+
   build() {
-    Scroll() {
-      Row({ space: 6 }) {
-        ForEach(this.agent.controls, (c: AgentControlView) => {
-          Button({ type: ButtonType.Capsule, stateEffect: true }) {
-            Row({ space: 4 }) {
-              if (this.term.switching === c.what) {
-                LoadingProgress().width(13).height(13).color(Hero.accent)
-              } else {
-                Image(controlIcon(c.icon)).width(13).height(13)
-              }
-              Text(t(c.value ?? c.title)).fontSize(12).fontColor(Hero.foreground).maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 120 })
-              if (c.choices.length > 0) {
-                Image($r('app.media.lucide_chevrons_up_down_muted')).width(11).height(11)
-              }
-            }
-          }
-          .height(30).padding({ left: 10, right: 10 })
-          .attributeModifier(new GlassButton())
-          .opacity(c.disabled || (this.term.switching !== null && this.term.switching !== c.what) ? 0.45 : 1)
-          .accessibilityText(t(c.title))
-          .onClick(() => this.tap(c))
-        // 键带上当前值：切完了按钮上的字跟着换
-        }, (c: AgentControlView) => `${c.what}|${c.value ?? ''}|${c.current ?? ''}|${c.disabled}|${c.picker ?? ''}`)
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Row({ space: 4 }) {
+        if (this.term.switching !== null) {
+          LoadingProgress().width(14).height(14).color(Hero.accent)
+        } else {
+          Image($r('app.media.lucide_sliders_horizontal')).width(14).height(14)
+        }
+        Text(this.summary()).fontSize(12).fontColor(Hero.foreground).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 90 })
       }
     }
-    .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Off)
-    .width('100%')
+    .height(30).padding({ left: 9, right: 10 })
+    .attributeModifier(new GlassButton())
+    .accessibilityText(this.agent.controls.map((c: AgentControlView) => tr(c.title)).join('、'))
+    .onClick(() => {
+      this.showMenu = true;
+    })
     .bindSheet(this.showMenu!!, this.menuSheet(), {
       height: SheetSize.FIT_CONTENT,
       backgroundColor: sheetBackground(),
-      title: { title: t(this.menuControl()?.title ?? '') }
+      title: { title: this.agent.name }
     })
   }
 
-  /** 一项的所有档：当前那档打勾，下面一行小字是说明 */
+  /** 每项一段：标题，下面是各档（当前那档打勾、底下一行小字说明），最后一行小字说切了影响到哪儿 */
   @Builder
   menuSheet() {
-    Column({ space: 2 }) {
-      ForEach(this.menuControl()?.choices ?? [], (choice: AgentChoiceView) => {
-        Row({ space: 12 }) {
+    Scroll() {
+      Column({ space: 14 }) {
+        ForEach(this.agent.controls, (c: AgentControlView) => {
           Column({ space: 2 }) {
-            Text(t(choice.label)).fontSize(16).fontColor(Hero.foreground)
-            if (choice.hint !== null) {
-              Text(t(choice.hint)).fontSize(12).fontColor(Hero.muted)
+            Row({ space: 6 }) {
+              Image(controlIcon(c.icon)).width(14).height(14)
+              Text(tr(c.title)).fontSize(13).fontWeight(FontWeight.Medium).fontColor(Hero.muted)
             }
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (this.menuControl()?.current === choice.id) {
-            Image($r('app.media.lucide_check_accent')).width(18).height(18)
+            .width('100%').padding({ left: 14, right: 14, bottom: 4 })
+            if (c.choices.length > 0) {
+              ForEach(c.choices, (choice: AgentChoiceView) => {
+                Row({ space: 12 }) {
+                  Column({ space: 2 }) {
+                    Text(tr(choice.label)).fontSize(16).fontColor(Hero.foreground)
+                    if (choice.hint !== null) {
+                      Text(tr(choice.hint)).fontSize(12).fontColor(Hero.muted)
+                    }
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  if (c.current === choice.id) {
+                    Image($r('app.media.lucide_check_accent')).width(18).height(18)
+                  }
+                }
+                .width('100%').padding({ left: 14, right: 14, top: 11, bottom: 11 })
+                .opacity(this.usable(c) ? 1 : 0.45)
+                .onClick(() => this.choose(c, choice))
+              }, (choice: AgentChoiceView) => choice.id + (c.current === choice.id ? '|on' : ''))
+            } else if (c.picker !== null) {
+              Row({ space: 12 }) {
+                Text(tr(c.value ?? c.title)).fontSize(16).fontColor(Hero.foreground).layoutWeight(1)
+                Image($r('app.media.lucide_square_arrow_out_up_right_muted')).width(16).height(16)
+              }
+              .width('100%').padding({ left: 14, right: 14, top: 11, bottom: 11 })
+              .opacity(this.usable(c) ? 1 : 0.45)
+              .onClick(() => this.openPicker(c))
+            }
+            if (c.disabled && c.reason !== null) {
+              Text(tr(c.reason ?? '')).fontSize(12).fontColor(Hero.muted).width('100%')
+                .padding({ left: 14, right: 14, top: 4 })
+            }
+            if (c.note !== null) {
+              Text(tr(c.note ?? '')).fontSize(12).fontColor(Hero.muted).width('100%')
+                .padding({ left: 14, right: 14, top: 4 })
+            }
           }
-        }
-        .width('100%').padding({ left: 14, right: 14, top: 11, bottom: 11 })
-        .onClick(() => this.choose(choice))
-      }, (choice: AgentChoiceView) => choice.id + (this.menuControl()?.current === choice.id ? '|on' : ''))
-      if (this.menuControl()?.note) {
-        Text(t(this.menuControl()?.note ?? '')).fontSize(12).fontColor(Hero.muted).width('100%')
-          .padding({ left: 14, right: 14, top: 8 })
+          .width('100%')
+        // 键带上当前值：切完了对勾、可不可点跟着换
+        }, (c: AgentControlView) => `${c.what}|${c.value ?? ''}|${c.current ?? ''}|${c.disabled}|${c.reason ?? ''}|${c.picker ?? ''}|${c.note ?? ''}`)
       }
+      .padding({ left: 6, right: 6, bottom: 24 })
     }
-    .padding({ left: 6, right: 6, bottom: 24 })
+    .scrollBar(BarState.Off)
   }
 }
 

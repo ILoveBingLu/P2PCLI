@@ -262,27 +262,29 @@ struct TerminalScreen: View {
     }
 
     /// 输入栏：打一段字（可以用输入法）一次发出去，发完自动回车。
-    /// 一个圆角玻璃框：上面是字，下面一排是“+”（上传照片、文件）和这个会话里 AI 的模型、思考强度、权限（和桌面输入框一样）；
+    /// 一行排开，一行字时总高就是一行输入框的高：左边框外是“+”圆钮（上传照片、文件），中间是圆角玻璃输入框，
+    /// 这个会话里在跑 AI 时框里右下角有一个小按钮，点开切模型、思考强度、权限（字变多它也贴着底）；
     /// 发送圆钮在框外右边，贴着底
     private func composer(_ term: RemoteTerminal, agent: AgentView?) -> some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
+        let controls = agent?.controls ?? []
+        return HStack(alignment: .bottom, spacing: 8) {
+            UploadButton(term: term, size: Self.composerHeight)
+            HStack(alignment: .bottom, spacing: 4) {
                 TextField(agent.map { t("发给 {{name}}", ["name": $0.name]) } ?? t("输入命令，发送后自动回车"),
                           text: $draft, axis: .vertical)
                     .lineLimit(1...5)
                     .focused($draftFocused)
                     .submitLabel(.send)
                     .onSubmit { send(term, agent: agent) }
-                    .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 4)
-                HStack(spacing: 6) {
-                    UploadButton(term: term)
-                    if let agent, !agent.controls.isEmpty {
-                        AgentChips(term: term, controls: agent.controls)
-                    }
-                    Spacer(minLength: 0)
+                    .padding(.leading, 14).padding(.trailing, controls.isEmpty ? 14 : 0).padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !controls.isEmpty {
+                    // 按钮 30 高，上下各留 6，正好和一行字时的输入框一样高
+                    AgentSettingsButton(term: term, controls: controls)
+                        .padding(.trailing, 6).padding(.bottom, 6)
                 }
-                .padding(.horizontal, 6).padding(.bottom, 6)
             }
+            .frame(minHeight: Self.composerHeight)
             .heroGlass(cornerRadius: Self.composerHeight / 2)
             // 圆钮和一行字时的输入框一样高。系统的按钮样式会按 controlSize 自己加边距，高度对不齐，所以自己画：
             // iOS 26 以上是带颜色的液态玻璃，旧系统是实心的圆钮；没字时变灰

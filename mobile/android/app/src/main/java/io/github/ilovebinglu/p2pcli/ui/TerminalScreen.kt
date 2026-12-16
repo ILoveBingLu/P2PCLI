@@ -12,7 +12,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -260,33 +259,27 @@ fun TerminalScreen(core: Core, key: Int) {
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // 一整个圆角框：上面是输入框，下面一行是“+”（上传文件）和 AI 的模型、思考强度、权限
-                Column(Modifier.weight(1f).clip(RoundedCornerShape(21.dp)).background(Hero.Surface)) {
+                // 一行排下：左边“+”（上传文件），中间输入框（AI 的模型、思考强度、权限合成框里右下角一个小按钮），右边发送
+                Box(
+                    Modifier.size(46.dp).clip(RoundedCornerShape(23.dp)).background(Hero.Surface)
+                        .clickable(enabled = !uploading, onClickLabel = t("上传文件")) { panel = "upload" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (uploading) Spinner(16.dp, Hero.Accent) else Icon(Lucide.Plus, t("上传文件"), Modifier.size(19.dp), tint = Hero.Foreground)
+                }
+                Row(
+                    Modifier.weight(1f).clip(RoundedCornerShape(23.dp)).background(Hero.Surface),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
                     HeroTextField(
                         draft, { draft = it }, agent?.let { t("发给 {{name}}", "name" to it.name) } ?: t("输入命令，发送后自动回车"),
-                        modifier = Modifier.fillMaxWidth(), imeAction = ImeAction.Send, onImeAction = send,
-                        singleLine = false, radius = 21.dp, background = Hero.Surface,
+                        modifier = Modifier.weight(1f), imeAction = ImeAction.Send, onImeAction = send,
+                        singleLine = false, radius = 23.dp, background = Hero.Surface,
                     )
-                    Row(
-                        Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            Modifier.size(30.dp).clip(RoundedCornerShape(15.dp)).background(Hero.Tile)
-                                .clickable(enabled = !uploading, onClickLabel = t("上传文件")) { panel = "upload" },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (uploading) Spinner(14.dp, Hero.Accent) else Icon(Lucide.Plus, t("上传文件"), Modifier.size(17.dp), tint = Hero.Foreground)
-                        }
-                        val controls = agent?.controls.orEmpty()
-                        if (controls.isNotEmpty()) {
-                            Row(
-                                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) { AgentControlChips(core, term, controls) }
-                        }
+                    // 文字变多行时按钮留在右下角，文字不会压到它底下
+                    val controls = agent?.controls.orEmpty()
+                    if (agent != null && controls.isNotEmpty()) {
+                        AgentControlsButton(core, term, agent.name, controls, Modifier.padding(end = 8.dp, bottom = 8.dp))
                     }
                 }
                 Box(

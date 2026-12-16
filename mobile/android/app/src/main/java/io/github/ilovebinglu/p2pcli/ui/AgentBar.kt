@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -36,6 +37,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,7 +54,7 @@ import uniffi.p2pcli_mobile.SessionView
 /**
  * 终端下面一行：最左边是当前工作目录（点开选目录），后面是对方电脑上装了的命令行 AI，点一下在这个会话里启动。
  * 和桌面一样，终端停在空闲的命令提示符、还没在跑 AI 时才能启动；跑着程序时目录只能看不能切。
- * 这个会话里在跑 AI 时整行不显示（模型、思考强度、权限在输入框底下，见 AgentControlChips）
+ * 这个会话里在跑 AI 时整行不显示（模型、思考强度、权限合成输入框里的一个小按钮，见 AgentControlsButton）
  */
 @Composable
 fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir: () -> Unit) {
@@ -133,71 +135,103 @@ fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir:
 }
 
 /**
- * 正在跑的 AI 能切的模型、思考强度、权限：放在输入框底下那一行（“+”的右边），一项一个小按钮，图标加当前值。
- * 调用的那一行负责左右滑。有选项的点开选（和桌面的菜单一样，底下一行说明切了影响到哪儿）；没有选项的打开 AI 自己的选择框。
- * 现在切不了的变灰，点了说原因；正在切的那个转圈，切完之前都不让点
+ * 正在跑的 AI 能切的模型、思考强度、权限：合成输入框里右下角的一个小按钮，滑杆图标加一个简短的当前值（优先显示模型）。
+ * 点开是一个面板，一项一段：有选项的直接选（和桌面的菜单一样，段底下一行说明切了影响到哪儿）；没有选项的那一行打开 AI 自己的选择框。
+ * 现在切不了的那段变灰、写出原因，点了也说原因；正在切的时候按钮转圈，切完之前都不让点
  */
 @Composable
-fun AgentControlChips(core: Core, term: RemoteTerminal, controls: List<AgentControlView>) {
+fun AgentControlsButton(core: Core, term: RemoteTerminal, agentName: String, controls: List<AgentControlView>, modifier: Modifier = Modifier) {
     val switching by core.switching.collectAsStateWithLifecycle()
-    var menuFor by remember { mutableStateOf<String?>(null) }
-
-    controls.forEach { c ->
-        val spinning = switching?.first == term.key && switching?.second == c.what
-        val picker = c.picker
-        Row(
-            Modifier.height(30.dp).alpha(if (c.disabled) 0.45f else 1f).clip(RoundedCornerShape(15.dp)).background(Hero.Tile)
-                .clickable(onClickLabel = tr(c.title)) {
-                    when {
-                        switching != null -> {}
-                        c.disabled -> c.reason?.let { core.notices.tryEmit(tr(it)) }
-                        picker != null -> core.openAgentPicker(term, picker)
-                        c.choices.isNotEmpty() -> menuFor = c.what
-                    }
-                }
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            if (spinning) Spinner(14.dp, Hero.Accent) else Icon(controlIcon(c.icon), null, Modifier.size(14.dp), tint = Hero.Muted)
-            Text(tr(c.value ?: c.title), color = Hero.Foreground, fontSize = 12.sp, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 120.dp))
-        }
+    var open by remember { mutableStateOf(false) }
+    if (controls.isEmpty()) {
+        // 面板开着时 AI 退出了：关掉
+        if (open) LaunchedEffect(Unit) { open = false }
+        return
+    }
+    val spinning = switching?.first == term.key
+    // 按钮上只放一个值：模型的当前值，没有就第一个有值的，再没有就第一项的标题
+    val summary = controls.firstOrNull { it.what == "model" }?.value
+        ?: controls.firstNotNullOfOrNull { it.value }
+        ?: controls.first().title
+    Row(
+        modifier.height(30.dp).clip(RoundedCornerShape(15.dp)).background(Hero.Tile)
+            .clickable(onClickLabel = controls.joinToString("、") { tr(it.title) }) { if (switching == null) open = true }
+            .padding(horizontal = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (spinning) Spinner(14.dp, Hero.Accent) else Icon(Lucide.SlidersHorizontal, null, Modifier.size(14.dp), tint = Hero.Muted)
+        Text(tr(summary), color = Hero.Foreground, fontSize = 12.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 90.dp))
     }
 
-    // 菜单开着时 AI 退出了，或者这一项没了：关掉
-    val open = menuFor?.let { w -> controls.firstOrNull { it.what == w } }
-    if (menuFor != null && open == null) LaunchedEffect(Unit) { menuFor = null }
-    open?.let { c ->
-        HeroSheet(onDismiss = { menuFor = null }, title = tr(c.title)) {
-            c.choices.forEach { choice ->
-                val selected = choice.id == c.current
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(RoundedCornerShape(14.dp))
-                        .background(if (selected) Hero.AccentSoft.copy(alpha = 0.12f) else Color.Transparent)
-                        .clickable {
-                            menuFor = null
-                            when {
-                                selected || switching != null -> {}
-                                c.disabled -> c.reason?.let { core.notices.tryEmit(tr(it)) }
-                                else -> core.switchAgent(term, c, choice.id)
+    if (open) {
+        HeroSheet(onDismiss = { open = false }, title = agentName) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                controls.forEachIndexed { i, c ->
+                    val picker = c.picker
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = if (i > 0) 16.dp else 0.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(controlIcon(c.icon), null, Modifier.size(14.dp), tint = Hero.Muted)
+                        Text(tr(c.title), color = Hero.Muted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                    if (c.disabled) c.reason?.let {
+                        Text(tr(it), color = Hero.Warning, fontSize = 12.5.sp, modifier = Modifier.padding(start = 10.dp, end = 10.dp, bottom = 4.dp))
+                    }
+                    Column(Modifier.alpha(if (c.disabled) 0.45f else 1f)) {
+                        if (picker != null) {
+                            // 没法直接切的：打开 AI 自己的选择框
+                            ControlChoiceRow(tr(c.value ?: c.title), null, selected = false, trailing = Lucide.SquareArrowOutUpRight) {
+                                open = false
+                                when {
+                                    switching != null -> {}
+                                    c.disabled -> c.reason?.let { core.notices.tryEmit(tr(it)) }
+                                    else -> core.openAgentPicker(term, picker)
+                                }
+                            }
+                        } else {
+                            c.choices.forEach { choice ->
+                                val selected = choice.id == c.current
+                                ControlChoiceRow(tr(choice.label), choice.hint?.let { tr(it) }, selected) {
+                                    open = false
+                                    when {
+                                        selected || switching != null -> {}
+                                        c.disabled -> c.reason?.let { core.notices.tryEmit(tr(it)) }
+                                        else -> core.switchAgent(term, c, choice.id)
+                                    }
+                                }
                             }
                         }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-                        if (selected) Icon(Lucide.Check, null, Modifier.size(18.dp), tint = Hero.Accent)
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text(tr(choice.label), color = if (selected) Hero.Accent else Hero.Foreground, fontSize = 15.5.sp)
-                        choice.hint?.let { Text(tr(it), color = Hero.Muted, fontSize = 12.5.sp) }
-                    }
+                    c.note?.let { Text(tr(it), color = Hero.Muted, fontSize = 12.5.sp, modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp)) }
                 }
             }
-            c.note?.let { Text(tr(it), color = Hero.Muted, fontSize = 12.5.sp, modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 10.dp)) }
         }
+    }
+}
+
+/** 面板里的一档：选中的打勾、高亮，底下一行提示；trailing 是右边的小图标（打开 AI 自己的选择框用） */
+@Composable
+private fun ControlChoiceRow(label: String, hint: String?, selected: Boolean, trailing: ImageVector? = null, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(RoundedCornerShape(14.dp))
+            .background(if (selected) Hero.AccentSoft.copy(alpha = 0.12f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+            if (selected) Icon(Lucide.Check, null, Modifier.size(18.dp), tint = Hero.Accent)
+        }
+        Column(Modifier.weight(1f)) {
+            Text(label, color = if (selected) Hero.Accent else Hero.Foreground, fontSize = 15.5.sp)
+            hint?.let { Text(it, color = Hero.Muted, fontSize = 12.5.sp) }
+        }
+        trailing?.let { Icon(it, null, Modifier.size(15.dp), tint = Hero.Muted) }
     }
 }
 
