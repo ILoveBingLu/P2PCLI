@@ -67,9 +67,10 @@ export function portableArtifacts(version, { prefix = "P2PCLI", targets } = {}) 
     .map(([, arch]) => `${prefix}_${version}_${arch}-portable.zip`);
 }
 
-/** 手机安装包：不走在线更新，只进发布页和 SHA256SUMS。和桌面包一样必须都在，缺了不发布 */
+/** 手机安装包：不走在线更新，只进发布页和 SHA256SUMS。和桌面包一样必须都在，缺了不发布。
+ *  iPhone 走 TestFlight，发布页不再放不签名的 IPA（省一台 Mac 打包机） */
 export function mobileArtifacts(version) {
-  return [`P2PCLI_${version}_android-arm64.apk`, `P2PCLI_${version}_ios-unsigned.ipa`];
+  return [`P2PCLI_${version}_android-arm64.apk`];
 }
 
 const CANARY_VERSION_RE = /^\d+\.\d+\.\d+-canary\.(?:0|[1-9]\d*)(?:\.(?!\d+$)[a-z0-9]{1,20})?$/;
