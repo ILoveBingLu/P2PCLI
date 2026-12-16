@@ -30,6 +30,8 @@ export class P2p {
   transfers(): string;
   respondFiles(id: number, accept: boolean): void;
   setDeviceRemark(endpointId: string, remark: string): void;
+  setSessionRemark(endpointId: string, sessionId: string, remark: string): void;
+  requestTrust(connId: number): Promise<void>;
   forgetDevice(endpointId: string): void;
   refreshDevices(): void;
   settings(): string;

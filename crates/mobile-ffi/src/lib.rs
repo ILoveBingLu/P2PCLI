@@ -7,6 +7,7 @@
 //! 带 async 的方法在 Kotlin 里是 suspend 函数、在 Swift 里是 async 函数；它们在 Rust 自己的线程池上跑，
 //! 不占界面线程。回调（[`AppListener`]、[`TerminalListener`]）也从 Rust 的线程调过来，界面要自己切回主线程。
 
+mod agent_controls;
 mod pair;
 mod relays;
 mod screen;
@@ -31,6 +32,7 @@ pub use pair::{PairInfo, parse_pair_link};
 pub use relays::{MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSharedRelay, is_relay_link, parse_relay_link_text, relay_share_link};
 pub use screen::*;
 pub use settings::{MobileSettings, ServerPreset, SettingsView};
+pub use agent_controls::{AgentChoiceView, AgentControlView};
 pub use types::*;
 
 uniffi::setup_scaffolding!();
@@ -497,6 +499,18 @@ impl P2p {
     /// 给设备起备注，空字符串是去掉备注
     pub fn set_device_remark(&self, endpoint_id: String, remark: String) -> Result<(), P2pError> {
         self.node().recent.set_device_remark(&endpoint_id, &remark).map(|_| ()).map_err(P2pError::from_anyhow)
+    }
+
+    /// 给会话起备注（手机上显示的名字），空字符串是去掉备注
+    pub fn set_session_remark(&self, endpoint_id: String, session_id: String, remark: String) -> Result<(), P2pError> {
+        self.node().recent.set_session_remark(&endpoint_id, &session_id, &remark).map(|_| ()).map_err(P2pError::from_anyhow)
+    }
+
+    /// 请连着的电脑把本机记成受信设备（“互相信任”）：以后连它不用密码、不用对方点同意。
+    /// 只有这次是输对配对密码连上的才行；对方版本太旧不认这个请求时也报错
+    pub async fn request_trust(&self, conn_id: u64) -> Result<(), P2pError> {
+        let remote = self.remote(conn_id)?;
+        self.run(async move { remote.request_trust().await.map_err(P2pError::from_anyhow) }).await
     }
 
     /// 从连接历史里去掉一台设备

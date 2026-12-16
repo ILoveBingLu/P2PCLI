@@ -131,6 +131,8 @@ pub struct AgentView {
     /// 干活画面很久没变化，可能卡住了
     pub stalled: bool,
     pub approval: Option<ApprovalView>,
+    /// 输入框上面能切的模型、思考强度、权限；这种 AI 不支持时是空的
+    pub controls: Vec<crate::agent_controls::AgentControlView>,
 }
 
 impl From<AgentInfo> for AgentView {
@@ -142,6 +144,7 @@ impl From<AgentInfo> for AgentView {
         };
         Self {
             stalled: state == AgentState::Working && a.unchanged_for.is_some(),
+            controls: crate::agent_controls::controls(&a.kind, state, a.settings.as_ref()),
             kind: a.kind,
             name: a.name,
             state,

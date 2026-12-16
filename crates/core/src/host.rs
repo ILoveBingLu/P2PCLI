@@ -628,6 +628,26 @@ impl Host {
         }
     }
 
+    /// 连接方请本机把它记成受信设备。只认输对配对密码连进来的：知道密码的人本来就能连，
+    /// 主人点同意进来的要主人自己在弹窗里勾信任，不能由对方替主人决定
+    #[cfg(feature = "host")]
+    fn trust_requester(&self, session: u64, remote: EndpointId) -> Result<()> {
+        if self.trust.contains(&remote) {
+            return Ok(());
+        }
+        let (by_password, name, platform) = {
+            let sessions = self.sessions.lock().unwrap();
+            let entry = sessions.get(&session).ok_or_else(|| anyhow::anyhow!("连接已经断开"))?;
+            (entry.by_password, entry.summary.name.clone(), entry.summary.platform.clone())
+        };
+        if !by_password {
+            bail!("这次不是用配对密码连上的，要在那台电脑上点同意时勾选信任");
+        }
+        self.trust.add(&remote, &name, &platform)?;
+        info!(remote = %remote.fmt_short(), %name, "对方请求互相信任，已记成受信设备");
+        Ok(())
+    }
+
     /// 弹窗问主人收不收这批文件；没人点、对方走了都算不收
     pub async fn ask_files(&self, mut req: FileRequest, conn: &Connection) -> bool {
         req.id = self.next();
@@ -1096,6 +1116,11 @@ impl Host {
                 Msg::LaunchAgent { session_id, kind, allow_bypass } => {
                     self.terminals.launch_agent(&owner, &session_id, &kind, allow_bypass).await?;
                     write_msg(&mut send, &Msg::AgentLaunched).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::TrustMe => {
+                    self.trust_requester(session, conn.remote_id())?;
+                    write_msg(&mut send, &Msg::Trusted).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::ListTerminals => {
