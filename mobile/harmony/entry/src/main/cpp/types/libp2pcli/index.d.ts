@@ -4,6 +4,7 @@
 /** 启动：读身份、连牵线服务器、开始局域网发现。config 是 MobileConfig 的 JSON；onEvent 收后台变化（AppEvent 的 JSON） */
 export const start: (config: string, onEvent: (event: string) => void) => Promise<P2p>;
 /** 扫出来的不是 P2PCLI 的二维码时返回 null；是的话返回 PairInfo 的 JSON */
+export const shellQuote: (path: string, platform: string) => string;
 export const parsePairLink: (text: string) => string | null;
 /** 是不是中继口令（p2pcli://relay?...，一段话里能找到就算） */
 export const isRelayLink: (text: string) => boolean;

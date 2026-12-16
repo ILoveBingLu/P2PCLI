@@ -337,6 +337,8 @@ pub struct TransferView {
     pub error: Option<String>,
     /// 收进来的放在哪（本机路径）
     pub dir: Option<String>,
+    /// 传完以后每一项在目标电脑上的路径（发出去的是对方电脑上的）：输入框里上传文件后把它填进去
+    pub paths: Vec<String>,
 }
 
 impl From<Transfer> for TransferView {
@@ -358,6 +360,7 @@ impl From<Transfer> for TransferView {
             },
             error: t.error,
             dir: t.dir,
+            paths: t.paths,
         }
     }
 }

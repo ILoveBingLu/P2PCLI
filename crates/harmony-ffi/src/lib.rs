@@ -122,6 +122,12 @@ pub async fn start(config: String, on_event: StrCallback) -> Result<P2p> {
 }
 
 /// 扫出来的不是 P2PCLI 的二维码时返回 null；是的话返回 PairInfo 的 JSON
+/// 把对方电脑上的路径变成能直接贴进命令行的样子；platform 是对方的系统
+#[napi]
+pub fn shell_quote(path: String, platform: String) -> String {
+    ffi::shell_quote(path, platform)
+}
+
 #[napi]
 pub fn parse_pair_link(text: String) -> Option<String> {
     ffi::parse_pair_link(text).map(|p| to_json(&p))

@@ -23,6 +23,22 @@ impl PairInfo {
 }
 
 /// 扫出来的不是 P2PCLI 的连接二维码时返回空
+/// 把对方电脑上的路径变成能直接贴进命令行的样子：普通路径原样，带空格这些的加单引号
+/// （和桌面 api.ts 的 shellQuote 一样）；platform 是对方的系统，windows 用 PowerShell 的写法
+#[uniffi::export]
+pub fn shell_quote(path: String, platform: String) -> String {
+    let plain = !path.is_empty()
+        && path.chars().all(|c| c.is_alphanumeric() || c == '_' || "@%+=:,./~-".contains(c))
+        && !(platform == "windows" && path.contains('~'));
+    if plain {
+        path
+    } else if platform == "windows" {
+        format!("'{}'", path.replace('\'', "''"))
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 #[uniffi::export]
 pub fn parse_pair_link(text: String) -> Option<PairInfo> {
     let url = Url::parse(text.trim()).ok()?;
@@ -73,5 +89,19 @@ mod tests {
         assert_eq!(parse_pair_link("https://example.com/?code=123456789".into()), None);
         assert_eq!(parse_pair_link("p2pcli://pair?code=123".into()), None);
         assert_eq!(parse_pair_link("not a url".into()), None);
+    }
+}
+
+#[cfg(test)]
+mod shell_quote_tests {
+    use super::shell_quote;
+
+    #[test]
+    fn quotes_like_desktop() {
+        assert_eq!(shell_quote("/Users/a/x.png".into(), "macos".into()), "/Users/a/x.png");
+        assert_eq!(shell_quote("/Users/a/my file.png".into(), "macos".into()), "'/Users/a/my file.png'");
+        assert_eq!(shell_quote("/tmp/it's".into(), "linux".into()), "'/tmp/it'\\''s'");
+        assert_eq!(shell_quote("C:\\Users\\a b\\x.txt".into(), "windows".into()), "'C:\\Users\\a b\\x.txt'");
+        assert_eq!(shell_quote("C:\\Users\\it's".into(), "windows".into()), "'C:\\Users\\it''s'");
     }
 }
