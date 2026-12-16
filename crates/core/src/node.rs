@@ -1398,6 +1398,7 @@ async fn locate_loop(node: std::sync::Weak<Node>) {
                     // 服务器查不到（没装 IP 库、走中继看不到 IP）：记的留着
                     if let Some(loc) = loc {
                         debug!(country = %loc.country, city = ?loc.city, "查到本机位置");
+                        crate::screen_rtc::set_location(&loc);
                         node.host.set_location(Some(loc));
                     }
                     EVERY

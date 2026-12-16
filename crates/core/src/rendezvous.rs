@@ -81,6 +81,13 @@ pub struct GeoLoc {
 }
 
 impl GeoLoc {
+    /// 在中国大陆（不含港澳台）。阿里云的牵线服务器给中文名（“中国”，港澳台在地区一级），Worker 给国家代码（CN）
+    pub fn in_mainland_china(&self) -> bool {
+        let region = self.region.as_deref().unwrap_or("");
+        let special = ["香港", "澳门", "台湾"].iter().any(|r| region.contains(r));
+        self.country.eq_ignore_ascii_case("CN") || (self.country == "中国" && !special)
+    }
+
     /// 对方发来的要显示在界面上：名字限长、去掉控制字符，坐标得在范围里
     pub fn sanitized(self) -> Option<GeoLoc> {
         fn clean(s: String) -> String {
@@ -1038,6 +1045,20 @@ pub(crate) fn without_symmetric_v4(endpoint: &Endpoint, addr: EndpointAddr) -> E
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mainland_china_by_either_server() {
+        let loc = |country: &str, region: Option<&str>| GeoLoc { country: country.into(), region: region.map(Into::into), city: None, lat: 0.0, lng: 0.0 };
+        assert!(loc("中国", Some("浙江省")).in_mainland_china());
+        assert!(loc("中国", None).in_mainland_china());
+        assert!(loc("CN", Some("Zhejiang")).in_mainland_china());
+        assert!(!loc("中国", Some("香港")).in_mainland_china());
+        assert!(!loc("中国", Some("台湾省")).in_mainland_china());
+        assert!(!loc("HK", None).in_mainland_china());
+        assert!(!loc("US", Some("California")).in_mainland_china());
+        assert!(!loc("美国", Some("加利福尼亚")).in_mainland_china());
+    }
+
     use super::*;
 
     #[test]

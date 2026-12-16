@@ -12,6 +12,7 @@
 //!
 //! iroh 连接本身在走中继时（多半两边都打不通），隧道就是绕我们自己的中继服务器，带宽有限。这时再向
 //! Cloudflare 的 TURN 要一个中继地址（凭据由牵线服务器发，见 [`set_ice_source`]），排在隧道前面，ICE 先选它。
+//! 只在本机位于海外时自动这样做（[`set_location`]）：国内到 Cloudflare 丢包严重，反而不如隧道。
 //!
 //! 信令（SDP、候选）借画面那条 QUIC 流传；观看方握完手回一个 Ready，被连方这才换路。
 //!
@@ -275,7 +276,7 @@ impl RtcLink {
                 && match turn_mode {
                     TurnMode::Off => false,
                     TurnMode::Force | TurnMode::Only => true,
-                    TurnMode::Auto => tunnel.as_ref().is_some_and(conn_is_relayed),
+                    TurnMode::Auto => turn_allowed_here() && tunnel.as_ref().is_some_and(conn_is_relayed),
                 };
             let bind = async { if udp && turn_mode != TurnMode::Only { bind_sockets().await } else { Vec::new() } };
             let (bound, turn) = tokio::join!(bind, async { if want_turn { allocate_turn().await } else { None } });
@@ -1142,7 +1143,7 @@ impl Drop for TunnelHub {
 
 // ---------------------------------------------------------------- TURN 中继（Cloudflare）兜底
 
-/// `P2PCLI_SCREEN_TURN`：不设是自动（画面的 iroh 连接走中继时才要）；`0` 关掉；
+/// `P2PCLI_SCREEN_TURN`：不设是自动（本机在海外、画面的 iroh 连接走中继时才要）；`0` 关掉；
 /// `force` 总要一个；`only` 只用 TURN（不绑网卡、不走隧道，测试中继本身用）
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnMode {
@@ -1161,6 +1162,20 @@ impl TurnMode {
             _ => TurnMode::Auto,
         }
     }
+}
+
+/// 本机在不在中国大陆：0 还不知道，1 不在，2 在（见 [`set_location`]）
+static REGION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// 查到本机所在地时告诉这里：在中国大陆就不自动用 TURN。实测国内到 Cloudflare 的 TURN 丢包两成左右、
+/// 接通要十几秒、大的关键帧几秒都收不全，比走自己的中继还差；海外用它兜底才划算
+pub fn set_location(loc: &crate::rendezvous::GeoLoc) {
+    REGION.store(if loc.in_mainland_china() { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// 自动模式下这里能不能用 TURN：知道本机在海外才用；还没查到位置（服务器没装 IP 库、刚启动）也不用
+fn turn_allowed_here() -> bool {
+    REGION.load(Ordering::Relaxed) == 1
 }
 
 /// iroh 连接这会儿走的是中继（不是直连）：多半两边都打不通，WebRTC 直连也够呛，值得要一个 TURN 地址
