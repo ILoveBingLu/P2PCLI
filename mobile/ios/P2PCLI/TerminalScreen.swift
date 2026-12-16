@@ -130,7 +130,8 @@ struct TerminalScreen: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button { showStatus = true } label: {
-                    VStack(spacing: 1) {
+                    // 两行左对齐：图标和下面的状态点对齐。居中的话下面一行宽时，图标左边会空出一截
+                    VStack(alignment: .leading, spacing: 1) {
                         HStack(spacing: 4) {
                             // 和列表里一样：跑着 AI 显示它的图标，普通终端显示终端图标
                             if let a = currentSession?.agent {
