@@ -16,7 +16,8 @@ final class RemoteTerminal: Identifiable {
 
     let key: Int
     let endpointId: String
-    let connId: UInt64
+    /// 断线后在原地接回（revive）时换成新连接的编号
+    private(set) var connId: UInt64
     /// 对方电脑上的会话编号；新建的终端打开以后才有
     private(set) var sessionId: String?
     private(set) var state: State = .opening
@@ -35,7 +36,7 @@ final class RemoteTerminal: Identifiable {
     @ObservationIgnored private var opened = false
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
     @ObservationIgnored private var lastSentSize: (cols: Int, rows: Int)?
-    @ObservationIgnored private let opener: (UInt16, UInt16, TerminalListener) async throws -> Terminal
+    @ObservationIgnored private var opener: (UInt16, UInt16, TerminalListener) async throws -> Terminal
     @ObservationIgnored private var delegate: Delegate?
     @ObservationIgnored private var listener: Listener?
     @ObservationIgnored private var fontSize: CGFloat = 13
@@ -110,9 +111,12 @@ final class RemoteTerminal: Identifiable {
 
     private func open(cols: Int, rows: Int) {
         guard let listener else { return }
+        let opener = opener
         Task {
             do {
                 let h = try await opener(UInt16(cols), UInt16(rows), listener)
+                // 打开的这会儿又在原地接回了一次：这个作废
+                guard self.listener === listener else { return h.detach() }
                 handle = h
                 sessionId = h.sessionId()
                 state = .open
@@ -123,10 +127,34 @@ final class RemoteTerminal: Identifiable {
                     h.resize(cols: UInt16(t.cols), rows: UInt16(t.rows))
                 }
             } catch {
+                guard self.listener === listener else { return }
                 state = .closed
                 note = errorText(error)
             }
         }
+    }
+
+    /// 连接断了又连回来：换上新连接，在原地接回同一个会话，页面不跳。
+    /// 换一个新的 listener，旧连接上迟到的输出、关闭通知都不认；屏幕先清掉，接上后对方会重新画
+    func revive(connId: UInt64, opener: @escaping (UInt16, UInt16, TerminalListener) async throws -> Terminal) {
+        resizeTask?.cancel()
+        resizeTask = nil
+        view.stopMomentum()
+        handle?.detach()
+        handle = nil
+        self.connId = connId
+        self.opener = opener
+        listener = Listener(owner: self)
+        state = .opening
+        note = nil
+        exited = false
+        // ESC c：终端整个复位
+        view.feed(byteArray: ArraySlice([0x1b, 0x63]))
+        // 还没量过大小的等 onSize 再开
+        guard opened else { return }
+        let t = view.getTerminal()
+        lastSentSize = (t.cols, t.rows)
+        open(cols: t.cols, rows: t.rows)
     }
 
     // MARK: 发给对方
@@ -276,13 +304,18 @@ final class RemoteTerminal: Identifiable {
         weak var owner: RemoteTerminal?
         init(owner: RemoteTerminal) { self.owner = owner }
 
-        func onOutput(data: Data) {
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.owner?.output(data) } }
+        /// 只认现在这个：原地接回以后，旧的那个送来的都丢掉
+        private func on(_ f: @escaping @MainActor (RemoteTerminal) -> Void) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let owner = self.owner, owner.listener === self { f(owner) }
+                }
+            }
         }
 
-        func onClosed(exitCode: UInt32?, reason: String?) {
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.owner?.closed(exitCode: exitCode, reason: reason) } }
-        }
+        func onOutput(data: Data) { on { $0.output(data) } }
+
+        func onClosed(exitCode: UInt32?, reason: String?) { on { $0.closed(exitCode: exitCode, reason: reason) } }
     }
 }
 

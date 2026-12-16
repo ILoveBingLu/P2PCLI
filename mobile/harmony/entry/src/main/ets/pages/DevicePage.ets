@@ -104,9 +104,11 @@ export struct DevicePage {
               Text(t('没有连着这台设备')).fontSize(18).fontWeight(FontWeight.Medium).fontColor(Hero.foreground)
               Text(t('连接断开了，后台会话还在对方电脑上运行，重新连上就能接着用。')).fontSize(14).fontColor(Hero.muted)
                 .textAlign(TextAlign.Center)
-              Button(this.core.connecting === this.endpointId ? t('等待对方同意…') : t('重新连接'))
+              Button(this.core.reconnecting.has(this.endpointId) ? t('正在重新连接…')
+                : this.core.connecting === this.endpointId ? t('等待对方同意…') : t('重新连接'))
                 .width('100%').height(46).backgroundColor(Hero.accent)
-                .enabled(this.device() !== undefined && this.core.connecting === null)
+                .enabled(this.device() !== undefined && this.core.connecting === null
+                  && !this.core.reconnecting.has(this.endpointId))
                 .onClick(() => {
                   const d = this.device();
                   if (d !== undefined) {

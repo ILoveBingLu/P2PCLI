@@ -213,6 +213,14 @@ struct TerminalScreen: View {
                     ProgressView()
                     Text(t("正在打开终端…")).foregroundStyle(Hero.muted)
                 }
+            case .closed where core.reconnecting.contains(term.endpointId):
+                ZStack {
+                    Hero.terminal.opacity(0.82)
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(t("正在重新连接…")).foregroundStyle(Hero.muted)
+                    }
+                }
             case .closed:
                 ZStack {
                     Hero.terminal.opacity(0.82)
@@ -599,7 +607,7 @@ private struct ConnectionStatusPopover: View {
                 }
             }
 
-            if term.state == .closed {
+            if term.state == .closed && !core.reconnecting.contains(term.endpointId) {
                 Button {
                     onClose()
                     core.reopen(term)
