@@ -2,35 +2,104 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 输入栏最左边、框外的“+”圆钮：选照片或文件发到这个终端所在的电脑，传完把对方电脑上的路径填进输入框
-/// （和桌面把文件拖进终端一样）。正在传时转圈。和一行字时的输入框一样高
-struct UploadButton: View {
+/// 终端多功能输入栏（参考微信 / iOS 26 液态玻璃变形输入栏）：
+/// - 空输入时：左侧是胶囊形液态玻璃输入框（跑 AI 时右侧内嵌模型/思考/权限胶囊），右边独立一颗液态玻璃“+”圆钮（上传照片/文件）
+/// - 输入文字后：右侧“+”圆钮通过 GlassEffectContainer 液态玻璃形变收起，输入框平滑向右展开，
+///   右侧内嵌紧凑的“+”/设置图标与同心圆角的醒目“发送”胶囊；清空或发送后平滑形变回空态
+/// - 相册和文件选择器挂在稳定外层容器上，输入内容切换空/非空时不会打断正在进行的挑选
+struct TerminalComposer: View {
+    static let height: CGFloat = 42
+
     @Environment(Core.self) private var core
     let term: RemoteTerminal
-    var size: CGFloat = 42
+    let agent: AgentView?
+    @Binding var draft: String
+    var focused: FocusState<Bool>.Binding
+    let onSend: () -> Void
+
+    @Namespace private var glassNS
     @State private var pickingPhotos = false
     @State private var pickingFiles = false
     @State private var photos: [PhotosPickerItem] = []
 
     var body: some View {
+        let controls = agent?.controls ?? []
+        let hasText = !draft.isEmpty
         let busy = core.uploading[term.key] != nil
-        Menu {
-            Button { pickingPhotos = true } label: { lucideLabel(t("照片"), "image") }
-            Button { pickingFiles = true } label: { lucideLabel(t("文件"), "folder") }
-        } label: {
-            Group {
-                if busy { ProgressView().controlSize(.small) } else { Icon("plus", size: 18) }
+        let uploadDisabled = busy || core.conns[term.endpointId] == nil
+
+        GlassGroup(spacing: 8) {
+            HStack(alignment: .bottom, spacing: 8) {
+                HStack(alignment: .bottom, spacing: 4) {
+                    TextField(agent.map { t("发给 {{name}}", ["name": $0.name]) } ?? t("输入命令，发送后自动回车"),
+                              text: $draft, axis: .vertical)
+                        .lineLimit(1...5)
+                        .focused(focused)
+                        .submitLabel(.send)
+                        .onSubmit(onSend)
+                        .padding(.leading, 14)
+                        .padding(.trailing, (hasText || !controls.isEmpty) ? 2 : 14)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if hasText || !controls.isEmpty {
+                        HStack(spacing: 4) {
+                            if hasText {
+                                uploadMenu(busy: busy, disabled: uploadDisabled) {
+                                    Group {
+                                        if busy { ProgressView().controlSize(.mini) } else { Icon("plus", size: 17) }
+                                    }
+                                    .foregroundStyle(Hero.muted)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Circle())
+                                }
+                                .transition(.scale(scale: 0.7).combined(with: .opacity))
+                            }
+                            if !controls.isEmpty {
+                                AgentSettingsButton(term: term, controls: controls, compact: hasText)
+                            }
+                            if hasText {
+                                Button(action: onSend) {
+                                    Text(t("发送"))
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .frame(height: 32)
+                                        .background(Hero.accent, in: Capsule())
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(t("发送"))
+                                .transition(.scale(scale: 0.75).combined(with: .opacity))
+                            }
+                        }
+                        // 外胶囊高 42（圆角 21），内按钮高 32（圆角 16），四周留 5 正好同心圆弧
+                        .padding(.trailing, 5)
+                        .padding(.bottom, 5)
+                    }
+                }
+                .frame(minHeight: Self.height)
+                .heroGlass(cornerRadius: Self.height / 2)
+                .composerGlassID("field", in: glassNS)
+
+                if !hasText {
+                    uploadMenu(busy: busy, disabled: uploadDisabled) {
+                        Group {
+                            if busy { ProgressView().controlSize(.small) } else { Icon("plus", size: 18) }
+                        }
+                        .foregroundStyle(Hero.foreground)
+                        .frame(width: Self.height, height: Self.height)
+                        .heroCapsuleGlass(interactive: true)
+                        .contentShape(Circle())
+                    }
+                    .composerGlassID("plus", in: glassNS)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
             }
-            .foregroundStyle(Hero.foreground)
-            .frame(width: size, height: size)
-            // 在框外，和输入框、发送钮一样是玻璃（正方形上的胶囊就是圆）
-            .heroCapsuleGlass(interactive: true)
-            .contentShape(Circle())
         }
-        .menuOrder(.fixed)
-        .buttonStyle(.plain)
-        .disabled(busy || core.conns[term.endpointId] == nil)
-        .accessibilityLabel(busy ? t("正在上传…") : t("上传文件"))
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: hasText)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
         // 兼容编码：相册里的 HEIC 导出成 JPEG，对方电脑上的 AI 才认得
         .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: 20,
                       matching: .any(of: [.images, .videos]), preferredItemEncoding: .compatible)
@@ -46,14 +115,42 @@ struct UploadButton: View {
             }
         }
     }
+
+    private func uploadMenu<Label: View>(busy: Bool, disabled: Bool, @ViewBuilder label: () -> Label) -> some View {
+        Menu {
+            Button { pickingPhotos = true } label: { lucideLabel(t("照片"), "image") }
+            Button { pickingFiles = true } label: { lucideLabel(t("文件"), "folder") }
+        } label: {
+            label()
+        }
+        .menuOrder(.fixed)
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel(busy ? t("正在上传…") : t("上传文件"))
+    }
 }
 
-/// 输入框里右下角的小按钮：模型、思考强度、权限合成一个，显示滑杆图标加当前模型（没有模型就显示第一项的值），
+private extension View {
+    @ViewBuilder
+    func composerGlassID(_ id: String, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 26.0, *) {
+            self
+                .glassEffectID(id, in: namespace)
+                .glassEffectTransition(.matchedGeometry)
+        } else {
+            self
+        }
+    }
+}
+
+/// 输入框里右下角的小按钮：模型、思考强度、权限合成一个，
+/// 空输入时显示滑杆图标加当前模型；输入文字时收成紧凑图标给输入框腾出空间。
 /// 点开一个菜单，每项一节：有选项的直接勾选切换；没选项的打开 AI 自己的选择框；现在切不了的变灰，节尾说原因
 struct AgentSettingsButton: View {
     @Environment(Core.self) private var core
     let term: RemoteTerminal
     let controls: [AgentControlView]
+    var compact = false
     /// 正在切哪一项（model、effort、mode）：按钮转圈，切完之前菜单里都不让点
     @State private var switching: String?
 
@@ -61,23 +158,37 @@ struct AgentSettingsButton: View {
         Menu {
             ForEach(controls, id: \.what) { c in section(c) }
         } label: {
-            HStack(spacing: 5) {
-                if switching != nil {
-                    ProgressView().controlSize(.mini)
+            Group {
+                if compact {
+                    Group {
+                        if switching != nil {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Icon("sliders-horizontal", size: 15).foregroundStyle(Hero.muted)
+                        }
+                    }
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
                 } else {
-                    Icon("sliders-horizontal", size: 14).foregroundStyle(Hero.muted)
+                    HStack(spacing: 5) {
+                        if switching != nil {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Icon("sliders-horizontal", size: 14).foregroundStyle(Hero.muted)
+                        }
+                        Text(summary).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
+                    }
+                    .foregroundStyle(Hero.foreground)
+                    .padding(.horizontal, 10)
+                    // 按字的长短取宽，最宽 96，放不下的字尾巴用省略号
+                    .frame(maxWidth: 96)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(height: 32)
+                    // 输入框本身是玻璃，里面的小按钮只垫一层淡底，不再叠玻璃
+                    .background(Hero.foreground.opacity(0.08), in: Capsule())
+                    .contentShape(Capsule())
                 }
-                Text(summary).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
             }
-            .foregroundStyle(Hero.foreground)
-            .padding(.horizontal, 10)
-            // 按字的长短取宽，最宽 90，放不下的字尾巴用省略号
-            .frame(maxWidth: 90)
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(height: 30)
-            // 输入框本身是玻璃，里面的小按钮只垫一层淡底，不再叠玻璃
-            .background(Hero.foreground.opacity(0.08), in: Capsule())
-            .contentShape(Capsule())
         }
         .menuOrder(.fixed)
         .buttonStyle(.plain)

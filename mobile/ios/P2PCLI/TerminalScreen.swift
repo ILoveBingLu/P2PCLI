@@ -4,9 +4,6 @@ import SwiftUI
 /// 只有 iPhone Duo 半折（像笔记本那样立着）时换一种排法：上半屏是终端和输入栏；折痕下面是按键条，
 /// 再往下是键盘或 AI 面板（FoldDeck）。合上、全展开、别的设备都是平常的排法
 struct TerminalScreen: View {
-    /// 输入栏一行字时的高度，右边的发送圆钮也是这么高
-    static let composerHeight: CGFloat = 42
-
     @Environment(Core.self) private var core
     let key: Int
     @State private var composing = false
@@ -267,45 +264,11 @@ struct TerminalScreen: View {
         }
     }
 
-    /// 输入栏：打一段字（可以用输入法）一次发出去，发完自动回车。
-    /// 一行排开，一行字时总高就是一行输入框的高：左边框外是“+”圆钮（上传照片、文件），中间是圆角玻璃输入框，
-    /// 这个会话里在跑 AI 时框里右下角有一个小按钮，点开切模型、思考强度、权限（字变多它也贴着底）；
-    /// 发送圆钮在框外右边，贴着底
+    /// 输入栏：空输入时右边独立“+”液态玻璃圆钮，打字后输入框向右液态形变展开并在内部滑出“发送”胶囊
     private func composer(_ term: RemoteTerminal, agent: AgentView?) -> some View {
-        let controls = agent?.controls ?? []
-        return HStack(alignment: .bottom, spacing: 8) {
-            UploadButton(term: term, size: Self.composerHeight)
-            HStack(alignment: .bottom, spacing: 4) {
-                TextField(agent.map { t("发给 {{name}}", ["name": $0.name]) } ?? t("输入命令，发送后自动回车"),
-                          text: $draft, axis: .vertical)
-                    .lineLimit(1...5)
-                    .focused($draftFocused)
-                    .submitLabel(.send)
-                    .onSubmit { send(term, agent: agent) }
-                    .padding(.leading, 14).padding(.trailing, controls.isEmpty ? 14 : 0).padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if !controls.isEmpty {
-                    // 按钮 30 高，上下各留 6，正好和一行字时的输入框一样高
-                    AgentSettingsButton(term: term, controls: controls)
-                        .padding(.trailing, 6).padding(.bottom, 6)
-                }
-            }
-            .frame(minHeight: Self.composerHeight)
-            .heroGlass(cornerRadius: Self.composerHeight / 2)
-            // 圆钮和一行字时的输入框一样高。系统的按钮样式会按 controlSize 自己加边距，高度对不齐，所以自己画：
-            // iOS 26 以上是带颜色的液态玻璃，旧系统是实心的圆钮；没字时变灰
-            Button { send(term, agent: agent) } label: {
-                Icon("send-horizontal")
-                    .foregroundStyle(draft.isEmpty ? Hero.muted : .white)
-                    .frame(width: Self.composerHeight, height: Self.composerHeight)
-                    .sendButtonFill(active: !draft.isEmpty)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(draft.isEmpty)
-            .accessibilityLabel(t("发送"))
+        TerminalComposer(term: term, agent: agent, draft: $draft, focused: $draftFocused) {
+            send(term, agent: agent)
         }
-        .padding(.horizontal, 8).padding(.vertical, 8)
     }
 
     /// 上传完的文件路径填进输入框（前面的字没以空白结尾就先补一个空格），光标放进去
@@ -728,16 +691,6 @@ private struct SwitchPanel: View {
 }
 
 extension View {
-    /// 发送圆钮的底：能发时是主题色（iOS 26 以上是带颜色的液态玻璃），没字时是灰的
-    @ViewBuilder
-    fileprivate func sendButtonFill(active: Bool) -> some View {
-        if #available(iOS 26.0, *) {
-            self.glassEffect(active ? Glass.regular.tint(Hero.accent).interactive() : Glass.regular, in: .circle)
-        } else {
-            self.background(active ? Hero.accent : Hero.tile, in: .circle)
-        }
-    }
-
     /// 导航栏标题下面的一行小字（iOS 26 以上）
     @ViewBuilder
     func heroSubtitle(_ text: String) -> some View {
