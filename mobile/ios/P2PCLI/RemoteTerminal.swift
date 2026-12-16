@@ -343,7 +343,7 @@ struct TerminalHost: UIViewRepresentable {
 /// - 鼠标模式：单指上下滑（含甩动惯性）转成鼠标滚轮（button 4/5）发给远端，点击仍正常上报鼠标点击
 /// - 备用屏幕：单指上下滑转成上下方向键（遵循 applicationCursor）
 /// - 普通终端：手势直接让给 UIScrollView 原生滚本地历史
-final class P2PTerminalView: TerminalView {
+final class P2PTerminalView: TerminalView, UIGestureRecognizerDelegate {
     private var scrollPan: UIPanGestureRecognizer!
     private var scrollAccumulator: CGFloat = 0
     private var lastScrollLocation: CGPoint = .zero
@@ -379,7 +379,7 @@ final class P2PTerminalView: TerminalView {
     }
 
     /// 阻止 SwiftTerm 在 mouseMode 开启时挂上会把拖动变成“左键拖拽”的手势；滚动改由 scrollPan 发滚轮
-    override func mouseModeChanged(source: Terminal) {}
+    override func mouseModeChanged(source: SwiftTerm.Terminal) {}
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
