@@ -1656,10 +1656,14 @@ mod tests {
         println!("经 TURN 接通用时 {:?}", started.elapsed());
         let mut seq = 0u64;
         let mut lat = Vec::new();
+        // 帧从一个包大小逐步加到关键帧大小：哪一档开始收不到，一眼能看出来
+        let sizes = [800usize, 800, 3_000, 10_000, 30_000, 60_000, 120_000];
         for i in 0..40u64 {
             seq += 1;
-            let key = i % 20 == 0;
-            let data = if key { frame(&[nal(&[0x65], 120_000)]) } else { frame(&[nal(&[0x41], 8_000 + i as usize * 300)]) };
+            let size = sizes[(i as usize).min(sizes.len() - 1)];
+            let key = i == 0 || size >= 60_000;
+            let data = frame(&[nal(if key { &[0x65] } else { &[0x41] }, size)]);
+            println!("发第 {i} 帧 {size} 字节");
             let tag = FrameTag { seq, ts_us: seq * 16_667, key, cfg_gen: 1, len: 0 };
             let sent = Instant::now();
             host.send_frame(tag, VideoCodec::H264, &data);
