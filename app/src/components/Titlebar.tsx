@@ -1,6 +1,6 @@
 import { isTauri } from "@tauri-apps/api/core";
 import type { ReactNode } from "react";
-import { ArrowLeft, PanelLeftClose, PanelLeftOpen, Settings } from "lucide-react";
+import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import logo from "@/assets/logo.svg";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,9 +21,7 @@ export function Titlebar({
   connectionAction,
   onDiag,
   onSettings,
-  settingsEnabled,
   sidebarOpen,
-  onBack,
   onToggleSidebar,
   onKick,
 }: {
@@ -34,9 +32,7 @@ export function Titlebar({
   connectionAction: ReactNode;
   onDiag: () => void;
   onSettings: () => void;
-  settingsEnabled: boolean;
   sidebarOpen: boolean;
-  onBack?: () => void;
   onToggleSidebar: () => void;
   /** 断开一个正连着本机的设备 */
   onKick: (session: SessionSummary) => void;
@@ -60,19 +56,19 @@ export function Titlebar({
         </div>
       </div>
       <Button
-        variant={onBack ? "secondary" : "ghost"}
-        size={onBack ? "sm" : "icon-sm"}
-        className={onBack ? "titlebar-sidebar-toggle gap-1.5 rounded-full px-2.5" : "titlebar-sidebar-toggle"}
-        aria-label={onBack ? t("返回工作区") : sidebarOpen ? t("收起侧边栏") : t("展开侧边栏")}
-        aria-expanded={onBack ? undefined : sidebarOpen}
-        aria-controls={onBack ? undefined : "connection-sidebar"}
-        title={onBack ? t("返回工作区") : t("{{value}}侧边栏（{{sidebarShortcut}}）", { value: sidebarOpen ? t("收起") : t("展开"), sidebarShortcut })}
-        onPress={onBack ?? onToggleSidebar}
+        variant="ghost"
+        size="icon-sm"
+        className="titlebar-sidebar-toggle"
+        aria-label={sidebarOpen ? t("收起侧边栏") : t("展开侧边栏")}
+        aria-expanded={sidebarOpen}
+        aria-controls="connection-sidebar"
+        title={t("{{value}}侧边栏（{{sidebarShortcut}}）", { value: sidebarOpen ? t("收起") : t("展开"), sidebarShortcut })}
+        onPress={onToggleSidebar}
       >
-        {onBack ? <><ArrowLeft data-icon="inline-start" /><span>{t("返回")}</span></> : sidebarOpen ? <PanelLeftClose /> : <PanelLeftOpen />}
+        {sidebarOpen ? <PanelLeftClose /> : <PanelLeftOpen />}
       </Button>
       <div className="titlebar-spacer titlebar-drag" data-tauri-drag-region />
-      {/* 右边：有事才出现的状态（好友中继开着、有人在用本机）→ 常用操作 → 本机 → 设置 */}
+      {/* 右边：有事才出现的状态（好友中继开着、有人在用本机）→ 常用操作 → 本机 */}
       <div className="titlebar-actions">
         <FriendRelayIndicator onOpenSettings={onSettings} />
         <InUseIndicator sessions={ov?.sessions ?? []} screens={ov?.screen_viewers ?? []} onKick={onKick}
@@ -80,16 +76,6 @@ export function Titlebar({
         {connectionAction}
         <RescueHostPopover />
         <LocalDevicePopover ov={ov} onRefresh={onRefresh} open={localDeviceOpen} onOpenChange={onLocalDeviceOpenChange} onDiag={onDiag} />
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("设置")}
-          title={t("设置")}
-          disabled={!settingsEnabled}
-          onClick={onSettings}
-        >
-          <Settings />
-        </Button>
       </div>
     </header>
   );

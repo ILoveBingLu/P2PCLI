@@ -16,14 +16,15 @@ import {
   FileCode2,
   FileUp,
   History,
-  House,
   KeyRound,
   LayoutGrid,
   LoaderCircle,
   Monitor,
   Network,
   Plus,
+  Settings,
   ShieldCheck,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import { Tabs } from "@heroui/react";
@@ -84,6 +85,7 @@ import {
   ScreenApproveDialog,
 } from "./components/AppDialogs";
 import { RemoteSessions, type SessionTarget } from "./components/RemoteSessions";
+import { SessionsOverview } from "./components/SessionsOverview";
 import { ScreenPermissionGuide } from "./components/ScreenPermissions";
 import { SettingsPage } from "./components/SettingsPage";
 import { Welcome } from "./components/Welcome";
@@ -237,8 +239,32 @@ export default function App() {
   }, []);
   const termHandles = useRef(new Map<number, TerminalHandle>());
   const [sessionTarget, setSessionTarget] = useState<SessionTarget | null>(null);
-  // ?view=settings 直接打开设置（开发预览截图用，和 view=collab 一样）
-  const [showSettings, setShowSettings] = useState(() => new URLSearchParams(location.search).get("view") === "settings");
+  // 顶部固定导航页：设备 / 会话 / 设置；?view=settings 直接打开设置（开发预览截图用，和 view=collab 一样）
+  const [navPage, setNavPage] = useState<"devices" | "sessions" | "settings">(() =>
+    new URLSearchParams(location.search).get("view") === "settings" ? "settings" : "devices",
+  );
+  const showSettings = activeKey === null && navPage === "settings";
+  const clearSessionTarget = () => {
+    if (sessionTarget && sessionTarget.connId !== ov?.local?.conn_id && !tabs.some((tab) => tab.connId === sessionTarget.connId))
+      void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
+    setSessionTarget(null);
+  };
+  const setShowSettings = (open: boolean) => {
+    if (open) {
+      clearSessionTarget();
+      setActiveKey(null);
+      setNavPage("settings");
+    } else if (navPage === "settings") {
+      setNavPage("devices");
+    }
+  };
+  const showSessions = (target: SessionTarget) => {
+    if (sessionTarget && sessionTarget.connId !== target.connId && sessionTarget.connId !== ov?.local?.conn_id && !tabs.some((tab) => tab.connId === sessionTarget.connId))
+      void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
+    setSessionTarget(target);
+    setActiveKey(null);
+    setNavPage("sessions");
+  };
   const [showCollaboration, setShowCollaboration] = useState(() => {
     const params = new URLSearchParams(location.search);
     return params.get("view") === "collab" || (import.meta.env.DEV && (params.get("s") ?? "").startsWith("collab"));
@@ -761,9 +787,7 @@ export default function App() {
       if (drafts.length) openCollaborationDrafts(connId, info, code, drafts);
       else addTab(connId, info, code, pending.sessionId ?? undefined);
     } else {
-      if (sessionTarget && sessionTarget.connId !== connId && !tabs.some((tab) => tab.connId === sessionTarget.connId))
-        void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
-      setSessionTarget({ connId, info, code });
+      showSessions({ connId, info, code });
       if (pending?.clear) {
         if (pending.endpointId !== info.endpoint_id || !pending.sessionId) {
           toast.error(t("连接的设备与待清除会话不一致，未执行清除"));
@@ -1227,12 +1251,6 @@ export default function App() {
     pendingCollaborationDrafts.current.clear();
     pendingOpen.current = { endpointId, sessionId };
   };
-  const showSessions = (target: SessionTarget) => {
-    if (sessionTarget && sessionTarget.connId !== target.connId && !tabs.some((tab) => tab.connId === sessionTarget.connId))
-      void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
-    setSessionTarget(target);
-    setShowSettings(false);
-  };
   // ---- 分屏 ----
   const paneBase = normalize(paneLayout, tabs.map((tab) => tab.key), focusGroup.current);
   const paneView = activeKey !== null && tabs.some((tab) => tab.key === activeKey) ? activate(paneBase, activeKey) : paneBase;
@@ -1351,6 +1369,34 @@ export default function App() {
     if (tab.state !== "closed" && !homeTargets.has(tab.info.endpoint_id)) homeTargets.set(tab.info.endpoint_id, tab);
   }
   if (sessionTarget) homeTargets.set(sessionTarget.info.endpoint_id, sessionTarget);
+  const openSessionsByDevice = new Map<string, Set<string>>();
+  for (const tab of tabs) {
+    if ((tab.state === "open" || tab.state === "opening") && tab.sessionId) {
+      let set = openSessionsByDevice.get(tab.info.endpoint_id);
+      if (!set) {
+        set = new Set();
+        openSessionsByDevice.set(tab.info.endpoint_id, set);
+      }
+      set.add(tab.sessionId);
+    }
+  }
+  const waitingSessionCount = (() => {
+    const seen = new Set<string>();
+    let count = 0;
+    const countList = (eid: string, list: TerminalSession[] | null | undefined) => {
+      seen.add(eid);
+      if (!list) return;
+      for (const s of list) if (s.agent?.state === "waiting" || s.agent?.unchanged_for != null) count += 1;
+    };
+    if (ov?.local) countList(ov.local.info.endpoint_id, liveSessions[ov.local.conn_id]?.sessions);
+    for (const [eid, target] of homeTargets.entries()) {
+      if (!seen.has(eid)) countList(eid, liveSessions[target.connId]?.sessions);
+    }
+    for (const d of ov?.devices ?? []) {
+      if (!seen.has(d.endpoint_id)) countList(d.endpoint_id, d.sessions);
+    }
+    return count;
+  })();
 
   return (
     <RemarksProvider snapshot={ov?.remarks}>
@@ -1378,15 +1424,13 @@ export default function App() {
         onLocalDeviceOpenChange={setShowLocalDevice}
         onDiag={() => setShowDiag(true)}
         onSettings={() => { setShowCollaboration(false); setShowSettings(true); }}
-        settingsEnabled={!!ov}
         sidebarOpen={sidebar.open}
-        onBack={showSettings ? () => setShowSettings(false) : undefined}
         onToggleSidebar={sidebar.toggle}
         connectionAction={
           <>
             <CollaborationTitlebarButton
               active={showCollaboration}
-              onPress={() => { setShowSettings(false); setShowCollaboration((value) => !value); }}
+              onPress={() => setShowCollaboration((value) => !value)}
             />
             <ConnectionPopover
               connection={connection}
@@ -1405,7 +1449,7 @@ export default function App() {
           </>
         }
       />
-      {!showSettings && <ConnectionSidebar
+      <ConnectionSidebar
         ov={ov}
         liveSessions={liveSessions}
         onSessionEnded={sessionEnded}
@@ -1433,16 +1477,15 @@ export default function App() {
         onOpenSession={(target, id) => addTab(target.connId, target.info, target.code, id)}
         onShowSessions={showSessions}
         onSelectTab={(key) => {
-          if (sessionTarget && !tabs.some((tab) => tab.connId === sessionTarget.connId))
-            void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
-          setActiveKey(key); setSessionTarget(null); setShowSettings(false);
+          clearSessionTarget();
+          setActiveKey(key);
         }}
         onConnect={connectByCode}
         onConnectLan={connectLan}
         onHopConnected={(res) => onConnected(res.conn_id, res.info, res.code, res.path)}
         onRefresh={refresh}
-      />}
-      <main className={cn("workspace", showSettings && "workspace-full-width")}>
+      />
+      <main className="workspace">
         {overviewError && (
           <div className="workspace-notice">
             <Alert variant="destructive">
@@ -1456,37 +1499,20 @@ export default function App() {
             </Alert>
           </div>
         )}
-        {showSettings && ov && (
-          <SettingsPage ov={ov} onChanged={refresh} updater={updater} onOpenDiag={() => setShowDiag(true)} />
-        )}
-        {!showSettings && <CollaborationDrawer />}
-        {!showSettings && sessionTarget && (
-          <RemoteSessions
-            key={sessionTarget.connId}
-            target={sessionTarget}
-            local={sessionTarget.connId === ov?.local?.conn_id}
-            snapshot={liveSessions[sessionTarget.connId]}
-            onRefresh={() => setSessionsRev((rev) => rev + 1)}
-            onChangeSessions={(sessions) => updateLiveSessions(sessionTarget.connId, sessions)}
-            openSessions={new Set(tabs
-              .filter((tab) => tab.info.endpoint_id === sessionTarget.info.endpoint_id && (tab.state === "open" || tab.state === "opening") && tab.sessionId)
-              .map((tab) => tab.sessionId!))}
-            onOpen={(id) => addTab(sessionTarget.connId, sessionTarget.info, sessionTarget.code, id)}
-            onBack={() => {
-              if (!tabs.some((tab) => tab.connId === sessionTarget.connId))
-                void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
-              setSessionTarget(null);
-            }}
-            onEnded={(id) => sessionEnded(sessionTarget.info.endpoint_id, id)}
-          />
-        )}
-        <div className="workspace-content" hidden={showSettings || !!sessionTarget}>
+        <CollaborationDrawer />
+        <div className="workspace-content">
           <Tabs
-            selectedKey={activeKey === null ? "home" : split ? "panes" : String(activeKey)}
+            selectedKey={activeKey !== null ? (split ? "panes" : String(activeKey)) : navPage}
             onSelectionChange={(key) => {
-              if (key === "home") setActiveKey(null);
-              else if (key === "panes") {
-                // 从首页回到分屏：显示上次看的那个
+              if (key === "devices" || key === "sessions" || key === "settings") {
+                if (key !== "sessions") clearSessionTarget();
+                setActiveKey(null);
+                setNavPage(key);
+                return;
+              }
+              clearSessionTarget();
+              if (key === "panes") {
+                // 从固定页回到分屏：显示上次看的那个
                 if (activeKey === null) setActiveKey(lastActive.current !== null && tabByKey.has(lastActive.current) ? lastActive.current : (tabs[0]?.key ?? null));
               } else setActiveKey(Number(key));
             }}
@@ -1500,8 +1526,24 @@ export default function App() {
                   aria-label={t("工作区标签")}
                   className="terminal-tab-list"
                 >
-                  <Tabs.Tab id="home" aria-label={t("首页")} className="terminal-home-tab">
-                    <House aria-hidden="true" />
+                  <Tabs.Tab id="devices" className="terminal-nav-tab">
+                    <Monitor aria-hidden="true" />
+                    <span>{t("设备")}</span>
+                  </Tabs.Tab>
+                  <Tabs.Tab
+                    id="sessions"
+                    className="terminal-nav-tab"
+                    onPress={() => {
+                      if (activeKey === null && navPage === "sessions" && sessionTarget) clearSessionTarget();
+                    }}
+                  >
+                    <SquareTerminal aria-hidden="true" />
+                    <span>{t("会话")}</span>
+                    {waitingSessionCount > 0 && <span className="terminal-nav-dot" aria-hidden="true" />}
+                  </Tabs.Tab>
+                  <Tabs.Tab id="settings" className="terminal-nav-tab" data-nav-end="true" isDisabled={!ov}>
+                    <Settings aria-hidden="true" />
+                    <span>{t("设置")}</span>
                   </Tabs.Tab>
                   {split && (
                     // 分屏时每一块有自己的标签，顶上只留一个回到分屏的入口
@@ -1563,7 +1605,7 @@ export default function App() {
                   <Plus />
                 </Button>
               {activeTab && activeTab.state !== "closed" && (
-                <Button variant="ghost" size="icon-sm" aria-label={t("远程会话")} title={t("查看和恢复远程会话")} onClick={() => setSessionTarget(activeTab)}>
+                <Button variant="ghost" size="icon-sm" aria-label={t("远程会话")} title={t("查看和恢复远程会话")} onClick={() => showSessions(activeTab)}>
                   <History />
                 </Button>
               )}
@@ -1572,7 +1614,7 @@ export default function App() {
                 只在真正挂到页面上的那一份里渲染 */}
             <InDocument>
             <div className="terminals" ref={terminalsRef}>
-              <Tabs.Panel id="home" className="terminal-panel terminal-home-panel">
+              <Tabs.Panel id="devices" className="terminal-panel terminal-page-panel">
                 <Welcome
                   ov={ov}
                   onLocalDevice={() => setShowLocalDevice(true)}
@@ -1607,6 +1649,53 @@ export default function App() {
                     />
                   ) : undefined}
                 />
+              </Tabs.Panel>
+              <Tabs.Panel id="sessions" className="terminal-panel terminal-page-panel">
+                {sessionTarget ? (
+                  <RemoteSessions
+                    key={sessionTarget.connId}
+                    target={sessionTarget}
+                    local={sessionTarget.connId === ov?.local?.conn_id}
+                    snapshot={liveSessions[sessionTarget.connId]}
+                    onRefresh={() => setSessionsRev((rev) => rev + 1)}
+                    onChangeSessions={(sessions) => updateLiveSessions(sessionTarget.connId, sessions)}
+                    openSessions={new Set(tabs
+                      .filter((tab) => tab.info.endpoint_id === sessionTarget.info.endpoint_id && (tab.state === "open" || tab.state === "opening") && tab.sessionId)
+                      .map((tab) => tab.sessionId!))}
+                    onOpen={(id) => addTab(sessionTarget.connId, sessionTarget.info, sessionTarget.code, id)}
+                    onBack={clearSessionTarget}
+                    onEnded={(id) => sessionEnded(sessionTarget.info.endpoint_id, id)}
+                  />
+                ) : (
+                  <SessionsOverview
+                    ov={ov}
+                    liveSessions={liveSessions}
+                    targets={homeTargets}
+                    paths={paths}
+                    openSessionsByDevice={openSessionsByDevice}
+                    busy={connection.busy}
+                    onOpenSession={(target, id) => addTab(target.connId, target.info, target.code, id)}
+                    onShowSessions={showSessions}
+                    onConnect={connectByCode}
+                    onConnectLan={connectLan}
+                    onPendingOpen={setPendingOpen}
+                    onRefresh={() => {
+                      setSessionsRev((rev) => rev + 1);
+                      void api.refreshDevices().catch((e) => toast.error(String(e)));
+                    }}
+                    onChangeSessions={updateLiveSessions}
+                    onEnded={sessionEnded}
+                    onGoDevices={() => {
+                      setActiveKey(null);
+                      setNavPage("devices");
+                    }}
+                  />
+                )}
+              </Tabs.Panel>
+              <Tabs.Panel id="settings" className="terminal-panel terminal-page-panel">
+                {ov && (
+                  <SettingsPage ov={ov} onChanged={refresh} updater={updater} onOpenDiag={() => setShowDiag(true)} />
+                )}
               </Tabs.Panel>
               {split && activeKey !== null && paneList.map((g) => {
                 const r = paneRects.get(g.id)!;
@@ -1741,7 +1830,7 @@ export default function App() {
                           <Button
                             onClick={() => tab.state === "closed"
                               ? void connection.doConnect(tab.code ?? tab.info.endpoint_id, "")
-                              : setSessionTarget(tab)}
+                              : showSessions(tab)}
                           >
                             {t("恢复会话")}
                           </Button>

@@ -2816,5 +2816,15 @@
   "{{count}} 项未允许_one": "1 not allowed",
   "扫码、通知、灵动岛、局域网发现要用到的系统权限。": "System permissions for scanning, notifications, the Dynamic Island and finding computers on your network.",
   "扫码、通知、后台保持连接要用到的系统权限。": "System permissions for scanning, notifications and staying connected in the background.",
-  "通知、实况窗要用到的系统权限。": "System permissions for notifications and Live View."
+  "通知、实况窗要用到的系统权限。": "System permissions for notifications and Live View.",
+  "返回全部会话": "Back to all sessions",
+  "筛选会话": "Filter sessions",
+  "没有等待确认的会话": "No sessions waiting for confirmation",
+  "当前没有运行中的 AI 会话": "No active AI sessions right now",
+  "还没有活跃会话": "No active sessions yet",
+  "切换到“全部”查看所有设备的终端会话。": "Switch to “All” to view terminal sessions across all devices.",
+  "在本机新建一个终端，或者前往“设备”连接远程电脑。": "Start a new terminal on this device, or go to “Devices” to connect to a remote computer.",
+  "查看全部": "View all",
+  "前往设备": "Go to Devices",
+  "管理": "Manage"
 }
