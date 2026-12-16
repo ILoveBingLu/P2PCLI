@@ -18,7 +18,7 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, HOST_CAPABILITIES, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, TRUST_ME_V1, WEB_IDE_V1, WEB_WINDOW_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, HOST_CAPABILITIES, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, TRUST_ME_V1, PUSH_V1, WEB_IDE_V1, WEB_WINDOW_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
 use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
 use crate::web_window::{WebWindowReadyInfo, WebWindowStartRequest, WebWindowStatus};
 #[cfg(feature = "host")]
@@ -299,6 +299,21 @@ impl RemoteHost {
         match self.session_request(Msg::TrustMe).await? {
             Msg::Trusted => Ok(()),
             other => bail!("对方没记下信任：{other:?}"),
+        }
+    }
+
+    /// 订阅推送（None 是退订），见 docs/push.md；对方版本旧不支持时报错
+    pub async fn push_subscribe(&self, sub: Option<crate::push::PushSubscription>) -> Result<()> {
+        match &self.link {
+            Link::Local { .. } => return Ok(()),
+            Link::Net { capabilities, .. } if !capabilities.iter().any(|c| c == PUSH_V1) => {
+                bail!("对方电脑上的 P2PCLI 版本较旧，不支持推送提醒，请更新对方的 P2PCLI")
+            }
+            _ => {}
+        }
+        match self.session_request(Msg::PushSubscribe { sub }).await? {
+            Msg::PushSubscribed => Ok(()),
+            other => bail!("订阅推送失败：{other:?}"),
         }
     }
 

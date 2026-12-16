@@ -361,6 +361,9 @@ pub struct Host {
     /// 好友本机共享中继引擎（严格白名单 + 防 PCDN 限速与配额熔断）
     #[cfg(feature = "host")]
     pub friend_relay: Arc<crate::friend_relay::FriendRelayManager>,
+    /// 手机的推送订阅，和盯着它们会话的后台任务
+    #[cfg(feature = "host")]
+    pub push: crate::push::PushHub,
 }
 
 impl Host {
@@ -416,6 +419,8 @@ impl Host {
             disconnect_lock_task: Arc::new(Mutex::new(None)),
             #[cfg(feature = "host")]
             sshd: crate::ssh_host::UserSshd::new(data_dir),
+            #[cfg(feature = "host")]
+            push: crate::push::PushHub::open(data_dir),
             #[cfg(feature = "host")]
             web_ide: crate::web_ide::WebIdeManager::new(data_dir),
             #[cfg(feature = "host")]
@@ -535,6 +540,8 @@ impl Host {
     }
 
     pub fn set_info(&self, me: DeviceInfo) { *self.me.write().unwrap() = me; }
+
+    pub fn info(&self) -> DeviceInfo { self.me.read().unwrap().clone() }
 
     pub fn password(&self) -> String {
         self.password.read().unwrap().clone()
@@ -1116,6 +1123,11 @@ impl Host {
                 Msg::LaunchAgent { session_id, kind, allow_bypass } => {
                     self.terminals.launch_agent(&owner, &session_id, &kind, allow_bypass).await?;
                     write_msg(&mut send, &Msg::AgentLaunched).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::PushSubscribe { sub } => {
+                    self.push.set(&owner, sub)?;
+                    write_msg(&mut send, &Msg::PushSubscribed).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::TrustMe => {

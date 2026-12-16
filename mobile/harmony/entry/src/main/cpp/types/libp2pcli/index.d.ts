@@ -32,6 +32,7 @@ export class P2p {
   setDeviceRemark(endpointId: string, remark: string): void;
   setSessionRemark(endpointId: string, sessionId: string, remark: string): void;
   requestTrust(connId: number): Promise<void>;
+  pushSubscribe(connId: number, sub: string | null): Promise<void>;
   forgetDevice(endpointId: string): void;
   refreshDevices(): void;
   settings(): string;

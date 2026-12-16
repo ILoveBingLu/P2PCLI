@@ -271,6 +271,16 @@ impl P2p {
         self.inner.request_trust(conn_id as u64).await.map_err(err)
     }
 
+    /// 订阅推送：sub 是 MobilePushSubscription 的 JSON（{service, token, live, lang}），空着是退订
+    #[napi]
+    pub async fn push_subscribe(&self, conn_id: i64, sub: Option<String>) -> Result<()> {
+        let sub = match sub {
+            Some(s) => Some(serde_json::from_str::<ffi::MobilePushSubscription>(&s).map_err(bad_input)?),
+            None => None,
+        };
+        self.inner.push_subscribe(conn_id as u64, sub).await.map_err(err)
+    }
+
     #[napi]
     pub fn forget_device(&self, endpoint_id: String) -> Result<()> {
         self.inner.forget_device(endpoint_id).map_err(err)

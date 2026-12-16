@@ -157,6 +157,26 @@ impl From<AgentInfo> for AgentView {
     }
 }
 
+/// 推送订阅：AI 停下来等确认、干完了，电脑经推送服务告诉手机（见 docs/push.md）
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MobilePushSubscription {
+    /// apns、apns_sandbox、hms
+    pub service: String,
+    /// 设备的推送标识
+    pub token: String,
+    /// 正在显示的实时活动 / 实况窗：会话编号 → 这个活动的推送标识
+    pub live: std::collections::HashMap<String, String>,
+    /// zh 或 en
+    pub lang: String,
+}
+
+impl From<MobilePushSubscription> for p2pcli_core::push::PushSubscription {
+    fn from(s: MobilePushSubscription) -> Self {
+        Self { service: s.service, token: s.token, live: s.live.into_iter().collect(), lang: s.lang }
+    }
+}
+
 /// 对方电脑上的一个后台会话（tmux），手机关掉终端它也接着跑
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
