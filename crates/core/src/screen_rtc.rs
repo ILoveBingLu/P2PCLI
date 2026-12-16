@@ -1628,7 +1628,58 @@ mod tests {
         server.close().await;
     }
 
+    /// 两边都只走 TURN（不绑网卡、不走隧道）：视频帧经 Cloudflare 中继两次才到，打洞检查、DTLS、发收帧全走 TURN。
+    /// 凭据从牵线服务器要（`P2PCLI_TEST_RDV_URL`，国内要连 Worker 可设 `HTTPS_PROXY`），平时不跑：
+    /// `cargo test -p p2pcli-core --lib frames_over_turn -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn frames_over_turn() {
+        let url = std::env::var("P2PCLI_TEST_RDV_URL").expect("要设 P2PCLI_TEST_RDV_URL");
+        // SAFETY: 只在这个测试里设，测试开头、别的线程还没读环境变量
+        unsafe { std::env::set_var("P2PCLI_SCREEN_TURN", "only") };
+        let proxy = std::env::var("HTTPS_PROXY").ok().and_then(|p| p.parse::<url::Url>().ok());
+        let key = iroh::SecretKey::generate();
+        let (push_tx, _push_rx) = mpsc::unbounded_channel();
+        let link = crate::rdv_ws::WsLink::connect(&url, &key, push_tx, proxy.as_ref()).await.expect("连不上牵线服务器");
+        set_ice_source(Arc::new(move || {
+            let link = link.clone();
+            Box::pin(async move {
+                match link.request(&crate::rendezvous::RdvRequest::IceServers).await? {
+                    crate::rendezvous::RdvResponse::IceServers { servers, ttl } => Ok((servers, ttl)),
+                    other => Err(anyhow!("牵线服务器回的不对：{other:?}")),
+                }
+            })
+        }));
+
+        let started = Instant::now();
+        let (host, viewer, mut f_rx) = connected_pair_within(8_000_000, Duration::from_secs(30)).await;
+        println!("经 TURN 接通用时 {:?}", started.elapsed());
+        let mut seq = 0u64;
+        let mut lat = Vec::new();
+        for i in 0..40u64 {
+            seq += 1;
+            let key = i % 20 == 0;
+            let data = if key { frame(&[nal(&[0x65], 120_000)]) } else { frame(&[nal(&[0x41], 8_000 + i as usize * 300)]) };
+            let tag = FrameTag { seq, ts_us: seq * 16_667, key, cfg_gen: 1, len: 0 };
+            let sent = Instant::now();
+            host.send_frame(tag, VideoCodec::H264, &data);
+            let got = tokio::time::timeout(Duration::from_secs(5), f_rx.recv()).await.expect("5 秒内要收到").unwrap();
+            assert_eq!(got.tag.seq, seq, "帧号对不上");
+            assert_eq!(crate::screen::annexb_to_lengths_any(&got.data), data, "第 {i} 帧内容对不上");
+            lat.push(sent.elapsed());
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        assert!(host.state.via_turn(), "被连方的视频应该走 TURN");
+        lat.sort();
+        println!("40 帧都对，单帧延迟中位 {:?}、最慢 {:?}；往返 {:?}", lat[lat.len() / 2], lat.last().unwrap(), host.state.link().map(|l| l.1));
+        drop(viewer);
+    }
+
     async fn connected_pair(start_bitrate: u32) -> (Arc<RtcLink>, Arc<RtcLink>, mpsc::Receiver<RtcFrame>) {
+        connected_pair_within(start_bitrate, Duration::from_secs(10)).await
+    }
+
+    async fn connected_pair_within(start_bitrate: u32, within: Duration) -> (Arc<RtcLink>, Arc<RtcLink>, mpsc::Receiver<RtcFrame>) {
         let (hs_tx, mut hs_rx) = mpsc::unbounded_channel();
         let (vs_tx, mut vs_rx) = mpsc::unbounded_channel();
         let (f_tx, f_rx) = mpsc::channel(FRAME_QUEUE);
@@ -1644,9 +1695,10 @@ mod tests {
                 }
             }
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + within;
         while !(host.state.connected() && viewer.state.connected()) {
-            assert!(Instant::now() < deadline, "10 秒内要打通");
+            assert!(Instant::now() < deadline, "{within:?} 内要打通");
+            assert!(!host.state.is_dead() && !viewer.state.is_dead(), "WebRTC 放弃了（打不通）");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         (host, viewer, f_rx)
