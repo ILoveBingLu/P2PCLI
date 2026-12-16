@@ -19,7 +19,7 @@ const OS_ROWS: { os: Os; icon: ReactNode; name: [string, string]; small: [string
     os: "linux", icon: <BrandIcon icon={siLinux} mono />, name: ["Linux", "Linux"], small: ["x64 · ARM64", "x64 · ARM64"],
     note: [<>内置 tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">说明</a></>, <>Bundled tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">Notes</a></>],
   },
-  { os: "mobile", icon: <Smartphone />, name: ["手机", "Mobile"], small: ["预览版", "Preview"], note: ["iPhone 包未签名，需 AltStore / SideStore 自签", "iPhone build is unsigned; sign with AltStore / SideStore"] },
+  { os: "mobile", icon: <Smartphone />, name: ["手机", "Mobile"], small: ["预览版", "Preview"], note: ["iPhone 通过 TestFlight 公开测试安装", "iPhone installs via TestFlight public beta"] },
 ];
 
 function BuildCards({ build, platform, only }: { build: Build; platform: Platform | null; only: boolean }) {
