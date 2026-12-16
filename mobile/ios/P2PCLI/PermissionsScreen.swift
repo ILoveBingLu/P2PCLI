@@ -28,7 +28,8 @@ final class Permissions {
 
     /// 能看出来没开的有几项（本地网络看不出来，不算）
     var missing: Int {
-        [camera, notifications, liveActivities].filter { $0 == .denied || $0 == .notAsked }.count
+        let all: [Status] = [camera, notifications, liveActivities]
+        return all.filter { (s: Status) -> Bool in s == .denied || s == .notAsked }.count
     }
 
     func refresh() async {
