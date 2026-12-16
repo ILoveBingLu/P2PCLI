@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use md5::{Digest, Md5};
 use tokio::net::UdpSocket;
-use tracing::{debug, info};
+use tracing::{debug, info, trace};
 
 const MAGIC: u32 = 0x2112_A442;
 
@@ -179,7 +179,9 @@ impl TurnAlloc {
         let txid = m.txid;
         m.attr(ATTR_XOR_PEER_ADDRESS, &encode_xor_addr(peer, &txid));
         m.attr(ATTR_DATA, data);
-        self.sock.try_send_to(&m.finish(), self.server).map(|_| data.len())
+        let r = self.sock.try_send_to(&m.finish(), self.server).map(|_| data.len());
+        trace!(%peer, len = data.len(), ok = r.is_ok(), "TURN 发");
+        r
     }
 
     fn ensure_permission(&self, ip: IpAddr) {
@@ -234,6 +236,7 @@ impl TurnAlloc {
             (DATA, CLASS_INDICATION) => {
                 let peer = msg.xor_addr(ATTR_XOR_PEER_ADDRESS)?;
                 let data = msg.attr(ATTR_DATA)?;
+                trace!(%peer, len = data.len(), "TURN 收");
                 Some((peer, data.to_vec()))
             }
             (method, CLASS_ERROR) => {
