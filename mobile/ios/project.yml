@@ -46,8 +46,9 @@ targets:
       - package: SwiftTerm
       - framework: build/rust/P2pcliMobile.xcframework
         embed: false
-      # 灵动岛、锁屏上的实时活动，打进 App 的 PlugIns
+      # 灵动岛、锁屏实时活动、桌面/锁屏小组件与控制中心按钮，打进 App 的 PlugIns
       - target: P2PCLIWidgets
+      - sdk: WidgetKit.framework
       - sdk: SystemConfiguration.framework
       - sdk: Security.framework
       - sdk: Network.framework
@@ -71,7 +72,7 @@ targets:
         Release:
           CODE_SIGN_ENTITLEMENTS: P2PCLI/P2PCLI.entitlements
 
-  # 小组件扩展：AI 的实时活动（灵动岛、锁屏）。包名是 App 的加 .widgets，签名和 App 一样自动管理
+  # 小组件扩展：桌面小组件、锁屏小组件、控制中心快捷按钮、AI 实时活动（灵动岛、锁屏）。包名是 App 的加 .widgets，签名和 App 一样自动管理
   P2PCLIWidgets:
     type: app-extension
     platform: iOS
@@ -81,11 +82,13 @@ targets:
     dependencies:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
+      - sdk: AppIntents.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.ilovebinglu.p2pcli.widgets
         PRODUCT_NAME: P2PCLIWidgets
         INFOPLIST_FILE: P2PCLIWidgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: P2PCLIWidgets/P2PCLIWidgets.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
         SKIP_INSTALL: YES

@@ -16,9 +16,9 @@ struct P2PCLIApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Hero.accent)
                 .onAppear { if core.start == .starting { core.startCore() } }
-                // 点灵动岛、锁屏上的实时活动：p2pcli://session?endpoint=…&id=…，打开那个会话的终端
+                // 点灵动岛、锁屏实时活动、桌面/锁屏小组件：p2pcli://...
                 .onOpenURL { url in
-                    if let s = AgentActivityAttributes.parse(url) { core.openSession(endpointId: s.endpointId, sessionId: s.sessionId) }
+                    core.handleURL(url)
                 }
         }
         .onChange(of: phase) { _, now in

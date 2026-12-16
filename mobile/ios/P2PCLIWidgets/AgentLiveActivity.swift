@@ -2,17 +2,25 @@ import ActivityKit
 import SwiftUI
 import WidgetKit
 
-/// 小组件扩展：现在只有 AI 的实时活动（灵动岛、锁屏）
+/// 小组件扩展：桌面小组件（主力电脑、AI 值守）、锁屏小组件、控制中心快捷按钮（iOS 18+）、AI 实时活动（灵动岛、锁屏）
 @main
 struct P2PCLIWidgets: WidgetBundle {
     var body: some Widget {
+        DeviceQuickWidget()
+        AgentMonitorWidget()
         AgentLiveActivity()
+        if #available(iOS 18.0, *) {
+            RemoteScreenControlWidget()
+            TerminalControlWidget()
+            ScanConnectControlWidget()
+        }
     }
 }
 
 /// 颜色：和 App 的 Hero 一样（桌面 HeroUI 深色主题）
-private enum Palette {
+enum Palette {
     static let background = Color(red: 0x06 / 255, green: 0x06 / 255, blue: 0x07 / 255)
+    static let surface = Color(red: 0x11 / 255, green: 0x11 / 255, blue: 0x14 / 255)
     static let tile = Color(red: 0x27 / 255, green: 0x27 / 255, blue: 0x2A / 255)
     static let foreground = Color(red: 0xFC / 255, green: 0xFC / 255, blue: 0xFC / 255)
     static let muted = Color(red: 0x9F / 255, green: 0x9F / 255, blue: 0xA9 / 255)
@@ -149,7 +157,7 @@ private struct StatusGlyph: View {
 }
 
 /// AI 的图标（和 App 同一套）；没收录的用终端图标
-private struct AgentImage: View {
+struct AgentImage: View {
     let kind: String
     var size: CGFloat = 20
 

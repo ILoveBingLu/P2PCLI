@@ -3,6 +3,7 @@ import Observation
 import PhotosUI
 import SwiftUI
 import UIKit
+import WidgetKit
 
 /// 左边列表（窄屏时是首页）选中的东西：右边（窄屏时推进去的那页）显示它
 enum Selection: Hashable {
@@ -104,8 +105,8 @@ final class Core {
     var uploading: [Int: String] = [:]
     /// 输入栏上传完的文件在对方电脑上的路径（已经按对方的命令行加好引号）：终端 → 要填进输入框的字，输入栏取走
     var uploaded: [Int: String] = [:]
-    /// 从通知、实时活动点进来要打开的会话：App 还没启动好、设备还没连上时先记着
-    @ObservationIgnored private var pendingOpen: (endpointId: String?, sessionId: String)?
+    /// 从通知、实时活动、桌面小组件、控制中心点进来要打开的目标：App 还没启动好、设备还没连上时先记着
+    @ObservationIgnored private var pendingRoute: WidgetRoute?
 
     // MARK: 启动
 
@@ -135,9 +136,9 @@ final class Core {
                 p2p = p
                 start = .ready
                 await refreshOverview()
-                if let o = pendingOpen {
-                    pendingOpen = nil
-                    openSession(endpointId: o.endpointId, sessionId: o.sessionId)
+                if let r = pendingRoute ?? WidgetStore.consumePendingRoute() {
+                    pendingRoute = nil
+                    handleRoute(r)
                 }
             } catch {
                 start = .failed(errorText(error))
@@ -195,6 +196,7 @@ final class Core {
         }
         conns = conns.filter { $0.value.connId != connId }
         if active { reconnectLost() }
+        syncWidgetSnapshot()
     }
 
     fileprivate func onTransfers(_ list: [TransferView]) {
@@ -228,6 +230,7 @@ final class Core {
     func refreshOverview() async {
         guard let p = p2p else { return }
         overview = await Task.detached { p.overview() }.value
+        syncWidgetSnapshot()
     }
 
     func scanNearby() {
@@ -308,9 +311,10 @@ final class Core {
                 if mutual { requestTrust(c) }
                 Push.shared.connected(c)
                 await loadSessions(c.endpointId)
-                if let o = pendingOpen, o.endpointId == c.endpointId {
-                    pendingOpen = nil
-                    openTerminal(c.endpointId, o.sessionId)
+                syncWidgetSnapshot()
+                if let r = pendingRoute, routeTargets(r, endpointId: c.endpointId) {
+                    pendingRoute = nil
+                    handleRoute(r)
                 }
             } catch P2pError.Rejected(let reason, let detail) {
                 if reason == .needPassword || reason == .badPassword {
@@ -318,11 +322,11 @@ final class Core {
                     prompt = ConnectPrompt(endpointId: endpointId, name: name, target: target,
                                            error: reason == .badPassword ? tr(detail) : nil, mutual: mutual)
                 } else {
-                    pendingOpen = nil
+                    pendingRoute = nil
                     showError(tr(detail))
                 }
             } catch {
-                pendingOpen = nil
+                pendingRoute = nil
                 showError(errorText(error))
             }
         }
@@ -376,6 +380,7 @@ final class Core {
         terms.removeAll { $0.endpointId == endpointId }
         selection = nil
         path = []
+        syncWidgetSnapshot()
     }
 
     // MARK: 远程画面
@@ -411,6 +416,7 @@ final class Core {
             let before = sessions[endpointId]?.list
             sessions[endpointId] = SessionsState(list: list, error: nil)
             Push.shared.sessionsChanged(endpointId, before: before, after: list)
+            syncWidgetSnapshot()
         } catch {
             sessions[endpointId] = SessionsState(list: sessions[endpointId]?.list, error: errorText(error))
         }
@@ -444,26 +450,211 @@ final class Core {
         await refreshOverview()
     }
 
-    /// 从通知、实时活动点进来：打开这个会话的终端。没给设备就按会话编号在读到过的会话列表里找；
-    /// 设备没连着先连，连上再开；App 还没启动好就等启动好
+    /// 从通知、实时活动点进来：打开这个会话的终端
     func openSession(endpointId: String?, sessionId: String) {
         guard !sessionId.isEmpty else { return }
+        handleRoute(.session(endpointId: endpointId, sessionId: sessionId))
+    }
+
+    /// 响应 p2pcli:// 链接（小组件、实时活动）
+    func handleURL(_ url: URL) {
+        if let route = WidgetRoute.parse(url) {
+            handleRoute(route)
+        }
+    }
+
+    /// 响应小组件、控制中心、通知、实时活动发起的跳转：App 未就绪或设备未连上时先记着，连上后自动直达
+    func handleRoute(_ route: WidgetRoute) {
         guard p2p != nil else {
-            pendingOpen = (endpointId, sessionId)
+            pendingRoute = route
             return
         }
-        let found = endpointId
-            ?? sessions.first { $0.value.list?.contains { $0.id == sessionId } == true }?.key
-            ?? overview?.devices.first { $0.sessions.contains { $0.id == sessionId } }?.endpointId
-        guard let eid = found else { return }
-        if reconnecting.contains(eid) {
-            // 回到前台正在自己连回去：连上了再开
-            pendingOpen = (eid, sessionId)
-        } else if conns[eid] != nil {
-            openTerminal(eid, sessionId)
-        } else if let d = device(eid) {
-            pendingOpen = (eid, sessionId)
-            openDevice(d)
+        switch route {
+        case .scan:
+            openScan()
+        case .device(let eid):
+            if conns[eid] != nil {
+                selection = .device(eid)
+                path = []
+            } else if reconnecting.contains(eid) {
+                pendingRoute = .device(endpointId: eid)
+            } else if let d = device(eid) {
+                openDevice(d)
+            }
+        case .session(let endpointId, let sessionId):
+            guard !sessionId.isEmpty else { return }
+            let found = endpointId
+                ?? sessions.first { $0.value.list?.contains { $0.id == sessionId } == true }?.key
+                ?? overview?.devices.first { $0.sessions.contains { $0.id == sessionId } }?.endpointId
+            guard let eid = found else { return }
+            if reconnecting.contains(eid) {
+                // 回到前台正在自己连回去：连上了再开
+                pendingRoute = .session(endpointId: eid, sessionId: sessionId)
+            } else if conns[eid] != nil {
+                openTerminal(eid, sessionId)
+            } else if let d = device(eid) {
+                pendingRoute = .session(endpointId: eid, sessionId: sessionId)
+                openDevice(d)
+            }
+        case .terminal(let endpointId):
+            guard let eid = resolveEndpoint(endpointId) else { return }
+            if reconnecting.contains(eid) {
+                pendingRoute = .terminal(endpointId: eid)
+            } else if conns[eid] != nil {
+                let list = sessions[eid]?.list ?? device(eid)?.sessions ?? []
+                let preferred = bestSessionId(in: list)
+                openTerminal(eid, preferred)
+            } else if let d = device(eid) {
+                pendingRoute = .terminal(endpointId: eid)
+                openDevice(d)
+            }
+        case .newTerminal(let endpointId):
+            guard let eid = resolveEndpoint(endpointId) else { return }
+            if reconnecting.contains(eid) {
+                pendingRoute = .newTerminal(endpointId: eid)
+            } else if conns[eid] != nil {
+                openTerminal(eid, nil)
+            } else if let d = device(eid) {
+                pendingRoute = .newTerminal(endpointId: eid)
+                openDevice(d)
+            }
+        case .screen(let endpointId):
+            guard let eid = resolveEndpoint(endpointId) else { return }
+            if reconnecting.contains(eid) {
+                pendingRoute = .screen(endpointId: eid)
+            } else if conns[eid] != nil {
+                if supportsScreen(eid) {
+                    openScreen(eid)
+                } else {
+                    selection = .device(eid)
+                    path = []
+                    notify(t("这台设备暂不支持远程控制"))
+                }
+            } else if let d = device(eid) {
+                pendingRoute = .screen(endpointId: eid)
+                openDevice(d)
+            }
+        }
+    }
+
+    private func resolveEndpoint(_ endpointId: String?) -> String? {
+        if let endpointId, !endpointId.isEmpty { return endpointId }
+        if case .device(let eid)? = selection { return eid }
+        if let first = overview?.devices.first?.endpointId { return first }
+        return conns.keys.first
+    }
+
+    private func routeTargets(_ route: WidgetRoute, endpointId: String) -> Bool {
+        switch route {
+        case .session(let eid, _), .terminal(let eid), .newTerminal(let eid), .screen(let eid):
+            return eid == endpointId
+        case .device(let eid):
+            return eid == endpointId
+        case .scan:
+            return false
+        }
+    }
+
+    /// 一键进终端时挑最值得接回的会话：等确认 > 卡住 > 干活中 > 最近创建
+    private func bestSessionId(in list: [SessionView]) -> String? {
+        guard !list.isEmpty else { return nil }
+        return list.min { a, b in
+            let pa = sessionPriority(a)
+            let pb = sessionPriority(b)
+            if pa != pb { return pa < pb }
+            return a.createdAt > b.createdAt
+        }?.id
+    }
+
+    private func sessionPriority(_ s: SessionView) -> Int {
+        guard let a = s.agent else { return 4 }
+        if a.state == .waiting { return 0 }
+        if a.stalled { return 1 }
+        if a.state == .working { return 2 }
+        return 3
+    }
+
+    /// 把设备、会话和 AI 状态写成轻量快照进 App Group，供桌面/锁屏/控制中心小组件读取
+    func syncWidgetSnapshot() {
+        let now = Date().timeIntervalSince1970
+        let rawDevices = overview?.devices ?? []
+        var widgetDevices: [WidgetDevice] = []
+        var widgetSessions: [(priority: Int, createdAt: UInt64, item: WidgetSession)] = []
+
+        for d in rawDevices.prefix(20) {
+            let liveList = sessions[d.endpointId]?.list ?? d.sessions
+            let titles = Format.sessionTitles(liveList)
+            let devName = d.remark ?? d.name
+            var activeAgents = 0
+            var waitingAgents = 0
+            for s in liveList {
+                var status: String?
+                var detail = s.command ?? ""
+                if let a = s.agent {
+                    if a.state == .waiting {
+                        status = "waiting"
+                        waitingAgents += 1
+                        activeAgents += 1
+                        if let ctx = a.approval?.context, !ctx.isEmpty { detail = ctx }
+                    } else if a.stalled {
+                        status = "stalled"
+                        activeAgents += 1
+                    } else if a.state == .working {
+                        status = "working"
+                        activeAgents += 1
+                    } else {
+                        status = "idle"
+                    }
+                }
+                let item = WidgetSession(
+                    endpointId: d.endpointId,
+                    deviceName: devName,
+                    sessionId: s.id,
+                    title: titles[s.id] ?? s.agent?.name ?? t("会话"),
+                    cwd: Format.shortPath(s.currentPath),
+                    agentName: s.agent?.name,
+                    agentKind: s.agent?.kind,
+                    agentStatus: status,
+                    detail: detail,
+                    updatedAt: Double(s.createdAt)
+                )
+                widgetSessions.append((sessionPriority(s), s.createdAt, item))
+            }
+            let pathKind: String? = {
+                if d.lanOnline { return "lan" }
+                switch (conns[d.endpointId]?.path ?? d.path)?.kind {
+                case .ipv6?, .ipv4?, .local?: return "direct"
+                case .relay?: return "relay"
+                default: return nil
+                }
+            }()
+            widgetDevices.append(WidgetDevice(
+                endpointId: d.endpointId,
+                name: devName,
+                platform: d.platform,
+                sessionCount: liveList.count,
+                activeAgents: activeAgents,
+                waitingAgents: waitingAgents,
+                lastPathKind: pathKind
+            ))
+        }
+
+        let sortedSessions = widgetSessions
+            .sorted { a, b in
+                if a.priority != b.priority { return a.priority < b.priority }
+                return a.createdAt > b.createdAt
+            }
+            .prefix(12)
+            .map(\.item)
+
+        let snap = WidgetSnapshot(
+            updatedAt: now,
+            isEnglish: I18n.shared.isEnglish,
+            devices: widgetDevices,
+            sessions: Array(sortedSessions)
+        )
+        if WidgetStore.saveSnapshot(snap) {
+            WidgetCenter.shared.reloadAllTimelines()
         }
     }
 
@@ -896,6 +1087,7 @@ final class Core {
     /// 切到后台时向系统多要一点时间，刚切出去又切回来连接不会断
     func enteredBackground() {
         active = false
+        syncWidgetSnapshot()
         guard background == .invalid else { return }
         background = UIApplication.shared.beginBackgroundTask(withName: "p2pcli") { [weak self] in
             MainActor.assumeIsolated { self?.endBackground() }
@@ -908,6 +1100,9 @@ final class Core {
         activeAt = .now
         endBackground()
         screen?.resume()
+        if let pending = WidgetStore.consumePendingRoute() {
+            handleRoute(pending)
+        }
         Task {
             await refreshOverview()
             // 在后台被挂起过：连接看着还在，其实可能早就不通了，先问一句
@@ -985,9 +1180,9 @@ final class Core {
                     Push.shared.connected(c)
                     await refreshOverview()
                     await loadSessions(eid)
-                    if let o = pendingOpen, o.endpointId == eid {
-                        pendingOpen = nil
-                        openTerminal(eid, o.sessionId)
+                    if let r = pendingRoute, routeTargets(r, endpointId: eid) {
+                        pendingRoute = nil
+                        handleRoute(r)
                     }
                     return
                 } catch P2pError.Rejected {
@@ -997,7 +1192,7 @@ final class Core {
                 }
             }
             lost.remove(eid)
-            if pendingOpen?.endpointId == eid { pendingOpen = nil }
+            if let r = pendingRoute, routeTargets(r, endpointId: eid) { pendingRoute = nil }
         }
     }
 

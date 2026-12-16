@@ -12,7 +12,10 @@ final class I18n {
 
     /// 界面上选的语言；改了界面马上跟着变（读它的视图会重画）
     var language: Language {
-        didSet { UserDefaults.standard.set(language.rawValue, forKey: Self.key) }
+        didSet {
+            UserDefaults.standard.set(language.rawValue, forKey: Self.key)
+            Task { @MainActor in Core.shared.syncWidgetSnapshot() }
+        }
     }
 
     @ObservationIgnored private let english: [String: String]
