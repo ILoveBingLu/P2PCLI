@@ -44,8 +44,8 @@ const LIFETIME: u32 = 600;
 const REFRESH_EVERY: Duration = Duration::from_secs(240);
 /// 许可 5 分钟过期，用着的对方 IP 隔这么久重新加一次
 const PERMISSION_EVERY: Duration = Duration::from_secs(240);
-/// 申请中继地址最多等多久（两来回：先拿 nonce，再带签名要）
-const ALLOCATE_TIMEOUT: Duration = Duration::from_secs(4);
+/// 申请中继地址最多等多久（两来回：先拿 nonce，再带签名要）。国内连 Cloudflare 实测 0.4～1.9 秒，偶尔丢包要重发
+const ALLOCATE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// 服务器给的 TURN 地址和临时凭据
 #[derive(Debug, Clone)]
