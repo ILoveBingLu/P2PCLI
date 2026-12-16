@@ -2816,5 +2816,6 @@
   "{{count}} 项未允许_one": "1 not allowed",
   "扫码、通知、灵动岛、局域网发现要用到的系统权限。": "System permissions for scanning, notifications, the Dynamic Island and finding computers on your network.",
   "扫码、通知、后台保持连接要用到的系统权限。": "System permissions for scanning, notifications and staying connected in the background.",
-  "通知、实况窗要用到的系统权限。": "System permissions for notifications and Live View."
+  "通知、实况窗要用到的系统权限。": "System permissions for notifications and Live View.",
+  "滚轮缩放，拖动平移，双击回到自动范围": "Scroll to zoom, drag to pan, double-click to fit all devices"
 }
