@@ -18,7 +18,7 @@
 | 清单文件 `plugin.json`（第 4 节） | 已有 | 按本文写 |
 | 开发包 `@p2pcli/plugin-sdk`、组件库 `@p2pcli/plugin-ui` | 已有，**还没发布到 npm** | 用模板生成项目时加 `--sdk <P2PCLI 仓库路径>`，会用本地路径引用它们 |
 | 项目模板 `create-p2pcli-plugin` | 已有，还没发布到 npm | 在 P2PCLI 仓库里运行 `node packages/create-p2pcli-plugin/index.mjs <目录> --sdk .` |
-| 装插件、侧栏和设备页挂载点、权限确认弹窗 | 正在做（阶段 1） | `p2pcli plugin install` 已能装；界面挂载做好以前，插件装上看不到界面 |
+| 装插件、侧栏和设备页挂载点、权限确认弹窗 | 已有（P2PCLI 0.3.0 起） | 设置 → 插件里装，或 `p2pcli plugin install`；装好要启用才会运行 |
 | 被控端插件（QuickJS）、`remote.call` | **还没有**（阶段 2） | 权限名已占位，没有对应调用 |
 | 后台定时任务 | **还没有**（阶段 3） | 不要写依赖后台常驻的逻辑 |
 

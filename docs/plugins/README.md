@@ -11,7 +11,7 @@
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | 0 | 插件宿主、后端接口 v1、组件库、开发包和项目模板 | 已完成（开发包还没发布到 npm） |
-| 1 | 侧栏和设备页挂载点、隔离框架、权限确认、从本地安装 | 进行中：命令行已能装插件 |
+| 1 | 侧栏和设备页挂载点、隔离框架、权限确认、从本地安装 | 已完成（P2PCLI 0.3.0） |
 | 2 | 被控端插件（在对方电脑上跑，QuickJS） | 未开始 |
 | 3 | 后台定时任务 | 未开始 |
 
@@ -55,6 +55,15 @@ pnpm run pack      # 打成 .p2pplugin
 ```
 
 模板自带 `AGENTS.md`，用 AI 写插件时它会自己读。开发包的用法见 `packages/plugin-sdk/README.md`，组件见 `packages/plugin-ui/README.md`。
+
+## 官方插件
+
+| 插件 | 做什么 |
+| --- | --- |
+| AI 额度总览（`io.p2pcli.agent-quota`） | 每台电脑上 Claude Code、Codex 等 AI 命令行工具的 5 小时 / 每周额度 |
+| 外置加密同步（`io.p2pcli.external-sync`） | 把设备名单、备注、中继设置加密后存到你自己的同步盘或 GitHub 私有仓库，几台电脑之间同步 |
+
+插件包（`.p2pplugin`）放在 [GitHub 发布页](https://github.com/ILoveBingLu/P2PCLI/releases) 对应版本的附件里。下载后在 **设置 → 插件 → 安装插件…** 选它，或者运行 `p2pcli plugin install <插件包>`，再打开开关。
 
 ## 管理插件
 

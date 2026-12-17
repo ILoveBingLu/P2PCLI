@@ -35,3 +35,12 @@
   --tw-ring-offset-shadow: 0 0 #0000 !important;
   --tw-inset-ring-shadow: 0 0 #0000 !important;
 }
+
+/* 插件页面里卡片和输入框是同一个底色，输入框不加一圈边框就看不出来在哪。
+   不放进 @layer：要盖过 HeroUI 组件层里的样式；软件本身不引这个文件，不受影响 */
+[data-slot="input"] {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+[data-slot="input"]:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
