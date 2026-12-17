@@ -2826,5 +2826,6 @@
   "在本机新建一个终端，或者前往“设备”连接远程电脑。": "Start a new terminal on this device, or go to “Devices” to connect to a remote computer.",
   "查看全部": "View all",
   "前往设备": "Go to Devices",
-  "管理": "Manage"
+  "管理": "Manage",
+  "滚轮缩放，拖动平移，双击回到自动范围": "Scroll to zoom, drag to pan, double-click to fit all devices"
 }

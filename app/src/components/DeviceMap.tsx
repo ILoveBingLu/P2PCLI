@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { Tabs } from "@heroui/react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import type { GeoLoc, NearbyDevice, Overview } from "../api";
 import { PlatformIcon } from "./PlatformIcon";
 import { useRemarks } from "./Remarks";
@@ -50,8 +49,12 @@ interface Frame {
   step: number;
 }
 
-/** 最少看 12 度经度那么宽（一格 0.25 度），免得只有一台设备时放得太大 */
+/** 自动框住设备时最少看 12 度经度那么宽（一格 0.25 度），免得只有一台设备时放得太大 */
 const MIN_SPAN = 48;
+/** 手动放大最多看到 12 度经度那么宽：点阵是 0.25 度一格，再放大一排就剩不了几个点 */
+const MANUAL_MIN_SPAN = 48;
+/** 点阵的点在屏幕上多大（像素），放大缩小都一样 */
+const DOT_PX = 4.5;
 /** 一行最多画多少个点 */
 const MAX_DOTS_ACROSS = 120;
 /** 自动时设备铺得比这还宽（半个地球）就直接看全球 */
@@ -78,6 +81,22 @@ function worldFrame(grid: Grid, aspect: number): Frame {
     y0 = (grid.rows - h) / 2;
   }
   return { grid, x0, y0, w, h, step: Math.max(1, Math.round(grid.cols / MAX_DOTS_ACROSS)) };
+}
+
+/** 手动缩放、拖动后的一块：宽度在 [最小, 全球] 之间，不拖出全球那块 */
+function manualFrame(grid: Grid, aspect: number, x0: number, y0: number, w: number): Frame {
+  const world = worldFrame(grid, aspect);
+  const width = Math.min(Math.max(w, MANUAL_MIN_SPAN), world.w);
+  const h = width / (world.w / world.h);
+  const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), Math.max(lo, hi));
+  return {
+    grid,
+    x0: clamp(x0, world.x0, world.x0 + world.w - width),
+    y0: clamp(y0, world.y0, world.y0 + world.h - h),
+    w: width,
+    h,
+    step: Math.max(1, Math.round(width / MAX_DOTS_ACROSS)),
+  };
 }
 
 /** 刚好框住这些点的一块，四周留点边，宽高比始终贴合地图容器；铺太开或无点时看全球 */
@@ -137,7 +156,9 @@ interface Pin {
 
 /**
  * 首页的设备地图（仅用于桌面端人工查看，不向 CLI / MCP / Agent 暴露位置能力）：
- * 地图区域固定铺满首页剩余空间，切自动/全球时尺寸不变，点一下设备即可连接或查看会话。
+ * 地图区域固定铺满首页剩余空间，默认按设备分布自动框住（分散到各大洲时看全球）；
+ * 滚轮、触控板双指缩放，按住空白处拖动，双击空白处回到自动。本机和正连着的设备之间画线。
+ * 点一下设备即可连接或查看会话。
  */
 export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan, onShowSessions }: {
   ov: Overview | null;
@@ -151,8 +172,9 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
   const remarks = useRemarks();
   const mapRef = useRef<HTMLDivElement | null>(null);
   const [boxAspect, setBoxAspect] = useState(GRID_ASPECT);
-  // auto：设备挤在一片就放大到那一片，分散在各大洲就看全球；world：看全球；focus：点了叠在一起的那几台，放大看它们
-  const [view, setView] = useState<"auto" | "world" | { focus: string[] }>("auto");
+  const [boxWidth, setBoxWidth] = useState(0);
+  // 手动缩放、拖动过的那一块（左上角和宽度，格子）；null 是自动：设备挤在一片就放大到那一片，分散在各大洲就看全球
+  const [manual, setManual] = useState<{ x0: number; y0: number; w: number } | null>(null);
   const statuses = new Map((ov?.devices ?? []).map((d) => [d.endpoint_id, d]));
   const lanOnline = new Set((ov?.nearby ?? []).filter((d) => d.online).map((d) => d.endpoint_id));
 
@@ -164,6 +186,7 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
       if (width > 10 && height > 10) {
         const next = Math.round((width / height) * 1000) / 1000;
         setBoxAspect((prev) => (Math.abs(prev - next) > 0.002 ? next : prev));
+        setBoxWidth(Math.round(width));
       }
     };
     update();
@@ -190,17 +213,60 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
   }
 
   const pinKey = pins.map((p) => `${p.id}:${p.loc.lat},${p.loc.lng}:${p.kind}:${p.name}`).join("|");
-  const viewKey = typeof view === "string" ? view : view.focus.join(",");
+  const points = (list: Pin[]) => list.filter((p) => inGrid(GRID, p.loc)).map((p) => toGrid(GRID, p.loc.lat, p.loc.lng));
   const frame = useMemo<Frame>(() => {
-    const points = (list: Pin[]) => list.filter((p) => inGrid(GRID, p.loc)).map((p) => toGrid(GRID, p.loc.lat, p.loc.lng));
-    if (view === "world") return worldFrame(GRID, boxAspect);
-    if (typeof view === "object") {
-      const focused = pins.filter((p) => view.focus.includes(p.id));
-      if (focused.length) return fitFrame(GRID, points(focused), boxAspect);
-    }
+    if (manual) return manualFrame(GRID, boxAspect, manual.x0, manual.y0, manual.w);
     const fit = fitFrame(GRID, points(pins), boxAspect);
     return fit.w >= AUTO_WORLD_SPAN ? worldFrame(GRID, boxAspect) : fit;
-  }, [viewKey, pinKey, boxAspect]);
+  }, [manual, pinKey, boxAspect]);
+  // 事件里要读最新的一块
+  const frameRef = useRef(frame);
+  frameRef.current = frame;
+
+  // 滚轮、触控板双指（带 ctrlKey 的滚轮）缩放，以鼠标所在的点为中心
+  useEffect(() => {
+    const el = mapRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const f = frameRef.current;
+      const rect = el.getBoundingClientRect();
+      const fx = (e.clientX - rect.left) / rect.width;
+      const fy = (e.clientY - rect.top) / rect.height;
+      const factor = Math.exp(e.deltaY * (e.ctrlKey ? 0.01 : 0.001));
+      const w = f.w * factor;
+      const h = w * (f.h / f.w);
+      setManual({ x0: f.x0 + fx * f.w - fx * w, y0: f.y0 + fy * f.h - fy * h, w });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // 按住空白处拖动；动了几个像素才算拖，免得点设备变成拖
+  const drag = useRef<{ x: number; y: number; x0: number; y0: number; w: number; moved: boolean } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest(".device-map-pin")) return;
+    const f = frameRef.current;
+    drag.current = { x: e.clientX, y: e.clientY, x0: f.x0, y0: f.y0, w: f.w, moved: false };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (!d) return;
+    const dx = e.clientX - d.x;
+    const dy = e.clientY - d.y;
+    if (!d.moved && Math.hypot(dx, dy) < 4) return;
+    if (!d.moved) setDragging(true);
+    d.moved = true;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const f = frameRef.current;
+    setManual({ x0: d.x0 - (dx / rect.width) * f.w, y0: d.y0 - (dy / rect.height) * f.h, w: d.w });
+  };
+  const onPointerUp = () => {
+    drag.current = null;
+    setDragging(false);
+  };
   const path = useMemo(() => dotPath(frame), [frame]);
   const zoomed = frame.w <= ZOOMED_SPAN;
 
@@ -243,12 +309,37 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
     }
   };
 
+  // 正连着的设备：本机连出去的（targets），和连进本机的（会话列表里对方公钥的开头几位）
+  const inbound = (ov?.sessions ?? []).map((s) => s.remote).filter(Boolean);
+  const linked = (id: string) => targets.has(id) || inbound.some((r) => id.startsWith(r));
+  const self = clusters.find((c) => c.pins.some((p) => p.kind === "self"));
+  const links = self
+    ? clusters.filter((c) => c !== self && c.pins.some((p) => linked(p.id))).map((c) => {
+      // 稍微弯一点的弧线，两台挨得近的也看得出是一条线
+      const [x1, y1, x2, y2] = [self.left * 100, self.top * 100, c.left * 100, c.top * 100];
+      const [mx, my] = [(x1 + x2) / 2, (y1 + y2) / 2];
+      const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+      const bend = Math.min(len * 0.18, 12);
+      const [cx, cy] = [mx - ((y2 - y1) / len) * bend, my + ((x2 - x1) / len) * bend];
+      return { id: c.pin.id, d: `M${x1} ${y1}Q${cx} ${cy} ${x2} ${y2}` };
+    })
+    : [];
+
   return (
     <div className="device-map-wrap">
-      <div ref={mapRef} className="device-map">
+      <div ref={mapRef} className="device-map" data-dragging={dragging || undefined}
+        onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}
+        onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest(".device-map-pin")) setManual(null); }}
+        title={t("滚轮缩放，拖动平移，双击回到自动范围")}>
         <svg viewBox={`${frame.x0} ${frame.y0} ${frame.w} ${frame.h}`} preserveAspectRatio="none" aria-hidden="true">
-          <path d={path} className="device-map-dots" style={{ strokeWidth: 0.46 * frame.step }} />
+          <path d={path} className="device-map-dots"
+            style={{ strokeWidth: boxWidth > 0 ? Math.min(0.46 * frame.step, (DOT_PX * frame.w) / boxWidth) : 0.46 * frame.step }} />
         </svg>
+        {links.length > 0 && (
+          <svg className="device-map-links" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            {links.map((l) => <path key={l.id} d={l.d} />)}
+          </svg>
+        )}
         {clusters.filter((c) => c.pins.length > 1).map(({ pin, left, top, pins: group }) => {
           const style = { left: `${left * 100}%`, top: `${top * 100}%` };
           const kind = group.some((p) => p.kind === "self") ? "self" : group.some((p) => p.kind === "online") ? "online" : "offline";
@@ -256,7 +347,10 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
           return (
             <button key={`cluster-${pin.id}`} type="button" className="device-map-pin" data-side={left > 0.72 ? "left" : undefined} data-kind={kind} style={style}
               title={title} aria-label={t("{{count}} 台设备", { count: group.length })}
-              onClick={() => setView({ focus: group.map((p) => p.id) })}>
+              onClick={() => {
+                const fit = fitFrame(GRID, points(group), boxAspect);
+                setManual({ x0: fit.x0, y0: fit.y0, w: fit.w });
+              }}>
               <span className="device-map-dot" />
               <span className="device-map-label">{t("{{count}} 台设备", { count: group.length })}</span>
             </button>
@@ -287,25 +381,6 @@ export function DeviceMap({ ov, devices, targets, busy, onConnect, onConnectLan,
             <span key={pin.id} className="device-map-pin" data-side={left > 0.72 ? "left" : undefined} data-kind={pin.kind} style={style} title={title}>{body}</span>
           );
         })}
-        <div className="device-map-views">
-          <Tabs
-            selectedKey={typeof view === "string" ? view : ""}
-            onSelectionChange={(key) => setView(key === "world" ? "world" : "auto")}
-          >
-            <Tabs.ListContainer>
-              <Tabs.List aria-label={t("地图范围")}>
-                <Tabs.Tab id="auto">
-                  {t("自动")}
-                  <Tabs.Indicator />
-                </Tabs.Tab>
-                <Tabs.Tab id="world">
-                  {t("全球")}
-                  <Tabs.Indicator />
-                </Tabs.Tab>
-              </Tabs.List>
-            </Tabs.ListContainer>
-          </Tabs>
-        </div>
       </div>
     </div>
   );

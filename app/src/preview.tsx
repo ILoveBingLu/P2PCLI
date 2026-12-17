@@ -80,7 +80,10 @@ const ov: Overview = {
           { session: 3, remote: "f9bb5fbc3f", name: "小王的 ThinkPad", platform: "windows", terminals: 1, since: Math.floor(Date.now() / 1000) - 25 * 60 },
           ...(s === "busy-many" ? [{ session: 4, remote: "a1b2c3d4e5", name: "工作室 Mac mini", platform: "macos", terminals: 2, since: Math.floor(Date.now() / 1000) - 3 * 3600 - 10 * 60 }] : []),
         ]
-      : [],
+      // s=map*：工作室 Mac mini 正连着本机，地图上画一条线
+      : s.startsWith("map")
+        ? [{ session: 5, remote: "x", name: "工作室 Mac mini", platform: "macos", terminals: 1, since: Math.floor(Date.now() / 1000) - 10 * 60 }]
+        : [],
   recent: [
     { code: "123456789", endpoint_id: "x", name: "工作室 Mac mini", platform: "macos", last_used: 3 },
     { code: "987654321", endpoint_id: "y", name: "办公室 PC", platform: "windows", last_used: 2 },
