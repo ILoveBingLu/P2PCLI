@@ -1052,10 +1052,31 @@ impl RemoteHost {
     }
 
     /// 在对方电脑上跑一条命令，不开终端；用返回的流收输出和退出码。
-    /// 流被丢掉就等于取消，对方会结束这条命令。
+    /// 流被丢掉就等于取消，对方会结束这条命令。本机自己也行，和被连时跑对面发来的命令是同一段代码
     pub async fn exec(&self, command: &str, cwd: Option<String>, timeout_secs: Option<u64>) -> Result<ExecStream> {
-        let (send, recv) = self.open_stream(&Msg::Exec { command: command.to_string(), cwd, timeout_secs }).await?;
-        Ok(ExecStream { _send: send, recv, seen: false })
+        let (send, recv) = match &self.link {
+            #[cfg(not(feature = "host"))]
+            Link::Local { .. } => bail!("这台设备上不能在本机跑命令"),
+            #[cfg(feature = "host")]
+            Link::Local { .. } => {
+                tracing::info!(bytes = command.len(), "在本机跑一条命令");
+                let (client_w, mut host_r) = tokio::io::duplex(LOCAL_PIPE);
+                let (mut host_w, client_r) = tokio::io::duplex(LOCAL_PIPE);
+                let command = command.to_string();
+                tokio::spawn(async move {
+                    // 丢掉 client_w 这头，serve 就读到结尾，当成取消，整组进程结束
+                    if let Err(e) = crate::exec::serve(&mut host_r, &mut host_w, command, cwd, timeout_secs, &[]).await {
+                        let _ = write_msg(&mut host_w, &Msg::Error { message: format!("{e:#}") }).await;
+                    }
+                });
+                (TermWrite::Local(client_w), TermRead::Local(client_r))
+            }
+            Link::Net { .. } => {
+                let (send, recv) = self.open_stream(&Msg::Exec { command: command.to_string(), cwd, timeout_secs }).await?;
+                (TermWrite::Quic(send), TermRead::Quic(recv))
+            }
+        };
+        Ok(ExecStream { send, recv, seen: false })
     }
 
     /// 这条连接现在用的拥塞控制算法（"cubic" 或 "bbr3"），测试和排查用；本机自己没有
@@ -1431,11 +1452,11 @@ pub enum ExecEvent {
     Exit { code: Option<i32>, signal: Option<i32>, timed_out: bool },
 }
 
-/// 一条正在对方电脑上跑的命令。命令的输入是空的；丢掉这个值会取消命令。
+/// 一条正在对方电脑（或本机）上跑的命令。命令的输入是空的；丢掉这个值会取消命令。
 pub struct ExecStream {
-    /// 留着不关：丢掉它流就被重置，对方据此结束命令
-    _send: SendStream,
-    recv: RecvStream,
+    /// 留着不关：丢掉它，网络上的流被重置、本机的内存管道被关掉，跑命令的一方据此结束命令
+    send: TermWrite,
+    recv: TermRead,
     seen: bool,
 }
 
@@ -1462,6 +1483,10 @@ impl ExecStream {
     }
 
     fn broken(&self, cause: Option<anyhow::Error>) -> anyhow::Error {
+        if matches!(self.recv, TermRead::Local(_)) {
+            let cause = cause.map(|e| format!("（{e:#}）")).unwrap_or_default();
+            return anyhow!("本机的命令意外中断，没拿到结果{cause}");
+        }
         if self.seen {
             anyhow!("连接中断，没收到命令的结果")
         } else {
@@ -1473,8 +1498,10 @@ impl ExecStream {
 
 impl Drop for ExecStream {
     fn drop(&mut self) {
-        // 明确重置发送端：对方在这条流上读到错误就知道要取消命令
-        let _ = self._send.reset(0u32.into());
+        // 明确重置发送端：对方在这条流上读到错误就知道要取消命令。本机的管道丢掉就关了
+        if let TermWrite::Quic(send) = &mut self.send {
+            let _ = send.reset(0u32.into());
+        }
     }
 }
 

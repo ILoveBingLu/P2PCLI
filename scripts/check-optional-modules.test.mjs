@@ -116,3 +116,29 @@ test("HeroUI v3 Switch controls in plugin UI sit inside Content and are never di
     }
   }
 });
+
+test("plugin iframes are sandboxed without allow-same-origin", () => {
+  const frame = read("app/src/plugins/PluginFrame.tsx");
+  const sandbox = frame.match(/const SANDBOX = "([^"]*)"/);
+  assert.ok(sandbox, "SANDBOX constant not found");
+  assert.equal(sandbox[1], "allow-scripts allow-forms allow-popups");
+  assert.doesNotMatch(sandbox[1], /allow-same-origin/);
+  const iframe = frame.match(/<iframe\b[\s\S]*?\/>/);
+  assert.ok(iframe, "iframe not found");
+  assert.match(iframe[0], /sandbox=\{SANDBOX\}/);
+  assert.doesNotMatch(iframe[0], /allow-same-origin/);
+});
+
+test("the plugin bridge only accepts messages from its own iframe", () => {
+  const frame = read("app/src/plugins/PluginFrame.tsx");
+  assert.match(frame, /e\.source\s*!==\s*win\)\s*return/);
+  assert.match(frame, /isChannelMessage\(e\.data\)/);
+  // 卸下时取消还没结束的调用
+  assert.match(frame, /pluginApi\.cancel\(callId\)/);
+});
+
+test("the plugin gate dialog is mounted once, desktop only", () => {
+  const app = read("app/src/App.tsx");
+  assert.equal(app.match(/<GateDialog\b/g)?.length, 1);
+  assert.match(app, /!isMobile && <GateDialog \/>/);
+});

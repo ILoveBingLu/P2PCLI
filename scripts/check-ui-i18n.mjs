@@ -10,6 +10,8 @@ const src = path.join(root, "app/src");
 const android = path.join(root, "mobile/android/app/src/main/java");
 const ios = path.join(root, "mobile/ios/P2PCLI");
 const harmony = path.join(root, "mobile/harmony/entry/src/main/ets");
+// 界面组件库：软件和插件共用，里面要是用了 t("…") 也一起查
+const pluginUi = path.join(root, "packages/plugin-ui/src");
 const skip = new Set(["preview.tsx", "selftest.ts"]);
 
 function walk(dir, out = []) {
@@ -67,7 +69,7 @@ const backend = [
 ];
 
 const used = new Set(backend);
-for (const file of [...walk(src), ...walk(android), ...walk(ios), ...walk(harmony)]) {
+for (const file of [...walk(src), ...walk(android), ...walk(ios), ...walk(harmony), ...walk(pluginUi)]) {
   for (const key of keysIn(readFileSync(file, "utf8"))) used.add(key);
 }
 

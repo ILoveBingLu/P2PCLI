@@ -1,4 +1,4 @@
-//! `p2pcli plugin list/status/enable/disable/purge`：管理本机的插件。
+//! `p2pcli plugin list/status/install/uninstall/enable/disable/purge`：管理本机的插件。
 //! 插件由正在运行的 P2PCLI 登记，所以这些命令都经控制口交给它办。
 
 use std::path::Path;
@@ -36,6 +36,22 @@ pub enum PluginCmd {
     Purge {
         /// 插件标识
         id: String,
+    },
+    /// 装插件：插件包（.p2pplugin）或插件目录。装好是停用的，要再 enable
+    Install {
+        /// 插件包或插件目录的路径
+        path: std::path::PathBuf,
+        /// 开发用：不复制，直接挂这个目录，改完重新构建就生效
+        #[arg(long)]
+        dev: bool,
+    },
+    /// 卸插件
+    Uninstall {
+        /// 插件标识
+        id: String,
+        /// 同时清掉它在本机的数据
+        #[arg(long)]
+        purge: bool,
     },
 }
 
@@ -95,6 +111,30 @@ pub async fn run(dir: &Path, cmd: PluginCmd, json: bool) -> Result<()> {
             let req = Request::ModuleSetEnabled { id, enabled: false, risk_acknowledged: None, purge };
             let view = ask(dir, req, pick_module).await?;
             print(&view, if purge { "已停用并清掉本机数据" } else { "已停用" })?;
+        }
+        PluginCmd::Install { path, dev } => {
+            let path = std::fs::canonicalize(&path).map_err(|e| anyhow::anyhow!("找不到 {}：{e}", path.display()))?;
+            let view = ask(dir, Request::PluginInstall { path, dev }, pick_module).await?;
+            print(&view, "已装好")?;
+            if !json {
+                println!("要用的话：p2pcli plugin enable {}", view.descriptor.id);
+                if let Some(risk) = &view.descriptor.risk_notice {
+                    println!("注意：{risk}");
+                }
+            }
+        }
+        PluginCmd::Uninstall { id, purge } => {
+            let id: ModuleId = id.parse()?;
+            let message = ask(dir, Request::PluginUninstall { id, purge }, |reply| match reply {
+                Reply::Status { message } => Some(message),
+                _ => None,
+            })
+            .await?;
+            if json {
+                println!("{}", serde_json::json!({ "ok": true }));
+            } else {
+                println!("{message}");
+            }
         }
         PluginCmd::Purge { id } => {
             let id: ModuleId = id.parse()?;

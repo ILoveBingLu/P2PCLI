@@ -8,6 +8,7 @@ import { AiHintSettings } from "./AiHintSettings";
 import { FriendRelaySection } from "./FriendRelaySection";
 import { OptionalModulesSection } from "./OptionalModulesSection";
 import { useOptionalModules } from "./useOptionalModules";
+import { usePlugins } from "../plugins/usePlugins";
 import { RelayPoolSection } from "./RelayPoolSection";
 import { ScreenSettings } from "./ScreenSettings";
 import { RendezvousDualSection } from "./RendezvousDualSection";
@@ -258,9 +259,10 @@ function settingsSections() {
 const MOBILE_SECTIONS = ["general", "appearance", "network", "relay", "files", "about"];
 
 /** 插件设置：只在打开这一栏时才读插件列表 */
-function PluginsSettings() {
+function PluginsSettings({ onOpenPlugin }: { onOpenPlugin?: (id: string) => void }) {
   const state = useOptionalModules();
-  return <OptionalModulesSection state={state} />;
+  const { plugins, refresh } = usePlugins();
+  return <OptionalModulesSection state={state} plugins={plugins} onPluginsChanged={() => void refresh()} onOpenModule={onOpenPlugin} />;
 }
 
 /** 一次保存要带上的全部可改项（后端一次收齐）；改哪项就拿哪项的新值覆盖当前值 */
@@ -286,11 +288,14 @@ export function SettingsPage({
   onChanged,
   updater,
   onOpenDiag,
+  onOpenPlugin,
 }: {
   ov: Overview;
   onChanged: () => void;
   updater: ReturnType<typeof useUpdater>;
   onOpenDiag?: () => void;
+  /** 打开挂在侧栏的插件 */
+  onOpenPlugin?: (id: string) => void;
 }) {
   // 开发预览可以用 ?tab=network 直接打开某一页
   const [tab, setTab] = useState(() => (import.meta.env.DEV && new URLSearchParams(location.search).get("tab")) || "general");
@@ -1149,7 +1154,7 @@ export function SettingsPage({
                 </div>
               </Tabs.Panel>
               <Tabs.Panel id="modules">
-                <PluginsSettings />
+                <PluginsSettings onOpenPlugin={onOpenPlugin} />
               </Tabs.Panel>
               <Tabs.Panel id="permissions">
                 {permissionsLoading ? (

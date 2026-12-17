@@ -1,0 +1,12 @@
+{
+  "id": "io.p2pcli.agent-quota",
+  "name": "AI 额度总览",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "description": "看每台电脑上 Claude Code、Codex、Antigravity 等 AI 命令行工具的 5 小时 / 每周额度还剩多少。devices.read：列出你的电脑；fs.read：读这些工具自己留下的额度文件和会话日志（不读任何登录凭据）；exec：你点“查一次”时跑官方 CLI（agy usage、codex app-server），以及读超过 5 MB 的日志尾巴；fs.write：你确认后配置 Claude Code 的状态栏钩子；storage：记住冷却、熔断和上次查到的结果。",
+  "permissions": ["devices.read", "fs.read", "exec", "fs.write", "storage"],
+  "ui": {
+    "entry": "ui/index.html",
+    "mounts": ["sidebar", "deviceTab"]
+  }
+}

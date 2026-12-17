@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronRight, LoaderCircle, Monitor, Pencil, Plus, RefreshCw, SquareArrowOutUpRight, SquareTerminal, Trash2, Unplug } from "lucide-react";
 import { api, pathLabel, platformLabel, type PathInfo, type RemoteInfo, type TerminalSession, type TerminalSessionSnapshot } from "../api";
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,9 @@ import { useRemarks } from "./Remarks";
 import { ownerLabel, relativeTime, sessionTitles, shortSessionId } from "./sessionText";
 import { ClearSessionDialog } from "./ClearSessionDialog";
 import { t } from "@/i18n";
+import type { PluginInfo } from "../plugins/api";
+import type { PluginDevice } from "../plugins/PluginFrame";
+import { PluginIcon } from "../plugins/PluginIcon";
 
 export interface SessionTarget { connId: number; info: RemoteInfo; code: string | null }
 
@@ -26,7 +29,7 @@ export function openRemoteControl(info: { endpoint_id: string; name: string; pla
   void api.openScreenWindow(info.endpoint_id, info.name, info.platform).catch((e) => toast.error(String(e)));
 }
 
-export function RemoteSessions({ target, local = false, snapshot, openSessions, onRefresh, onChangeSessions, onOpen, onBack, onEnded }: {
+export function RemoteSessions({ target, local = false, snapshot, openSessions, onRefresh, onChangeSessions, onOpen, onBack, onEnded, plugins = [], renderPlugin }: {
   target: SessionTarget;
   /** 是本机自己：不显示远程控制 */
   local?: boolean;
@@ -41,6 +44,9 @@ export function RemoteSessions({ target, local = false, snapshot, openSessions, 
   onOpen: (id?: string) => void;
   onBack: () => void;
   onEnded: (id: string) => void;
+  /** 挂在设备页的插件：有的话页面上方多一排标签 */
+  plugins?: PluginInfo[];
+  renderPlugin?: (plugin: PluginInfo, device: PluginDevice) => ReactNode;
 }) {
   const error = snapshot?.error ?? null;
   // null 表示第一次还没读到；第一次就读失败时显示空列表和原因
@@ -90,6 +96,18 @@ export function RemoteSessions({ target, local = false, snapshot, openSessions, 
   const ordered = [...(sessions ?? [])].sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0) || a.id.localeCompare(b.id));
   const { info } = target;
   const hasSessions = ordered.length > 0;
+  // 设备页的标签：会话，加上每个挂在这里的插件；选中的插件没了就回到会话
+  const [pluginTab, setPluginTab] = useState<string | null>(null);
+  const tabPlugins = renderPlugin ? plugins : [];
+  const activePlugin = tabPlugins.find((p) => p.module.id === pluginTab) ?? null;
+  const pluginDevice: PluginDevice = {
+    id: info.endpoint_id,
+    name: info.name,
+    platform: info.platform,
+    status: "online",
+    code: target.code ?? undefined,
+    local,
+  };
 
   return (
     <section
@@ -139,6 +157,24 @@ export function RemoteSessions({ target, local = false, snapshot, openSessions, 
           </Button>
         </header>
 
+        {tabPlugins.length > 0 && (
+          <div className="device-page-tabs" role="tablist" aria-label={t("设备页标签")}>
+            <button type="button" role="tab" aria-selected={!activePlugin} className="device-page-tab" onClick={() => setPluginTab(null)}>
+              <SquareTerminal aria-hidden="true" />{t("会话")}
+            </button>
+            {tabPlugins.map((p) => (
+              <button key={p.module.id} type="button" role="tab" aria-selected={activePlugin?.module.id === p.module.id}
+                className="device-page-tab" onClick={() => setPluginTab(p.module.id)}>
+                <PluginIcon url={p.iconUrl} />
+                <span className="truncate">{p.module.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {activePlugin && renderPlugin ? (
+          <div className="device-page-plugin">{renderPlugin(activePlugin, pluginDevice)}</div>
+        ) : (
         <div className={`remote-sessions-body${hasSessions ? " has-sessions" : ""}`}>
           {hasSessions && <div className="remote-sessions-heading">
             <h2>{t("会话")} <Badge variant="secondary">{sessions?.length}</Badge></h2>
@@ -210,6 +246,7 @@ export function RemoteSessions({ target, local = false, snapshot, openSessions, 
             </ul>
           )}
         </div>
+        )}
       {ending && <ClearSessionDialog key={ending.id}
         label={remarkFor(ending.id) || titles.get(ending.id) || t("这个会话")}
         onConfirm={end} onCancel={() => setEnding(null)} />}

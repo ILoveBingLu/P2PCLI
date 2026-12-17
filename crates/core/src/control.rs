@@ -107,6 +107,18 @@ pub enum Request {
     },
     /// 停用本机一个插件并清掉它的本机配置和数据目录
     ModulePurge { id: crate::modules::ModuleId },
+    /// 装插件：path 是插件包（.p2pplugin）或插件目录的绝对路径；dev 为真时不复制，直接挂这个目录（开发用）
+    PluginInstall {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dev: bool,
+    },
+    /// 卸插件；purge 为真时连它的本机数据一起清
+    PluginUninstall {
+        id: crate::modules::ModuleId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        purge: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +337,18 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, node: NodeSource) 
             send(&mut w, &module_reply(result)).await?
         }
         Request::ModulePurge { id } => send(&mut w, &module_reply(node.host.modules.purge_module_data(&id))).await?,
+        Request::PluginInstall { path, dev } => {
+            use crate::plugin_api::packages::{InstallSource, install};
+            let source = if dev { InstallSource::Dev(&path) } else { InstallSource::Path(&path) };
+            send(&mut w, &module_reply(install(&node.host.modules, &node.host.plugins, source))).await?
+        }
+        Request::PluginUninstall { id, purge } => {
+            let reply = match crate::plugin_api::packages::uninstall(&node.host.modules, &node.host.plugins, &id, purge) {
+                Ok(()) => Reply::Status { message: format!("已卸载插件 {id}") },
+                Err(e) => Reply::Error { message: format!("{e:#}") },
+            };
+            send(&mut w, &reply).await?
+        }
         Request::Collab { target, request } => {
             match delivery::dispatch(&node, target.as_deref(), request).await {
                 Ok(reply) => send(&mut w, &Reply::Collab { reply }).await?,

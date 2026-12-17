@@ -110,6 +110,22 @@ impl TrustStore {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
+
+    /// 导入备份用：名单里没有的才加，已有的不动；返回加了几台
+    pub fn insert_missing(&self, devices: &[(String, TrustedDevice)]) -> Result<usize> {
+        let mut map = self.map.lock().unwrap();
+        let mut added = 0;
+        for (id, dev) in devices {
+            if !map.contains_key(id) {
+                map.insert(id.clone(), dev.clone());
+                added += 1;
+            }
+        }
+        if added > 0 {
+            write_private(&self.path, &serde_json::to_vec_pretty(&*map)?)?;
+        }
+        Ok(added)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -346,6 +362,60 @@ impl RecentStore {
         self.remarks.lock().unwrap().clone()
     }
 
+    /// 导入备份用：只补没有的设备备注、会话备注，已有的不盖
+    pub fn import_remarks(&self, add: &BTreeMap<String, Remarks>) -> Result<()> {
+        let mut map = self.remarks.lock().unwrap();
+        let mut next = map.clone();
+        for (id, r) in add {
+            let entry = next.entry(id.clone()).or_default();
+            if entry.device.is_empty() {
+                entry.device = clean_remark(&r.device);
+            }
+            for (sid, text) in &r.sessions {
+                let text = clean_remark(text);
+                if !text.is_empty() {
+                    entry.sessions.entry(sid.clone()).or_insert(text);
+                }
+            }
+            if entry.device.is_empty() && entry.sessions.is_empty() {
+                next.remove(id);
+            }
+        }
+        if next == *map {
+            return Ok(());
+        }
+        write_private(&self.remarks_path, &serde_json::to_vec_pretty(&next)?)?;
+        *map = next;
+        Ok(())
+    }
+
+    /// 导入备份用：设备码没有的才加；已有的记录只补空着的名字、系统（`fill` 是 设备码, 名字, 系统，空的不补）
+    pub fn import_devices(&self, add: &[RecentDevice], fill: &[(String, String, String)]) -> Result<()> {
+        let mut map = self.map.lock().unwrap();
+        let mut changed = false;
+        for dev in add {
+            if !map.contains_key(&dev.code) {
+                map.insert(dev.code.clone(), dev.clone());
+                changed = true;
+            }
+        }
+        for (code, name, platform) in fill {
+            let Some(dev) = map.get_mut(code) else { continue };
+            if dev.name.is_empty() && !name.is_empty() {
+                dev.name = name.clone();
+                changed = true;
+            }
+            if dev.platform.is_empty() && !platform.is_empty() {
+                dev.platform = platform.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            write_private(&self.path, &serde_json::to_vec_pretty(&*map)?)?;
+        }
+        Ok(())
+    }
+
     /// 连上过的配对密码，下次没填密码时自动带上
     pub fn password(&self, endpoint_id: &str) -> Option<String> {
         self.passwords.lock().unwrap().get(endpoint_id).cloned()
@@ -392,7 +462,7 @@ impl RecentStore {
     }
 }
 
-fn clean_remark(value: &str) -> String {
+pub(crate) fn clean_remark(value: &str) -> String {
     value
         .chars()
         .filter(|c| !c.is_control())

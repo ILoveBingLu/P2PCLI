@@ -1,6 +1,9 @@
-/* 软件和救火页面共用的主题变量：把 HeroUI 的变量接到 Tailwind 的颜色名上，再起几个本软件用的别名。
-   styles.css、rescue/rescue.css 都在引入 HeroUI 之后引入它 */
+/* 软件、救火页面和插件共用的主题变量：把 HeroUI 的变量接到 Tailwind 的颜色名上，再起几个本软件用的别名。
+   要在引入 tailwindcss、@heroui/styles 之后引入它（插件直接引 styles.css 就行） */
 @custom-variant dark (&:is(.dark *));
+
+/* 组件库里的类名也要让 Tailwind 扫到，不然组件没样式 */
+@source ".";
 
 @theme inline {
   --color-background: var(--background);

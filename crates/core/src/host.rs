@@ -223,6 +223,11 @@ pub trait HostDelegate: Send + Sync + 'static {
     fn withdraw_relay(&self, _remote: String, _url: String) -> BoxFuture<()> {
         Box::pin(async {})
     }
+    /// 插件导入备份时往本机中继设置里补中继和设备优先中继（只加不改，见 `plugin_api::backup::merge_relays`），
+    /// 保存并按新设置重建网络。Ok(false) 是这台设备改不了中继设置（没有界面的默认这样）
+    fn import_relays(&self, _additions: crate::relay::RelayPoolConfig) -> BoxFuture<Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
     /// 隐私屏盖上时本机屏幕上显示什么（主人在设置里选的）。viewer 是在看的那台设备的名字
     fn privacy_style(&self, viewer: &str) -> crate::screen::PrivacyStyle {
         crate::screen::PrivacyStyle::new(viewer)
@@ -372,9 +377,16 @@ pub struct Host {
     pub push: crate::push::PushHub,
     /// 插件宿主（注册表开机是空的，未启用的插件零执行）
     pub modules: Arc<crate::modules::ModuleHost>,
+    /// 本机装着的插件文件
+    pub plugins: Arc<crate::plugin_api::packages::PluginStore>,
 }
 
 impl Host {
+    /// 插件导入备份时补中继设置，交给 [`HostDelegate::import_relays`]
+    pub fn import_relays(&self, additions: crate::relay::RelayPoolConfig) -> BoxFuture<Result<bool, String>> {
+        self.delegate.import_relays(additions)
+    }
+
     /// 本机记过的设备：受信的、同意过的、本机连过的都算。用来给别的设备开在本机上的会话标上设备名
     /// 本机大概在哪个城市；还没查到、查不到是 None
     pub fn location(&self) -> Option<crate::rendezvous::GeoLoc> {
@@ -399,6 +411,7 @@ impl Host {
         let paired = Arc::new(TrustStore::open_file(data_dir, "paired.json"));
         let connected = Arc::new(TrustStore::open_file(data_dir, "connected.json"));
         let modules = Arc::new(crate::modules::ModuleHost::open(data_dir));
+        let plugins = Arc::new(crate::plugin_api::packages::PluginStore::open(data_dir));
         #[cfg(feature = "host")]
         let friend_relay = {
             let local_ep: EndpointId = local_key
@@ -447,6 +460,7 @@ impl Host {
             #[cfg(feature = "host")]
             friend_relay,
             modules,
+            plugins,
         }
     }
 

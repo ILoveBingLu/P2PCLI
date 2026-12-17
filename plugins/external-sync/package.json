@@ -1,0 +1,13 @@
+{
+  "name": "io.p2pcli.external-sync",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "pack": "vite build && node scripts/pack.mjs",
+    "check": "tsc --noEmit",
+    "test": "node --test src/sync/*.test.ts"
+  }
+}

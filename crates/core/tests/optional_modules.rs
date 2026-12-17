@@ -145,6 +145,8 @@ fn descriptor(id: &ModuleId) -> ModuleDescriptor {
         default_enabled: false,
         platforms: ModulePlatforms { desktop: true, mobile: false },
         capabilities: ModuleCapabilities { background_tasks: true, network_access: false, local_file_read: true },
+        version: None,
+        permissions: Vec::new(),
     }
 }
 

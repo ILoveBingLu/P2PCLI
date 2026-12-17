@@ -1,6 +1,6 @@
 //! 把插件的 [`Call`] 落到节点上办，按这个顺序，前一步不过就不往下走：
 //! 1. 清单里没声明这个调用要的权限：拒掉（`not_declared`），不问 Gate；
-//! 2. 碰设备的调用按设备公钥原样找设备（不模糊匹配），找不到报 `no_such_device`；
+//! 2. 碰设备的调用按设备公钥原样找设备（不模糊匹配），找不到报 `no_such_device`；`backup.import` 在这一步查快照格式；
 //! 3. 问 Gate，拒了报 `denied`。在这之前不连设备、不碰文件、不起传输；
 //! 4. 办事，结果是调用对应结果类型的 JSON。
 //!
@@ -31,7 +31,14 @@ pub async fn dispatch(
     call: Call,
     events: &mut (dyn FnMut(Event) + Send),
 ) -> Result<serde_json::Value, CallError> {
-    let target = authorize(gate, caller, &call, || find_target(node, &call)).await?;
+    let target = authorize(gate, caller, &call, || {
+        // 导入的快照格式不对、太大，问用户之前就拒掉
+        if let Call::BackupImport { snapshot } = &call {
+            super::backup::validate(snapshot)?;
+        }
+        find_target(node, &call)
+    })
+    .await?;
     run(node, caller, call, target, events).await
 }
 
@@ -63,13 +70,20 @@ enum Target {
     Remote(KnownDevice),
 }
 
-/// 按设备公钥原样找设备。本机只能读写、列文件（桌面端才有）；跑命令、传文件、截屏都只对别的设备
+/// 按设备公钥原样找设备。本机能读写、列文件、跑命令（桌面端才有，和别的设备一样每台第一次用要用户点头）；
+/// 传文件、截屏只对别的设备
 fn find_target(node: &Node, call: &Call) -> Result<Target, CallError> {
     let Some(id) = call.device() else { return Ok(Target::None) };
     if id == node.id().to_string() {
-        let local_ok = cfg!(feature = "host") && matches!(call, Call::FsRead { .. } | Call::FsList { .. } | Call::FsWrite { .. } | Call::FsEdit { .. });
+        let local_ok = cfg!(feature = "host")
+            && matches!(call, Call::Exec { .. } | Call::FsRead { .. } | Call::FsList { .. } | Call::FsWrite { .. } | Call::FsEdit { .. });
         if !local_ok {
             return Err(CallError::new(ErrorCode::InvalidArgument, format!("{} 不能对本机用，只能对别的设备用", call.method())));
+        }
+        if let Call::FsRead { path, .. } | Call::FsList { path, .. } | Call::FsWrite { path, .. } | Call::FsEdit { path, .. } = call
+            && inside_data_dir(node.host.modules.data_dir(), path)
+        {
+            return Err(CallError::new(ErrorCode::Denied, "插件不能读写 P2PCLI 自己的数据目录（密钥、设备名单、插件数据都在里面）"));
         }
         return Ok(Target::Local);
     }
@@ -78,6 +92,23 @@ fn find_target(node: &Node, call: &Call) -> Result<Target, CallError> {
         .find(|d| d.endpoint_id == id)
         .map(Target::Remote)
         .ok_or_else(|| CallError::new(ErrorCode::NoSuchDevice, format!("没有这台设备：{id}")))
+}
+
+/// 本机上的这个路径是不是在 P2PCLI 的数据目录里（按真实路径比，绕过符号链接、`..` 也拦得住）。
+/// 文件还不存在时看它最近一层存在的上级目录；路径解析不了的当在里面，宁可拦错
+fn inside_data_dir(data_dir: &Path, path: &str) -> bool {
+    let Ok(data_dir) = std::fs::canonicalize(data_dir) else { return false };
+    let Ok(resolved) = crate::dirs::resolve(path) else { return true };
+    let mut probe = resolved.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(probe) {
+            return real.starts_with(&data_dir);
+        }
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => return true,
+        }
+    }
 }
 
 /// 第 4 步：办事
@@ -92,7 +123,7 @@ async fn run(
         Call::DevicesList => json(devices(node)),
         Call::Exec { command, cwd, timeout_secs, .. } => {
             let remote = open(node, target, events).await?;
-            // 流丢掉对方就结束命令：这个 future 被丢掉时命令跟着停
+            // 流丢掉跑命令的一方（对方或本机）就结束命令：这个 future 被丢掉时命令跟着停
             let mut stream = remote.exec(&command, cwd, timeout_secs).await.map_err(failed)?;
             loop {
                 match stream.next().await.map_err(failed)? {
@@ -161,6 +192,8 @@ async fn run(
         Call::StorageSet { key, value } => json(storage(node, caller, move |s| s.set(&key, value)).await?),
         Call::StorageDelete { key } => json(storage(node, caller, move |s| s.delete(&key)).await?),
         Call::StorageKeys => json(storage(node, caller, |s| s.keys()).await?),
+        Call::BackupExport => json(super::backup::export(node)),
+        Call::BackupImport { snapshot } => json(super::backup::import(node, &snapshot).await?),
     }
 }
 
@@ -298,6 +331,27 @@ fn op_error(e: anyhow::Error) -> CallError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_paths_inside_the_data_dir_are_refused() {
+        let root = std::env::temp_dir().join(format!("p2pcli-datadir-guard-{}-{}", std::process::id(), rand::random::<u32>()));
+        let data = root.join("data");
+        let outside = root.join("home");
+        std::fs::create_dir_all(data.join("modules")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(data.join("secret.key"), "k").unwrap();
+        let s = |p: &std::path::Path| p.display().to_string();
+        assert!(inside_data_dir(&data, &s(&data.join("secret.key"))));
+        assert!(inside_data_dir(&data, &s(&data.join("modules/new-file.json"))), "files that don't exist yet");
+        assert!(inside_data_dir(&data, &s(&outside.join("../data/secret.key"))), "`..` can't sneak in");
+        assert!(!inside_data_dir(&data, &s(&outside.join("notes.md"))));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&data, outside.join("link")).unwrap();
+            assert!(inside_data_dir(&data, &s(&outside.join("link/secret.key"))), "symlinks are followed");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::super::{GateFuture, Permission};

@@ -25,13 +25,15 @@
 | `devices.read` | 列设备、看在线状态 | 声明了就给 |
 | `storage` | 读写插件自己的数据 | 声明了就给 |
 | `notify` | 发系统通知（只在界面那头用，后端没有对应调用） | 声明了就给 |
-| `fs.read` | 读文件、列目录 | 安装时用户同意过就给 |
+| `fs.read` | 读文件、列目录 | 对别的设备：安装时用户同意过就给；对**本机**：每个插件第一次读时弹窗确认一次，允许后记住 |
 | `transfer` | 发文件、拉文件 | 安装时用户同意过就给 |
 | `remote.call` | 调用对方设备上同一个插件的被控端部分（阶段 2 才有对应调用） | 安装时用户同意过就给 |
 | `network:<域名>` | 访问这个外网域名（只在界面那头用，后端不经手） | 安装时用户同意过就给 |
 | `fs.write` | 写、改文件 | 每台设备第一次用时弹窗确认 |
 | `exec` | 跑命令 | 每台设备第一次用时弹窗确认 |
 | `screenshot` | 截屏 | 每次都弹窗确认 |
+| `backup.export` | 读出本机的设备名单、备注、中继设置（`backup.export`） | 安装时用户同意过就给 |
+| `backup.import` | 往本机导入设备名单、备注、中继设置（`backup.import`）；可能让别的设备连本机不用密码 | 每次都弹窗确认 |
 
 `network:<域名>` 的规则：
 
@@ -40,12 +42,16 @@
 - 域名总长不超过 253 个字符；按点分成的每一段非空、不超过 63 个字符，只含 ASCII 字母、数字和 `-`，不以 `-` 开头或结尾
 - 大写会转成小写：`network:API.Example.com` 存成 `network:api.example.com`
 - 不合规的权限字符串解析失败
+- 只管界面那头的 `fetch`/`XMLHttpRequest`（CSP 的 `connect-src`），只能 `https://`；不能从这些域名加载脚本、样式、图片
+
+插件界面的每个文件都带 CSP：所有来源都只有这个插件自己的路径前缀（`p2pplugin://localhost/<插件 id>/`、`http://p2pplugin.localhost/<插件 id>/`），
+所以脚本、样式、图片、字体、wasm 只能从自己包里加载，碰不到别的插件的文件；不能嵌别的网页，表单不能提交（`form-action 'none'`），`connect-src` 只多出 `network:` 的域名。
 
 ## 调用
 
 `device` 参数一律填 `devices.list` 返回的 `id`（设备公钥），按原样精确匹配，不认设备名、设备码，也不做模糊匹配。
 
-`devices.list` 的第一项是本机（`local: true`）。对本机只能用 `fs.read`、`fs.list`、`fs.write`、`fs.edit`；`exec`、`files.send`、`files.pull`、`screen.capture` 只能对别的设备用，对本机用返回 `invalid_argument`（在问用户之前就拒掉）。
+`devices.list` 的第一项是本机（`local: true`）。对本机能用 `exec`、`fs.read`、`fs.list`、`fs.write`、`fs.edit`（对本机 `fs.read`、`fs.list` 每个插件第一次用时弹窗确认一次）；`files.send`、`files.pull`、`screen.capture` 只能对别的设备用，对本机用返回 `invalid_argument`（在问用户之前就拒掉）。
 
 字段名都是小写加下划线（`timeout_secs`、`max_width`）。标“可选”的参数可以不写。结果里有的字段是“可能为 null”（字段一定在，值可能是 `null`），有的是“可能没有”（没值时整个字段不出现），下面分开标了。
 
@@ -92,7 +98,7 @@
 
 ### exec
 
-在设备上跑一条命令。权限 `exec`。
+在设备上跑一条命令。权限 `exec`。本机也能用，和别的设备一样：同样的 shell、工作目录、超时和取消，第一次用同样弹窗确认。
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -101,7 +107,7 @@
 | `cwd` | string | 可选 | 工作目录 |
 | `timeout_secs` | number | 可选 | 超时秒数，最少 1 秒、最多 7 天；不写就不限时，一直等到命令结束 |
 
-事件：连设备时 `connecting`；输出随到随发 `stdout`、`stderr`。
+事件：连设备时 `connecting`（本机不连，没有）；输出随到随发 `stdout`、`stderr`。
 
 结果：
 
@@ -111,7 +117,7 @@
 | `signal` | number，可能为 null | 结束它的信号 |
 | `timed_out` | bool | 是不是超时了 |
 
-命令退出码不是 0 不算调用失败，看 `code`。取消调用会结束对方正在跑的命令。
+命令退出码不是 0 不算调用失败，看 `code`。取消调用会结束那台设备上正在跑的命令。
 
 ```json
 { "method": "exec", "device": "9f3c1a7e5b2d48c6a0e1f7b3d9c5a2e84b6f0d1c3a5e7b9d2f4a6c8e0b1d3f57", "command": "uname -s", "cwd": "/Users/me", "timeout_secs": 30 }
@@ -127,7 +133,7 @@
 
 ### fs.read
 
-读 UTF-8 文本文件，不超过 5 MB。权限 `fs.read`。
+读 UTF-8 文本文件，不超过 5 MB。权限 `fs.read`；读本机时每个插件第一次弹窗确认一次（和 `fs.list` 共用这次确认）。
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -154,7 +160,7 @@
 
 ### fs.list
 
-列目录。权限 `fs.read`。
+列目录。权限 `fs.read`；列本机目录时每个插件第一次弹窗确认一次（和 `fs.read` 共用）。
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
@@ -366,6 +372,104 @@
 ["last.run", "watch.paths"]
 ```
 
+### backup.export
+
+读出本机的连接历史、备注、受信和配对名单、中继设置，给备份、同步类插件用。权限 `backup.export`。没有参数，不碰别的设备。
+
+结果是一份快照（`BackupSnapshot`），也是 `backup.import` 的参数：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `format` | string | 固定是 `p2pcli-backup` |
+| `version` | number | 现在是 `1` |
+| `source` | 对象 | 导出它的设备：`{ id, name, platform }` |
+| `exported_at` | number | 导出时间，毫秒 |
+| `recent` | 数组 | 连接历史，一台设备一项：`{ id, code, name, platform, last_used }`；`code` 是最近用的设备码，`last_used` 是毫秒 |
+| `remarks` | 对象 | 设备 id → `{ device, sessions }`：`device` 是设备备注（没有是空字符串），`sessions` 是 会话编号 → 会话备注 |
+| `trusted` | 数组 | 受信设备（来连本机不用密码、不弹窗）：`{ id, name, platform, added_at }`，`added_at` 是毫秒 |
+| `paired` | 数组 | 配对过的设备（能在后台看在线和自己的会话列表，开终端照常要同意），字段同 `trusted` |
+| `relays` | 对象 | 自己加的中继：`{ include_official, entries, device_preferred }` |
+
+`relays` 里：
+
+- `include_official`：bool，用不用官方中继保底。
+- `entries`：中继数组，每项 `{ id, name, url, token?, tls_fingerprint?, enabled, allow_screen, max_screen_mbps?, quic_port? }`。`id` 是中继编号（不是设备 id）；`token` 是中继口令，**是密码**；`tls_fingerprint` 是自签证书的 SHA-256 指纹；`allow_screen` 是远程画面能不能走它；带 `?` 的字段可能没有。
+- `device_preferred`：设备 id → 连它时优先走的中继（中继的 `id` 或地址）。
+
+列表的每项都带 `id`（`recent`、`trusted`、`paired` 是设备 id，`relays.entries` 是中继编号），对象都按设备 id 索引：几台设备导出的快照可以按 `id` 去重拼起来、对象按键合并，再整个交给 `backup.import`。
+
+不导出：记住的设备连接密码、本机私钥和身份、缓存的会话列表、壁纸、设备位置。**中继口令会导出**（中继要靠它才能用），插件要把快照加密后再存或发出去。
+
+```json
+{ "method": "backup.export" }
+```
+
+```json
+{
+  "format": "p2pcli-backup",
+  "version": 1,
+  "source": { "id": "1d0b7e3a92c4f5168e2a6b0c4d8f1e3a5c7b9d0e2f4a6c8b1d3e5f7a9c0b2d4e", "name": "这台笔记本", "platform": "windows" },
+  "exported_at": 1765958400000,
+  "recent": [
+    { "id": "9f3c1a7e5b2d48c6a0e1f7b3d9c5a2e84b6f0d1c3a5e7b9d2f4a6c8e0b1d3f57", "code": "482913657", "name": "书房的 Mac mini", "platform": "macos", "last_used": 1765950000000 }
+  ],
+  "remarks": {
+    "9f3c1a7e5b2d48c6a0e1f7b3d9c5a2e84b6f0d1c3a5e7b9d2f4a6c8e0b1d3f57": { "device": "编译机", "sessions": { "3": "跑测试" } }
+  },
+  "trusted": [
+    { "id": "9f3c1a7e5b2d48c6a0e1f7b3d9c5a2e84b6f0d1c3a5e7b9d2f4a6c8e0b1d3f57", "name": "书房的 Mac mini", "platform": "macos", "added_at": 1765000000000 }
+  ],
+  "paired": [],
+  "relays": {
+    "include_official": true,
+    "entries": [
+      { "id": "https://relay.example.com:443", "name": "relay.example.com", "url": "https://relay.example.com", "token": "…", "enabled": true, "allow_screen": true }
+    ],
+    "device_preferred": {}
+  }
+}
+```
+
+### backup.import
+
+把一份快照合进本机。权限 `backup.import`，**每次都弹窗确认**：导入的受信设备以后连本机不用密码，确认窗里会列出各要加多少条，以及（每列最多 30 项）导入后连本机不用密码的设备、算配对过的设备、要加的中继地址、哪台设备改走哪个中继。
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `snapshot` | 对象 | 是 | `backup.export` 的结果（可以是几份拼起来的） |
+
+合并规则（只加不改，从不删、从不盖掉本机已有的）：
+
+- 指向本机自己的条目（设备 id 是本机的）一律跳过，记在 `skipped_self`。
+- `recent`：本机连接历史里没有的设备加进来（要有设备码，而且这个设备码没被别的设备占着）；已有的设备只补空着的名字、系统。
+- `remarks`：设备备注只在本机没写过时补上；会话备注只补本机没有的会话编号；已有的备注一条都不盖。
+- `trusted`、`paired`：名单里没有的设备加进来，已有的不动。
+- `relays`：地址和编号都没有的中继加进来；`device_preferred` 只补本机没设过的设备；`include_official` 不动。加了中继会按新设置重新连一下网络。
+- 缺的字段按空值算；名字去掉控制字符、最长 64 个字；备注最长 80 个字。
+
+问用户之前先查快照，不合规报 `invalid_argument`：`format` 不是 `p2pcli-backup`、`version` 不是 `1`、任一列表或对象超过 5000 项（会话备注合计也是 5000 条）、整个快照序列化后超过 5 MB、设备 id 不是合法的设备公钥、中继地址不是 http(s)。
+
+结果（`ImportSummary`）：各加了多少。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `recent_added` | number | 新加进连接历史的设备 |
+| `remarks_added` | number | 新加的备注，设备备注和会话备注各算一条 |
+| `trusted_added` | number | 新加的受信设备 |
+| `paired_added` | number | 新加的配对过的设备 |
+| `relays_added` | number | 新加的中继，加上新加的设备优先中继 |
+| `skipped_self` | number | 指向本机自己、跳过的条目 |
+
+同一份快照再导一遍，各项都是 0（`skipped_self` 除外）。
+
+```json
+{ "method": "backup.import", "snapshot": { "format": "p2pcli-backup", "version": 1, "source": { "id": "…", "name": "这台笔记本", "platform": "windows" }, "exported_at": 1765958400000, "recent": [], "remarks": {}, "trusted": [], "paired": [], "relays": { "include_official": true, "entries": [], "device_preferred": {} } } }
+```
+
+```json
+{ "recent_added": 3, "remarks_added": 5, "trusted_added": 2, "paired_added": 2, "relays_added": 1, "skipped_self": 1 }
+```
+
 ## 事件
 
 事件在结果之前推给插件，每个都有 `event` 字段。
@@ -393,7 +497,7 @@
 | --- | --- |
 | `not_declared` | 清单里没声明这个调用要的权限 |
 | `denied` | 用户或策略拒绝了；`message` 里带原因 |
-| `invalid_argument` | 参数不对 |
+| `invalid_argument` | 参数不对（包括 `backup.import` 的快照不合规） |
 | `no_such_device` | 没有这台设备 |
 | `unreachable` | 连不上设备 |
 | `conflict` | 文件在读出来以后被别人改过（`fs.edit`） |
@@ -403,11 +507,11 @@
 ## 每次调用的检查顺序
 
 1. 清单声明：调用要的权限没写进清单，报 `not_declared`。
-2. 找设备：碰设备的调用，按 `device` 精确找，找不到报 `no_such_device`。
+2. 找设备：碰设备的调用，按 `device` 精确找，找不到报 `no_such_device`。`backup.import` 在这一步查快照，不合规报 `invalid_argument`。
 3. 放行：按上面权限表的放行方式，该弹窗的弹窗问用户，并记操作记录。用户拒绝报 `denied`。每个调用都过这一步，包括“声明了就给”的。
 4. 办事。
 
-插件取消一次调用，P2PCLI 就停掉它；`exec` 跑着的命令会在对方电脑上结束。已经开始的传输（`files.send`、`files.pull`）不会因为取消而停下，文件照传。
+插件取消一次调用，P2PCLI 就停掉它；`exec` 跑着的命令会在那台设备上结束（本机也一样）。已经开始的传输（`files.send`、`files.pull`）不会因为取消而停下，文件照传。
 
 ## 插件存储
 

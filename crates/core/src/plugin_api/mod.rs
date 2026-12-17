@@ -18,9 +18,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::modules::ModuleId;
 
+pub mod audit;
+pub mod backup;
 mod dispatch;
+pub mod grants;
+pub mod manifest;
+pub mod packages;
 pub mod storage;
 
+pub use backup::{
+    BackupRecentDevice, BackupRelayEntry, BackupRelays, BackupRemarks, BackupSnapshot, BackupSource, BackupTrustedDevice,
+    ImportSummary,
+};
 pub use dispatch::dispatch;
 
 /// 当前接口版本。清单里的 `apiVersion` 写的就是它。
@@ -56,6 +65,12 @@ pub enum Permission {
     /// 截屏
     #[serde(rename = "screenshot")]
     Screenshot,
+    /// 读出本机的设备名单、备注、中继设置（备份用）
+    #[serde(rename = "backup.export")]
+    BackupExport,
+    /// 往本机导入设备名单、备注、中继设置；可能让别的设备连本机不用密码，所以每次都问
+    #[serde(rename = "backup.import")]
+    BackupImport,
     /// 访问清单里写明的外网域名，形如 `network:api.example.com`（只在界面那头用，后端不经手）
     #[serde(untagged)]
     Network(NetworkHost),
@@ -120,9 +135,9 @@ impl Permission {
     pub fn policy(&self) -> GrantPolicy {
         match self {
             Self::DevicesRead | Self::Storage | Self::Notify => GrantPolicy::Automatic,
-            Self::FsRead | Self::Transfer | Self::RemoteCall | Self::Network(_) => GrantPolicy::AtInstall,
+            Self::FsRead | Self::Transfer | Self::RemoteCall | Self::Network(_) | Self::BackupExport => GrantPolicy::AtInstall,
             Self::FsWrite | Self::Exec => GrantPolicy::FirstUsePerDevice,
-            Self::Screenshot => GrantPolicy::EveryTime,
+            Self::Screenshot | Self::BackupImport => GrantPolicy::EveryTime,
         }
     }
 }
@@ -200,6 +215,13 @@ pub enum Call {
     /// 列出存了哪些键，结果是按字典序排好的字符串数组
     #[serde(rename = "storage.keys")]
     StorageKeys,
+    /// 读出本机的连接历史、备注、受信和配对名单、中继设置，结果是 [`BackupSnapshot`]。
+    /// 不含记住的设备密码、私钥、缓存的会话、壁纸、位置；中继口令会带上，插件要加密保存
+    #[serde(rename = "backup.export")]
+    BackupExport,
+    /// 把快照合进本机，只加不改、跳过本机自己；结果是 [`ImportSummary`]
+    #[serde(rename = "backup.import")]
+    BackupImport { snapshot: Box<BackupSnapshot> },
 }
 
 impl Call {
@@ -219,6 +241,8 @@ impl Call {
             Self::StorageSet { .. } => "storage.set",
             Self::StorageDelete { .. } => "storage.delete",
             Self::StorageKeys => "storage.keys",
+            Self::BackupExport => "backup.export",
+            Self::BackupImport { .. } => "backup.import",
         }
     }
 
@@ -236,6 +260,8 @@ impl Call {
             Self::StorageGet { .. } | Self::StorageSet { .. } | Self::StorageDelete { .. } | Self::StorageKeys => {
                 Permission::Storage
             }
+            Self::BackupExport => Permission::BackupExport,
+            Self::BackupImport { .. } => Permission::BackupImport,
         }
     }
 
@@ -250,9 +276,13 @@ impl Call {
             | Self::FilesSend { device, .. }
             | Self::FilesPull { device, .. }
             | Self::ScreenCapture { device, .. } => Some(device),
-            Self::DevicesList | Self::StorageGet { .. } | Self::StorageSet { .. } | Self::StorageDelete { .. } | Self::StorageKeys => {
-                None
-            }
+            Self::DevicesList
+            | Self::StorageGet { .. }
+            | Self::StorageSet { .. }
+            | Self::StorageDelete { .. }
+            | Self::StorageKeys
+            | Self::BackupExport
+            | Self::BackupImport { .. } => None,
         }
     }
 }
@@ -463,6 +493,8 @@ mod tests {
             (Permission::FsWrite, "fs.write"),
             (Permission::Exec, "exec"),
             (Permission::Screenshot, "screenshot"),
+            (Permission::BackupExport, "backup.export"),
+            (Permission::BackupImport, "backup.import"),
         ];
         for (perm, name) in names {
             assert_eq!(serde_json::to_value(&perm).unwrap(), serde_json::json!(name));
@@ -512,6 +544,16 @@ mod tests {
         let send_inbox: Call =
             serde_json::from_value(serde_json::json!({ "method": "files.send", "device": "a", "paths": ["/tmp/x"] })).unwrap();
         assert_eq!(send_inbox.permission(), Permission::Transfer);
+
+        let export: Call = serde_json::from_value(serde_json::json!({ "method": "backup.export" })).unwrap();
+        assert_eq!((export.method(), export.permission(), export.device()), ("backup.export", Permission::BackupExport, None));
+        let import: Call = serde_json::from_value(serde_json::json!({
+            "method": "backup.import",
+            "snapshot": { "format": "p2pcli-backup", "version": 1, "source": { "id": "a", "name": "A", "platform": "macos" }, "exported_at": 1 }
+        }))
+        .unwrap();
+        assert_eq!((import.method(), import.permission(), import.device()), ("backup.import", Permission::BackupImport, None));
+        assert!(serde_json::from_value::<Call>(serde_json::json!({ "method": "backup.import" })).is_err());
     }
 
     #[test]
@@ -521,5 +563,8 @@ mod tests {
         assert_eq!(Permission::Exec.policy(), GrantPolicy::FirstUsePerDevice);
         assert_eq!(Permission::FsWrite.policy(), GrantPolicy::FirstUsePerDevice);
         assert_eq!(Permission::Screenshot.policy(), GrantPolicy::EveryTime);
+        assert_eq!(Permission::BackupExport.policy(), GrantPolicy::AtInstall);
+        // 导入可能让别的设备连本机不用密码，每次都要问
+        assert_eq!(Permission::BackupImport.policy(), GrantPolicy::EveryTime);
     }
 }

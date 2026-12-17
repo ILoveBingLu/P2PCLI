@@ -6,12 +6,12 @@
 
 ## 现在能用到哪一步
 
-插件功能正在分阶段做，现在还**装不进** P2PCLI：
+插件功能正在分阶段做：
 
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| 0 | 插件宿主、后端接口 v1、开发包和项目模板 | 进行中：宿主和接口已有，开发包还没有 |
-| 1 | 侧栏和设备详情页挂载点、隔离框架、权限确认、从本地安装 | 未开始 |
+| 0 | 插件宿主、后端接口 v1、组件库、开发包和项目模板 | 已完成（开发包还没发布到 npm） |
+| 1 | 侧栏和设备页挂载点、隔离框架、权限确认、从本地安装 | 进行中：命令行已能装插件 |
 | 2 | 被控端插件（在对方电脑上跑，QuickJS） | 未开始 |
 | 3 | 后台定时任务 | 未开始 |
 
@@ -39,17 +39,30 @@
   "version": "1.0.0",
   "apiVersion": 1,
   "permissions": ["devices.read", "exec", "storage"],
-  "ui": { "sidebar": "ui/index.js#Sidebar" }
+  "ui": { "entry": "ui/index.html", "mounts": ["sidebar"] }
 }
 ```
 
-清单格式还是草案，开发包和项目模板做好以后会补上从零开始写一个插件的步骤。
+## 写一个插件
+
+开发包还没发布到 npm，先在 P2PCLI 仓库里用模板生成项目：
+
+```sh
+node packages/create-p2pcli-plugin/index.mjs ../my-plugin --id com.you.my-plugin --name 我的插件 --sdk .
+cd ../my-plugin && pnpm install
+pnpm dev           # 在浏览器里开发，用模拟的 P2PCLI
+pnpm run pack      # 打成 .p2pplugin
+```
+
+模板自带 `AGENTS.md`，用 AI 写插件时它会自己读。开发包的用法见 `packages/plugin-sdk/README.md`，组件见 `packages/plugin-ui/README.md`。
 
 ## 管理插件
 
 插件默认都是关的。在 **设置 → 插件** 里开关，或者用命令行：
 
 ```sh
+p2pcli plugin install <插件包或目录>   # 装插件，加 --dev 是开发挂载
+p2pcli plugin uninstall <插件 id>     # 卸插件，加 --purge 连数据一起清
 p2pcli plugin list                   # 列出装着的插件
 p2pcli plugin status <插件 id>        # 看状态、后台任务数、数据大小、最后的错误
 p2pcli plugin enable <插件 id>

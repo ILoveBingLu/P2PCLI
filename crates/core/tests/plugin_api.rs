@@ -6,12 +6,16 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use p2pcli_core::control::decode_output;
 use p2pcli_core::host::{BoxFuture, Decision, HostDelegate, HostEvent, IncomingRequest};
 use p2pcli_core::modules::ModuleId;
 use p2pcli_core::node::{Node, NodeConfig};
-use p2pcli_core::plugin_api::{Call, CallError, Caller, ErrorCode, Event, Gate, GateFuture, Permission, Verdict, dispatch};
+use p2pcli_core::plugin_api::{
+    BackupSnapshot, BackupTrustedDevice, Call, CallError, Caller, ErrorCode, Event, Gate, GateFuture, GrantPolicy, ImportSummary,
+    Permission, Verdict, dispatch,
+};
 use serde_json::json;
 
 struct TempDirGuard(PathBuf);
@@ -92,7 +96,7 @@ fn caller(declared: Vec<Permission>) -> Caller {
 }
 
 /// 办一次调用，连同过程中推出来的事件一起返回
-async fn call(node: &Arc<Node>, gate: &TestGate, caller: &Caller, call: Call) -> (Result<serde_json::Value, CallError>, Vec<Event>) {
+async fn call(node: &Arc<Node>, gate: &dyn Gate, caller: &Caller, call: Call) -> (Result<serde_json::Value, CallError>, Vec<Event>) {
     let mut seen = Vec::new();
     let mut events = |e: Event| seen.push(e);
     let result = dispatch(node, gate, caller, call, &mut events).await;
@@ -243,9 +247,198 @@ async fn local_files_can_be_written_read_and_edited() {
     let empty = Call::FsEdit { device: me.clone(), path: path.clone(), old: "".into(), new: "y".into(), all: false };
     assert_eq!(call(&node, &gate, &who, empty).await.0.unwrap_err().code, ErrorCode::InvalidArgument);
 
-    // 不能在本机跑命令，问 Gate 之前就拒掉
+    // 本机不能传文件、截屏，问 Gate 之前就拒掉
     let asked = gate.asked();
-    let exec = Call::Exec { device: me, command: "true".into(), cwd: None, timeout_secs: None };
-    assert_eq!(call(&node, &gate, &who, exec).await.0.unwrap_err().code, ErrorCode::InvalidArgument);
+    let who = caller(vec![Permission::Transfer, Permission::Screenshot]);
+    let calls = [
+        Call::FilesSend { device: me.clone(), paths: vec![path.clone()], to: None },
+        Call::FilesPull { device: me.clone(), paths: vec![path.clone()] },
+        Call::ScreenCapture { device: me, display: None, max_width: None },
+    ];
+    for c in calls {
+        assert_eq!(call(&node, &gate, &who, c).await.0.unwrap_err().code, ErrorCode::InvalidArgument);
+    }
     assert_eq!(gate.asked(), asked);
+}
+
+/// 在本机跑的命令：输出两路分开、退出码照实回
+fn local_exec(node: &Node, command: &str, cwd: Option<String>, timeout_secs: Option<u64>) -> Call {
+    Call::Exec { device: node.id().to_string(), command: command.into(), cwd, timeout_secs }
+}
+
+fn joined(events: &[Event], stderr: bool) -> String {
+    let mut out = Vec::new();
+    for e in events {
+        match e {
+            Event::Stdout { data } if !stderr => out.extend(decode_output(data)),
+            Event::Stderr { data } if stderr => out.extend(decode_output(data)),
+            _ => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn local_exec_streams_output_and_exit_code() {
+    let dir = TempDirGuard::new("localexec");
+    let node = start_node(dir.path()).await;
+    let gate = TestGate::new(Verdict::Allow);
+    let who = caller(vec![Permission::Exec]);
+
+    let command = if cfg!(windows) {
+        "Write-Output out1; [Console]::Error.WriteLine('err1'); exit 3"
+    } else {
+        "echo out1; echo err1 1>&2; exit 3"
+    };
+    let (result, events) = call(&node, &gate, &who, local_exec(&node, command, None, None)).await;
+    assert_eq!(result.unwrap(), json!({ "code": 3, "signal": null, "timed_out": false }));
+    assert!(joined(&events, false).contains("out1"), "{events:?}");
+    assert!(joined(&events, true).contains("err1"), "{events:?}");
+    // 和别的设备一样要问 Gate
+    assert_eq!(gate.asked(), 1);
+
+    // 相对目录从用户目录算起，绝对目录原样用
+    let pwd = if cfg!(windows) { "(Get-Location).Path" } else { "pwd -P" };
+    let cwd = dir.path().canonicalize().unwrap();
+    let (result, events) = call(&node, &gate, &who, local_exec(&node, pwd, Some(cwd.display().to_string()), None)).await;
+    assert_eq!(result.unwrap()["code"], json!(0));
+    // 外壳的配置文件可能也往外打字，取最后一行
+    let out = joined(&events, false);
+    let printed = PathBuf::from(out.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or_default());
+    assert_eq!(printed.canonicalize().unwrap(), cwd);
+
+    // 工作目录不存在、命令是空的：报错，不起进程
+    let missing = dir.path().join("nope").display().to_string();
+    let err = call(&node, &gate, &who, local_exec(&node, "echo hi", Some(missing), None)).await.0.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Failed);
+    assert!(err.message.contains("工作目录不存在"), "{err:?}");
+    let err = call(&node, &gate, &who, local_exec(&node, "  ", None, None)).await.0.unwrap_err();
+    assert!(err.message.contains("没写要跑的命令"), "{err:?}");
+}
+
+#[tokio::test]
+async fn local_exec_times_out() {
+    let dir = TempDirGuard::new("localexec-timeout");
+    let node = start_node(dir.path()).await;
+    let gate = TestGate::new(Verdict::Allow);
+    let sleep = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
+    let started = Instant::now();
+    let (result, _) = call(&node, &gate, &caller(vec![Permission::Exec]), local_exec(&node, sleep, None, Some(1))).await;
+    assert_eq!(result.unwrap()["timed_out"], json!(true));
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn dropping_local_exec_kills_the_command() {
+    let dir = TempDirGuard::new("localexec-cancel");
+    let node = start_node(dir.path()).await;
+    let gate = TestGate::new(Verdict::Allow);
+    let marker = dir.path().join("marker.txt");
+    // 先报一声，再等三秒写标记文件：被取消了就不会写出来
+    let command = if cfg!(windows) {
+        format!("Write-Output started; Start-Sleep -Seconds 3; Set-Content -Path '{}' -Value x", marker.display())
+    } else {
+        format!("echo started; sleep 3; echo x > '{}'", marker.display())
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut events = move |e: Event| {
+        let _ = tx.send(e);
+    };
+    let who = caller(vec![Permission::Exec]);
+    let running = dispatch(&node, &gate, &who, local_exec(&node, &command, None, None), &mut events);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            result = running => panic!("命令不该自己结束：{result:?}"),
+            first = rx.recv() => assert!(matches!(first, Some(Event::Stdout { .. })), "{first:?}"),
+        }
+    })
+    .await
+    .expect("等命令开始输出超时");
+    // 上面的 select 结束时调用的 future 已经丢掉了：命令应该被结束，标记文件不会出现
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!marker.exists(), "取消以后命令还在跑");
+}
+
+/// 照桌面端的规矩放行：声明了就给、安装时同意过的直接过，要弹窗的才算“问了一次”
+struct PolicyGate {
+    asked: AtomicUsize,
+    verdict: Verdict,
+}
+
+impl Gate for PolicyGate {
+    fn check<'a>(&'a self, _caller: &'a Caller, call: &'a Call) -> GateFuture<'a> {
+        let verdict = match call.permission().policy() {
+            GrantPolicy::Automatic | GrantPolicy::AtInstall => Verdict::Allow,
+            GrantPolicy::FirstUsePerDevice | GrantPolicy::EveryTime => {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                self.verdict.clone()
+            }
+        };
+        Box::pin(async move { verdict })
+    }
+}
+
+#[tokio::test]
+async fn backup_export_and_import() {
+    let dir = TempDirGuard::new("backup");
+    let node = start_node(dir.path()).await;
+    let me = node.id().to_string();
+    let known = iroh::SecretKey::generate().public();
+    node.host.trust.add(&known, "KnownBox", "linux").unwrap();
+    let who = caller(vec![Permission::BackupExport, Permission::BackupImport]);
+
+    // 导出：安装时同意过就给，不弹窗
+    let allow = PolicyGate { asked: AtomicUsize::new(0), verdict: Verdict::Allow };
+    let (result, events) = call(&node, &allow, &who, Call::BackupExport).await;
+    let exported = result.unwrap();
+    assert!(events.is_empty());
+    assert_eq!(allow.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(exported["format"], json!("p2pcli-backup"));
+    assert_eq!(exported["version"], json!(1));
+    assert_eq!(exported["source"]["id"], json!(me));
+    assert_eq!(exported["source"]["name"], json!("PluginBox"));
+    assert_eq!(exported["trusted"][0]["id"], json!(known.to_string()));
+    assert!(exported["recent"].as_array().unwrap().is_empty());
+
+    // 要导入的：一台新设备（受信）、本机自己（跳过）、一个中继
+    let fresh = iroh::SecretKey::generate().public();
+    let mut snapshot: BackupSnapshot = serde_json::from_value(exported).unwrap();
+    snapshot.trusted.push(BackupTrustedDevice { id: fresh.to_string(), name: "FreshBox".into(), platform: "windows".into(), added_at: 0 });
+    snapshot.trusted.push(BackupTrustedDevice { id: me.clone(), name: "PluginBox".into(), platform: String::new(), added_at: 0 });
+    snapshot.relays.entries = serde_json::from_value(json!([{ "url": "https://relay.example.com", "token": "t" }])).unwrap();
+    let import = || Call::BackupImport { snapshot: Box::new(snapshot.clone()) };
+
+    // 没声明导入权限：不问、不改
+    let (result, _) = call(&node, &allow, &caller(vec![Permission::BackupExport]), import()).await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::NotDeclared);
+    assert_eq!(allow.asked.load(Ordering::SeqCst), 0);
+
+    // 格式不对：问用户之前就拒掉
+    let mut bad = snapshot.clone();
+    bad.format = "zip".into();
+    let (result, _) = call(&node, &allow, &who, Call::BackupImport { snapshot: Box::new(bad) }).await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::InvalidArgument);
+    assert_eq!(allow.asked.load(Ordering::SeqCst), 0);
+
+    // 用户拒绝：什么都没加
+    let deny = PolicyGate { asked: AtomicUsize::new(0), verdict: Verdict::Deny("不要".into()) };
+    let (result, _) = call(&node, &deny, &who, import()).await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::Denied);
+    assert_eq!(deny.asked.load(Ordering::SeqCst), 1);
+    assert!(!node.host.trust.contains(&fresh));
+
+    // 同意：每次都问；新设备受信了，本机自己跳过；测试节点改不了中继设置，中继不算
+    let (result, _) = call(&node, &allow, &who, import()).await;
+    let summary: ImportSummary = serde_json::from_value(result.unwrap()).unwrap();
+    assert_eq!(allow.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(summary, ImportSummary { trusted_added: 1, skipped_self: 1, ..Default::default() });
+    assert!(node.host.trust.contains(&fresh));
+    assert_eq!(node.host.trust.get(&known.to_string()).unwrap().name, "KnownBox");
+    assert!(node.relay_pool().entries.is_empty());
+
+    // 再导一遍：还是要问，但什么都不加
+    let (result, _) = call(&node, &allow, &who, import()).await;
+    let again: ImportSummary = serde_json::from_value(result.unwrap()).unwrap();
+    assert_eq!(allow.asked.load(Ordering::SeqCst), 2);
+    assert_eq!(again, ImportSummary { skipped_self: 1, ..Default::default() });
 }

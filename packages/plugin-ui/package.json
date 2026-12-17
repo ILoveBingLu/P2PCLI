@@ -1,0 +1,32 @@
+{
+  "name": "@p2pcli/plugin-ui",
+  "version": "0.1.0",
+  "description": "P2PCLI 的界面组件和主题，软件本身和插件共用",
+  "license": "MIT",
+  "type": "module",
+  "private": false,
+  "sideEffects": [
+    "*.css"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./styles.css": "./src/styles.css",
+    "./theme-tokens.css": "./src/theme-tokens.css"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@heroui/react": "^3.2.6",
+    "@heroui/styles": "^3.2.6",
+    "lucide-react": "^1.61.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwindcss": "^4.3.3"
+  },
+  "dependencies": {
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^3.7.0"
+  }
+}

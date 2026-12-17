@@ -27,9 +27,12 @@ export default defineConfig({
   base: "./",
   plugins: [react(), tailwindcss(), renameRescueHtmlPlugin()],
   resolve: {
-    alias: {
-      "@": path.resolve(appDir, "src"),
-    },
+    alias: [
+      { find: "@", replacement: path.resolve(appDir, "src") },
+      // 组件库直接用源码，不走 npm 依赖
+      { find: /^@p2pcli\/plugin-ui$/, replacement: path.resolve(appDir, "../packages/plugin-ui/src/index.ts") },
+      { find: /^@p2pcli\/plugin-ui\/(.*)$/, replacement: path.resolve(appDir, "../packages/plugin-ui/src") + "/$1" },
+    ],
   },
   clearScreen: false,
   build: {

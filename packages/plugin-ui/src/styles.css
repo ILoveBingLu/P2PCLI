@@ -1,0 +1,37 @@
+/* 插件用的整套样式：Tailwind + HeroUI + P2PCLI 的主题变量，引入它插件就和软件长得一样。
+   深色跟软件一样看 <html> 上的 .dark 类。软件本身不引这个文件，只引 theme-tokens.css */
+@import "tailwindcss";
+@import "@heroui/styles";
+@import "./theme-tokens.css";
+
+/* 和软件一致的基础样式：字体、字号、边框色、选中色，去掉浏览器的聚焦框 */
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-size: 13px;
+    margin: 0;
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--foreground) 20%, transparent) transparent;
+  }
+}
+
+:focus,
+:focus-visible,
+[data-focus-visible="true"],
+[data-focused="true"] {
+  outline: none !important;
+  --tw-ring-shadow: 0 0 #0000 !important;
+  --tw-ring-offset-shadow: 0 0 #0000 !important;
+  --tw-inset-ring-shadow: 0 0 #0000 !important;
+}

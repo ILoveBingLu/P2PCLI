@@ -1,0 +1,23 @@
+{
+  "name": "@p2pcli/plugin-sdk",
+  "version": "0.1.0",
+  "description": "P2PCLI 插件开发包：插件界面和 P2PCLI 桌面端通信",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./src/index.ts",
+    "./react": "./src/react.tsx",
+    "./mock": "./src/mock.ts",
+    "./protocol": "./src/protocol.ts"
+  },
+  "files": ["src", "README.md"],
+  "sideEffects": false,
+  "peerDependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "peerDependenciesMeta": {
+    "react": { "optional": true },
+    "react-dom": { "optional": true }
+  }
+}

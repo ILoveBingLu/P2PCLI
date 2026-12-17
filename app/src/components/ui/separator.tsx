@@ -1,1 +1,1 @@
-export { Separator } from "@heroui/react";
+export { Separator } from "@p2pcli/plugin-ui";

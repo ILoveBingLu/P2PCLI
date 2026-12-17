@@ -1,0 +1,4 @@
+node_modules/
+dist/
+*.p2pplugin
+.DS_Store

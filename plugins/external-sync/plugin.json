@@ -1,0 +1,20 @@
+{
+  "id": "io.p2pcli.external-sync",
+  "name": "外置加密同步",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "description": "把设备列表、备注和中继设置加密后放进你自己的同步盘文件夹或 GitHub 私有仓库，在你的几台电脑之间互相同步。加密在本机完成，口令不离开内存。权限用途：devices.read 找出本机；fs.read、fs.write 读写你选的同步盘文件夹；storage 存设置和加密过的 GitHub 令牌；backup.export 导出本机的设备列表等数据；backup.import 把其他电脑的数据合并进来（每次都会问你）；network:api.github.com 读写 GitHub 私有仓库。",
+  "permissions": [
+    "devices.read",
+    "fs.read",
+    "fs.write",
+    "storage",
+    "backup.export",
+    "backup.import",
+    "network:api.github.com"
+  ],
+  "ui": {
+    "entry": "ui/index.html",
+    "mounts": ["sidebar"]
+  }
+}

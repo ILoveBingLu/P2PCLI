@@ -1,8 +1,8 @@
-/* 浏览器救火端：和软件一样用 Tailwind + HeroUI，主题变量共用 theme-tokens.css，固定暗色。
-   按钮、输入框、徽标、提示用 components/ui 里的组件；这里只剩画面、终端这些得自己摆的布局 */
+/* 浏览器救火端：和软件一样用 Tailwind + HeroUI，主题变量共用组件库的 theme-tokens.css，固定暗色。
+   按钮、输入框、徽标、提示用 components/ui 里的组件（来自 @p2pcli/plugin-ui）；这里只剩画面、终端这些得自己摆的布局 */
 @import "tailwindcss" source("..");
 @import "@heroui/styles";
-@import "../theme-tokens.css";
+@import "@p2pcli/plugin-ui/theme-tokens.css";
 @import "@xterm/xterm/css/xterm.css";
 
 @layer base {

@@ -1,0 +1,12 @@
+{
+  "id": "__PLUGIN_ID__",
+  "name": "__PLUGIN_NAME__",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "description": "列出你的设备和在线状态",
+  "permissions": ["devices.read", "storage"],
+  "ui": {
+    "entry": "ui/index.html",
+    "mounts": ["sidebar", "deviceTab"]
+  }
+}

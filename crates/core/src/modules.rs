@@ -125,6 +125,12 @@ pub struct ModuleDescriptor {
     pub default_enabled: bool,
     pub platforms: ModulePlatforms,
     pub capabilities: ModuleCapabilities,
+    /// 插件版本（清单里的 version）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// 插件清单里声明的权限
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }
 
 /// 子模块运行态。
@@ -938,6 +944,8 @@ mod tests {
                 network_access: false,
                 local_file_read: false,
             },
+            version: None,
+            permissions: Vec::new(),
         }
     }
 

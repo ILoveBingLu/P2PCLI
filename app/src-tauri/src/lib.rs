@@ -19,6 +19,7 @@ mod update;
 mod logging;
 mod modules;
 mod net_fix;
+mod plugins;
 mod web_ide;
 mod web_window;
 mod win_service;
@@ -554,6 +555,10 @@ impl HostDelegate for UiDelegate {
 
     fn withdraw_relay(&self, remote: String, url: String) -> BoxFuture<()> {
         Box::pin(friend_relay::withdraw(self.app.clone(), remote, url))
+    }
+
+    fn import_relays(&self, additions: p2pcli_core::relay::RelayPoolConfig) -> BoxFuture<Result<bool, String>> {
+        Box::pin(plugins::import_relays(self.app.clone(), additions))
     }
 
     /// 开着“让好友借用我的网络”时，两边都是受信任设备的加密跳板直接放行（只有桌面版能开这个开关）
@@ -2995,6 +3000,9 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        // 插件界面文件（见 plugins.rs、docs/plugins/host.md）
+        .manage(plugins::PluginRuntime::default())
+        .register_asynchronous_uri_scheme_protocol(plugins::SCHEME, plugins::serve)
         .setup(|app| {
             // 数据目录可以用环境变量指定，方便一台机器上开两份做测试；便携版放在程序旁边
             #[cfg(desktop)]
@@ -3540,6 +3548,13 @@ pub fn run() {
             modules::modules_get,
             modules::modules_set_enabled,
             modules::modules_purge_data,
+            plugins::plugins_list,
+            plugins::plugin_install,
+            plugins::plugin_uninstall,
+            plugins::plugin_call,
+            plugins::plugin_cancel,
+            plugins::plugin_gate_answer,
+            plugins::plugin_audit,
             detect_system_proxy,
             set_autostart,
             win_service_status,

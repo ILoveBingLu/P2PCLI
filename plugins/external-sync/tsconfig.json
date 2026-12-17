@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    // 单元测试用 node 直接跑 .ts（去类型），所以只能写能直接擦掉的语法，类型导入要写 import type
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "types": ["vite/client"],
+    // 仓库里的插件不单独装依赖：开发包直接指向 packages/ 下的源码
+    "paths": {
+      "@p2pcli/plugin-sdk": ["../../packages/plugin-sdk/src/index.ts"],
+      "@p2pcli/plugin-sdk/react": ["../../packages/plugin-sdk/src/react.tsx"],
+      "@p2pcli/plugin-sdk/mock": ["../../packages/plugin-sdk/src/mock.ts"],
+      "@p2pcli/plugin-ui": ["../../packages/plugin-ui/src/index.ts"]
+    }
+  },
+  "include": ["src", "types"]
+}

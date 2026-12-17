@@ -54,7 +54,12 @@ import {
   type TerminalSessionSnapshot,
   type TermStatus,
   type Transfer,
+  type ModuleView,
 } from "./api";
+import { usePlugins, pluginsAt } from "./plugins/usePlugins";
+import { GateDialog } from "./plugins/GateDialog";
+import { PluginIcon } from "./plugins/PluginIcon";
+import { ModuleHostPanel } from "./modules/ModuleHostPanel";
 import { TerminalView, type TerminalHandle } from "./TerminalView";
 import type { FoundUrl, TerminalPathLink } from "./terminalLinks";
 import { PortForwards } from "./components/PortForwards";
@@ -240,9 +245,23 @@ export default function App() {
   const termHandles = useRef(new Map<number, TerminalHandle>());
   const [sessionTarget, setSessionTarget] = useState<SessionTarget | null>(null);
   // 顶部固定导航页：设备 / 会话 / 设置；?view=settings 直接打开设置（开发预览截图用，和 view=collab 一样）
-  const [navPage, setNavPage] = useState<"devices" | "sessions" | "settings">(() =>
+  const [navPage, setNavPage] = useState<"devices" | "sessions" | "settings" | "plugin">(() =>
     new URLSearchParams(location.search).get("view") === "settings" ? "settings" : "devices",
   );
+  // 侧栏打开的插件：顶上临时多一个标签，关掉就没了
+  const { plugins, refresh: refreshPlugins } = usePlugins();
+  const sidebarPlugins = pluginsAt(plugins, "sidebar");
+  const devicePlugins = pluginsAt(plugins, "deviceTab");
+  const [activePluginId, setActivePluginId] = useState<string | null>(null);
+  const activePlugin = sidebarPlugins.find((p) => p.module.id === activePluginId) ?? null;
+  // 插件被停用或卸载了：标签收掉，正看着的话回到设备页
+  useEffect(() => {
+    if (activePluginId && !activePlugin) {
+      setActivePluginId(null);
+      setNavPage((page) => (page === "plugin" ? "devices" : page));
+    }
+  }, [activePluginId, activePlugin]);
+  const navKey = navPage === "plugin" && !activePlugin ? "devices" : navPage;
   const showSettings = activeKey === null && navPage === "settings";
   const clearSessionTarget = () => {
     if (sessionTarget && sessionTarget.connId !== ov?.local?.conn_id && !tabs.some((tab) => tab.connId === sessionTarget.connId))
@@ -258,6 +277,33 @@ export default function App() {
       setNavPage("devices");
     }
   };
+  const openPlugin = (id: string) => {
+    clearSessionTarget();
+    setActiveKey(null);
+    setActivePluginId(id);
+    setNavPage("plugin");
+  };
+  const closePlugin = () => {
+    setActivePluginId(null);
+    setNavPage((page) => (page === "plugin" ? "devices" : page));
+  };
+  /** 插件页标题栏和出错兜底里的按钮 */
+  const pluginActions = (mod: ModuleView) => ({
+    busy: false,
+    onDisable: () => {
+      void api.modulesSetEnabled(mod.id, false)
+        .then(() => toast.success(t("已停用「{{name}}」", { name: mod.name })))
+        .catch((e) => toast.error(String(e)))
+        .finally(() => void refreshPlugins());
+    },
+    onPurge: () => {
+      void api.modulesPurgeData(mod.id)
+        .then(() => toast.success(t("已停用并清除「{{name}}」的本机数据", { name: mod.name })))
+        .catch((e) => toast.error(String(e)))
+        .finally(() => void refreshPlugins());
+    },
+    onOpenSettings: () => setShowSettings(true),
+  });
   const showSessions = (target: SessionTarget) => {
     if (sessionTarget && sessionTarget.connId !== target.connId && sessionTarget.connId !== ov?.local?.conn_id && !tabs.some((tab) => tab.connId === sessionTarget.connId))
       void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
@@ -1484,6 +1530,9 @@ export default function App() {
         onConnectLan={connectLan}
         onHopConnected={(res) => onConnected(res.conn_id, res.info, res.code, res.path)}
         onRefresh={refresh}
+        plugins={sidebarPlugins}
+        activePluginId={activeKey === null && navPage === "plugin" ? activePluginId : null}
+        onOpenPlugin={openPlugin}
       />
       <main className="workspace">
         {overviewError && (
@@ -1502,8 +1551,14 @@ export default function App() {
         <CollaborationDrawer />
         <div className="workspace-content">
           <Tabs
-            selectedKey={activeKey !== null ? (split ? "panes" : String(activeKey)) : navPage}
+            selectedKey={activeKey !== null ? (split ? "panes" : String(activeKey)) : navKey}
             onSelectionChange={(key) => {
+              if (key === "plugin") {
+                clearSessionTarget();
+                setActiveKey(null);
+                setNavPage("plugin");
+                return;
+              }
               if (key === "devices" || key === "sessions" || key === "settings") {
                 if (key !== "sessions") clearSessionTarget();
                 setActiveKey(null);
@@ -1545,6 +1600,31 @@ export default function App() {
                     <Settings aria-hidden="true" />
                     <span>{t("设置")}</span>
                   </Tabs.Tab>
+                  {activePlugin && (
+                    <Tabs.Tab
+                      id="plugin"
+                      aria-label={activePlugin.module.name}
+                      className="terminal-nav-tab"
+                      render={(domProps) => (
+                        <div className="plugin-nav-tab">
+                          <div {...(domProps as ComponentProps<"div">)} />
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            className="plugin-nav-tab-close"
+                            aria-label={t("关闭插件 {{name}}", { name: activePlugin.module.name })}
+                            title={t("关闭插件页")}
+                            onPress={closePlugin}
+                          >
+                            <X />
+                          </Button>
+                        </div>
+                      )}
+                    >
+                      <PluginIcon url={activePlugin.iconUrl} />
+                      <span className="truncate">{activePlugin.module.name}</span>
+                    </Tabs.Tab>
+                  )}
                   {split && (
                     // 分屏时每一块有自己的标签，顶上只留一个回到分屏的入口
                     <Tabs.Tab id="panes" className={cn("terminal-tab terminal-panes-tab", activeKey !== null && "is-active dark terminal-scope")}>
@@ -1665,6 +1745,16 @@ export default function App() {
                     onOpen={(id) => addTab(sessionTarget.connId, sessionTarget.info, sessionTarget.code, id)}
                     onBack={clearSessionTarget}
                     onEnded={(id) => sessionEnded(sessionTarget.info.endpoint_id, id)}
+                    plugins={devicePlugins}
+                    renderPlugin={(plugin, device) => (
+                      <ModuleHostPanel
+                        module={plugin.module}
+                        plugin={plugin}
+                        mount="deviceTab"
+                        device={device}
+                        {...pluginActions(plugin.module)}
+                      />
+                    )}
                   />
                 ) : (
                   <SessionsOverview
@@ -1694,9 +1784,19 @@ export default function App() {
               </Tabs.Panel>
               <Tabs.Panel id="settings" className="terminal-panel terminal-page-panel">
                 {ov && (
-                  <SettingsPage ov={ov} onChanged={refresh} updater={updater} onOpenDiag={() => setShowDiag(true)} />
+                  <SettingsPage ov={ov} onChanged={refresh} updater={updater} onOpenDiag={() => setShowDiag(true)} onOpenPlugin={openPlugin} />
                 )}
               </Tabs.Panel>
+              {activePlugin && (
+                <Tabs.Panel id="plugin" className="terminal-panel terminal-page-panel">
+                  <ModuleHostPanel
+                    module={activePlugin.module}
+                    plugin={activePlugin}
+                    mount="sidebar"
+                    {...pluginActions(activePlugin.module)}
+                  />
+                </Tabs.Panel>
+              )}
               {split && activeKey !== null && paneList.map((g) => {
                 const r = paneRects.get(g.id)!;
                 return (
@@ -2134,6 +2234,7 @@ export default function App() {
         </div>
       )}
       <Toaster />
+      {!isMobile && <GateDialog />}
       <GlobalContextMenu />
     </div>
     </CollaborationPorts>

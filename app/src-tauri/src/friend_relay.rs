@@ -441,7 +441,7 @@ pub(crate) async fn respond_relay_offer(
 }
 
 /// 节点池写回设置：旧版的 relay 字段跟着节点池里启用的地址走
-fn set_pool(next: &mut crate::Settings, pool: RelayPoolConfig) {
+pub(crate) fn set_pool(next: &mut crate::Settings, pool: RelayPoolConfig) {
     let urls: Vec<&str> = pool
         .entries
         .iter()

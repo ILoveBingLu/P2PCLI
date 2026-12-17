@@ -4,7 +4,11 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "paths": { "@/*": ["./src/*"] },
+    "paths": {
+      "@/*": ["./src/*"],
+      "@p2pcli/plugin-ui": ["../packages/plugin-ui/src/index.ts"],
+      "@p2pcli/plugin-sdk/protocol": ["../packages/plugin-sdk/src/protocol.ts"]
+    },
     "jsx": "react-jsx",
     "strict": true,
     "noUnusedLocals": true,

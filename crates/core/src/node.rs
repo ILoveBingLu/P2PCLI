@@ -300,6 +300,8 @@ impl Node {
             tokio::spawn(async move { node.share_relays_if_changed().await });
         }
         crate::collaboration::delivery::start(self);
+        // 先登记装着的插件，再启动启用了的
+        crate::plugin_api::packages::register_installed(&self.host.modules, &self.host.plugins);
         self.host.modules.start_enabled();
         #[cfg(feature = "host")]
         crate::push::PushHub::start(&self.host);

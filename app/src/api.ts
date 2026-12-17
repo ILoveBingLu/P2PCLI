@@ -373,6 +373,10 @@ export interface ModuleView {
   data_exists: boolean;
   data_bytes: number;
   host_running: boolean;
+  /** 用户装的插件才有版本号 */
+  version?: string | null;
+  /** 清单里声明的权限，如 "exec"、"network:api.example.com" */
+  permissions: string[];
 }
 
 export interface OpenedTerminal { term_id: number; session_id: string }

@@ -1,0 +1,17 @@
+{
+  "name": "create-p2pcli-plugin",
+  "version": "0.1.0",
+  "description": "新建一个 P2PCLI 插件项目",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "create-p2pcli-plugin": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "template"
+  ],
+  "engines": {
+    "node": ">=22"
+  }
+}

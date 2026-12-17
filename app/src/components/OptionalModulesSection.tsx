@@ -1,7 +1,9 @@
 import { useState } from "react";
-import { AlertTriangle, ExternalLink, LoaderCircle, Puzzle, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
-import { Switch } from "@heroui/react";
-import { formatSize, type ModuleId, type ModuleView } from "../api";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, FolderOpen, FolderCode, LoaderCircle, PackagePlus, Puzzle, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
+import { Checkbox, Switch } from "@heroui/react";
+import { api, formatSize, type ModuleId, type ModuleView } from "../api";
+import { permissionIsSensitive, permissionLabel, pluginApi, type PluginInfo } from "../plugins/api";
+import { PluginAuditLog } from "../plugins/PluginAuditLog";
 import { needsRiskConfirmation } from "@/lib/optionalModules";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -38,14 +40,78 @@ function statusLabel(mod: ModuleView, isBusy: boolean): {
 
 export function OptionalModulesSection({
   state,
+  plugins = [],
+  onPluginsChanged,
   onOpenModule,
 }: {
   state: OptionalModulesState;
+  /** 用户装的插件的额外信息（开发挂载、挂载点、界面入口），按 id 对上 */
+  plugins?: PluginInfo[];
+  /** 装、卸了插件以后重读 */
+  onPluginsChanged?: () => void;
   onOpenModule?: (id: ModuleId) => void;
 }) {
   const { modules, loading, error, busyId, refresh, setEnabled, purgeData } = state;
   const [riskConfirm, setRiskConfirm] = useState<ModuleView | null>(null);
   const [purgeConfirm, setPurgeConfirm] = useState<ModuleView | null>(null);
+  const [uninstallConfirm, setUninstallConfirm] = useState<ModuleView | null>(null);
+  const [uninstallPurge, setUninstallPurge] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [auditOpen, setAuditOpen] = useState<Set<ModuleId>>(new Set());
+  const pluginById = new Map(plugins.map((p) => [p.module.id, p]));
+
+  const reloadAll = () => {
+    void refresh();
+    onPluginsChanged?.();
+  };
+
+  /** 装插件：from 是选文件（.p2pplugin）、选文件夹，或开发挂载文件夹 */
+  const install = async (from: "file" | "folder" | "dev") => {
+    if (installing) return;
+    let path: string | null = null;
+    try {
+      if (from === "file") {
+        const picked = await api.pickPaths(false);
+        if (!picked.length) return;
+        path = picked[0];
+        if (!path.toLowerCase().endsWith(".p2pplugin")) {
+          toast.error(t("请选 .p2pplugin 结尾的插件包"));
+          return;
+        }
+      } else {
+        path = await api.pickLocalDir(from === "dev" ? t("选要挂载的插件文件夹") : t("选插件所在的文件夹"));
+        if (!path) return;
+      }
+      setInstalling(true);
+      const view = await pluginApi.install(path, from === "dev");
+      toast.success(t("已安装「{{name}}」，打开开关后才会运行", { name: view.name }));
+      reloadAll();
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const handleUninstall = async (mod: ModuleView, purge: boolean) => {
+    try {
+      await pluginApi.uninstall(mod.id, purge);
+      toast.success(t("已卸载「{{name}}」", { name: mod.name }));
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      reloadAll();
+    }
+  };
+
+  const toggleAudit = (id: ModuleId) => {
+    setAuditOpen((cur) => {
+      const next = new Set(cur);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
   // 点击开关后 0.1s 内立即显示目标切换态，同时不禁用 Switch 控件本身以保留键盘焦点
   const [pendingToggle, setPendingToggle] = useState<{ id: ModuleId; target: boolean } | null>(null);
 
@@ -116,6 +182,22 @@ export function OptionalModulesSection({
         title={t("已装的插件")}
         description={t("这里的开关和命令行 p2pcli plugin enable / disable 是同一套，在哪边改都一样。")}
       >
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" disabled={installing} onPress={() => void install("file")}>
+            {installing ? <LoaderCircle data-icon="inline-start" className="animate-spin" /> : <PackagePlus data-icon="inline-start" />}
+            {t("安装插件…")}
+          </Button>
+          <Button type="button" size="sm" variant="outline" disabled={installing} onPress={() => void install("folder")}>
+            <FolderOpen data-icon="inline-start" />
+            {t("从文件夹安装")}
+          </Button>
+          <Button type="button" size="sm" variant="ghost" disabled={installing}
+            title={t("直接用这个文件夹里的文件，改了重新加载就能看到，适合开发插件时用")}
+            onPress={() => void install("dev")}>
+            <FolderCode data-icon="inline-start" />
+            {t("开发：挂载文件夹")}
+          </Button>
+        </div>
         {modules.length === 0 ? (
           <Empty>
             <EmptyHeader>
@@ -130,6 +212,10 @@ export function OptionalModulesSection({
               const isBusy = busyId === mod.id;
               const selected = pendingToggle?.id === mod.id ? pendingToggle.target : mod.enabled;
               const status = statusLabel(mod, isBusy);
+              const plugin = pluginById.get(mod.id);
+              const permissions = mod.permissions ?? [];
+              const canOpen = !!plugin?.entryUrl && plugin.mounts.includes("sidebar");
+              const showAudit = auditOpen.has(mod.id);
               return (
                 <div
                   key={mod.id}
@@ -139,7 +225,9 @@ export function OptionalModulesSection({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <strong className="text-sm">{tr(mod.name)}</strong>
+                        {mod.version && <span className="font-mono text-xs text-muted-foreground">v{mod.version}</span>}
                         <Badge variant={status.variant}>{status.text}</Badge>
+                        {plugin?.dev && <Badge variant="warning">{t("开发")}</Badge>}
                         {isBusy && <LoaderCircle className="size-3.5 animate-spin text-muted-foreground" />}
                       </div>
                       <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
@@ -155,6 +243,11 @@ export function OptionalModulesSection({
                         {mod.capabilities.local_file_read && (
                           <Badge variant="outline">{t("本机文件读取")}</Badge>
                         )}
+                        {permissions.map((perm) => (
+                          <Badge key={perm} variant={permissionIsSensitive(perm) ? "warning" : "outline"}>
+                            {permissionLabel(perm)}
+                          </Badge>
+                        ))}
                         {mod.data_exists && (
                           <Badge variant="secondary">
                             {t("本机数据：{{size}}", { size: formatSize(mod.data_bytes) })}
@@ -188,7 +281,7 @@ export function OptionalModulesSection({
                   )}
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {mod.enabled && onOpenModule && (
+                    {mod.enabled && onOpenModule && canOpen && (
                       <Button
                         type="button"
                         size="sm"
@@ -211,10 +304,43 @@ export function OptionalModulesSection({
                         {t("清除本机数据")}
                       </Button>
                     )}
+                    {plugin && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={isBusy}
+                        onPress={() => {
+                          setUninstallPurge(false);
+                          setUninstallConfirm(mod);
+                        }}
+                      >
+                        <Trash2 data-icon="inline-start" />
+                        {t("卸载")}
+                      </Button>
+                    )}
+                    {plugin && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-expanded={showAudit}
+                        onPress={() => toggleAudit(mod.id)}
+                      >
+                        {showAudit ? <ChevronDown data-icon="inline-start" /> : <ChevronRight data-icon="inline-start" />}
+                        {t("操作记录")}
+                      </Button>
+                    )}
                     <span className="ml-auto font-mono text-[11px] text-muted-foreground">
                       p2pcli plugin {mod.enabled ? "disable" : "enable"} {mod.id}
                     </span>
                   </div>
+
+                  {showAudit && (
+                    <div className="rounded-md border border-border/70 bg-background/40 p-2">
+                      <PluginAuditLog pluginId={mod.id} />
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -257,6 +383,43 @@ export function OptionalModulesSection({
                 }}
               >
                 {t("确认启用")}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
+
+      {uninstallConfirm && (
+        <AlertDialog open>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {t("卸载「{{name}}」？", { name: uninstallConfirm.name })}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {t("会停用并删掉这个插件。它在本机存的数据默认留着，重新装回来还能用。")}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <Checkbox isSelected={uninstallPurge} onChange={setUninstallPurge}>
+              <Checkbox.Content className="gap-3 text-sm">
+                <Checkbox.Control><Checkbox.Indicator><Check className="size-3" /></Checkbox.Indicator></Checkbox.Control>
+                {t("同时清除本机数据")}
+              </Checkbox.Content>
+            </Checkbox>
+            <AlertDialogFooter>
+              <Button type="button" variant="outline" onPress={() => setUninstallConfirm(null)}>
+                {t("取消")}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                onPress={() => {
+                  const target = uninstallConfirm;
+                  setUninstallConfirm(null);
+                  void handleUninstall(target, uninstallPurge);
+                }}
+              >
+                {t("卸载")}
               </Button>
             </AlertDialogFooter>
           </AlertDialogContent>
