@@ -16,6 +16,7 @@ use p2pcli_core::presence::PresenceState;
 mod collab;
 mod fs;
 mod mcp;
+mod module;
 mod worker;
 
 /// 等对方同意超过这么久才提示，配对过的设备一般马上就收
@@ -98,6 +99,12 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 10)]
         limit: usize,
     },
+    /// 管理本机的插件：列出、看状态、启用、停用、清数据。要 P2PCLI 开着
+    #[command(alias = "module")]
+    Plugin {
+        #[command(subcommand)]
+        cmd: module::PluginCmd,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -125,6 +132,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Collab(options) => return collab::run(options, &dir, cli.json).await,
         Cmd::Fs(cmd) => return fs::run(cmd, &dir, cli.json).await,
         Cmd::Mcp => mcp::run(&dir).await?,
+        Cmd::Plugin { cmd } => module::run(&dir, cmd, cli.json).await?,
         Cmd::Pipe { device, port } => {
             let to = if port.eq_ignore_ascii_case("ssh") {
                 // 桌面版替本机管的 SSH 公钥：交给对方记下，免密码登录

@@ -17,6 +17,7 @@ mod ssh;
 #[cfg(desktop)]
 mod update;
 mod logging;
+mod modules;
 mod net_fix;
 mod web_ide;
 mod web_window;
@@ -3206,12 +3207,19 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut previous = serde_json::Value::Null;
+                let mut last_modules_rev = handle.state::<AppState>().node().host.modules.revision();
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
                 loop {
                     tick.tick().await;
                     let node = handle.state::<AppState>().node();
                     let current = serde_json::json!({ "status": node.rdv.as_ref().map(|r| r.status()), "servers": node.rdv.as_ref().map(|r| r.servers()).unwrap_or_default(), "code": node.rdv.as_ref().and_then(|r| r.code()), "name": node.me.name, "lan": node.nearby(), "devices": node.devices() });
                     if current != previous { let _ = handle.emit("server-status", &current); previous = current; }
+                    // 插件登记、启停（包括命令行经控制口改的）都会改版本号：通知界面重新拉列表
+                    let modules_rev = node.host.modules.revision();
+                    if modules_rev != last_modules_rev {
+                        last_modules_rev = modules_rev;
+                        let _ = handle.emit("modules-changed", ());
+                    }
                 }
             });
 
@@ -3528,6 +3536,10 @@ pub fn run() {
             term_close,
             get_settings,
             save_settings,
+            modules::modules_list,
+            modules::modules_get,
+            modules::modules_set_enabled,
+            modules::modules_purge_data,
             detect_system_proxy,
             set_autostart,
             win_service_status,

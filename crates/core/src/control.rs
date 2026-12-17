@@ -92,6 +92,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pubkey: Option<String>,
     },
+    /// 列出本机登记了的插件和它们的状态
+    ModuleList,
+    /// 看本机一个插件的状态
+    ModuleGet { id: crate::modules::ModuleId },
+    /// 启用或停用本机一个插件；停用时 purge 为真就顺便清掉它的本机数据
+    ModuleSetEnabled {
+        id: crate::modules::ModuleId,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        risk_acknowledged: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        purge: bool,
+    },
+    /// 停用本机一个插件并清掉它的本机配置和数据目录
+    ModulePurge { id: crate::modules::ModuleId },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,7 +143,16 @@ pub enum Reply {
     },
     Entries { listing: crate::remote_fs::EntryListing },
     EditDone { reply: crate::remote_ops::EditReply },
+    Modules { modules: Vec<crate::modules::ModuleView> },
+    Module { module: crate::modules::ModuleView },
     Error { message: String },
+}
+
+fn module_reply(result: Result<crate::modules::ModuleView>) -> Reply {
+    match result {
+        Ok(module) => Reply::Module { module },
+        Err(e) => Reply::Error { message: format!("{e:#}") },
+    }
 }
 
 /// 命令输出的一段，装进 JSON 的样子
@@ -289,6 +313,18 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, node: NodeSource) 
             send(&mut w, &Reply::Inbox { items: node.files.inbox(limit), dir }).await?
         }
         Request::Transfers => send(&mut w, &Reply::Transfers { transfers: node.files.transfers() }).await?,
+        Request::ModuleList => send(&mut w, &Reply::Modules { modules: node.host.modules.list_modules() }).await?,
+        Request::ModuleGet { id } => send(&mut w, &module_reply(node.host.modules.get_module(&id))).await?,
+        Request::ModuleSetEnabled { id, enabled, risk_acknowledged, purge } => {
+            let modules = &node.host.modules;
+            let result = if !enabled && purge {
+                modules.purge_module_data(&id)
+            } else {
+                modules.set_module_enabled_with_ack(&id, enabled, risk_acknowledged)
+            };
+            send(&mut w, &module_reply(result)).await?
+        }
+        Request::ModulePurge { id } => send(&mut w, &module_reply(node.host.modules.purge_module_data(&id))).await?,
         Request::Collab { target, request } => {
             match delivery::dispatch(&node, target.as_deref(), request).await {
                 Ok(reply) => send(&mut w, &Reply::Collab { reply }).await?,

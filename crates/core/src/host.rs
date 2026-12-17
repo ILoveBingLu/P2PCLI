@@ -370,6 +370,8 @@ pub struct Host {
     /// 手机的推送订阅，和盯着它们会话的后台任务
     #[cfg(feature = "host")]
     pub push: crate::push::PushHub,
+    /// 插件宿主（注册表开机是空的，未启用的插件零执行）
+    pub modules: Arc<crate::modules::ModuleHost>,
 }
 
 impl Host {
@@ -396,6 +398,7 @@ impl Host {
         let trust = Arc::new(TrustStore::open(data_dir));
         let paired = Arc::new(TrustStore::open_file(data_dir, "paired.json"));
         let connected = Arc::new(TrustStore::open_file(data_dir, "connected.json"));
+        let modules = Arc::new(crate::modules::ModuleHost::open(data_dir));
         #[cfg(feature = "host")]
         let friend_relay = {
             let local_ep: EndpointId = local_key
@@ -443,6 +446,7 @@ impl Host {
             web_window: crate::web_window::WebWindowManager::new(data_dir),
             #[cfg(feature = "host")]
             friend_relay,
+            modules,
         }
     }
 
@@ -875,6 +879,18 @@ impl Host {
                         PresenceResp::Location { loc: host.delegate.share_location().then(|| host.location()).flatten() }
                     }
                     PresenceReq::Location => PresenceResp::NotPaired,
+                    // 插件探针：只回配对过、受信任的设备。本机没装、没启用这个插件就明说不可用，好和旧版本（直接关流）分开
+                    PresenceReq::ModuleProbe { module_id, payload } if host.trust.contains(&remote) || host.paired.contains(&remote) => {
+                        let answer = module_id
+                            .parse::<crate::modules::ModuleId>()
+                            .ok()
+                            .and_then(|id| host.modules.handle_probe(&id, &owner, payload));
+                        match answer {
+                            Some(payload) => PresenceResp::ModuleProbe { module_id, available: true, payload },
+                            None => PresenceResp::ModuleProbe { module_id, available: false, payload: None },
+                        }
+                    }
+                    PresenceReq::ModuleProbe { .. } => PresenceResp::NotPaired,
                 };
                 if write_json(&mut send, &resp).await.is_ok() {
                     let _ = send.finish();

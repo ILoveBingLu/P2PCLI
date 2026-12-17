@@ -69,6 +69,12 @@ pub enum PresenceReq {
     RelayShare { cards: Vec<crate::relay::RelayEntry> },
     /// 问对方大概在哪个城市（设备地图用）。只给配对过、受信任的设备。旧版本不认，直接关流
     Location,
+    /// 插件探针：问对方装着的某个插件。只回配对过、受信任的设备；没装、没启用回 available: false。旧版本不认，直接关流
+    ModuleProbe {
+        module_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -108,6 +114,13 @@ pub enum PresenceResp {
     RelayShare { cards: Vec<crate::relay::RelayEntry> },
     /// 回 [`PresenceReq::Location`]：主人关了分享、还没查到是 None
     Location { loc: Option<GeoLoc> },
+    /// 回 [`PresenceReq::ModuleProbe`]
+    ModuleProbe {
+        module_id: String,
+        available: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -316,6 +329,30 @@ pub async fn push_relay_offer(conn: &Connection, offer: RelayOfferCard) -> Resul
 pub async fn withdraw_relay(conn: &Connection, url: &str) -> Result<()> {
     ask_presence(conn, &PresenceReq::RelayWithdraw { url: url.to_string() }, REQUEST_TIMEOUT).await?;
     Ok(())
+}
+
+/// 插件探针的回答
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModuleProbeAnswer {
+    Available { payload: Option<serde_json::Value> },
+    Disabled,
+    NotPaired,
+}
+
+/// 问对方装着的某个插件；对方是旧版本（不认这个请求）时返回 `Ok(None)`
+pub async fn ask_module_probe(
+    conn: &Connection,
+    module_id: &crate::modules::ModuleId,
+    payload: Option<serde_json::Value>,
+) -> Result<Option<ModuleProbeAnswer>> {
+    let req = PresenceReq::ModuleProbe { module_id: module_id.as_str().to_string(), payload };
+    Ok(match ask_presence(conn, &req, REQUEST_TIMEOUT).await? {
+        None => None,
+        Some(PresenceResp::ModuleProbe { available: true, payload, .. }) => Some(ModuleProbeAnswer::Available { payload }),
+        Some(PresenceResp::ModuleProbe { available: false, .. }) => Some(ModuleProbeAnswer::Disabled),
+        Some(PresenceResp::NotPaired) => Some(ModuleProbeAnswer::NotPaired),
+        Some(other) => return Err(anyhow!("对方回了意外的消息：{other:?}")),
+    })
 }
 
 /// 线路上对方的地址是不是局域网地址（私有 IPv4、链路本地、IPv6 唯一本地）：同一局域网里测本机的外网地址不算数，

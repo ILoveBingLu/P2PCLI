@@ -343,6 +343,38 @@ export interface WebWindowStartedView {
 }
 export type LspEventView = { kind: "message"; message: string } | { kind: "closed"; reason: string | null };
 
+/** 插件标识，如 com.example.disk-watch */
+export type ModuleId = string;
+export interface ModulePlatforms {
+  desktop: boolean;
+  mobile: boolean;
+}
+export interface ModuleCapabilities {
+  background_tasks: boolean;
+  network_access: boolean;
+  local_file_read: boolean;
+}
+export type ModuleRuntimeState = "stopped" | "running" | "failed";
+export interface ModuleView {
+  id: ModuleId;
+  name: string;
+  summary: string;
+  risk_notice?: string | null;
+  default_enabled: boolean;
+  platforms: ModulePlatforms;
+  capabilities: ModuleCapabilities;
+  enabled: boolean;
+  risk_acknowledged: boolean;
+  state: ModuleRuntimeState;
+  active_tasks: number;
+  started_at: number | null;
+  updated_at: number | null;
+  last_error: string | null;
+  data_exists: boolean;
+  data_bytes: number;
+  host_running: boolean;
+}
+
 export interface OpenedTerminal { term_id: number; session_id: string }
 
 export interface Connected {
@@ -1968,6 +2000,11 @@ export const api = {
   /** 每 5 秒报一次本机解码的情况，记进日志排查卡顿 */
   screenReport: (screenId: number, decoded: number, errors: number, queue: number, hardware: boolean, seconds: number) =>
     invoke<void>("screen_report", { screenId, decoded, errors, queue, hardware, seconds }),
+  modulesList: () => invoke<ModuleView[]>("modules_list"),
+  modulesGet: (id: ModuleId) => invoke<ModuleView>("modules_get", { id }),
+  modulesSetEnabled: (id: ModuleId, enabled: boolean, riskAcknowledged?: boolean | null) =>
+    invoke<ModuleView>("modules_set_enabled", { id, enabled, riskAcknowledged: riskAcknowledged ?? null }),
+  modulesPurgeData: (id: ModuleId) => invoke<ModuleView>("modules_purge_data", { id }),
   getSettings: async () => normalizeSettingsView(await invoke<SettingsView>("get_settings")),
   detectSystemProxy: () => invoke<SystemProxyInfo>("detect_system_proxy"),
   setAutostart: async (enabled: boolean, silent: boolean) =>

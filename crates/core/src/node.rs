@@ -300,6 +300,7 @@ impl Node {
             tokio::spawn(async move { node.share_relays_if_changed().await });
         }
         crate::collaboration::delivery::start(self);
+        self.host.modules.start_enabled();
         #[cfg(feature = "host")]
         crate::push::PushHub::start(&self.host);
         if !self.config.offline && self.rdv.is_some() {
@@ -318,6 +319,11 @@ impl Node {
                 })
             }));
         }
+    }
+
+    /// 插件宿主
+    pub fn modules(&self) -> &Arc<crate::modules::ModuleHost> {
+        &self.host.modules
     }
 
     #[cfg(feature = "host")]
@@ -1371,6 +1377,7 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        self.host.modules.shutdown().await;
         self.stop_rendezvous().await;
         #[cfg(feature = "host")]
         self.host.friend_relay.stop().await;
