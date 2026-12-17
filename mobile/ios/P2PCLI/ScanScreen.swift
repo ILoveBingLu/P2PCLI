@@ -6,7 +6,8 @@ import VisionKit
 
 /// 扫码连接：扫电脑上 P2PCLI 显示的二维码（p2pcli://pair?…），里面有设备码和配对密码。
 /// 扫到中继口令（p2pcli://relay?…）就导入中继。中继页里打开时只认中继口令。
-/// 用系统的扫码控件：iPhone Duo 开合、换屏时它自己换摄像头。扫不了（模拟器、没给相机权限）时可以从相册选二维码图片
+/// 用系统的扫码控件：iPhone Duo 开合、换屏时它自己换摄像头。扫不了（模拟器、没给相机权限）时可以从相册选二维码图片。
+/// 和输入设备码一样是从底下弹上来的面板（sheet），不是全屏页
 struct ScanScreen: View {
     @Environment(Core.self) private var core
     @Environment(\.dismiss) private var dismiss
@@ -23,71 +24,73 @@ struct ScanScreen: View {
 
     var body: some View {
         let canScan = DataScannerViewController.isSupported && permission == .authorized
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if canScan {
-                // 只放相机画面：系统扫码控件认到码时自己会框出来，不另画取景框
-                Scanner { handle($0) }.ignoresSafeArea()
-            } else {
-                VStack(spacing: 12) {
-                    Icon(permission == .denied || permission == .restricted ? "triangle-alert" : "scan-line", size: 44)
-                        .foregroundStyle(Hero.muted)
-                    if permission == .denied || permission == .restricted {
-                        Text(t("没有相机权限")).font(.title3.weight(.semibold))
-                        Text(t("在系统设置里允许 P2PCLI 使用相机，或者输入设备码连接。"))
-                            .font(.subheadline).foregroundStyle(Hero.muted).multilineTextAlignment(.center)
-                        Button(t("去设置")) {
-                            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if canScan {
+                    // 只放相机画面：系统扫码控件认到码时自己会框出来，不另画取景框
+                    Scanner { handle($0) }.ignoresSafeArea()
+                } else {
+                    VStack(spacing: 12) {
+                        Icon(permission == .denied || permission == .restricted ? "triangle-alert" : "scan-line", size: 44)
+                            .foregroundStyle(Hero.muted)
+                        if permission == .denied || permission == .restricted {
+                            Text(t("没有相机权限")).font(.title3.weight(.semibold))
+                            Text(t("在系统设置里允许 P2PCLI 使用相机，或者输入设备码连接。"))
+                                .font(.subheadline).foregroundStyle(Hero.muted).multilineTextAlignment(.center)
+                            Button(t("去设置")) {
+                                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                            }
+                            .heroProminent()
+                        } else if permission == .authorized {
+                            Text(t("这台设备不能用相机扫码")).font(.title3.weight(.semibold))
+                            Text(t("从相册选一张二维码截图，或者输入设备码连接。"))
+                                .font(.subheadline).foregroundStyle(Hero.muted).multilineTextAlignment(.center)
                         }
-                        .heroProminent()
-                    } else if permission == .authorized {
-                        Text(t("这台设备不能用相机扫码")).font(.title3.weight(.semibold))
-                        Text(t("从相册选一张二维码截图，或者输入设备码连接。"))
-                            .font(.subheadline).foregroundStyle(Hero.muted).multilineTextAlignment(.center)
                     }
+                    .padding(32)
+                    .frame(maxWidth: 420)
                 }
-                .padding(32)
-                .frame(maxWidth: 420)
             }
-        }
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 14) {
-                Text(message ?? (relayOnly ? t("对准中继分享二维码") : t("对准电脑上 P2PCLI 显示的二维码")))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .heroCapsuleGlass()
-                GlassGroup(spacing: 10) {
-                    HStack(spacing: 10) {
-                        PhotosPicker(selection: $photo, matching: .images) {
-                            Label { Text(t("从相册选择")) } icon: { Icon("image", size: 18) }
-                                .padding(.horizontal, 16).padding(.vertical, 12)
-                        }
-                        .buttonStyle(.plain)
-                        .heroCapsuleGlass(interactive: true)
-                        if !relayOnly {
-                            Button { core.scanToManual() } label: {
-                                Label { Text(t("输入设备码")) } icon: { Icon("key-round", size: 18) }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 14) {
+                    Text(message ?? (relayOnly ? t("对准中继分享二维码") : t("对准电脑上 P2PCLI 显示的二维码")))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .heroCapsuleGlass()
+                    GlassGroup(spacing: 10) {
+                        HStack(spacing: 10) {
+                            PhotosPicker(selection: $photo, matching: .images) {
+                                Label { Text(t("从相册选择")) } icon: { Icon("image", size: 18) }
                                     .padding(.horizontal, 16).padding(.vertical, 12)
                             }
                             .buttonStyle(.plain)
                             .heroCapsuleGlass(interactive: true)
+                            if !relayOnly {
+                                Button { core.scanToManual() } label: {
+                                    Label { Text(t("输入设备码")) } icon: { Icon("key-round", size: 18) }
+                                        .padding(.horizontal, 16).padding(.vertical, 12)
+                                }
+                                .buttonStyle(.plain)
+                                .heroCapsuleGlass(interactive: true)
+                            }
                         }
                     }
+                    .foregroundStyle(.white)
                 }
-                .foregroundStyle(.white)
+                .padding(.bottom, 20)
             }
-            .padding(.bottom, 20)
-        }
-        .overlay(alignment: .topLeading) {
-            Button { close() } label: {
-                Icon("x", size: 20).foregroundStyle(.white).frame(width: 44, height: 44)
+            .navigationTitle(relayOnly ? t("扫码导入中继") : t("扫码连接"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { close() } label: { lucideLabel(t("取消"), "x") }
+                        .accessibilityLabel(t("关闭扫码"))
+                }
             }
-            .buttonStyle(.plain)
-            .heroCapsuleGlass(interactive: true)
-            .padding(16)
-            .accessibilityLabel(t("关闭扫码"))
         }
+        .presentationDetents([.large])
         .task {
             if permission == .notDetermined {
                 _ = await AVCaptureDevice.requestAccess(for: .video)

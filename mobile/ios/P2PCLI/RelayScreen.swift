@@ -125,7 +125,7 @@ struct RelayScreen: View {
         }
         .refreshable { await refresh() }
         .task { await refresh() }
-        .fullScreenCover(isPresented: $scanning) { ScanScreen(relayOnly: true) }
+        .sheet(isPresented: $scanning) { ScanScreen(relayOnly: true) }
         .sheet(item: $sharing) { r in RelayShareSheet(relay: r) }
         .confirmationDialog(deleting?.name ?? "",
                             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
