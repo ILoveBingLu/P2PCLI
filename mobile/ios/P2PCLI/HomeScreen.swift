@@ -62,14 +62,6 @@ struct HomeScreen: View {
                 }
                 .id("empty")
             } else {
-                if !core.terms.isEmpty {
-                    Section(t("正在使用")) {
-                        ForEach(core.terms) { term in
-                            TermRow(term: term).tag(Selection.term(term.key))
-                        }
-                    }
-                    .id("terms")
-                }
                 if !devices.isEmpty {
                     Section(t("我的设备")) {
                         ForEach(devices, id: \.endpointId) { d in
@@ -114,20 +106,6 @@ struct HomeScreen: View {
         // 用系统原生的标题栏：内容滚上去时系统自己画渐变模糊（滚动边缘效果）
         .navigationTitle("P2PCLI")
         .heroBrandTitle()
-        .heroToolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button { core.openScan() } label: { lucideLabel(t("扫码连接"), "scan-line") }
-                Button { core.openSettings() } label: { lucideLabel(t("设置"), "settings") }
-                    .accessibilityIdentifier("open-settings")
-            }
-            if !empty {
-                ToolbarItem(placement: .bottomBar) {
-                    Button { core.prompt = ConnectPrompt() } label: { lucideLabel(t("连接新设备"), "plus") }
-                        .disabled(core.connecting != nil)
-                        .accessibilityIdentifier("connect-new")
-                }
-            }
-        }
     }
 }
 
@@ -249,7 +227,7 @@ private struct EmptyHome: View {
 }
 
 /// 开着的一个终端
-private struct TermRow: View {
+struct TermRow: View {
     @Environment(Core.self) private var core
     let term: RemoteTerminal
 

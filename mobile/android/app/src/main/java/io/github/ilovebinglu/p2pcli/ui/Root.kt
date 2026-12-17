@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.ilovebinglu.p2pcli.ConnectPrompt
 import io.github.ilovebinglu.p2pcli.Core
+import io.github.ilovebinglu.p2pcli.MainTab
 import io.github.ilovebinglu.p2pcli.R
 import io.github.ilovebinglu.p2pcli.Screen
 import io.github.ilovebinglu.p2pcli.StartState
@@ -62,14 +63,17 @@ import io.github.ilovebinglu.p2pcli.StartState
 fun Root(core: Core) {
     val start by core.start.collectAsStateWithLifecycle()
     val stack by core.stack.collectAsStateWithLifecycle()
+    val activeTab by core.tab.collectAsStateWithLifecycle()
     val prompt by core.prompt.collectAsStateWithLifecycle()
     val fileRequest by core.fileRequest.collectAsStateWithLifecycle()
     val remoteScreen by core.screen.collectAsStateWithLifecycle()
     val toasts = remember { SnackbarHostState() }
     LaunchedEffect(core) { core.notices.collect { toasts.showSnackbar(it) } }
 
-    // 系统返回键、返回手势：退一页；在首页时交给系统（退到桌面）
-    BackHandler(enabled = stack.size > 1) { core.back() }
+    // 系统返回键、返回手势：先退子页；在会话/设置主标签时先回到设备标签，在设备首页时交给系统退到桌面
+    BackHandler(enabled = stack.size > 1 || activeTab != MainTab.DEVICES) {
+        if (stack.size > 1) core.back() else core.selectTab(MainTab.DEVICES)
+    }
 
     Box(Modifier.fillMaxSize().background(Hero.Background)) {
         when (val s = start) {
@@ -98,7 +102,7 @@ fun Root(core: Core) {
                         AnimatedVisibility(!collapse, enter = expandHorizontally(), exit = shrinkHorizontally()) {
                             Row {
                                 Box(Modifier.width((width * 0.38f).coerceIn(320.dp, 420.dp)).fillMaxHeight()) {
-                                    HomeScreen(core, selected = top)
+                                    MainTabsShell(core, selected = top)
                                 }
                                 Box(Modifier.width(1.dp).fillMaxHeight().background(Hero.Line))
                             }
@@ -157,14 +161,28 @@ private fun Screens(core: Core, stack: List<Screen>, detail: Boolean) {
         label = "screen",
     ) { top ->
         when (top) {
-            Screen.Home -> if (detail) DetailPlaceholder() else HomeScreen(core)
+            Screen.Home -> if (detail) DetailPlaceholder() else MainTabsShell(core)
             is Screen.Device -> DeviceScreen(core, top.endpointId)
             is Screen.Term -> TerminalScreen(core, top.key)
-            Screen.Settings -> SettingsScreen(core)
+            Screen.Settings -> SettingsScreen(core, embedded = false)
             Screen.Relays -> RelayScreen(core)
             Screen.Permissions -> PermissionsScreen(core)
             Screen.Scan -> {}
         }
+    }
+}
+
+/** 三个主标签（设备 / 会话 / 设置）与底部浮动导航栏 + 右侧独立“+”按钮 */
+@Composable
+private fun MainTabsShell(core: Core, selected: Screen? = null) {
+    val activeTab by core.tab.collectAsStateWithLifecycle()
+    Box(Modifier.fillMaxSize()) {
+        when (activeTab) {
+            MainTab.DEVICES -> HomeScreen(core, selected = selected)
+            MainTab.SESSIONS -> SessionsScreen(core, selected = selected)
+            MainTab.SETTINGS -> SettingsScreen(core, embedded = true)
+        }
+        MainTabDock(core, Modifier.align(Alignment.BottomCenter))
     }
 }
 

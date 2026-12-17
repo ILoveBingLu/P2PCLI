@@ -2827,5 +2827,7 @@
   "查看全部": "View all",
   "前往设备": "Go to Devices",
   "管理": "Manage",
-  "滚轮缩放，拖动平移，双击回到自动范围": "Scroll to zoom, drag to pan, double-click to fit all devices"
+  "滚轮缩放，拖动平移，双击回到自动范围": "Scroll to zoom, drag to pan, double-click to fit all devices",
+  "在设备页打开电脑新建终端或启动 AI，所有设备的会话都会汇总在这里。": "Open a computer from Devices to start a terminal or AI session; sessions from all devices appear here.",
+  "关闭终端": "Close terminal"
 }

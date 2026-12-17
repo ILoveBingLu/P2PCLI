@@ -141,7 +141,7 @@ struct RootView: View {
                 }
             case .ready:
                 NavigationSplitView(columnVisibility: $columns) {
-                    HomeScreen()
+                    SidebarTabs()
                         .navigationSplitViewColumnWidth(min: 300, ideal: 340, max: 420)
                 } detail: {
                     NavigationStack(path: $core.path) {
@@ -157,7 +157,6 @@ struct RootView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $core.prompt) { p in ConnectSheet(prompt: p) }
-        .sheet(isPresented: $core.showSettings) { SettingsSheet() }
         .fullScreenCover(isPresented: $core.scanning) { ScanScreen() }
         .fullScreenCover(item: $core.screen) { s in RemoteScreenView(screen: s) }
         .alert(core.fileRequest.map { t("{{name}} 想发文件给你", ["name": $0.name]) } ?? "",
@@ -169,6 +168,22 @@ struct RootView: View {
             Text(t("{{count}} 个文件：{{items}}", ["count": r.files, "items": r.items.joined(separator: t("、"))]))
         }
         .overlay(alignment: .top) { NoticeView() }
+    }
+}
+
+/// 左栏（窄屏时是首页）：设备 / 会话 / 设置 三个主标签 + 底部液态玻璃标签栏与独立“+”按钮
+private struct SidebarTabs: View {
+    @Environment(Core.self) private var core
+
+    var body: some View {
+        ZStack {
+            switch core.tab {
+            case .devices: HomeScreen()
+            case .sessions: SessionsScreen()
+            case .settings: SettingsTabView()
+            }
+        }
+        .heroBottomBar { MainTabDock() }
     }
 }
 

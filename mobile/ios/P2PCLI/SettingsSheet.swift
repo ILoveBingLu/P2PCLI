@@ -3,22 +3,24 @@ import UniformTypeIdentifiers
 
 private let repoURL = "https://github.com/ILoveBingLu/P2PCLI"
 
-/// 设置：只放手机用得上的。手机只当连接的一方，桌面上给“被连的电脑”用的设置
+/// 设置标签页：只放手机用得上的。手机只当连接的一方，桌面上给“被连的电脑”用的设置
 /// （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机）这里都没有；手机自己的系统权限在“权限”页。
-struct SettingsSheet: View {
+struct SettingsTabView: View {
     @Environment(Core.self) private var core
 
     var body: some View {
-        NavigationStack {
+        Group {
             if let v = core.settings {
                 SettingsForm(v: v)
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        // 设置盖住了首页顶上的提示，这里自己挂一条（中继导入、复制口令这些要看得到）
-        .overlay(alignment: .top) { NoticeView() }
-        .interactiveDismissDisabled(core.savingSettings || core.savingRelays)
+        .navigationTitle(t("设置"))
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            core.loadSettingsIfNeeded()
+        }
     }
 }
 
@@ -255,10 +257,6 @@ private struct SettingsForm: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button { core.showSettings = false } label: { lucideLabel(t("关闭"), "x") }
-                    .accessibilityIdentifier("close-settings")
-            }
             ToolbarItem(placement: .confirmationAction) {
                 if saving {
                     ProgressView()

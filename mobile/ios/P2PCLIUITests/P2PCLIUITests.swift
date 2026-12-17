@@ -47,7 +47,7 @@ final class P2PCLIUITests: XCTestCase {
         app.swipeUp()
         sleep(1)
         shot("02b-settings-scrolled")
-        app.buttons["close-settings"].firstMatch.tap()
+        app.buttons["tab-devices"].firstMatch.tap()
         sleep(1)
 
         guard let terminal = openTerminal() else { return }

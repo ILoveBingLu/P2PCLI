@@ -357,7 +357,7 @@ export struct DevicePage {
 }
 
 @ComponentV2
-struct SessionRow {
+export struct SessionRow {
   @Param @Require session: SessionView;
   @Param title: string = '';
   @Param open: boolean = false;

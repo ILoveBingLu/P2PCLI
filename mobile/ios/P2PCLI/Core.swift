@@ -5,6 +5,13 @@ import SwiftUI
 import UIKit
 import WidgetKit
 
+/// 主底栏的三个标签页：设备、会话、设置
+enum MainTab: String, CaseIterable, Hashable {
+    case devices
+    case sessions
+    case settings
+}
+
 /// 左边列表（窄屏时是首页）选中的东西：右边（窄屏时推进去的那页）显示它
 enum Selection: Hashable {
     case device(String)
@@ -79,6 +86,7 @@ final class Core {
     /// 各连接上装了的 AI：连接编号 → 检测结果（被控端还有五分钟缓存）
     var agents: [UInt64: AgentsState] = [:]
     var terms: [RemoteTerminal] = []
+    var tab: MainTab = .devices
     var selection: Selection?
     var path: [Route] = []
     /// 正在连哪台设备（公钥）；手输设备码时是 "new"
@@ -91,7 +99,6 @@ final class Core {
     var scanning = false
     /// 正在看的远程画面（全屏盖在最上面）
     var screen: RemoteScreen?
-    var showSettings = false
     var fileRequest: FileRequestView?
     var settings: SettingsView?
     var savingSettings = false
@@ -147,6 +154,57 @@ final class Core {
     }
 
     // MARK: 页面
+
+    /// 所有设备上有多少个 AI 会话在等确认或疑似卡住（底栏“会话”红点/提醒用）
+    var waitingAgentCount: Int {
+        var seen = Set<String>()
+        var count = 0
+        for d in overview?.devices ?? [] where seen.insert(d.endpointId).inserted {
+            let list = sessions[d.endpointId]?.list ?? d.sessions
+            var seenSessions = Set<String>()
+            for s in list where seenSessions.insert(s.id).inserted {
+                if let a = s.agent, a.state == .waiting || a.stalled {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    func selectTab(_ next: MainTab) {
+        tab = next
+        switch next {
+        case .devices:
+            break
+        case .sessions:
+            Task { await refreshAllSessions() }
+        case .settings:
+            loadSettingsIfNeeded()
+        }
+    }
+
+    /// 刷新总览以及所有已连接设备的会话列表
+    func refreshAllSessions() async {
+        await refreshOverview()
+        let ids = Array(conns.keys)
+        await withTaskGroup(of: Void.self) { group in
+            for eid in ids {
+                group.addTask { await self.loadSessions(eid) }
+            }
+        }
+    }
+
+    /// 从跨设备“会话”页点某条会话：已连接直接进终端，未连接则先连上设备再自动打开该会话
+    func openSessionFromOverview(endpointId: String, sessionId: String) {
+        if conns[endpointId] != nil {
+            openTerminal(endpointId, sessionId)
+        } else if reconnecting.contains(endpointId) {
+            pendingRoute = .session(endpointId: endpointId, sessionId: sessionId)
+        } else if let d = device(endpointId) {
+            pendingRoute = .session(endpointId: endpointId, sessionId: sessionId)
+            openDevice(d)
+        }
+    }
 
     /// 列表里点了东西（或者窄屏时退回了首页）
     func select(_ value: Selection?) {
@@ -996,10 +1054,17 @@ final class Core {
 
     // MARK: 设置
 
+    func loadSettingsIfNeeded() {
+        if settings == nil {
+            settings = p2p?.settings()
+        }
+        relayPool = p2p?.relayPool()
+    }
+
     func openSettings() {
         settings = p2p?.settings()
         relayPool = p2p?.relayPool()
-        showSettings = true
+        tab = .settings
     }
 
     /// 保存并马上生效；格式不对时返回原因
@@ -1011,7 +1076,6 @@ final class Core {
             try await p.saveSettings(settings: value)
             settings = p.settings()
             notify(t("设置已保存"))
-            showSettings = false
             await refreshOverview()
             return nil
         } catch {

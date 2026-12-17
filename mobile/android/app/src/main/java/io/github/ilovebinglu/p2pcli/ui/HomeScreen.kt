@@ -73,13 +73,11 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
 
     Column(Modifier.fillMaxSize().background(Hero.Background).statusBarsPadding()) {
         // 大标题
-        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Image(painterResource(R.drawable.logo), null, Modifier.size(30.dp))
             Text("P2PCLI", color = Hero.Foreground, fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).padding(start = 10.dp))
-            HeroIconButton(Lucide.ScanLine, t("扫码连接"), { core.openScan() })
-            HeroIconButton(Lucide.Settings, t("设置"), { core.openSettings() })
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp)) {
             transfersSection(transfers)
             // 扫码连的设备列表里还没有：顶上放一张“正在连接”的卡片
             val pending = connecting
@@ -116,36 +114,6 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
                 return@LazyColumn
             }
 
-            if (terms.isNotEmpty()) {
-                item { SectionHeader(t("正在使用")) }
-                item {
-                    Group {
-                        terms.forEachIndexed { i, term ->
-                            if (i > 0) GroupDivider()
-                            val list = sessions[term.endpointId]?.list.orEmpty()
-                            val agent = list.firstOrNull { it.id == term.sessionId }?.agent?.takeIf { term.state == RemoteTerminal.State.OPEN }
-                            val device = devices.firstOrNull { it.endpointId == term.endpointId }
-                            HeroRow(
-                                onClick = { core.openTerminal(term.endpointId, term.sessionId) },
-                                selected = term.key == selectedTerm,
-                                leading = {
-                                    Tile(dimmed = term.state == RemoteTerminal.State.CLOSED) {
-                                        if (agent != null) AgentIcon(agent.kind) else Icon(Lucide.SquareTerminal, null, Modifier.size(20.dp), tint = Hero.Foreground)
-                                    }
-                                },
-                                title = { RowTitle(term.sessionId?.let { sessionTitles(list)[it] } ?: t("新终端"), modifier = Modifier.weight(1f, fill = false)) },
-                                subtitle = {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        SubText((device?.remark ?: device?.name ?: "") + if (term.state == RemoteTerminal.State.CLOSED) " · " + t("已断开") else "")
-                                        agent?.let { AgentStateLabel(it) }
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-
             if (devices.isNotEmpty()) {
                 item { SectionHeader(t("我的设备")) }
                 item {
@@ -176,11 +144,6 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
                         }
                     }
                 }
-            }
-        }
-        if (!empty) {
-            BottomBar {
-                HeroButton(t("连接新设备"), { core.prompt.value = ConnectPrompt() }, Modifier.fillMaxWidth(), icon = Lucide.Plus)
             }
         }
     }

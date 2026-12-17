@@ -2,15 +2,16 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import p2pcli from 'libp2pcli.so';
-import { ConnectPrompt, Core, SessionsState, TermModel } from '../common/Core';
+import { ConnectPrompt, Core, SessionsState } from '../common/Core';
 import { Hero } from '../common/Hero';
 import { I18n, t } from '../common/I18n';
-import { AgentView, DeviceView, PairInfo, SessionView, TransferView } from '../common/Model';
-import { presenceOf, sessionTitles } from '../common/Format';
-import { AgentStateLabel, Chip, PlatformTile, sectionHeader, SessionTile } from '../common/Widgets';
+import { DeviceView, PairInfo, SessionView, TransferView } from '../common/Model';
+import { presenceOf } from '../common/Format';
+import { Chip, PlatformTile, sectionHeader } from '../common/Widgets';
 import { DevicePage } from './DevicePage';
 import { TerminalPage } from './TerminalPage';
-import { SettingsPage } from './SettingsPage';
+import { SettingsContent, SettingsPage } from './SettingsPage';
+import { SessionsTab } from './SessionsTab';
 import { RelayPage } from './RelayPage';
 import { PermissionsPage } from './PermissionsPage';
 import { RemoteScreenPage } from './RemoteScreenPage';
@@ -86,15 +87,24 @@ struct Index {
     }
   }
 
-  /** 标题：软件的 logo 和名字（logo 和 Mac、iOS 同一个液态玻璃图标） */
+  /** 标题：设备页用软件的 logo 和名字，会话和设置页用页面标题 */
   @Builder
-  brandTitle() {
-    Row({ space: 10 }) {
-      Image($r('app.media.logo')).width(32).height(32)
-      Text('P2PCLI').fontSize(24).fontWeight(FontWeight.Bold).fontColor(Hero.foreground)
+  rootTitle() {
+    if (this.core.activeTab === 'devices') {
+      Row({ space: 10 }) {
+        Image($r('app.media.logo')).width(32).height(32)
+        Text('P2PCLI').fontSize(24).fontWeight(FontWeight.Bold).fontColor(Hero.foreground)
+      }
+      .height('100%')
+      .padding({ left: 16 })
+    } else {
+      Row() {
+        Text(this.core.activeTab === 'sessions' ? t('会话') : t('设置'))
+          .fontSize(24).fontWeight(FontWeight.Bold).fontColor(Hero.foreground)
+      }
+      .height('100%')
+      .padding({ left: 16 })
     }
-    .height('100%')
-    .padding({ left: 16 })
   }
 
   scan(): void {
@@ -128,23 +138,26 @@ struct Index {
       Stack() {
       Stack() {
       Navigation(this.core.stack) {
-        this.home()
+        Stack({ alignContent: Alignment.Bottom }) {
+          if (this.core.activeTab === 'devices') {
+            this.home()
+          } else if (this.core.activeTab === 'sessions') {
+            SessionsTab()
+          } else {
+            SettingsContent({ embedded: true })
+          }
+          this.bottomDock()
+        }
+        .width('100%')
+        .height('100%')
       }
-      .title(this.brandTitle(), { systemMaterial: barGlass() })
+      .title(this.rootTitle(), { systemMaterial: barGlass() })
       .titleMode(NavigationTitleMode.Mini)
       // 首页是最上层：不要返回箭头
       .hideBackButton(true)
-      .menus([
-        { value: t('扫码连接'), icon: $r('app.media.menu_scan_line'), action: () => this.scan() },
-        { value: t('设置'), icon: $r('app.media.menu_settings'), action: () => this.core.openSettings() }
-      ])
-      .toolbarConfiguration([
-        { value: t('连接新设备'), icon: $r('app.media.menu_plus'), action: () => this.core.newPrompt() }
-      ], {
-        // 系统的半透明模糊底，列表从它下面透出来，不是一条实心的黑底
-        backgroundColor: Color.Transparent,
-        backgroundBlurStyle: BlurStyle.COMPONENT_THICK
-      })
+      .menus(this.core.activeTab === 'sessions' ? [
+        { value: t('刷新会话'), icon: $r('app.media.menu_refresh_cw'), action: () => this.core.refreshAllSessions() }
+      ] : [])
       .mode(NavigationMode.Auto)
       .navBarWidth(360)
       .navBarWidthRange([300, 420])
@@ -206,6 +219,81 @@ struct Index {
     }
   }
 
+  /** 底部浮动毛玻璃主标签栏：[ 设备 · 会话 · 设置 ]  (+) */
+  @Builder
+  bottomDock() {
+    Row({ space: 12 }) {
+      Row({ space: 2 }) {
+        this.dockTab('devices', t('设备'),
+          this.core.activeTab === 'devices' ? $r('app.media.lucide_monitor_accent') : $r('app.media.lucide_monitor_muted'), 0)
+        this.dockTab('sessions', t('会话'),
+          this.core.activeTab === 'sessions' ? $r('app.media.lucide_square_terminal_accent') : $r('app.media.lucide_square_terminal_muted'),
+          this.core.waitingAgentCount())
+        this.dockTab('settings', t('设置'),
+          this.core.activeTab === 'settings' ? $r('app.media.lucide_settings_accent') : $r('app.media.lucide_settings_muted'), 0)
+      }
+      .layoutWeight(1)
+      .height(58)
+      .padding(4)
+      .borderRadius(29)
+      .backgroundColor('#E618181B')
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+      .border({ width: 0.5, color: '#26FFFFFF' })
+      .shadow({ radius: 20, color: '#66000000', offsetY: 6 })
+
+      Stack() {
+        Image($r('app.media.lucide_plus')).width(22).height(22)
+      }
+      .width(58)
+      .height(58)
+      .borderRadius(29)
+      .backgroundColor('#E618181B')
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+      .border({ width: 0.5, color: '#26FFFFFF' })
+      .shadow({ radius: 20, color: '#66000000', offsetY: 6 })
+      .opacity(this.core.connecting === null ? 1 : 0.45)
+      .enabled(this.core.connecting === null)
+      .accessibilityText(t('连接新设备'))
+      .bindMenu([
+        {
+          value: t('扫码连接'),
+          icon: $r('app.media.lucide_scan_line'),
+          action: () => this.scan()
+        },
+        {
+          value: t('输入设备码'),
+          icon: $r('app.media.lucide_key_round'),
+          action: () => this.core.newPrompt()
+        }
+      ])
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, bottom: 14 })
+  }
+
+  @Builder
+  dockTab(id: string, label: string, icon: Resource, badge: number) {
+    Column({ space: 2 }) {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Image(icon).width(19).height(19)
+        if (badge > 0) {
+          Circle().width(7).height(7).fill(Hero.warning).offset({ x: 3, y: -2 })
+        }
+      }
+      Text(label)
+        .fontSize(11)
+        .fontWeight(this.core.activeTab === id ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.core.activeTab === id ? Hero.accent : Hero.muted)
+        .maxLines(1)
+    }
+    .layoutWeight(1)
+    .height(50)
+    .justifyContent(FlexAlign.Center)
+    .borderRadius(25)
+    .backgroundColor(this.core.activeTab === id ? '#1AFFFFFF' : Color.Transparent)
+    .onClick(() => this.core.selectTab(id))
+  }
+
   @Builder
   home() {
     List() {
@@ -245,22 +333,6 @@ struct Index {
           this.emptyHome()
         }
       } else {
-        if (this.core.terms.length > 0) {
-          ListItem() {
-            sectionHeader(t('正在使用'))
-          }
-          ListItemGroup() {
-            ForEach(this.core.terms, (term: TermModel) => {
-              ListItem() {
-                TermRow({ term: term })
-              }
-              .onClick(() => this.core.openTerminal(term.endpointId, term.sessionId, false))
-            }, (term: TermModel) => `${term.key}`)
-          }
-          // 卡片：标题在外面，组和组之间靠标题上方的留白隔开（和安卓、iOS 一样）
-          .divider({ strokeWidth: 0.5, color: '#28282C', startMargin: 66, endMargin: 12 })
-          .backgroundColor(Hero.surface).borderRadius(16).clip(true)
-        }
         if (this.core.overview !== null && this.core.overview.devices.length > 0) {
           ListItem() {
             sectionHeader(t('我的设备'))
@@ -307,6 +379,8 @@ struct Index {
     .padding({ left: 16, right: 16 })
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    .contentEndOffset(104)
     // 一个组件只能挂一个模态：删设备的确认面板挂在列表上
     .bindSheet(this.showForget!!, this.forgetSheet(), {
       height: SheetSize.FIT_CONTENT,
@@ -454,45 +528,6 @@ struct TransfersCard {
       : t('来自 {{name}}', ['name', x.peer_name]);
     const pct = x.total > 0 ? Math.floor(x.done / x.total * 100) : 0;
     return `${who} · ${pct}%`;
-  }
-}
-
-/** 开着的一个终端 */
-@ComponentV2
-struct TermRow {
-  @Param @Require term: TermModel;
-  @Local core: Core = Core.shared;
-
-  build() {
-    Row({ space: 12 }) {
-      SessionTile({ agent: this.agent(), dimmed: this.term.state === 'closed' })
-      Column({ space: 3 }) {
-        Text(this.title()).fontSize(16).fontWeight(FontWeight.Medium).fontColor(Hero.foreground).maxLines(1)
-        Row({ space: 8 }) {
-          Text(this.core.deviceName(this.term.endpointId) + (this.term.state === 'closed' ? ' · ' + t('已断开') : ''))
-            .fontSize(13).fontColor(Hero.muted).maxLines(1)
-          AgentStateLabel({ agent: this.agent() })
-        }
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-    }
-    .width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
-  }
-
-  list(): SessionView[] {
-    return this.core.sessions.get(this.term.endpointId)?.list ?? [];
-  }
-
-  agent(): AgentView | null {
-    if (this.term.state !== 'open') {
-      return null;
-    }
-    const s = this.list().find((x: SessionView) => x.id === this.term.sessionId);
-    return s?.agent ?? null;
-  }
-
-  title(): string {
-    const sid = this.term.sessionId;
-    return sid !== null ? (sessionTitles(this.list()).get(sid) ?? t('新终端')) : t('新终端');
   }
 }
 

@@ -207,7 +207,7 @@ struct DeviceScreen: View {
     }
 }
 
-private struct SessionRow: View {
+struct SessionRow: View {
     let session: SessionView
     let title: String
     let open: Bool

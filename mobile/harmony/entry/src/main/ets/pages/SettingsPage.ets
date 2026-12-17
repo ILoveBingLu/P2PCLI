@@ -16,6 +16,19 @@ const REPO_URL = 'https://github.com/ILoveBingLu/P2PCLI';
  */
 @ComponentV2
 export struct SettingsPage {
+  build() {
+    NavDestination() {
+      SettingsContent({ embedded: false })
+    }
+    .title(t('设置'), { systemMaterial: barGlass() })
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .backgroundColor(Hero.background)
+  }
+}
+
+@ComponentV2
+export struct SettingsContent {
+  @Param embedded: boolean = false;
   @Local core: Core = Core.shared;
   @Local i18n: I18n = I18n.shared;
   @Local push: PushModel = PushModel.shared;
@@ -29,14 +42,26 @@ export struct SettingsPage {
   @Local proxyOn: boolean = false;
   @Local proxy: string = '';
   @Local error: string | null = null;
+  private hydrated: boolean = false;
+
+  @Monitor('core.settings')
+  onSettingsLoaded(): void {
+    if (!this.hydrated && this.core.settings !== null) {
+      this.syncFromSettings(this.core.settings);
+    }
+  }
 
   aboutToAppear(): void {
     // 权限那一行要显示几项没开
+    this.core.ensureSettingsLoaded();
     this.perms.refresh();
-    const v = this.core.settings;
-    if (v === null) {
-      return;
+    if (this.core.settings !== null) {
+      this.syncFromSettings(this.core.settings);
     }
+  }
+
+  private syncFromSettings(v: SettingsView): void {
+    this.hydrated = true;
     const s = v.settings;
     // 牵线服务器：选了预设就是它的地址；不在预设里的算“自定义”
     const initial = s.server ?? v.default_server;
@@ -85,8 +110,29 @@ export struct SettingsPage {
     });
   }
 
+  save(): void {
+    const v = this.core.settings;
+    if (v !== null && this.dirty(v)) {
+      this.core.saveSettings(this.next(v)).then((e: string | null) => {
+        this.error = e;
+      });
+    }
+  }
+
   build() {
-    NavDestination() {
+    Column() {
+      if (this.core.settings !== null && this.dirty(this.core.settings)) {
+        Row({ space: 10 }) {
+          Text(t('保存后马上生效。改了代理或中继会重新连网络，开着的终端会断开，对方电脑上的会话还在。'))
+            .fontSize(12).fontColor(Hero.muted).maxLines(2).layoutWeight(1)
+          Button(this.core.savingSettings ? t('正在保存…') : t('保存'))
+            .height(34).fontSize(14).backgroundColor(Hero.accent).fontColor(Color.White)
+            .enabled(!this.core.savingSettings)
+            .onClick(() => this.save())
+        }
+        .width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 })
+        .backgroundColor(Hero.surface)
+      }
       if (this.core.settings !== null) {
         List() {
           ListItem() {
@@ -299,30 +345,30 @@ export struct SettingsPage {
                 Text(this.error).fontSize(14).fontColor(Hero.danger).width('100%')
                   .padding({ left: 14, right: 14, top: 10, bottom: 10 }).borderRadius(12).backgroundColor(Hero.dangerSoft)
               }
+              if (this.core.settings !== null) {
+                Button(this.core.savingSettings ? t('正在保存…') : t('保存'))
+                  .width('100%').height(46).backgroundColor(Hero.accent).fontColor(Color.White)
+                  .enabled(this.dirty(this.core.settings) && !this.core.savingSettings)
+                  .opacity(this.dirty(this.core.settings) && !this.core.savingSettings ? 1 : 0.45)
+                  .onClick(() => this.save())
+              }
               Text(t('保存后马上生效。改了代理或中继会重新连网络，开着的终端会断开，对方电脑上的会话还在。')).fontSize(12).fontColor(Hero.muted)
             }.padding({ top: 16, bottom: 32 })
           }
         }
-        .width('100%').height('100%').padding({ left: 16, right: 16 }).scrollBar(BarState.Off)
+        .width('100%').layoutWeight(1).padding({ left: 16, right: 16 }).scrollBar(BarState.Off)
         // 列表延伸到底部手势条下面，内容从手势条后面滚过去，不留一条空的底色；
-        // 末尾多留一段，最后一项能滚到手势条上面
+        // 末尾多留一段，最后一项能滚到底部浮栏上面
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
-        .contentEndOffset(36)
+        .contentEndOffset(this.embedded ? 104 : 36)
+      } else {
+        Column() {
+          LoadingProgress().width(28).height(28).color(Hero.muted)
+        }
+        .width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
       }
     }
-    .title(t('设置'), { systemMaterial: barGlass() })
-    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-    .menus([
-      { value: t('保存'), icon: $r('app.media.menu_check'), isEnabled: !this.core.savingSettings, action: () => {
-        const v = this.core.settings;
-        if (v !== null && this.dirty(v)) {
-          this.core.saveSettings(this.next(v)).then((e: string | null) => {
-            this.error = e;
-          });
-        }
-      } }
-    ])
-    .backgroundColor(Hero.background)
+    .width('100%').height('100%').backgroundColor(Hero.background)
   }
 
   @Builder

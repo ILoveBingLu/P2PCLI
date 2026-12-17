@@ -51,6 +51,9 @@ import uniffi.p2pcli_mobile.SessionView
 import uniffi.p2pcli_mobile.TransferView
 import java.io.File
 
+/** 主底栏的三个标签页：设备、会话、设置 */
+enum class MainTab { DEVICES, SESSIONS, SETTINGS }
+
 /** 一层一层进的页面 */
 sealed interface Screen {
     data object Home : Screen
@@ -108,7 +111,9 @@ class Core(private val app: Application) : AppListener {
     val terms = MutableStateFlow<List<RemoteTerminal>>(emptyList())
     /** 正在看的远程画面（全屏盖在最上面） */
     val screen = MutableStateFlow<RemoteScreen?>(null)
+    val tab = MutableStateFlow(MainTab.DEVICES)
     val stack = MutableStateFlow<List<Screen>>(listOf(Screen.Home))
+    private var pendingSession: Pair<String, String>? = null
     /** 正在连哪台设备（公钥）；手输设备码时是 "new" */
     val connecting = MutableStateFlow<String?>(null)
     /** 正在连的设备叫什么：扫码连的新设备列表里还没有，首页顶上显示一张卡片 */
@@ -206,11 +211,53 @@ class Core(private val app: Application) : AppListener {
     val sidebarHidden = MutableStateFlow(false)
 
     fun push(screen: Screen) = stack.update {
-        if (wide && (screen is Screen.Device || screen is Screen.Settings)) listOf(Screen.Home, screen) else it + screen
+        if (wide && (screen is Screen.Device || screen is Screen.Settings || screen is Screen.Relays || screen is Screen.Permissions)) {
+            listOf(Screen.Home, screen)
+        } else {
+            it + screen
+        }
     }
     fun back() = stack.update { if (it.size > 1) it.dropLast(1) else it }
     private fun replaceTop(screen: Screen) = stack.update { it.dropLast(1) + screen }
     private fun home() = stack.update { listOf(Screen.Home) }
+
+    fun selectTab(next: MainTab) {
+        tab.value = next
+        when (next) {
+            MainTab.DEVICES -> {}
+            MainTab.SESSIONS -> refreshAllSessions()
+            MainTab.SETTINGS -> ensureSettingsLoaded()
+        }
+    }
+
+    fun ensureSettingsLoaded() {
+        val p = p2p ?: return
+        if (settings.value == null) settings.value = p.settings()
+        relayPool.value = p.relayPool()
+    }
+
+    /** 刷新总览以及所有已连接设备的会话列表 */
+    fun refreshAllSessions() {
+        scope.launch {
+            refreshOverview()
+            for (eid in conns.value.keys.toList()) {
+                loadSessions(eid)
+            }
+        }
+    }
+
+    /** 从跨设备“会话”页点某条会话：已连接直接进终端，未连接先连上设备再自动打开 */
+    fun openSessionFromOverview(endpointId: String, sessionId: String) {
+        if (conns.value.containsKey(endpointId)) {
+            openTerminal(endpointId, sessionId)
+            return
+        }
+        val d = overview.value?.devices?.firstOrNull { it.endpointId == endpointId }
+            ?: overview.value?.nearby?.firstOrNull { it.endpointId == endpointId }
+            ?: return
+        pendingSession = endpointId to sessionId
+        openDevice(d)
+    }
 
     // ---- Rust 的回调（Rust 的线程）----
 
@@ -354,6 +401,11 @@ class Core(private val app: Application) : AppListener {
                 if (mutual) requestTrust(c, name ?: c.name)
                 loadSessions(c.endpointId)
                 refreshOverview()
+                val pending = pendingSession
+                if (pending != null && pending.first == c.endpointId) {
+                    pendingSession = null
+                    openTerminal(c.endpointId, pending.second)
+                }
             } catch (e: P2pException.Rejected) {
                 if (e.reason == RejectReason.NEED_PASSWORD || e.reason == RejectReason.BAD_PASSWORD) {
                     // 要密码：弹出面板填密码；密码不对时说一声
@@ -773,10 +825,11 @@ class Core(private val app: Application) : AppListener {
     fun openSettings() {
         settings.value = p2p?.settings()
         relayPool.value = p2p?.relayPool()
-        push(Screen.Settings)
+        tab.value = MainTab.SETTINGS
+        if (!wide) home()
     }
 
-    /** 保存并马上生效；成功时退回上一页，格式不对时把原因交给 onError */
+    /** 保存并马上生效；若是从独立设置页进来的则退回，格式不对时把原因交给 onError */
     fun saveSettings(value: MobileSettings, onError: (String) -> Unit) {
         val p = p2p ?: return
         if (savingSettings.value) return
@@ -786,7 +839,7 @@ class Core(private val app: Application) : AppListener {
                 p.saveSettings(value)
                 settings.value = p.settings()
                 notices.tryEmit(t("设置已保存"))
-                back()
+                if (top == Screen.Settings) back()
                 refreshOverview()
             } catch (e: Exception) {
                 onError(errorText(e))

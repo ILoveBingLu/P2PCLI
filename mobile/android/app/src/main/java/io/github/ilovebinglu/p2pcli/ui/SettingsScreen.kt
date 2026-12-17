@@ -29,6 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -60,22 +61,30 @@ private const val REPO_URL = "https://github.com/ILoveBingLu/P2PCLI"
  * （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机）这里都没有；手机自己的系统权限在“权限”页。
  */
 @Composable
-fun SettingsScreen(core: Core) {
+fun SettingsScreen(core: Core, embedded: Boolean = false) {
     val view by core.settings.collectAsStateWithLifecycle()
     val saving by core.savingSettings.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { core.ensureSettingsLoaded() }
     val v = view
     Column(Modifier.fillMaxSize().background(Hero.Background).statusBarsPadding().imePadding()) {
-        NavBar(title = { NavTitle(t("设置")) }, onBack = { core.back() })
+        if (!embedded) {
+            NavBar(title = { NavTitle(t("设置")) }, onBack = { core.back() })
+        }
         if (v == null) {
+            if (embedded) {
+                Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(t("设置"), color = Hero.Foreground, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                }
+            }
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Spinner() }
             return@Column
         }
-        SettingsForm(core, v, saving)
+        SettingsForm(core, v, saving, embedded)
     }
 }
 
 @Composable
-private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolean) {
+private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolean, embedded: Boolean) {
     val context = LocalContext.current
     val relayPool by core.relayPool.collectAsStateWithLifecycle()
     val aiAlerts by core.aiAlerts.collectAsStateWithLifecycle()
@@ -102,7 +111,31 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
     )
     val dirty = next != s
 
-    LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 28.dp)) {
+    if (embedded) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(t("设置"), color = Hero.Foreground, fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            if (saving) {
+                Box(Modifier.padding(end = 8.dp)) { Spinner(18.dp, Hero.Accent) }
+            } else if (dirty) {
+                Text(
+                    t("保存"),
+                    color = Hero.Accent,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Hero.AccentSoft)
+                        .clickable { core.saveSettings(next) { error = it } }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                )
+            }
+        }
+    }
+
+    LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = if (embedded) 104.dp else 28.dp)) {
         item { SectionHeader(t("界面语言")) }
         item {
             // 改了马上生效，不用点保存（和桌面一样）
@@ -270,17 +303,31 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
                 InfoRow(t("版本发布"), "", icon = Lucide.SquareArrowOutUpRight) { open(context, "$REPO_URL/releases") }
             }
         }
+        if (embedded) {
+            item {
+                Column(Modifier.fillMaxWidth().padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    error?.let {
+                        Text(it, color = Hero.Danger, fontSize = 13.5.sp, modifier = Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp)).background(Hero.DangerSoft).padding(horizontal = 14.dp, vertical = 10.dp))
+                    }
+                    Text(t("保存后马上生效。改了牵线服务器或代理会重新连网络，开着的终端会断开，对方电脑上的会话还在。"),
+                        color = Hero.Muted, fontSize = 12.sp)
+                }
+            }
+        }
     }
 
-    BottomBar {
-        error?.let {
-            Text(it, color = Hero.Danger, fontSize = 13.5.sp, modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
-                .clip(RoundedCornerShape(12.dp)).background(Hero.DangerSoft).padding(horizontal = 14.dp, vertical = 10.dp))
+    if (!embedded) {
+        BottomBar {
+            error?.let {
+                Text(it, color = Hero.Danger, fontSize = 13.5.sp, modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(12.dp)).background(Hero.DangerSoft).padding(horizontal = 14.dp, vertical = 10.dp))
+            }
+            Text(t("保存后马上生效。改了牵线服务器或代理会重新连网络，开着的终端会断开，对方电脑上的会话还在。"),
+                color = Hero.Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 10.dp))
+            HeroButton(if (saving) t("正在保存…") else t("保存"), { core.saveSettings(next) { error = it } }, Modifier.fillMaxWidth(),
+                enabled = dirty && !saving, loading = saving)
         }
-        Text(t("保存后马上生效。改了牵线服务器或代理会重新连网络，开着的终端会断开，对方电脑上的会话还在。"),
-            color = Hero.Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 10.dp))
-        HeroButton(if (saving) t("正在保存…") else t("保存"), { core.saveSettings(next) { error = it } }, Modifier.fillMaxWidth(),
-            enabled = dirty && !saving, loading = saving)
     }
 }
 

@@ -291,6 +291,8 @@ export class Core {
   p2p?: P2p;
   /** 页面：首页是 Navigation 的主页，设备、终端、设置一层层推进去 */
   readonly stack: NavPathStack = new NavPathStack();
+  /** 底栏当前主标签：devices | sessions | settings */
+  @Trace activeTab: string = 'devices';
   /** starting | ready | failed */
   @Trace startState: string = 'starting';
   @Trace startError: string = '';
@@ -1346,6 +1348,70 @@ export class Core {
     term.draft = d + (d.length > 0 && !d.endsWith(' ') ? ' ' : '') + text + ' ';
   }
 
+  // ---- 主标签页 & 跨设备会话 ----
+
+  selectTab(tab: string): void {
+    this.activeTab = tab;
+    if (tab === 'sessions') {
+      this.refreshAllSessions();
+    } else if (tab === 'settings') {
+      this.ensureSettingsLoaded();
+    }
+  }
+
+  ensureSettingsLoaded(): void {
+    if (this.p2p !== undefined && this.settings === null) {
+      this.settings = JSON.parse(this.p2p.settings()) as SettingsView;
+    }
+    this.loadRelayPool();
+  }
+
+  refreshAllSessions(): void {
+    this.refreshOverview();
+    this.conns.forEach((_c: Connected, eid: string) => {
+      this.loadSessions(eid);
+    });
+  }
+
+  waitingAgentCount(): number {
+    const devices = this.overview?.devices ?? [];
+    const seen = new Set<string>();
+    let count = 0;
+    for (let i = 0; i < devices.length; i++) {
+      const d = devices[i];
+      if (seen.has(d.endpoint_id)) {
+        continue;
+      }
+      seen.add(d.endpoint_id);
+      const list = this.sessions.get(d.endpoint_id)?.list ?? d.sessions;
+      const seenSessions = new Set<string>();
+      for (let j = 0; j < list.length; j++) {
+        const s = list[j];
+        if (seenSessions.has(s.id)) {
+          continue;
+        }
+        seenSessions.add(s.id);
+        if (s.agent !== null && (s.agent.state === 'waiting' || s.agent.stalled)) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  openSessionFromOverview(endpointId: string, sessionId: string): void {
+    if (this.conns.has(endpointId)) {
+      this.openTerminal(endpointId, sessionId, false);
+      return;
+    }
+    const d = this.device(endpointId);
+    if (d === undefined) {
+      return;
+    }
+    this.pendingOpen = { endpointId: endpointId, sessionId: sessionId };
+    this.openDevice(d);
+  }
+
   // ---- 设置 ----
 
   openSettings(): void {
@@ -1353,8 +1419,8 @@ export class Core {
       this.settings = JSON.parse(this.p2p.settings()) as SettingsView;
     }
     this.loadRelayPool();
+    this.activeTab = 'settings';
     this.stack.clear(false);
-    this.stack.pushPathByName('settings', null);
   }
 
   /** 保存并马上生效；格式不对时返回原因 */
@@ -1367,7 +1433,10 @@ export class Core {
     return p.saveSettings(JSON.stringify(value)).then((): string | null => {
       this.settings = JSON.parse(p.settings()) as SettingsView;
       this.notify(t('设置已保存'));
-      this.stack.pop();
+      const names = this.stack.getAllPathName();
+      if (names.length > 0 && names[names.length - 1] === 'settings') {
+        this.stack.pop();
+      }
       this.refreshOverview();
       return null;
     }).catch((e: Error): string | null => tr(parseError(e).detail)).finally(() => {
