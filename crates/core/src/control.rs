@@ -336,10 +336,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, node: NodeSource) 
             send(&mut w, &Reply::CollabDeliveries { deliveries }).await?;
         }
         Request::Send { target, paths, to } => {
-            let started = node.find_device(&target).and_then(|d| match to {
-                Some(dest) => node.start_put(&d, paths, dest),
-                None => node.start_send(&d, paths),
-            });
+            let started = node.find_device(&target).and_then(|d| crate::remote_actions::start_send(&node, &d, paths, to));
             match started {
                 Ok(id) => follow_transfer(&node, &id, &mut w).await?,
                 Err(e) => return send(&mut w, &Reply::Error { message: format!("{e:#}") }).await,
@@ -359,9 +356,8 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, node: NodeSource) 
         }
         Request::WriteFile { target, path, text } => {
             let Some(remote) = connect_remote(&node, &target, &mut w).await? else { return Ok(()) };
-            // 原来的文件有 BOM 就留着；读不出来（不存在、太大）当没有
-            let bom = remote.read_file(path.clone(), false).await.map(|(meta, _)| meta.bom).unwrap_or(false);
-            let reply = remote.write_file(path, text, bom, None, true).await.map(|meta| Reply::Saved { meta, replaced: 0 });
+            // 原来的文件有 BOM 就留着
+            let reply = crate::remote_actions::write_file(&remote, path, text).await.map(|meta| Reply::Saved { meta, replaced: 0 });
             send(&mut w, &reply_or_error(reply)).await?
         }
         Request::EditFile { target, path, old, new, all } => {
@@ -380,7 +376,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(stream: S, node: NodeSource) 
         }
         Request::Screenshot { target, display, max_width } => {
             let Some(remote) = connect_remote(&node, &target, &mut w).await? else { return Ok(()) };
-            let reply = remote.screenshot(display, max_width.unwrap_or(1440)).await.map(|(shot, display, relay)| Reply::Screenshot {
+            let reply = remote.screenshot(display, max_width.unwrap_or(crate::remote_actions::SCREENSHOT_WIDTH)).await.map(|(shot, display, relay)| Reply::Screenshot {
                 width: shot.width,
                 height: shot.height,
                 display,
@@ -414,7 +410,7 @@ fn reply_or_error(reply: Result<Reply>) -> Reply {
         let message = format!("{e:#}");
         // 保存时发现文件被别人改过：说清楚怎么办
         if message.contains(crate::remote_fs::CONFLICT) {
-            Reply::Error { message: "文件在读出来以后又被别人改过了（可能是对方终端里的程序或编辑器），请重新读一遍再改".into() }
+            Reply::Error { message: crate::remote_actions::CONFLICT_HINT.into() }
         } else {
             Reply::Error { message }
         }
@@ -427,14 +423,11 @@ async fn connect_remote<W: AsyncWrite + Unpin>(node: &Arc<Node>, target: &str, w
         Ok(d) => d,
         Err(e) => { send(w, &Reply::Error { message: format!("{e:#}") }).await?; return Ok(None); }
     };
-    let connect = node.remote_for(&device);
-    tokio::pin!(connect);
+    let mut connect = crate::remote_actions::connect(node, &device);
     let remote = loop {
-        tokio::select! {
-            r = &mut connect => break r,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                send(w, &Reply::Status { message: format!("正在连接 {}", device.name) }).await?;
-            }
+        match connect.next().await {
+            Some(r) => break r,
+            None => send(w, &Reply::Status { message: format!("正在连接 {}", device.name) }).await?,
         }
     };
     match remote {
@@ -445,47 +438,29 @@ async fn connect_remote<W: AsyncWrite + Unpin>(node: &Arc<Node>, target: &str, w
 
 /// 按原文替换。和 AI 自带的编辑工具一样：原文要唯一，不唯一就报出现了几次，让它多带点上下文
 async fn edit_file(remote: &crate::client::RemoteHost, path: String, old: String, new: String, all: bool) -> Result<Reply> {
-    if old.is_empty() { anyhow::bail!("要替换的原文不能为空；新建文件或整个重写请用 p2pcli write"); }
-    if old == new { anyhow::bail!("原文和新文一样，不用改"); }
-    let (meta, text) = remote.read_file(path.clone(), false).await?;
-    let (old, new) = match_line_endings(&text, old, new);
-    let count = text.matches(&old).count();
-    if count == 0 { anyhow::bail!("文件里没找到要替换的原文（空格、缩进、换行要和文件里一模一样）"); }
-    if count > 1 && !all { anyhow::bail!("原文在文件里出现了 {count} 次，请多带一些上下文让它只出现一次，或者加 --all 全部替换"); }
-    let updated = if all { text.replace(&old, &new) } else { text.replacen(&old, &new, 1) };
-    // 带着读出来时的哈希写回：这期间文件被别人改过就报冲突，不盖掉
-    let meta = remote.write_file(path, updated, meta.bom, Some(meta.hash), false).await?;
-    Ok(Reply::Saved { meta, replaced: if all { count } else { 1 } })
-}
-
-/// 文件用 CRLF 换行，而原文、新文是 LF（命令行里写的一般是）：换成 CRLF 再找，免得对不上，也不把文件改成混用
-fn match_line_endings(text: &str, old: String, new: String) -> (String, String) {
-    if text.contains("\r\n") && !old.contains('\r') && old.contains('\n') {
-        (old.replace('\n', "\r\n"), new.replace("\r\n", "\n").replace('\n', "\r\n"))
-    } else {
-        (old, new)
+    use crate::remote_actions::EditError;
+    match crate::remote_actions::edit_file(remote, path, old, new, all).await {
+        Ok((meta, replaced)) => Ok(Reply::Saved { meta, replaced }),
+        Err(EditError::EmptyOld) => anyhow::bail!("要替换的原文不能为空；新建文件或整个重写请用 p2pcli write"),
+        Err(EditError::Unchanged) => anyhow::bail!("原文和新文一样，不用改"),
+        Err(EditError::NotFound) => anyhow::bail!("文件里没找到要替换的原文（空格、缩进、换行要和文件里一模一样）"),
+        Err(EditError::Ambiguous(count)) => anyhow::bail!("原文在文件里出现了 {count} 次，请多带一些上下文让它只出现一次，或者加 --all 全部替换"),
+        Err(EditError::Other(e)) => Err(e),
     }
 }
 
 /// 盯一次传输到结束，进度一行行报给命令行
 async fn follow_transfer<W: AsyncWrite + Unpin>(node: &Node, id: &str, w: &mut W) -> Result<()> {
-    let mut last = None;
-    let mut sent_at = std::time::Instant::now();
+    use crate::remote_actions::TransferStep;
+    let mut watch = crate::remote_actions::TransferWatch::new(node, id);
     loop {
-        let Some(t) = node.files.transfer(id) else {
-            return send(w, &Reply::Error { message: "传输记录不见了".into() }).await;
-        };
-        if t.finished() {
-            return send(w, &Reply::Done { transfer: t }).await;
-        }
         // 有变化就报；没变化每秒也报一次，命令行好知道还在等对方同意
-        if last.as_ref() != Some(&t) || sent_at.elapsed() >= Duration::from_secs(1) {
+        match watch.next().await {
             // 命令行中途走了也不停，文件照发
-            send(w, &Reply::Progress { transfer: t.clone() }).await?;
-            last = Some(t);
-            sent_at = std::time::Instant::now();
+            TransferStep::Progress(t) => send(w, &Reply::Progress { transfer: t }).await?,
+            TransferStep::Finished(t) => return send(w, &Reply::Done { transfer: t }).await,
+            TransferStep::Gone => return send(w, &Reply::Error { message: "传输记录不见了".into() }).await,
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -495,25 +470,8 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let device = match node.find_device(target) {
-        Ok(d) => d,
-        Err(e) => return send(w, &Reply::Error { message: format!("{e:#}") }).await,
-    };
     // 连对方可能要等它点同意，期间每秒报一次
-    let connect = node.remote_for(&device);
-    tokio::pin!(connect);
-    let remote = loop {
-        tokio::select! {
-            r = &mut connect => break r,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                send(w, &Reply::Status { message: format!("正在连接 {}", device.name) }).await?;
-            }
-        }
-    };
-    let remote = match remote {
-        Ok(r) => r,
-        Err(e) => return send(w, &Reply::Error { message: format!("{e:#}") }).await,
-    };
+    let Some(remote) = connect_remote(node, target, w).await? else { return Ok(()) };
     let mut stream = match remote.exec(command, cwd, timeout_secs).await {
         Ok(s) => s,
         Err(e) => return send(w, &Reply::Error { message: format!("{e:#}") }).await,
@@ -653,22 +611,6 @@ async fn connect(data_dir: &Path) -> Result<tokio::net::windows::named_pipe::Nam
         }
     }
     Err(anyhow!("P2PCLI 忙不过来，稍后再试"))
-}
-
-#[cfg(test)]
-mod edit_tests {
-    use super::match_line_endings;
-
-    #[test]
-    fn crlf_files_match_lf_snippets() {
-        let text = "a\r\nb\r\nc\r\n";
-        let (old, new) = match_line_endings(text, "a\nb".into(), "x\ny".into());
-        assert_eq!((old.as_str(), new.as_str()), ("a\r\nb", "x\r\ny"));
-        assert!(text.contains(&old));
-        // LF 文件、单行原文都原样
-        assert_eq!(match_line_endings("a\nb\n", "a\nb".into(), "x".into()), ("a\nb".into(), "x".into()));
-        assert_eq!(match_line_endings("a\r\nb", "a".into(), "x\ny".into()), ("a".into(), "x\ny".into()));
-    }
 }
 
 #[cfg(test)]

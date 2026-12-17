@@ -29,6 +29,7 @@ pub mod natpredict;
 pub mod net_env;
 pub mod node;
 pub mod path;
+pub mod plugin_api;
 pub mod portmap;
 pub mod ports;
 pub mod presence;
@@ -36,6 +37,7 @@ pub mod proto;
 pub mod proxy;
 pub mod push;
 pub mod quic;
+pub mod remote_actions;
 pub mod remote_fs;
 pub mod remote_ops;
 /// 伪终端：只有被连的一方（和桌面端的“本机”终端）用，手机端不编
