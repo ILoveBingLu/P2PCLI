@@ -115,12 +115,11 @@ enum Orientation {
     }
 }
 
-/// 设备列表在左、设备和终端在右。
-/// 用系统的分栏容器：窄屏（普通 iPhone、iPhone Duo 合上时的外屏）自动变成一层层推进去的页面，
+/// 最外层是系统的标签栏（设备 / 会话 / 设置），按 Apple 的做法标签栏在最外层、分栏放在标签里面。
+/// 设备、会话两个标签里各是一个系统分栏：窄屏（普通 iPhone、iPhone Duo 合上时的外屏）自动变成一层层推进去的页面，
 /// 宽屏（iPhone Duo 展开、iPad、横屏）两栏并排，折叠时系统会让两栏避开折痕
 struct RootView: View {
     @Environment(Core.self) private var core
-    @State private var columns: NavigationSplitViewVisibility = .all
 
     var body: some View {
         @Bindable var core = core
@@ -140,19 +139,7 @@ struct RootView: View {
                     Button(t("重试")) { core.startCore() }.heroProminent()
                 }
             case .ready:
-                NavigationSplitView(columnVisibility: $columns) {
-                    SidebarTabs()
-                        .navigationSplitViewColumnWidth(min: 300, ideal: 340, max: 420)
-                } detail: {
-                    NavigationStack(path: $core.path) {
-                        DetailRoot()
-                            .navigationDestination(for: Route.self) { route in
-                                switch route {
-                                case .term(let key): TerminalScreen(key: key)
-                                }
-                            }
-                    }
-                }
+                MainTabs()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -171,28 +158,79 @@ struct RootView: View {
     }
 }
 
-/// 左栏（窄屏时是首页）：设备 / 会话 / 设置 三个主标签 + 底部液态玻璃标签栏与独立“+”按钮
-private struct SidebarTabs: View {
+/// 系统的标签栏。标签栏只管切换（Apple HIG：Use a tab bar to support navigation, not to provide actions），
+/// 连接新设备的“+”在设备页的工具栏里。iOS 26 以上系统自己画液态玻璃
+private struct MainTabs: View {
     @Environment(Core.self) private var core
 
     var body: some View {
-        ZStack {
-            switch core.tab {
-            case .devices: HomeScreen()
-            case .sessions: SessionsScreen()
-            case .settings: SettingsTabView()
+        let tab = Binding<MainTab>(get: { core.tab }, set: { core.selectTab($0) })
+        let waiting = core.waitingAgentCount
+        if #available(iOS 18.0, *) {
+            TabView(selection: tab) {
+                Tab(value: MainTab.devices) { SplitTab(tab: .devices) { HomeScreen() } } label: { label(.devices) }
+                Tab(value: MainTab.sessions) { SplitTab(tab: .sessions) { SessionsScreen() } } label: { label(.sessions) }
+                    .badge(waiting)
+                Tab(value: MainTab.settings) { NavigationStack { SettingsTabView() } } label: { label(.settings) }
+            }
+        } else {
+            TabView(selection: tab) {
+                SplitTab(tab: .devices) { HomeScreen() }
+                    .tabItem { label(.devices) }.tag(MainTab.devices)
+                SplitTab(tab: .sessions) { SessionsScreen() }
+                    .tabItem { label(.sessions) }.tag(MainTab.sessions)
+                    .badge(waiting)
+                NavigationStack { SettingsTabView() }
+                    .tabItem { label(.settings) }.tag(MainTab.settings)
             }
         }
-        .heroBottomBar { MainTabDock() }
+    }
+
+    private func label(_ tab: MainTab) -> some View {
+        switch tab {
+        case .devices: lucideLabel(t("设备"), "monitor")
+        case .sessions: lucideLabel(t("会话"), "square-terminal")
+        case .settings: lucideLabel(t("设置"), "settings")
+        }
+    }
+}
+
+/// 一个标签里的分栏：左边列表，右边选中的设备或终端。
+/// 选中的东西只在它归属的标签（core.navTab）里显示，别的标签里当没选
+private struct SplitTab<Sidebar: View>: View {
+    @Environment(Core.self) private var core
+    let tab: MainTab
+    @ViewBuilder var sidebar: Sidebar
+    @State private var columns: NavigationSplitViewVisibility = .all
+
+    var body: some View {
+        let path = Binding<[Route]>(
+            get: { core.navTab == tab ? core.path : [] },
+            set: { if core.navTab == tab { core.path = $0 } }
+        )
+        NavigationSplitView(columnVisibility: $columns) {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 300, ideal: 340, max: 420)
+        } detail: {
+            NavigationStack(path: path) {
+                DetailRoot(tab: tab)
+                    .navigationDestination(for: Route.self) { route in
+                        switch route {
+                        case .term(let key): TerminalScreen(key: key)
+                        }
+                    }
+            }
+        }
     }
 }
 
 /// 右边一栏的第一页：选中的设备或终端；什么都没选时给句提示
 private struct DetailRoot: View {
     @Environment(Core.self) private var core
+    let tab: MainTab
 
     var body: some View {
-        switch core.selection {
+        switch core.selection(in: tab) {
         case .device(let id)?: DeviceScreen(endpointId: id)
         case .term(let key)?: TerminalScreen(key: key)
         case nil:

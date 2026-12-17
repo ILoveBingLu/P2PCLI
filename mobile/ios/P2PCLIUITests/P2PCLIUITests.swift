@@ -36,18 +36,18 @@ final class P2PCLIUITests: XCTestCase {
 
     func testWalkthrough() throws {
         app.launch()
-        XCTAssertTrue(app.buttons["open-settings"].firstMatch.waitForExistence(timeout: 30))
+        XCTAssertTrue(tab(2).waitForExistence(timeout: 30))
         sleep(2)
         shot("01-home")
 
-        app.buttons["open-settings"].firstMatch.tap()
+        tab(2).tap()
         sleep(1)
         shot("02-settings")
         // 往上滚：内容滚到标题栏下面，看系统的滚动边缘效果
         app.swipeUp()
         sleep(1)
         shot("02b-settings-scrolled")
-        app.buttons["tab-devices"].firstMatch.tap()
+        tab(0).tap()
         sleep(1)
 
         guard let terminal = openTerminal() else { return }
@@ -78,7 +78,7 @@ final class P2PCLIUITests: XCTestCase {
     func testFoldDeck() throws {
         app.launchArguments += ["-P2PCLIFakeFold"]
         app.launch()
-        XCTAssertTrue(app.buttons["open-settings"].firstMatch.waitForExistence(timeout: 30))
+        XCTAssertTrue(tab(2).waitForExistence(timeout: 30))
         guard let terminal = openTerminal() else { return }
         sleep(2)
         shot("f1-folded")
@@ -124,12 +124,18 @@ final class P2PCLIUITests: XCTestCase {
         shot("f6-after")
     }
 
+    /// 系统标签栏的第几个标签：0 设备、1 会话、2 设置
+    private func tab(_ index: Int) -> XCUIElement {
+        app.tabBars.buttons.element(boundBy: index)
+    }
+
     /// 连上测试主机（环境变量 P2PCLI_CODE、P2PCLI_PASSWORD），开一个新终端；没给测试主机返回 nil
     private func openTerminal() -> XCUIElement? {
         let env = ProcessInfo.processInfo.environment
         guard let code = env["P2PCLI_CODE"], let password = env["P2PCLI_PASSWORD"] else { return nil }
 
         app.buttons["connect-new"].firstMatch.tap()
+        app.buttons["connect-code"].firstMatch.tap()
         let codeField = app.textFields["code-field"]
         XCTAssertTrue(codeField.waitForExistence(timeout: 5))
         codeField.tap()

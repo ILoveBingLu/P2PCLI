@@ -1,103 +1,5 @@
 import SwiftUI
 
-/// 底部浮动的液态玻璃主导航栏：[ 设备 · 会话 · 设置 ]  (+)
-/// 左侧胶囊放三个固定主标签，右侧独立圆形“+”弹出连接菜单（扫码连接 / 输入设备码）。
-struct MainTabDock: View {
-    @Environment(Core.self) private var core
-    @Namespace private var pillNamespace
-
-    var body: some View {
-        let waiting = core.waitingAgentCount
-        GlassGroup(spacing: 12) {
-            HStack(spacing: 12) {
-                HStack(spacing: 2) {
-                    tabButton(.devices, title: t("设备"), icon: "monitor", badge: 0, id: "tab-devices")
-                    tabButton(.sessions, title: t("会话"), icon: "square-terminal", badge: waiting, id: "tab-sessions")
-                    tabButton(.settings, title: t("设置"), icon: "settings", badge: 0, id: "open-settings")
-                }
-                .padding(4)
-                .dockCapsule()
-
-                Menu {
-                    Button { core.openScan() } label: {
-                        lucideLabel(t("扫码连接"), "scan-line")
-                    }
-                    Button { core.prompt = ConnectPrompt() } label: {
-                        lucideLabel(t("输入设备码"), "key-round")
-                    }
-                } label: {
-                    Icon("plus", size: 22)
-                        .foregroundStyle(Hero.foreground)
-                        .frame(width: 54, height: 54)
-                        .contentShape(Circle())
-                }
-                .disabled(core.connecting != nil)
-                .dockCapsule()
-                .accessibilityLabel(t("连接新设备"))
-                .accessibilityIdentifier("connect-new")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
-    }
-
-    private func tabButton(_ tab: MainTab, title: String, icon: String, badge: Int, id: String) -> some View {
-        let selected = core.tab == tab
-        return Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                core.selectTab(tab)
-            }
-        } label: {
-            VStack(spacing: 3) {
-                ZStack(alignment: .topTrailing) {
-                    Icon(icon, size: 19)
-                        .foregroundStyle(selected ? Hero.accent : Hero.muted)
-                    if badge > 0 {
-                        Circle()
-                            .fill(Hero.warning)
-                            .frame(width: 7, height: 7)
-                            .offset(x: 4, y: -2)
-                            .accessibilityHidden(true)
-                    }
-                }
-                Text(title)
-                    .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? Hero.accent : Hero.muted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 46)
-            .background {
-                if selected {
-                    Capsule()
-                        .fill(Color.white.opacity(0.12))
-                        .matchedGeometryEffect(id: "main-tab-pill", in: pillNamespace)
-                }
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(id)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-private extension View {
-    @ViewBuilder
-    func dockCapsule() -> some View {
-        if #available(iOS 26.0, *) {
-            self.glassEffect(Glass.regular.interactive(), in: .capsule)
-        } else {
-            self
-                .background(Hero.surface.opacity(0.94), in: .capsule)
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-        }
-    }
-}
-
 /// 跨设备会话总览页：正在使用的终端 + 各设备上的后台会话
 struct SessionsScreen: View {
     @Environment(Core.self) private var core
@@ -122,7 +24,7 @@ struct SessionsScreen: View {
 
     var body: some View {
         let groups = deviceGroups()
-        let selection = Binding<Selection?>(get: { core.selection }, set: { core.select($0) })
+        let selection = Binding<Selection?>(get: { core.selection(in: .sessions) }, set: { core.select($0) })
         let openByDevice = Dictionary(grouping: core.terms.filter { $0.state != .closed }, by: \.endpointId)
             .mapValues { Set($0.compactMap(\.sessionId)) }
         let empty = core.terms.isEmpty && groups.isEmpty

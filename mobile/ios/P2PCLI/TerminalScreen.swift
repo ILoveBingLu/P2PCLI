@@ -5,6 +5,7 @@ import SwiftUI
 /// 再往下是键盘或 AI 面板（FoldDeck）。合上、全展开、别的设备都是平常的排法
 struct TerminalScreen: View {
     @Environment(Core.self) private var core
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let key: Int
     @State private var composing = false
     @State private var draft = ""
@@ -127,6 +128,8 @@ struct TerminalScreen: View {
         .background(Hero.terminal.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        // 窄屏推进来的终端底下有自己的按键条，再叠一条标签栏太挤，像系统的沉浸式页面一样先收起来，退回列表时系统自己放回来
+        .toolbar(sizeClass == .compact ? .hidden : .automatic, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button { showStatus = true } label: {

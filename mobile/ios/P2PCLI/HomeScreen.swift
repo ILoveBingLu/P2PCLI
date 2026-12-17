@@ -13,7 +13,7 @@ struct HomeScreen: View {
         let nearby = Self.uniqueDevices((overview?.nearby ?? []).filter { !deviceIds.contains($0.endpointId) })
         let activeTransfers = TransfersRows.active(core.transfers)
         let empty = overview != nil && devices.isEmpty && nearby.isEmpty
-        let selection = Binding<Selection?>(get: { core.selection }, set: { core.select($0) })
+        let selection = Binding<Selection?>(get: { core.selection(in: .devices) }, set: { core.select($0) })
 
         List(selection: selection) {
             if !activeTransfers.isEmpty {
@@ -106,6 +106,22 @@ struct HomeScreen: View {
         // 用系统原生的标题栏：内容滚上去时系统自己画渐变模糊（滚动边缘效果）
         .navigationTitle("P2PCLI")
         .heroBrandTitle()
+        // 连接新设备是操作，按 Apple 的规范放工具栏，不放标签栏；还没有设备时页面中间有大按钮，这里不重复
+        .heroToolbar {
+            if !empty {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button { core.openScan() } label: { lucideLabel(t("扫码连接"), "scan-line") }
+                        Button { core.prompt = ConnectPrompt() } label: { lucideLabel(t("输入设备码"), "key-round") }
+                            .accessibilityIdentifier("connect-code")
+                    } label: {
+                        lucideLabel(t("连接新设备"), "plus")
+                    }
+                    .disabled(core.connecting != nil)
+                    .accessibilityIdentifier("connect-new")
+                }
+            }
+        }
     }
 }
 

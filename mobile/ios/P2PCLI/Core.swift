@@ -87,7 +87,20 @@ final class Core {
     var agents: [UInt64: AgentsState] = [:]
     var terms: [RemoteTerminal] = []
     var tab: MainTab = .devices
-    var selection: Selection?
+    /// 选中的东西（右栏 / 推进去的页面）。设备、会话两个标签各有一套分栏，只在 navTab 那个标签里显示，
+    /// 免得同一个终端在两个标签里各开一份；选了新东西就归到当前标签（在设置标签时归到设备标签）
+    var selection: Selection? {
+        get { selectionValue }
+        set {
+            if newValue != nil { navTab = tab == .settings ? .devices : tab }
+            selectionValue = newValue
+        }
+    }
+    private var selectionValue: Selection?
+    /// selection 归哪个标签
+    private(set) var navTab: MainTab = .devices
+    /// 某个标签里该显示的选中项：不归它的当没选
+    func selection(in tab: MainTab) -> Selection? { navTab == tab ? selection : nil }
     var path: [Route] = []
     /// 正在连哪台设备（公钥）；手输设备码时是 "new"
     var connecting: String?
@@ -531,6 +544,8 @@ final class Core {
             pendingRoute = route
             return
         }
+        // 从外面跳进来要看设备、会话：停在设置标签时先回设备标签
+        if tab == .settings, route != .scan { tab = .devices }
         switch route {
         case .scan:
             openScan()
@@ -722,6 +737,7 @@ final class Core {
 
     /// 现在屏幕上那个终端的会话：前台收到它的通知就不再弹横幅
     var visibleSessionId: String? {
+        guard tab == navTab else { return nil }
         var key: Int?
         if case .term(let k)? = path.last { key = k } else if path.isEmpty, case .term(let k)? = selection { key = k }
         return key.flatMap { k in terms.first { $0.key == k }?.sessionId }
