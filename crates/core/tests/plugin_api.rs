@@ -74,10 +74,11 @@ impl Gate for TestGate {
     }
 }
 
+/// 数据目录放在 `dir/data`：测试读写的文件放在 `dir` 下，在数据目录外面（插件碰不到数据目录）
 async fn start_node(dir: &Path) -> Arc<Node> {
     Node::start(
         NodeConfig {
-            data_dir: dir.to_path_buf(),
+            data_dir: dir.join("data"),
             device_name: Some("PluginBox".into()),
             offline: true,
             lan: false,
@@ -247,8 +248,22 @@ async fn local_files_can_be_written_read_and_edited() {
     let empty = Call::FsEdit { device: me.clone(), path: path.clone(), old: "".into(), new: "y".into(), all: false };
     assert_eq!(call(&node, &gate, &who, empty).await.0.unwrap_err().code, ErrorCode::InvalidArgument);
 
-    // 本机不能传文件、截屏，问 Gate 之前就拒掉
+    // P2PCLI 自己的数据目录碰不到，问 Gate 之前就拒掉
     let asked = gate.asked();
+    let data = node.host.modules.data_dir().to_path_buf();
+    std::fs::write(data.join("probe.json"), "{}").unwrap();
+    for c in [
+        Call::FsRead { device: me.clone(), path: data.join("probe.json").display().to_string() },
+        Call::FsList { device: me.clone(), path: data.display().to_string() },
+        Call::FsWrite { device: me.clone(), path: data.join("trusted.json").display().to_string(), text: "{}".into() },
+        Call::FsRead { device: me.clone(), path: dir.path().join("data/../data/probe.json").display().to_string() },
+    ] {
+        assert_eq!(call(&node, &gate, &who, c).await.0.unwrap_err().code, ErrorCode::Denied);
+    }
+    assert_eq!(gate.asked(), asked);
+    assert_eq!(std::fs::read_to_string(data.join("probe.json")).unwrap(), "{}");
+
+    // 本机不能传文件、截屏，问 Gate 之前就拒掉
     let who = caller(vec![Permission::Transfer, Permission::Screenshot]);
     let calls = [
         Call::FilesSend { device: me.clone(), paths: vec![path.clone()], to: None },
