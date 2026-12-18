@@ -23,7 +23,19 @@ interface Repo {
   stargazers_count?: number;
 }
 
-async function cachedJson<T>(url: string, key: string): Promise<T> {
+/** 同一个地址正在请求时，后来的直接等同一个结果：首页的 Star 数和数字滚动各要一次仓库信息，原来会请求两遍 */
+const inflight = new Map<string, Promise<unknown>>();
+
+function cachedJson<T>(url: string, key: string): Promise<T> {
+  let p = inflight.get(url) as Promise<T> | undefined;
+  if (!p) {
+    p = fetchCachedJson<T>(url, key).finally(() => inflight.delete(url));
+    inflight.set(url, p);
+  }
+  return p;
+}
+
+async function fetchCachedJson<T>(url: string, key: string): Promise<T> {
   try {
     const c = JSON.parse(sessionStorage.getItem(key) || "null");
     if (c && Date.now() - c.t < 30 * 60 * 1000) return c.d as T;

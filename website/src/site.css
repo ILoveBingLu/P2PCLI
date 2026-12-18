@@ -185,6 +185,19 @@ html[lang="en"] .zh { display: none !important; }
   50%, 100% { opacity: 0; }
 }
 
+/* 淡入（components/ui/blur-fade.tsx）：纯样式，不等脚本 */
+@keyframes blur-fade-in {
+  from { opacity: 0; filter: blur(6px); transform: translateY(-6px); }
+}
+.blur-fade { animation: blur-fade-in var(--bf-duration, 0.4s) ease-out var(--bf-delay, 0s) both; }
+@supports (animation-timeline: view()) {
+  .blur-fade-view {
+    animation: blur-fade-in ease-out both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 50%;
+  }
+}
+
 /* 首屏点阵地图：本机和设备之间的虚线往前流（home/HeroMap.tsx） */
 .hero-map-flow { animation: hero-map-flow 1.2s linear infinite; }
 @keyframes hero-map-flow { to { stroke-dashoffset: -9; } }
@@ -194,6 +207,7 @@ html[lang="en"] .zh { display: none !important; }
   html { scroll-behavior: auto; }
   .animate-marquee, .animate-marquee-vertical, .animate-shiny-text { animation: none !important; }
   .hero-map-flow { animation: none; }
+  .blur-fade, .blur-fade-view { animation: none; }
   .hero-map-packet { display: none; }
 }
 
