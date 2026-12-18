@@ -66,13 +66,11 @@ const DEVICES: Device[] = [
 /** 设备之间怎么连：是一张网，不是一台连所有。近的互相连，再加几条跨洋、跨洲的线 */
 const EDGES: [string, string][] = [
   // 东亚、东南亚、澳洲
-  ["self", "mini"], ["self", "pc"], ["mini", "pc"], ["pc", "sg"], ["sg", "sydney"], ["self", "sydney"],
+  ["self", "mini"], ["self", "pc"], ["pc", "sg"], ["sg", "sydney"],
   // 欧洲、中东、非洲
-  ["london", "berlin"], ["berlin", "dubai"], ["london", "nairobi"], ["dubai", "nairobi"], ["nairobi", "capetown"],
-  // 南美
-  ["saopaulo", "capetown"], ["saopaulo", "london"],
-  // 跨洲：亚欧、中东到东南亚、太平洋、大西洋
-  ["mini", "berlin"], ["dubai", "sg"], ["self", "sf"], ["sf", "london"], ["sf", "saopaulo"],
+  ["london", "berlin"], ["berlin", "dubai"], ["dubai", "nairobi"], ["nairobi", "capetown"],
+  // 跨洲：亚欧、中东到东南亚、太平洋、南北美、南大西洋。压在说明文字后面的几条不连，免得太乱
+  ["mini", "berlin"], ["dubai", "sg"], ["self", "sf"], ["sf", "saopaulo"], ["saopaulo", "capetown"],
 ];
 
 const ICONS: Record<Exclude<Os, "windows">, SimpleIcon> = { mac: siApple, linux: siLinux, android: siAndroid };
@@ -117,6 +115,7 @@ export function HeroMap({ className }: { className?: string }) {
     const sign = x2 < x1 ? 1 : -1;
     return { d: `M${x1} ${y1}Q${mx + sign * ((y2 - y1) / len) * bend} ${my - sign * ((x2 - x1) / len) * bend} ${x2} ${y2}`, dur: 1.6 + len / 300 };
   };
+  // 每条线一个亮点，相邻的线方向相反：整张网看上去有来有往
   const links = EDGES.flatMap(([from, to], i) => {
     const [a, b] = [byId.get(from)!, byId.get(to)!];
     // 两头有一台在文字后面（不写名字）的线淡一点
@@ -125,11 +124,11 @@ export function HeroMap({ className }: { className?: string }) {
     if (Math.abs(a.x - b.x) > GRID.cols / 2) {
       const shift = a.x > b.x ? GRID.cols : -GRID.cols;
       return [
-        { id: `${i}-a`, faint, ...arc(a.x, a.y, b.x + shift, b.y) },
-        { id: `${i}-b`, faint, ...arc(a.x - shift, a.y, b.x, b.y) },
+        { id: `${i}-a`, faint, back: i % 2 === 1, ...arc(a.x, a.y, b.x + shift, b.y) },
+        { id: `${i}-b`, faint, back: i % 2 === 1, ...arc(a.x - shift, a.y, b.x, b.y) },
       ];
     }
-    return [{ id: String(i), faint, ...arc(a.x, a.y, b.x, b.y) }];
+    return [{ id: String(i), faint, back: i % 2 === 1, ...arc(a.x, a.y, b.x, b.y) }];
   });
 
   return (
@@ -142,14 +141,11 @@ export function HeroMap({ className }: { className?: string }) {
           <g key={l.id}>
             <path d={l.d} fill="none" stroke="var(--brand)" strokeOpacity={l.faint ? 0.3 : 0.55} strokeWidth={l.faint ? 1 : 1.4} strokeLinecap="round"
               strokeDasharray="4 5" vectorEffect="non-scaling-stroke" className="hero-map-flow" />
-            {/* 每条线上两个亮点，一来一回：两头互相在传 */}
-            {(["0;1", "1;0"] as const).map((dir, k) => (
-              <circle key={dir} r={step * (l.faint ? 0.25 : 0.35)} fill={k ? "var(--brand-blue)" : "var(--brand)"}
-                fillOpacity={l.faint ? 0.7 : 1} className="hero-map-packet">
-                <animateMotion dur={`${l.dur}s`} begin={`${-(l.dur * k) / 2}s`} repeatCount="indefinite" path={l.d}
-                  keyPoints={dir} keyTimes="0;1" calcMode="linear" />
-              </circle>
-            ))}
+            <circle r={step * (l.faint ? 0.25 : 0.35)} fill={l.back ? "var(--brand-blue)" : "var(--brand)"}
+              fillOpacity={l.faint ? 0.7 : 1} className="hero-map-packet">
+              <animateMotion dur={`${l.dur}s`} repeatCount="indefinite" path={l.d}
+                keyPoints={l.back ? "1;0" : "0;1"} keyTimes="0;1" calcMode="linear" />
+            </circle>
           </g>
         ))}
       </svg>
