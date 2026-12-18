@@ -133,7 +133,7 @@ export function RemoteSessions({ target, local = false, snapshot, openSessions, 
         }}
       />
         <header className="remote-device">
-          <Button variant="ghost" size="icon-sm" title={t("返回全部会话")} aria-label={t("返回全部会话")} onClick={onBack}><ArrowLeft /></Button>
+          <Button variant="ghost" size="icon-sm" title={t("返回工作区")} aria-label={t("返回工作区")} onClick={onBack}><ArrowLeft /></Button>
           <div className="remote-device-icon">
             <PlatformIcon platform={info.platform} decorative />
           </div>

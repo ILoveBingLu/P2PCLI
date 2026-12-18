@@ -703,6 +703,9 @@
   border-left: 1px solid var(--border);
   border-top-left-radius: 14px;
 }
+.workspace-full-width {
+  grid-column: 1 / -1;
+}
 .workspace-notice {
   padding: 12px 16px 0;
 }
@@ -898,16 +901,17 @@ html[data-app-backdrop] .connection-sidebar,
 html[data-app-backdrop] .workspace,
 html[data-app-backdrop] .settings-nav,
 html[data-app-backdrop] .terminal-toolbar,
-html[data-app-backdrop] .terminal-nav-tab,
+html[data-app-backdrop] .terminal-home-tab,
 html[data-app-backdrop] .terminals,
-html[data-app-backdrop] .terminal-page-panel {
+html[data-app-backdrop] .terminal-home-panel {
   background: transparent;
 }
-/* 终端不用图案：固定导航页以外的标签页面板自己画终端底色 */
-html[data-app-backdrop] .terminal-panel:not(.terminal-page-panel) {
+/* 终端不用图案：首页以外的标签页面板自己画终端底色 */
+html[data-app-backdrop] .terminal-panel:not(.terminal-home-panel) {
   background: var(--terminal);
 }
-html[data-app-backdrop] .terminal-nav-tab[data-selected="true"] {
+html.light .terminal-home-tab[data-selected="true"],
+html[data-app-backdrop] .terminal-home-tab[data-selected="true"] {
   background: color-mix(in srgb, var(--foreground) 8%, transparent);
 }
 
@@ -1076,59 +1080,6 @@ html[data-app-backdrop] .terminal-nav-tab[data-selected="true"] {
 .home-devices-head h2 {
   font-size: 17px;
   font-weight: 650;
-}
-/* 跨设备会话总览（顶部「会话」Tab 默认页） */
-.sessions-overview {
-  width: 100%;
-  max-width: 1040px;
-  min-height: min-content;
-  margin-inline: auto;
-  padding: 24px 28px 32px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-.sessions-filter-tabs .tabs__list {
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  border: 1px solid var(--border);
-}
-.sessions-filter-tabs .tabs__tab {
-  min-height: 28px;
-  padding-inline: 12px;
-  font-size: 12.5px;
-}
-.sessions-waiting-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--warning, #f59e0b);
-  flex: none;
-}
-.sessions-groups {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-.sessions-group-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: 16px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-}
-.sessions-group-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.sessions-group-head .platform-icon {
-  width: 16px;
-  height: 16px;
-  flex: none;
 }
 .device-cards {
   display: grid;
@@ -1419,7 +1370,7 @@ button.device-map-pin:focus-visible .device-map-label {
   justify-content: flex-start;
   border-radius: 0;
   background: transparent;
-  padding: 0 2px 0 4px;
+  padding: 0;
   gap: 0;
 }
 .terminal-list-container {
@@ -1468,7 +1419,28 @@ body.tab-dragging * {
   background: var(--terminal);
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);
 }
-/* HeroUI 的 .tabs__tab 是 w-full：不改回 auto，每个导航标签都撑满一整条，后面的“会话”“设置”被挤到看不见的地方 */
+.terminal-home-tab {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  margin-right: 4px;
+  border-radius: 12px 12px 0 0;
+  background: var(--sidebar);
+}
+.terminal-home-tab[data-selected="true"] {
+  background: var(--terminal);
+  color: var(--foreground);
+}
+.terminal-home-tab > svg {
+  width: 17px;
+  height: 17px;
+}
+/* 侧栏打开的插件页：首页旁边临时多一个标签，右边带关闭按钮。
+   HeroUI 的 .tabs__tab 是 w-full，这里要改回 auto，不然一个标签撑满整条 */
 .terminal-nav-tab {
   position: relative;
   flex: none;
@@ -1496,26 +1468,6 @@ body.tab-dragging * {
   color: var(--foreground);
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);
 }
-.terminal-nav-tab > svg {
-  width: 15px;
-  height: 15px;
-  flex: none;
-}
-/* 固定导航标签（设备 / 会话 / 设置）与动态终端标签之间的竖线分隔 */
-.terminal-nav-tab[data-nav-end="true"] {
-  margin-right: 15px;
-}
-.terminal-nav-tab[data-nav-end="true"]::after {
-  content: "";
-  position: absolute;
-  right: -8px;
-  top: 10px;
-  width: 1px;
-  height: 18px;
-  background: color-mix(in srgb, var(--foreground) 16%, transparent);
-  pointer-events: none;
-}
-/* 侧栏打开的插件页：顶上临时多一个标签，右边带关闭按钮 */
 .plugin-nav-tab {
   position: relative;
   display: flex;
@@ -1535,13 +1487,6 @@ body.tab-dragging * {
 .plugin-nav-tab-close {
   position: absolute;
   right: 4px;
-}
-.terminal-nav-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--warning, #f59e0b);
-  flex: none;
 }
 .terminal-new-tab {
   margin-inline: 2px;
@@ -1566,7 +1511,7 @@ body.tab-dragging * {
 .terminal-panel[hidden] {
   display: none;
 }
-.terminal-page-panel {
+.terminal-home-panel {
   background: var(--background);
 }
 /* ---- 分屏：每一块上面一排小标签，块之间一条能拖的分隔线 ---- */
