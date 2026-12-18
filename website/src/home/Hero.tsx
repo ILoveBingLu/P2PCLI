@@ -1,6 +1,5 @@
 import { ArrowRight, ChevronRight, Download, Lock } from "lucide-react";
 import { AnimatedShinyText } from "@/components/ui/animated-shiny-text";
-import { MorphingText } from "@/components/ui/morphing-text";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { ShimmerButton } from "@/components/ui/shimmer-button";
@@ -11,6 +10,7 @@ import { BrandIcon } from "../components/BrandIcon";
 import windows from "../assets/brands/windows.svg?raw";
 import { RawSvg } from "./Ais";
 import { HeroMap } from "./HeroMap";
+import { LiquidTitle } from "./LiquidTitle";
 import { T, useLang } from "../lib/lang";
 import type { Build, Platform } from "./downloads";
 
@@ -25,7 +25,7 @@ function HeroTitle() {
   return (
     // 不能用渐变字（bg-clip-text）：渐变会裁到两句话的字形上，不管哪句正在淡出，两句会一直叠着
     <div aria-hidden="true" className="text-foreground">
-      <MorphingText
+      <LiquidTitle
         key={zh ? "zh" : "en"}
         texts={zh ? TITLES.zh : TITLES.en}
         className={
