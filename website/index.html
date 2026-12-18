@@ -109,8 +109,10 @@
       if (dark) document.documentElement.classList.add("dark");
     })();
   </script>
+  <!-- 统计用 async 不用 defer：defer 的脚本要按顺序跑，它排在页面自己的脚本前面，
+       国内加载它要好几秒、被墙时更久，页面脚本就一直干等着 -->
   <script
-    defer
+    async
     src="https://vibefriends.com/telemetry/v1.js"
     data-vc-product-id="cmwxnwh4x002e01pmiogrbq9v"
     data-vc-auth-key="vc_web_O9eKICvSa85DSGQEGiY_F3gHuJJ_PwbVwNqQVEK_u6c"
