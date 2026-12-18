@@ -26,7 +26,6 @@ export const ASSET_SPECS: AssetSpec[] = [
   { suffix: "x64.dmg", os: "mac", zh: "Intel 芯片", en: "Intel", ext: ".dmg" },
   { suffix: "x64-setup.exe", os: "win", zh: "x64", en: "x64", ext: ".exe" },
   { suffix: "arm64-setup.exe", os: "win", zh: "ARM64", en: "ARM64", ext: ".exe" },
-  { suffix: "x86-setup.exe", os: "win", zh: "32 位", en: "x86", ext: ".exe" },
   { suffix: "x64-portable.zip", os: "win", zh: "便携版", en: "Portable", ext: ".zip" },
   { suffix: "x64.AppImage", os: "linux", zh: "x64", en: "x64", ext: "AppImage" },
   { suffix: "x64.deb", os: "linux", zh: "x64", en: "x64", ext: ".deb" },
@@ -115,9 +114,6 @@ export async function detectPlatform(): Promise<Platform | null> {
     if (arch === "arm") {
       asset = "arm64-setup.exe";
       sub = ["ARM64", "ARM64"];
-    } else if (h.bitness === "32" || (!uad && !/Win64|WOW64|x64/.test(ua))) {
-      asset = "x86-setup.exe";
-      sub = ["32 位", "32-bit"];
     }
     return { os: "win", asset, label: ["下载 Windows 版", "Download for Windows"], sub };
   }

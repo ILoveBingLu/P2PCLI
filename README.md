@@ -23,7 +23,7 @@ Download a build from [Releases](../../releases):
 | System | Installer |
 | --- | --- |
 | macOS 15 or later | Apple silicon `P2PCLI_x.y.z_aarch64.dmg`, Intel `P2PCLI_x.y.z_x64.dmg` |
-| Windows 10 or later | Most PCs `P2PCLI_x.y.z_x64-setup.exe`, Snapdragon and other ARM chips `P2PCLI_x.y.z_arm64-setup.exe`, 32-bit `P2PCLI_x.y.z_x86-setup.exe` |
+| Windows 10 or later | Most PCs `P2PCLI_x.y.z_x64-setup.exe`, Snapdragon and other ARM chips `P2PCLI_x.y.z_arm64-setup.exe` (no 32-bit build after 0.3.1) |
 | Linux (x64 / ARM64) | `.AppImage`, `.deb`, `.rpm`. See [Linux desktop support](docs/linux-desktop.md) |
 
 Not sure which one: on a Mac, Apple menu → About This Mac, then look at Chip. On Windows, Settings → System → About, then look at System type.

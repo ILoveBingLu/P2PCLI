@@ -8,7 +8,6 @@ const ALL_DESKTOP_TARGETS = [
   "darwin-x86_64",
   "windows-x86_64",
   "windows-aarch64",
-  "windows-i686",
   "linux-x86_64",
   "linux-aarch64",
 ];
@@ -29,7 +28,6 @@ export function updateArtifacts(version, { prefix = "P2PCLI", targets } = {}) {
     "darwin-x86_64": `${base}x64.app.tar.gz`,
     "windows-x86_64": `${base}x64-setup.exe`,
     "windows-aarch64": `${base}arm64-setup.exe`,
-    "windows-i686": `${base}x86-setup.exe`,
   };
   // Updater 2.14 selects OS-arch-installer first. Never send an AppImage to a DEB/RPM installation.
   for (const [arch, filenameArch] of [["x86_64", "x64"], ["aarch64", "arm64"]]) {
@@ -60,7 +58,6 @@ export function portableArtifacts(version, { prefix = "P2PCLI", targets } = {}) 
   const mapping = [
     ["windows-x86_64", "x64"],
     ["windows-aarch64", "arm64"],
-    ["windows-i686", "x86"],
   ];
   return mapping
     .filter(([target]) => !wanted || wanted.has(target))

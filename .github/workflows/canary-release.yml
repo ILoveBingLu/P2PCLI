@@ -1,9 +1,9 @@
 # Canary 预览版发布（双线自动更新通道，独立并存 App：P2PCLI Canary）：
-# - 手动触发（workflow_dispatch）：可选快速双端（Mac Apple 芯片 + Windows x64）或全桌面 7 平台（不含无应用内更新的手机端），
+# - 手动触发（workflow_dispatch）：可选快速双端（Mac Apple 芯片 + Windows x64）或全桌面 6 平台（不含无应用内更新的手机端），
 #   创建不可变历史 Pre-release（canary-v<base>-canary.<run_number>.<publisher>）并刷新固定滚动 Pre-release（canary）上的 latest.json。
 # - 支持可选 publisher 输入（留空自动取当前 GitHub 用户名并清洗为小写字母/数字），并在发布清单与 Release 说明中记录源分支与包含提交作者。
 # - publish 阶段启用 concurrency 串行锁与 SemVer 防降级保护：旧分支或低版本号构建仅保留历史 Pre-release，不会把滚动 canary 通道回退到更低版本。
-# - 推送 canary-ci/** 分支：只跑全桌面 7 平台 dry-run（校验编译与更新清单生成，不创建 GitHub Release）。
+# - 推送 canary-ci/** 分支：只跑全桌面 6 平台 dry-run（校验编译与更新清单生成，不创建 GitHub Release）。
 # - 严格标记 --prerelease --latest=false，绝不覆盖正式版 /releases/latest/download/latest.json。
 name: Canary 预览版发布
 
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       matrix:
-        description: 构建矩阵（fast = Mac Apple 芯片 + Windows x64；desktop = 全桌面 7 平台）
+        description: 构建矩阵（fast = Mac Apple 芯片 + Windows x64；desktop = 全桌面 6 平台）
         type: choice
         required: true
         default: fast
@@ -131,7 +131,6 @@ jobs:
                 { name: "Mac（Intel）", os: "macos-latest", target: "x86_64-apple-darwin", bundles: "app,dmg", arch: "x64" },
                 { name: "Windows（x64）", os: "windows-latest", target: "x86_64-pc-windows-msvc", bundles: "nsis", arch: "x64" },
                 { name: "Windows（ARM64）", os: "windows-latest", target: "aarch64-pc-windows-msvc", bundles: "nsis", arch: "arm64" },
-                { name: "Windows（32 位）", os: "windows-latest", target: "i686-pc-windows-msvc", bundles: "nsis", arch: "x86" },
                 { name: "Linux（x64）", os: "ubuntu-22.04", target: "x86_64-unknown-linux-gnu", bundles: "appimage,deb,rpm", arch: "x64" },
                 { name: "Linux（ARM64）", os: "ubuntu-22.04-arm", target: "aarch64-unknown-linux-gnu", bundles: "appimage,deb,rpm", arch: "arm64" },
               ];

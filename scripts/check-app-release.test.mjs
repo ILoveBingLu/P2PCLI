@@ -28,16 +28,18 @@ async function fixture(t) {
   return dir;
 }
 
-test("all seven architectures are covered without mixing Linux package formats", () => {
+test("all six desktop architectures are covered without mixing Linux package formats", () => {
   const artifacts = updateArtifacts(version);
-  assert.equal(Object.keys(artifacts).length, 11);
-  assert.equal(new Set(Object.values(artifacts)).size, 11);
+  assert.equal(Object.keys(artifacts).length, 10);
+  assert.equal(new Set(Object.values(artifacts)).size, 10);
   for (const [arch, fileArch] of [["x86_64", "x64"], ["aarch64", "arm64"]]) {
     assert.equal(artifacts[`linux-${arch}`], undefined);
     for (const [kind, ext] of [["appimage", "AppImage"], ["deb", "deb"], ["rpm", "rpm"]])
       assert.equal(artifacts[`linux-${arch}-${kind}`], `P2PCLI_${version}_${fileArch}.${ext}`);
   }
-  assert.equal(artifacts["windows-i686"], `P2PCLI_${version}_x86-setup.exe`);
+  // 0.3.1 以后不再出 Windows 32 位包
+  assert.equal(artifacts["windows-i686"], undefined);
+  assert.ok(!portableArtifacts(version).some((file) => file.includes("_x86-")));
   assert.equal(artifacts["darwin-aarch64"], `P2PCLI_${version}_aarch64.app.tar.gz`);
 });
 
@@ -135,11 +137,11 @@ test("canary fast profile builds desktop-only manifest pointing to immutable can
   assert.ok(!sha.some((line) => line.includes(".apk") || line.includes(".ipa")));
 });
 
-test("canary desktop profile covers all 7 desktop platforms without mobile packages and validates tag format", async (t) => {
+test("canary desktop profile covers all 6 desktop platforms without mobile packages and validates tag format", async (t) => {
   const canaryVersion = "0.1.34-canary.99";
   const canaryTag = `canary-v${canaryVersion}`;
   const targets = desktopTargets("desktop");
-  assert.equal(targets.length, 7);
+  assert.equal(targets.length, 6);
 
   const dir = await mkdtemp(path.join(os.tmpdir(), "p2pcli-canary-desktop-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -158,7 +160,7 @@ test("canary desktop profile covers all 7 desktop platforms without mobile packa
     channel: "canary",
     targets: "desktop",
   });
-  assert.equal(Object.keys(result.platforms).length, 11);
+  assert.equal(Object.keys(result.platforms).length, 10);
   await assert.rejects(
     prepareRelease({
       dir,
