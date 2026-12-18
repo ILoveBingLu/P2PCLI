@@ -39,12 +39,12 @@ interface Device {
   lat: number;
   lng: number;
   kind: "self" | "online" | "offline";
-  /** 名字放在点的哪一边 */
-  side: "left" | "right";
+  /** 名字放在点的哪一边；不写就只画点和线：在大标题后面的那些，写了名字会压字 */
+  side?: "left" | "right";
 }
 
-/** 演示用的几台设备，都放在大标题两边（东亚、东南亚、澳洲、北美西岸），不压字：
-    本机在上海，连着北京、深圳、新加坡、悉尼和旧金山；西雅图那台离线 */
+/** 演示用的设备：本机在上海。大标题两边的（东亚、东南亚、澳洲、北美西岸）带名字；
+    欧洲、中东、非洲、南美在文字后面，只画点和线。离线的不连线 */
 const DEVICES: Device[] = [
   { id: "self", name: ["这台电脑", "This computer"], os: "mac", lat: 31.2, lng: 121.5, kind: "self", side: "right" },
   { id: "mini", name: ["工作室 Mac mini", "Studio Mac mini"], os: "mac", lat: 39.9, lng: 116.4, kind: "online", side: "right" },
@@ -53,6 +53,14 @@ const DEVICES: Device[] = [
   { id: "sydney", name: ["安卓手机", "Android phone"], os: "android", lat: -33.9, lng: 151.2, kind: "online", side: "left" },
   { id: "sf", name: ["出差的 MacBook", "Travel MacBook"], os: "mac", lat: 37.8, lng: -122.4, kind: "online", side: "left" },
   { id: "seattle", name: ["家里的 Linux", "Home Linux box"], os: "linux", lat: 47.6, lng: -122.3, kind: "offline", side: "left" },
+  { id: "london", name: ["伦敦", "London"], os: "mac", lat: 51.5, lng: -0.1, kind: "online" },
+  { id: "berlin", name: ["柏林", "Berlin"], os: "linux", lat: 52.5, lng: 13.4, kind: "online" },
+  { id: "madrid", name: ["马德里", "Madrid"], os: "windows", lat: 40.4, lng: -3.7, kind: "offline" },
+  { id: "dubai", name: ["迪拜", "Dubai"], os: "windows", lat: 25.2, lng: 55.3, kind: "online" },
+  { id: "nairobi", name: ["内罗毕", "Nairobi"], os: "android", lat: -1.3, lng: 36.8, kind: "online" },
+  { id: "lagos", name: ["拉各斯", "Lagos"], os: "linux", lat: 6.5, lng: 3.4, kind: "offline" },
+  { id: "capetown", name: ["开普敦", "Cape Town"], os: "mac", lat: -33.9, lng: 18.4, kind: "online" },
+  { id: "saopaulo", name: ["圣保罗", "São Paulo"], os: "linux", lat: -23.5, lng: -46.6, kind: "online" },
 ];
 
 const ICONS: Record<Exclude<Os, "windows">, SimpleIcon> = { mac: siApple, linux: siLinux, android: siAndroid };
@@ -101,10 +109,10 @@ export function HeroMap({ className }: { className?: string }) {
     // 离得比半个地球还远的走太平洋：从右边出去，再从左边进来，不横穿大标题
     Math.abs(p.x - self.x) > GRID.cols / 2
       ? [
-        { id: `${p.id}-a`, ...arc(self.x, self.y, p.x + GRID.cols, p.y) },
-        { id: `${p.id}-b`, ...arc(self.x - GRID.cols, self.y, p.x, p.y) },
+        { id: `${p.id}-a`, faint: !p.side, ...arc(self.x, self.y, p.x + GRID.cols, p.y) },
+        { id: `${p.id}-b`, faint: !p.side, ...arc(self.x - GRID.cols, self.y, p.x, p.y) },
       ]
-      : [{ id: p.id, ...arc(self.x, self.y, p.x, p.y) }],
+      : [{ id: p.id, faint: !p.side, ...arc(self.x, self.y, p.x, p.y) }],
   );
 
   return (
@@ -115,10 +123,10 @@ export function HeroMap({ className }: { className?: string }) {
           className="text-foreground/[0.13]" />
         {links.map((l) => (
           <g key={l.id}>
-            <path d={l.d} fill="none" stroke="var(--brand)" strokeOpacity={0.55} strokeWidth={1.4} strokeLinecap="round"
+            <path d={l.d} fill="none" stroke="var(--brand)" strokeOpacity={l.faint ? 0.3 : 0.55} strokeWidth={l.faint ? 1 : 1.4} strokeLinecap="round"
               strokeDasharray="4 5" vectorEffect="non-scaling-stroke" className="hero-map-flow" />
             {/* 顺着线跑的一个亮点：数据在走 */}
-            <circle r={step * 0.35} fill="var(--brand)" className="hero-map-packet">
+            <circle r={step * (l.faint ? 0.25 : 0.35)} fill="var(--brand)" fillOpacity={l.faint ? 0.7 : 1} className="hero-map-packet">
               <animateMotion dur={`${l.dur}s`} repeatCount="indefinite" path={l.d} keyPoints="0;1" keyTimes="0;1" calcMode="linear" />
             </circle>
           </g>
@@ -132,13 +140,15 @@ export function HeroMap({ className }: { className?: string }) {
         >
           <span
             className={cn(
-              "size-3 flex-none rounded-full border-2 border-background",
+              "flex-none rounded-full border-background",
+              // 文字后面那些（不写名字的）点小一号、淡一点，不抢字
+              p.side || p.kind === "self" ? "size-3 border-2" : "size-2.5 border opacity-90",
               p.kind === "self" && "bg-brand shadow-[0_0_0_4px_color-mix(in_oklab,var(--brand)_30%,transparent)]",
               p.kind === "online" && "bg-emerald-400 shadow-[0_0_10px_var(--color-emerald-400)]",
               p.kind === "offline" && "bg-slate-400",
             )}
           />
-          <span
+          {p.side && <span
             className={cn(
               "hidden items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card/75 px-2 py-0.5 text-xs backdrop-blur xl:inline-flex",
               p.kind === "offline" ? "text-muted-foreground" : "text-foreground/85",
@@ -148,7 +158,7 @@ export function HeroMap({ className }: { className?: string }) {
               ? <RawSvg svg={windows} className="size-3 [&_path]:fill-current" />
               : <BrandIcon icon={ICONS[p.os]} mono className="size-3" />}
             {zh ? p.name[0] : p.name[1]}
-          </span>
+          </span>}
         </span>
       ))}
     </div>
