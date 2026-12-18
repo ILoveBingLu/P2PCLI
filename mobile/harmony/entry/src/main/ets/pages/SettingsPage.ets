@@ -1,4 +1,3 @@
-import { common, Want } from '@kit.AbilityKit';
 import { Core } from '../common/Core';
 import { Hero } from '../common/Hero';
 import { I18n, t } from '../common/I18n';
@@ -7,8 +6,6 @@ import { PushModel } from '../common/Push';
 import { sectionHeader } from '../common/Widgets';
 import { barGlass } from '../common/Glass';
 import { PermissionState } from './PermissionsPage';
-
-const REPO_URL = 'https://github.com/ILoveBingLu/P2PCLI';
 
 /**
  * 设置：只放手机用得上的。手机只当连接的一方，桌面上给“被连的电脑”用的设置
@@ -103,11 +100,9 @@ export struct SettingsContent {
     return pool.include_official ? t('用公共中继') : t('没有');
   }
 
-  open(url: string): void {
-    const ctx = this.core.ctx as common.UIAbilityContext;
-    const want: Want = { action: 'ohos.want.action.viewData', entities: ['entity.system.browsable'], uri: url };
-    ctx.startAbility(want).catch(() => {
-    });
+  /** 关于那一行右边的版本号；读不到是空串，不显示 */
+  version(): string {
+    return this.core.appVersion() ?? '';
   }
 
   save(): void {
@@ -318,25 +313,20 @@ export struct SettingsContent {
             sectionHeader(t('关于'))
           }
           ListItemGroup() {
+            // 关于单独一页：官网、文档、开源项目、版本和本机公钥都在里面
             ListItem() {
-              this.infoRow(t('本机公钥'), (this.core.settings?.endpoint_id ?? '').substring(0, 10) + '…', $r('app.media.lucide_copy_muted'),
-                () => {
-                  this.core.copyText(this.core.settings?.endpoint_id ?? '');
-                  this.core.notify(t('公钥已复制'));
-                })
-            }
-            ListItem() {
-              this.infoRow(t('GitHub 项目'), '', $r('app.media.lucide_square_arrow_out_up_right_muted'), () => this.open(REPO_URL))
-            }
-            ListItem() {
-              this.infoRow(t('反馈问题'), '', $r('app.media.lucide_square_arrow_out_up_right_muted'), () => this.open(REPO_URL + '/issues'))
-            }
-            ListItem() {
-              this.infoRow(t('版本发布'), '', $r('app.media.lucide_square_arrow_out_up_right_muted'), () => this.open(REPO_URL + '/releases'))
+              Row({ space: 12 }) {
+                Image($r('app.media.lucide_info_muted')).width(22).height(22)
+                Text(t('关于 P2PCLI')).fontSize(16).fontColor(Hero.foreground).layoutWeight(1)
+                if (this.version().length > 0) {
+                  Text('v' + this.version()).fontSize(13).fontColor(Hero.muted)
+                }
+                Image($r('app.media.lucide_chevron_right_muted')).width(16).height(16)
+              }
+              .width('100%').padding({ left: 14, right: 14, top: 15, bottom: 15 })
+              .onClick(() => this.core.openAbout())
             }
           }
-          // 卡片：标题在外面，组和组之间靠标题上方的留白隔开（和安卓、iOS 一样）
-          .divider({ strokeWidth: 0.5, color: '#28282C', startMargin: 14, endMargin: 12 })
           .backgroundColor(Hero.surface).borderRadius(16).clip(true)
 
           ListItem() {
@@ -396,19 +386,6 @@ export struct SettingsContent {
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
     }
     .width('100%').padding(14)
-    .onClick(action)
-  }
-
-  @Builder
-  infoRow(title: string, value: string, icon: Resource, action: () => void) {
-    Row({ space: 10 }) {
-      Text(title).fontSize(16).fontColor(Hero.foreground).layoutWeight(1)
-      if (value.length > 0) {
-        Text(value).fontSize(13).fontFamily('monospace').fontColor(Hero.muted)
-      }
-      Image(icon).width(16).height(16)
-    }
-    .width('100%').padding({ left: 14, right: 14, top: 15, bottom: 15 })
     .onClick(action)
   }
 }

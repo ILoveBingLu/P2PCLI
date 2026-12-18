@@ -64,6 +64,8 @@ sealed interface Screen {
     data object Relays : Screen
     /** 权限页：从设置页点进来 */
     data object Permissions : Screen
+    /** 关于页：从设置页点进来 */
+    data object About : Screen
     /** 扫码页：全屏盖在最上面，宽屏时也一样 */
     data object Scan : Screen
 }
@@ -211,7 +213,7 @@ class Core(private val app: Application) : AppListener {
     val sidebarHidden = MutableStateFlow(false)
 
     fun push(screen: Screen) = stack.update {
-        if (wide && (screen is Screen.Device || screen is Screen.Settings || screen is Screen.Relays || screen is Screen.Permissions)) {
+        if (wide && (screen is Screen.Device || screen is Screen.Settings || screen is Screen.Relays || screen is Screen.Permissions || screen is Screen.About)) {
             listOf(Screen.Home, screen)
         } else {
             it + screen
@@ -852,6 +854,8 @@ class Core(private val app: Application) : AppListener {
     // ---- 中继 ----
 
     fun openPermissions() = push(Screen.Permissions)
+
+    fun openAbout() = push(Screen.About)
 
     fun openRelays() {
         relayPool.value = p2p?.relayPool()

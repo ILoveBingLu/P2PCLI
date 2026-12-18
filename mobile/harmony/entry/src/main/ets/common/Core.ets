@@ -1,4 +1,4 @@
-import { common, Want } from '@kit.AbilityKit';
+import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -322,6 +322,8 @@ export class Core {
   /** 正在保存或导入中继（会换一套网络，连接会断） */
   @Trace savingRelays: boolean = false;
   private probeSeq: number = 0;
+  /** 安装包里的版本号（versionName）：只读一次，undefined 是还没读 */
+  private bundleVersion: string | null | undefined = undefined;
   /** 正在看的远程画面（全屏盖在最上面） */
   @Trace screen: RemoteScreenModel | null = null;
   private termSeq: number = 1;
@@ -1466,6 +1468,28 @@ export class Core {
 
   openPermissions(): void {
     this.stack.pushPathByName('permissions', null);
+  }
+
+  openAbout(): void {
+    this.ensureSettingsLoaded();
+    this.stack.pushPathByName('about', null);
+  }
+
+  /** 本机 App 的版本号：Rust 那边给了就用它，没给读安装包的 versionName；都读不到是 null */
+  appVersion(): string | null {
+    const fromCore = this.settings?.app_version ?? null;
+    if (fromCore !== null && fromCore.length > 0) {
+      return fromCore;
+    }
+    if (this.bundleVersion === undefined) {
+      try {
+        const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+        this.bundleVersion = info.versionName.length > 0 ? info.versionName : null;
+      } catch (e) {
+        this.bundleVersion = null;
+      }
+    }
+    return this.bundleVersion ?? null;
   }
 
   /** 测一遍自己的和共享来的中继。又测了一遍的话只认最后一次的结果 */

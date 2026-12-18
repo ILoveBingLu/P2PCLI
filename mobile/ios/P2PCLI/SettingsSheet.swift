@@ -1,8 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-private let repoURL = "https://github.com/ILoveBingLu/P2PCLI"
-
 /// 设置标签页：只放手机用得上的。手机只当连接的一方，桌面上给“被连的电脑”用的设置
 /// （AI 启动、多机互动、受信设备、配对密码、局域网里显示本机）这里都没有；手机自己的系统权限在“权限”页。
 struct SettingsTabView: View {
@@ -217,25 +215,19 @@ private struct SettingsForm: View {
                 }
             }
 
-            Section(t("关于")) {
-                LabeledContent(t("版本"), value: v.appVersion ?? t("未知"))
-                Button {
-                    UIPasteboard.general.string = v.endpointId
-                    core.notify(t("公钥已复制"))
+            // 版本、公钥、官网和项目链接都在“关于”页
+            Section {
+                NavigationLink {
+                    AboutScreen(v: v)
                 } label: {
                     LabeledContent {
-                        HStack(spacing: 6) {
-                            Text(String(v.endpointId.prefix(10)) + "…" + String(v.endpointId.suffix(6))).font(.system(size: 13, design: .monospaced))
-                            Icon("copy", size: 15)
+                        if let version = v.appVersion {
+                            Text("v" + version).monospacedDigit().foregroundStyle(Hero.muted)
                         }
-                        .foregroundStyle(Hero.muted)
                     } label: {
-                        Text(t("本机公钥")).foregroundStyle(Hero.foreground)
+                        Label { Text(t("关于 P2PCLI")) } icon: { Icon("info", size: 18) }
                     }
                 }
-                Link(destination: URL(string: repoURL)!) { linkRow(t("GitHub 项目")) }
-                Link(destination: URL(string: repoURL + "/issues")!) { linkRow(t("反馈问题")) }
-                Link(destination: URL(string: repoURL + "/releases")!) { linkRow(t("版本发布")) }
             }
 
             Section {
@@ -276,14 +268,6 @@ private struct SettingsForm: View {
         let own = pool.entries.filter(\.enabled).count
         if own > 0 { return t("已加 {{count}} 个", ["count": own]) }
         return pool.includeOfficial ? t("官方公共中继") : t("没有")
-    }
-
-    private func linkRow(_ title: String) -> some View {
-        HStack {
-            Text(title).foregroundStyle(Hero.foreground)
-            Spacer()
-            Icon("square-arrow-out-up-right", size: 16).foregroundStyle(Hero.muted)
-        }
     }
 }
 

@@ -2913,5 +2913,15 @@
   "截屏": "Take screenshots",
   "读出设备名单和中继设置": "Read device list and relay settings",
   "导入设备名单和中继设置": "Import device list and relay settings",
-  "打开终端": "Open terminal"
+  "打开终端": "Open terminal",
+  "关于 P2PCLI": "About P2PCLI",
+  "扫码或输入设备码，就能在手机上用另一台电脑的终端。Claude Code、Codex 这类命令行 AI 直接用那台电脑上的账号和环境运行。": "Scan a QR code or enter a device code to use another computer’s terminal on your phone. Command-line AIs such as Claude Code and Codex run with the accounts and environment on that computer.",
+  "项目开源，觉得好用欢迎点个 Star，遇到问题也可以直接提。": "The project is open source. Star it if it is useful, and open an issue if something is wrong.",
+  "了解 P2PCLI": "Learn about P2PCLI",
+  "官网": "Website",
+  "使用说明": "User guide",
+  "更新日志": "Changelog",
+  "隐私政策": "Privacy policy",
+  "开源项目": "Open source",
+  "本设备": "This device"
 }

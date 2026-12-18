@@ -5,6 +5,7 @@
 - lucide 图标（ISC 许可）：从 node_modules/lucide-react 转成 SVG。ArkUI 里不方便给 SVG 改色，
   每个图标按用到的颜色各出一份：lucide_<名字>（白）、lucide_<名字>_accent（蓝）、_muted（灰）、_danger（红）、_warning（黄）
 - 系统图标（苹果、Windows、Linux、安卓、鸿蒙）：桌面的 SVG，改成白色
+- 品牌标志（brand_<名字>）：GitHub 标志，取桌面 GithubMark 组件里的路径，白、灰各一份
 - 各家 AI 的图标、logo：直接用安卓、iOS 已经渲染好的 PNG
 - 标题栏、工具栏按钮的图标（menu_<名字>.png）：系统给这些位置的 SVG 统一上色时会把封闭的图形填满，
   所以这几个用 Chrome 渲染成 PNG（系统不给 PNG 上色），线条还是 lucide 的
@@ -33,9 +34,13 @@ LUCIDE = [
     "box", "brain", "shield-check", "pencil",
     # 设置里的“权限”页：通知、实况窗
     "bell", "activity",
+    # 设置里的“关于”页：官网、使用说明、更新日志、反馈问题、版本发布
+    "globe", "book-open", "scroll-text", "bug", "package",
 ]
 COLORS = {"": "#FCFCFC", "_accent": "#0485F7", "_muted": "#9F9FA9", "_danger": "#DB3B3E", "_warning": "#F5A524"}
 PLATFORMS = ["apple", "windows", "linux", "android", "harmonyos"]
+# 品牌标志（lucide 不收）：GitHub 用桌面 GithubMark 组件里的那个，白色和灰色各一份
+GITHUB_MARK = "app/src/components/GithubMark.tsx"
 MENU = ["scan-line", "settings", "plus", "file-up", "refresh-cw", "square-terminal", "x", "check"]
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
@@ -55,7 +60,10 @@ def to_path(tag, a):
     if tag == "line":
         return f"M{a['x1']},{a['y1']}L{a['x2']},{a['y2']}"
     if tag in ("polyline", "polygon"):
-        return "M" + " L".join(a["points"].split()) + ("Z" if tag == "polygon" else "")
+        # points 有“x,y x,y”和“x y x y”两种写法：拆成数字再两两配对
+        nums = re.split(r"[\s,]+", a["points"].strip())
+        pts = [f"{nums[i]},{nums[i + 1]}" for i in range(0, len(nums) - 1, 2)]
+        return "M" + " L".join(pts) + ("Z" if tag == "polygon" else "")
     if tag == "rect":
         x, y, w, h = num(a, "x"), num(a, "y"), num(a, "width"), num(a, "height")
         rx = float(a.get("rx", a.get("ry", 0)))
@@ -81,10 +89,22 @@ def lucide_paths(name):
     return paths
 
 
+def write_github_mark():
+    src = open(os.path.join(REPO, GITHUB_MARK)).read()
+    d = re.search(r'<path d="([^"]+)"', src).group(1)
+    for suffix in ("", "_muted"):
+        color = COLORS[suffix]
+        # 四周各留 1 个单位：实心满格的标志和 lucide 线条图标放一起时看着一样大
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="-1 -1 18 18">'
+               f'<path d="{d}" fill="{color}"/></svg>\n')
+        with open(os.path.join(MEDIA, f"brand_github{suffix}.svg"), "w") as f:
+            f.write(svg)
+
+
 def main():
     os.makedirs(MEDIA, exist_ok=True)
     for f in os.listdir(MEDIA):
-        if f.startswith(("lucide_", "platform_", "agent_", "menu_")) or f == "logo.png":
+        if f.startswith(("lucide_", "platform_", "agent_", "menu_", "brand_")) or f == "logo.png":
             os.remove(os.path.join(MEDIA, f))
     for name in LUCIDE:
         for suffix, color in COLORS.items():
@@ -103,6 +123,7 @@ def main():
             svg = svg.replace("<svg ", '<svg fill="#FCFCFC" ', 1)
         with open(os.path.join(MEDIA, f"platform_{name}.svg"), "w") as f:
             f.write(svg)
+    write_github_mark()
     nodpi = os.path.join(REPO, "mobile/android/app/src/main/res/drawable-nodpi")
     for f in os.listdir(nodpi):
         if f.startswith("agent_") and f.endswith(".png"):

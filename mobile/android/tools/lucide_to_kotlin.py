@@ -26,6 +26,8 @@ NAMES = {
     "Box": "box", "Brain": "brain", "ShieldCheck": "shield-check", "Pencil": "pencil",
     # 设置里的“权限”页：相机、通知、电池、存储
     "Camera": "camera", "Bell": "bell", "BatteryCharging": "battery-charging", "HardDrive": "hard-drive",
+    # 关于页：官网、使用说明、更新日志、反馈问题、版本发布（GitHub 项目用 drawable 里的官方 mark）
+    "Globe": "globe", "BookOpen": "book-open", "ScrollText": "scroll-text", "Bug": "bug", "Package": "package",
 }
 OUT = "mobile/android/app/src/main/java/io/github/ilovebinglu/p2pcli/ui/Lucide.kt"
 
@@ -78,7 +80,10 @@ def to_path(tag, a):
     if tag == "line":
         return f"M{a['x1']},{a['y1']}L{a['x2']},{a['y2']}"
     if tag in ("polyline", "polygon"):
-        return "M" + " L".join(a["points"].split()) + ("Z" if tag == "polygon" else "")
+        # 点有的写成“x,y x,y”，有的只用空格隔开（“3.29 7 12 12”）：先拆成数，再两两配对
+        nums = re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", a["points"])
+        pairs = [f"{nums[i]},{nums[i + 1]}" for i in range(0, len(nums) - 1, 2)]
+        return "M" + " L".join(pairs) + ("Z" if tag == "polygon" else "")
     if tag == "rect":
         x, y, w, h = num(a, "x"), num(a, "y"), num(a, "width"), num(a, "height")
         rx = float(a.get("rx", a.get("ry", 0)))

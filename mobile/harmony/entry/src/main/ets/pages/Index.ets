@@ -14,6 +14,7 @@ import { SettingsContent, SettingsPage } from './SettingsPage';
 import { SessionsTab } from './SessionsTab';
 import { RelayPage } from './RelayPage';
 import { PermissionsPage } from './PermissionsPage';
+import { AboutPage } from './AboutPage';
 import { RemoteScreenPage } from './RemoteScreenPage';
 import { barGlass, sheetBackground } from '../common/Glass';
 
@@ -76,6 +77,8 @@ struct Index {
       RelayPage()
     } else if (name === 'permissions') {
       PermissionsPage()
+    } else if (name === 'about') {
+      AboutPage()
     }
   }
 

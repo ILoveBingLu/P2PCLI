@@ -167,6 +167,7 @@ private fun Screens(core: Core, stack: List<Screen>, detail: Boolean) {
             Screen.Settings -> SettingsScreen(core, embedded = false)
             Screen.Relays -> RelayScreen(core)
             Screen.Permissions -> PermissionsScreen(core)
+            Screen.About -> AboutScreen(core)
             Screen.Scan -> {}
         }
     }

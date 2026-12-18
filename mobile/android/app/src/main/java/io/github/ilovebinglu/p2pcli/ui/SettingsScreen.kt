@@ -2,11 +2,6 @@ package io.github.ilovebinglu.p2pcli.ui
 
 import io.github.ilovebinglu.p2pcli.t
 import io.github.ilovebinglu.p2pcli.tr
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -53,8 +48,6 @@ import io.github.ilovebinglu.p2pcli.I18n
 import uniffi.p2pcli_mobile.MobileRelayPool
 import uniffi.p2pcli_mobile.MobileSettings
 import uniffi.p2pcli_mobile.SettingsView
-
-private const val REPO_URL = "https://github.com/ILoveBingLu/P2PCLI"
 
 /**
  * 设置：只放手机用得上的。手机只当连接的一方，桌面上给“被连的电脑”用的设置
@@ -287,20 +280,19 @@ private fun ColumnScope.SettingsForm(core: Core, v: SettingsView, saving: Boolea
 
         item { SectionHeader(t("关于")) }
         item {
+            // 版本、本机公钥、官网和开源项目这些都在关于页里
             Group {
-                InfoRow(t("版本"), v.appVersion ?: t("未知"))
-                GroupDivider()
-                InfoRow(t("本机公钥"), v.endpointId.take(10) + "…" + v.endpointId.takeLast(6), icon = Lucide.Copy) {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("P2PCLI", v.endpointId))
-                    core.notices.tryEmit(t("公钥已复制"))
-                }
-                GroupDivider()
-                InfoRow(t("GitHub 项目"), "", icon = Lucide.SquareArrowOutUpRight) { open(context, REPO_URL) }
-                GroupDivider()
-                InfoRow(t("反馈问题"), "", icon = Lucide.SquareArrowOutUpRight) { open(context, "$REPO_URL/issues") }
-                GroupDivider()
-                InfoRow(t("版本发布"), "", icon = Lucide.SquareArrowOutUpRight) { open(context, "$REPO_URL/releases") }
+                HeroRow(
+                    onClick = { core.openAbout() },
+                    leading = { Icon(Lucide.Info, null, Modifier.size(22.dp), tint = Hero.Accent) },
+                    title = { RowTitle(t("关于 P2PCLI"), modifier = Modifier.weight(1f, fill = false)) },
+                    trailing = {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            v.appVersion?.let { Text("v$it", color = Hero.Muted, fontSize = 13.sp, fontFamily = Hero.Mono) }
+                            Icon(Lucide.ChevronRight, null, Modifier.size(18.dp), tint = Hero.Muted.copy(alpha = 0.7f))
+                        }
+                    },
+                )
             }
         }
         if (embedded) {
@@ -378,19 +370,6 @@ internal fun HeroSwitch(on: Boolean) {
     }
 }
 
-@Composable
-private fun InfoRow(title: String, value: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, onClick: (() -> Unit)? = null) {
-    Row(
-        Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(horizontal = 14.dp, vertical = 15.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text(title, color = Hero.Foreground, fontSize = 15.sp, modifier = Modifier.weight(1f))
-        if (value.isNotEmpty()) Text(value, color = Hero.Muted, fontSize = 13.sp, fontFamily = Hero.Mono)
-        icon?.let { Icon(it, null, Modifier.size(16.dp), tint = Hero.Muted) }
-    }
-}
-
 /** 设置页“中继服务器”下面那一行：自己加了几个、有没有官方保底，点进中继页 */
 private fun relaySummary(pool: MobileRelayPool?): String {
     if (pool == null) return t("中继服务器")
@@ -401,8 +380,4 @@ private fun relaySummary(pool: MobileRelayPool?): String {
         pool.includeOfficial -> t("{{count}} 个自己的中继，官方中继保底", "count" to own)
         else -> t("{{count}} 个自己的中继", "count" to own)
     }
-}
-
-private fun open(context: Context, url: String) {
-    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
