@@ -61,6 +61,8 @@ function BuildCards({ build, platform, only }: { build: Build; platform: Platfor
                     <a
                       key={s.suffix}
                       href={build.files.get(s.suffix)}
+                      // 去别的网站的（TestFlight、联想应用商店）在新标签页打开
+                      {...(build.files.get(s.suffix)?.startsWith("http") && LINK_SPECS.has(s.suffix) ? { target: "_blank", rel: "noopener" } : {})}
                       className={cn(
                         "inline-flex items-center gap-1.5 rounded-full border border-border px-3.5 py-1.5 text-sm transition-colors hover:bg-accent",
                         rec && "border-transparent bg-foreground text-background hover:bg-foreground/85",

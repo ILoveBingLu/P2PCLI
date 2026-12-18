@@ -8,8 +8,11 @@ const TESTFLIGHT_URL = "https://testflight.apple.com/join/USFdXGGn";
 /** 鸿蒙 5.0 起的原生版没上架，按文档自己用电脑构建安装 */
 const HARMONY = "harmony";
 const HARMONY_URL = "/docs?doc=harmony";
+/** 联想应用商店里的 Windows 版（只有正式版；商店里的版本可能落后，装好后软件自己会更新到最新） */
+const LENOVO = "lenovo";
+const LENOVO_URL = "https://lestore.lenovo.com/detail/L123467";
 /** 不是下载文件、是去别处的链接（按钮换成箭头图标） */
-export const LINK_SPECS = new Set([TESTFLIGHT, HARMONY]);
+export const LINK_SPECS = new Set([TESTFLIGHT, HARMONY, LENOVO]);
 
 /** 一种安装包：文件名最后那段（版本号后面的部分）和怎么叫它 */
 export interface AssetSpec {
@@ -27,6 +30,7 @@ export const ASSET_SPECS: AssetSpec[] = [
   { suffix: "x64-setup.exe", os: "win", zh: "x64", en: "x64", ext: ".exe" },
   { suffix: "arm64-setup.exe", os: "win", zh: "ARM64", en: "ARM64", ext: ".exe" },
   { suffix: "x64-portable.zip", os: "win", zh: "便携版", en: "Portable", ext: ".zip" },
+  { suffix: LENOVO, os: "win", zh: "联想应用商店", en: "Lenovo App Store", ext: "" },
   { suffix: "x64.AppImage", os: "linux", zh: "x64", en: "x64", ext: "AppImage" },
   { suffix: "x64.deb", os: "linux", zh: "x64", en: "x64", ext: ".deb" },
   { suffix: "x64.rpm", os: "linux", zh: "x64", en: "x64", ext: ".rpm" },
@@ -58,6 +62,8 @@ export function buildFromRelease(rel: Release): Build {
   }
   files.set(TESTFLIGHT, TESTFLIGHT_URL);
   files.set(HARMONY, HARMONY_URL);
+  // 商店里只有正式版，测试版那一栏不放
+  if (/^v\d+\.\d+\.\d+$/.test(rel.tag_name)) files.set(LENOVO, LENOVO_URL);
   return {
     version: rel.tag_name.replace(/^canary-v|^v/, ""),
     tag: rel.tag_name,
@@ -71,7 +77,7 @@ export function buildFromRelease(rel: Release): Build {
 export function bakedStable(): Build {
   const files = new Map<string, string>();
   for (const s of ASSET_SPECS) {
-    const link = s.suffix === TESTFLIGHT ? TESTFLIGHT_URL : s.suffix === HARMONY ? HARMONY_URL : null;
+    const link = s.suffix === TESTFLIGHT ? TESTFLIGHT_URL : s.suffix === HARMONY ? HARMONY_URL : s.suffix === LENOVO ? LENOVO_URL : null;
     files.set(s.suffix, link ?? `https://github.com/${REPO}/releases/download/v${BAKED_VERSION}/P2PCLI_${BAKED_VERSION}_${s.suffix}`);
   }
   return { version: BAKED_VERSION, tag: `v${BAKED_VERSION}`, url: `https://github.com/${REPO}/releases/latest`, files };
