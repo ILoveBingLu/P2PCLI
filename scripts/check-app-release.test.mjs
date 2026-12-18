@@ -37,7 +37,7 @@ test("all six desktop architectures are covered without mixing Linux package for
     for (const [kind, ext] of [["appimage", "AppImage"], ["deb", "deb"], ["rpm", "rpm"]])
       assert.equal(artifacts[`linux-${arch}-${kind}`], `P2PCLI_${version}_${fileArch}.${ext}`);
   }
-  // 0.3.1 以后不再出 Windows 32 位包
+  // 0.3.2 起不再出 Windows 32 位包
   assert.equal(artifacts["windows-i686"], undefined);
   assert.ok(!portableArtifacts(version).some((file) => file.includes("_x86-")));
   assert.equal(artifacts["darwin-aarch64"], `P2PCLI_${version}_aarch64.app.tar.gz`);

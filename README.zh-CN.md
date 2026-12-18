@@ -21,7 +21,7 @@
 | 系统 | 安装包 |
 | --- | --- |
 | macOS 15 及以上 | Apple 芯片 `P2PCLI_x.y.z_aarch64.dmg`，Intel 芯片 `P2PCLI_x.y.z_x64.dmg` |
-| Windows 10 及以上 | 大多数电脑 `P2PCLI_x.y.z_x64-setup.exe`，骁龙等 ARM 芯片 `P2PCLI_x.y.z_arm64-setup.exe`（0.3.1 以后不再提供 32 位版） |
+| Windows 10 及以上 | 大多数电脑 `P2PCLI_x.y.z_x64-setup.exe`，骁龙等 ARM 芯片 `P2PCLI_x.y.z_arm64-setup.exe`（0.3.2 起不再提供 32 位版） |
 | Linux（x64 / ARM64） | `.AppImage`、`.deb`、`.rpm`，见 [Linux 桌面支持](docs/linux-desktop.md) |
 
 不知道选哪个：Mac 看 苹果菜单 → 关于本机 的芯片一栏；Windows 看 设置 → 系统 → 系统信息 的系统类型一栏。

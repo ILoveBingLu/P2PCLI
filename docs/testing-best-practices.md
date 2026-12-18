@@ -83,7 +83,7 @@
    - 任何仅桌面使用的结构体字段、Tauri 命令、`Event` 结构与 `use` 导入，必须放在 `#[cfg(desktop)]` 下或为移动端 stub 标注 `#[cfg_attr(mobile, allow(dead_code))]`（`.github/workflows/check.yml` 会在 `aarch64-linux-android` 下开启 `RUSTFLAGS="-D warnings"`，任何未使用警告都会直接打断 PR）。
 
 2. **多平台原生与安装器兼容检查点**
-   - **Windows 2 架构（x64 / ARM64）**：0.3.1 以后不再出 32 位（x86）包，不用再为 i686 做兼容。
+   - **Windows 2 架构（x64 / ARM64）**：0.3.2 起不再出 32 位（x86）包，不用再为 i686 做兼容。
    - **Windows 命名管道服务与 VDD**：
      - 服务端锁定启动时固定的 `active_data_dir`，拒绝通过 IPC 报文篡改目录；使用 `GetNamedPipeClientProcessId` + `QueryFullProcessImageNameW` + `service-ipc.token`（`ensure_service_ipc_token` / `read_service_ipc_token`）联合校验；命名管道同时支撑持久化助手与轮询客户端，须允许并发（`MAX_CONCURRENT_PIPE_CLIENTS`）并在客户端遇 `ERROR_PIPE_BUSY` 时通过 `WaitNamedPipeW` 重试。
      - `validate_vdd_settings_xml` 限制体积上限（256 KiB）、拒绝 NUL 与 DTD/实体注入；VDD 驱动与 `nefcon_v1.14.0.zip` 下载后必须经 `Get-FileHash -Algorithm SHA256` 校验，仅导入 `TrustedPublisher`（不污染 `Cert:\LocalMachine\Root`），`pnputil` 只能使用 `/enable-device` 和 `/disable-device`。

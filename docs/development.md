@@ -52,7 +52,7 @@ pnpm run build --bundles appimage,deb,rpm  # Linux 本机架构正式包
 
 ## 发布
 
-发布软件：改好 `app/src-tauri/tauri.conf.json` 的版本号，推一个同版本的 `vX.Y.Z` 标签（标签附带的说明会成为更新说明），GitHub Actions 会同时编译 Mac（Apple 芯片、Intel）、Windows（x64、ARM64）和 Linux（x64、ARM64）六个目标（0.3.1 以后不再出 Windows 32 位）。Linux 各输出 AppImage、DEB、RPM，所有安装包、更新包、签名、`latest.json` 和 `SHA256SUMS` 汇总到发布页（`.github/workflows/app-release.yml`）。Linux 更新按架构及安装格式匹配，DEB/RPM 更新需要管理员授权。改了打包配置可以推 `ci/` 分支，或在 Actions 手动运行“安装包发布”，只编不发，产物在 Artifacts 中；只有推版本标签才发布。普通 `main` 推送不会打包。
+发布软件：改好 `app/src-tauri/tauri.conf.json` 的版本号，推一个同版本的 `vX.Y.Z` 标签（标签附带的说明会成为更新说明），GitHub Actions 会同时编译 Mac（Apple 芯片、Intel）、Windows（x64、ARM64）和 Linux（x64、ARM64）六个目标（0.3.2 起不再出 Windows 32 位）。Linux 各输出 AppImage、DEB、RPM，所有安装包、更新包、签名、`latest.json` 和 `SHA256SUMS` 汇总到发布页（`.github/workflows/app-release.yml`）。Linux 更新按架构及安装格式匹配，DEB/RPM 更新需要管理员授权。改了打包配置可以推 `ci/` 分支，或在 Actions 手动运行“安装包发布”，只编不发，产物在 Artifacts 中；只有推版本标签才发布。普通 `main` 推送不会打包。
 
 Linux 开发依赖、原生 runner 和验收步骤见 [Linux 桌面支持](linux-desktop.md)。dmg 窗口背景和 Windows 安装界面的图在 `app/src-tauri/installer`，Mac 菜单栏图标是 `app/src-tauri/icons/tray.svg`，改了 SVG 在 Mac 上跑 `CHROME=<Chrome 可执行文件> node scripts/render-art.mjs` 重新出图。在线更新包要签名：仓库 Secrets 里放 `TAURI_SIGNING_PRIVATE_KEY`（私钥文件内容，没有密码），公钥写在 `tauri.conf.json` 的 `plugins.updater.pubkey`。私钥丢了，已经装上的软件就收不到更新了。本地打正式包不需要私钥，只有加上 `--config '{"bundle":{"createUpdaterArtifacts":true}}'` 才会生成更新包并要求签名。
 
