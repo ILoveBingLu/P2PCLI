@@ -1468,9 +1468,11 @@ body.tab-dragging * {
   background: var(--terminal);
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);
 }
+/* HeroUI 的 .tabs__tab 是 w-full：不改回 auto，每个导航标签都撑满一整条，后面的“会话”“设置”被挤到看不见的地方 */
 .terminal-nav-tab {
   position: relative;
   flex: none;
+  width: auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;

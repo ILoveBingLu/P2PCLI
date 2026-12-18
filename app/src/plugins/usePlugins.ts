@@ -18,7 +18,9 @@ export function usePlugins(): PluginsState {
   const refresh = useCallback(async () => {
     if (isMobile) return;
     try {
-      setPlugins(await pluginApi.list());
+      // 旧版本后端、预览页的假后端可能回空：当成一个都没装
+      const list = await pluginApi.list();
+      setPlugins(Array.isArray(list) ? list : []);
       setError(null);
     } catch (e) {
       setError(String(e));

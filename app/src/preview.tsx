@@ -927,6 +927,9 @@ mockIPC(
         return previewCollabRequest(args.request, args.target ?? null);
       case "collab_deliveries":
         return collabClone(previewDeliveries);
+      case "plugins_list":
+      case "modules_list":
+        return [];
       case "notify":
         console.info("系统通知", args.title, args.body);
         return null;
