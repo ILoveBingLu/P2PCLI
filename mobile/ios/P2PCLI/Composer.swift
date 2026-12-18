@@ -19,19 +19,20 @@ struct TerminalComposer: View {
     let onSend: () -> Void
 
     @Namespace private var glassNS
+    /// 用独立的 @State + 显式弹性事务驱动空/非空切换，避免 TextField 编辑回调吞掉 SwiftUI 动画与液态玻璃形变
+    @State private var expanded = false
     @State private var pickingPhotos = false
     @State private var pickingFiles = false
     @State private var photos: [PhotosPickerItem] = []
 
     var body: some View {
         let controls = agent?.controls ?? []
-        let hasText = !draft.isEmpty
         let busy = core.uploading[term.key] != nil
         let uploadDisabled = busy || core.conns[term.endpointId] == nil
 
-        GlassGroup(spacing: 8) {
+        GlassGroup(spacing: 12) {
             HStack(alignment: .bottom, spacing: 8) {
-                if hasText {
+                if expanded {
                     plusButton(id: "plusLeading", busy: busy, disabled: uploadDisabled)
                 }
 
@@ -43,16 +44,16 @@ struct TerminalComposer: View {
                         .submitLabel(.send)
                         .onSubmit(onSend)
                         .padding(.leading, 14)
-                        .padding(.trailing, (hasText || !controls.isEmpty) ? 2 : 14)
+                        .padding(.trailing, (expanded || !controls.isEmpty) ? 2 : 14)
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if hasText || !controls.isEmpty {
+                    if expanded || !controls.isEmpty {
                         HStack(spacing: 4) {
                             if !controls.isEmpty {
-                                AgentSettingsButton(term: term, controls: controls, compact: hasText)
+                                AgentSettingsButton(term: term, controls: controls, compact: expanded)
                             }
-                            if hasText {
+                            if expanded {
                                 Button(action: onSend) {
                                     Text(t("发送"))
                                         .font(.system(size: 14, weight: .semibold))
@@ -64,7 +65,7 @@ struct TerminalComposer: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(t("发送"))
-                                .transition(.scale(scale: 0.72).combined(with: .opacity))
+                                .transition(.scale(scale: 0.35, anchor: .trailing).combined(with: .opacity))
                             }
                         }
                         // 外胶囊高 42（圆角 21），内按钮高 32（圆角 16），四周留 5 正好同心圆弧
@@ -76,14 +77,21 @@ struct TerminalComposer: View {
                 .heroGlass(cornerRadius: Self.height / 2)
                 .composerGlassID("field", in: glassNS)
 
-                if !hasText {
+                if !expanded {
                     plusButton(id: "plusTrailing", busy: busy, disabled: uploadDisabled)
                 }
             }
         }
-        .animation(.spring(response: 0.36, dampingFraction: 0.78), value: hasText)
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
+        .onAppear { expanded = !draft.isEmpty }
+        .onChange(of: draft.isEmpty) { _, empty in
+            var tx = Transaction(animation: .bouncy(duration: 0.44, extraBounce: 0.24))
+            tx.disablesAnimations = false
+            withTransaction(tx) {
+                expanded = !empty
+            }
+        }
         // 兼容编码：相册里的 HEIC 导出成 JPEG，对方电脑上的 AI 才认得
         .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: 20,
                       matching: .any(of: [.images, .videos]), preferredItemEncoding: .compatible)
@@ -101,17 +109,17 @@ struct TerminalComposer: View {
     }
 
     private func plusButton(id: String, busy: Bool, disabled: Bool) -> some View {
+        // 玻璃材质与 glassEffectID 必须挂在 Menu 外层，作为 GlassEffectContainer 的直接子视图才能参与液态形变
         uploadMenu(busy: busy, disabled: disabled) {
             Group {
                 if busy { ProgressView().controlSize(.small) } else { Icon("plus", size: 18) }
             }
             .foregroundStyle(Hero.foreground)
             .frame(width: Self.height, height: Self.height)
-            .heroCapsuleGlass(interactive: true)
-            .composerGlassID(id, in: glassNS)
             .contentShape(Circle())
         }
-        .transition(.scale(scale: 0.65).combined(with: .opacity))
+        .heroCapsuleGlass(interactive: true)
+        .composerGlassID(id, in: glassNS)
     }
 
     private func uploadMenu<Label: View>(busy: Bool, disabled: Bool, @ViewBuilder label: () -> Label) -> some View {
@@ -137,6 +145,7 @@ private extension View {
                 .glassEffectTransition(.matchedGeometry)
         } else {
             self
+                .transition(.scale(scale: 0.45).combined(with: .opacity))
         }
     }
 }
