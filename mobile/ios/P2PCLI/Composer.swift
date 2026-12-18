@@ -3,10 +3,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// 终端多功能输入栏（参考微信 / iOS 26 液态玻璃变形输入栏）：
-/// - 空输入时：左侧是胶囊形液态玻璃输入框（跑 AI 时右侧内嵌模型/思考/权限胶囊），右边独立一颗液态玻璃“+”圆钮（上传照片/文件）
-/// - 输入文字后：右侧“+”圆钮通过 GlassEffectContainer 液态玻璃形变收起，输入框平滑向右展开，
-///   右侧内嵌紧凑的“+”/设置图标与同心圆角的醒目“发送”胶囊；清空或发送后平滑形变回空态
-/// - 相册和文件选择器挂在稳定外层容器上，输入内容切换空/非空时不会打断正在进行的挑选
+/// - 空输入时：布局为「输入框｜加号」（跑 AI 时输入框右侧内嵌模型/思考/权限胶囊），右侧独立一颗液态玻璃“+”圆钮
+/// - 输入文字后：右侧“+”圆钮通过 GlassEffectContainer 液态玻璃形变收进输入框右缘，左侧液态融出独立“+”圆钮，
+///   布局切换为「加号｜输入框」，输入框右侧内嵌同心圆角的醒目“发送”胶囊（AI 模式下保留紧凑设置图标）
+/// - TextField 全程保持同一个视图实例，空/非空切换时不会丢焦点，也不打断中文拼音或语音听写
+/// - 相册和文件选择器挂在稳定外层容器上，切换状态时不会打断正在进行的挑选
 struct TerminalComposer: View {
     static let height: CGFloat = 42
 
@@ -30,6 +31,10 @@ struct TerminalComposer: View {
 
         GlassGroup(spacing: 8) {
             HStack(alignment: .bottom, spacing: 8) {
+                if hasText {
+                    plusButton(id: "plusLeading", busy: busy, disabled: uploadDisabled)
+                }
+
                 HStack(alignment: .bottom, spacing: 4) {
                     TextField(agent.map { t("发给 {{name}}", ["name": $0.name]) } ?? t("输入命令，发送后自动回车"),
                               text: $draft, axis: .vertical)
@@ -44,17 +49,6 @@ struct TerminalComposer: View {
 
                     if hasText || !controls.isEmpty {
                         HStack(spacing: 4) {
-                            if hasText {
-                                uploadMenu(busy: busy, disabled: uploadDisabled) {
-                                    Group {
-                                        if busy { ProgressView().controlSize(.mini) } else { Icon("plus", size: 17) }
-                                    }
-                                    .foregroundStyle(Hero.muted)
-                                    .frame(width: 32, height: 32)
-                                    .contentShape(Circle())
-                                }
-                                .transition(.scale(scale: 0.7).combined(with: .opacity))
-                            }
                             if !controls.isEmpty {
                                 AgentSettingsButton(term: term, controls: controls, compact: hasText)
                             }
@@ -70,7 +64,7 @@ struct TerminalComposer: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(t("发送"))
-                                .transition(.scale(scale: 0.75).combined(with: .opacity))
+                                .transition(.scale(scale: 0.72).combined(with: .opacity))
                             }
                         }
                         // 外胶囊高 42（圆角 21），内按钮高 32（圆角 16），四周留 5 正好同心圆弧
@@ -83,21 +77,11 @@ struct TerminalComposer: View {
                 .composerGlassID("field", in: glassNS)
 
                 if !hasText {
-                    uploadMenu(busy: busy, disabled: uploadDisabled) {
-                        Group {
-                            if busy { ProgressView().controlSize(.small) } else { Icon("plus", size: 18) }
-                        }
-                        .foregroundStyle(Hero.foreground)
-                        .frame(width: Self.height, height: Self.height)
-                        .heroCapsuleGlass(interactive: true)
-                        .contentShape(Circle())
-                    }
-                    .composerGlassID("plus", in: glassNS)
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                    plusButton(id: "plusTrailing", busy: busy, disabled: uploadDisabled)
                 }
             }
         }
-        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: hasText)
+        .animation(.spring(response: 0.36, dampingFraction: 0.78), value: hasText)
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
         // 兼容编码：相册里的 HEIC 导出成 JPEG，对方电脑上的 AI 才认得
@@ -114,6 +98,20 @@ struct TerminalComposer: View {
             case .failure(let error): core.notify(t("上传失败：{{error}}", ["error": errorText(error)]))
             }
         }
+    }
+
+    private func plusButton(id: String, busy: Bool, disabled: Bool) -> some View {
+        uploadMenu(busy: busy, disabled: disabled) {
+            Group {
+                if busy { ProgressView().controlSize(.small) } else { Icon("plus", size: 18) }
+            }
+            .foregroundStyle(Hero.foreground)
+            .frame(width: Self.height, height: Self.height)
+            .heroCapsuleGlass(interactive: true)
+            .composerGlassID(id, in: glassNS)
+            .contentShape(Circle())
+        }
+        .transition(.scale(scale: 0.65).combined(with: .opacity))
     }
 
     private func uploadMenu<Label: View>(busy: Bool, disabled: Bool, @ViewBuilder label: () -> Label) -> some View {
