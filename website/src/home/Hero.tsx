@@ -3,7 +3,6 @@ import { AnimatedShinyText } from "@/components/ui/animated-shiny-text";
 import { MorphingText } from "@/components/ui/morphing-text";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { BorderBeam } from "@/components/ui/border-beam";
-import { Dither } from "@/components/ui/dither";
 import { ShimmerButton } from "@/components/ui/shimmer-button";
 import { AnimatedSpan, Terminal, TypingAnimation } from "@/components/ui/terminal";
 import type { SimpleIcon } from "simple-icons";
@@ -11,6 +10,7 @@ import { siAndroid, siApple, siHarmonyos, siLinux } from "simple-icons";
 import { BrandIcon } from "../components/BrandIcon";
 import windows from "../assets/brands/windows.svg?raw";
 import { RawSvg } from "./Ais";
+import { HeroMap } from "./HeroMap";
 import { T, useLang } from "../lib/lang";
 import type { Build, Platform } from "./downloads";
 
@@ -43,15 +43,8 @@ export function Hero({ stable, platform }: { stable: Build; platform: Platform |
   const heroHref = platform?.asset ? stable.files.get(platform.asset) ?? "#download" : "#download";
   return (
     <section id="top" className="relative isolate overflow-hidden pt-16 pb-24 sm:pt-24 sm:pb-32">
-      {/* 点阵的地平线：太阳从底下升起来，在终端后面；鼠标划过的地方亮一点 */}
-      <Dither
-        pattern="horizon"
-        colors={["var(--brand-blue)", "var(--brand)"]}
-        dotSize={2}
-        intensity={0.8}
-        interactive
-        className="-z-10 [mask-image:linear-gradient(to_bottom,transparent_42%,black_72%)]"
-      />
+      {/* 点阵世界地图：本机连着几台设备，线上有数据在走；越往下越淡，不抢终端 */}
+      <HeroMap className="-z-10 [mask-image:linear-gradient(to_bottom,transparent,black_10%,black_70%,transparent)]" />
       {/* 顶上两团品牌色的光 */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 -top-40 -z-10 flex justify-center blur-3xl">
         <div className="h-72 w-[36rem] rounded-full bg-[radial-gradient(closest-side,color-mix(in_oklab,var(--brand)_45%,transparent),transparent)] opacity-60" />

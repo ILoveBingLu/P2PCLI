@@ -185,9 +185,16 @@ html[lang="en"] .zh { display: none !important; }
   50%, 100% { opacity: 0; }
 }
 
+/* 首屏点阵地图：本机和设备之间的虚线往前流（home/HeroMap.tsx） */
+.hero-map-flow { animation: hero-map-flow 1.2s linear infinite; }
+@keyframes hero-map-flow { to { stroke-dashoffset: -9; } }
+.hero-map-packet { filter: drop-shadow(0 0 3px var(--brand)); }
+
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   .animate-marquee, .animate-marquee-vertical, .animate-shiny-text { animation: none !important; }
+  .hero-map-flow { animation: none; }
+  .hero-map-packet { display: none; }
 }
 
 /* 命令行那段代码里的高亮（home/cli.ts 里的 class） */

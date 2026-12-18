@@ -1,0 +1,156 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { SimpleIcon } from "simple-icons";
+import { siAndroid, siApple, siLinux } from "simple-icons";
+// 和软件首页地图同一份点阵：全球 0.25 度一格，按行游程编码（scripts/gen-map-dots.py 生成）
+import dots from "../../../app/src/components/deviceMapDots.json";
+import windows from "../assets/brands/windows.svg?raw";
+import { BrandIcon } from "../components/BrandIcon";
+import { cn } from "@/lib/utils";
+import { useLang } from "../lib/lang";
+import { RawSvg } from "./Ais";
+
+const GRID = dots.land;
+const STEP_DEG = (GRID.east - GRID.west) / GRID.cols;
+/** 点和点隔多少像素 */
+const DOT_GAP_PX = 11;
+
+const merc = (lat: number) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
+const toGrid = (lat: number, lng: number) => ({
+  x: (lng - GRID.west) / STEP_DEG,
+  y: (merc(GRID.north) - merc(lat)) / ((STEP_DEG * Math.PI) / 180),
+});
+
+let landCache: Uint8Array | null = null;
+function land() {
+  if (!landCache) {
+    landCache = new Uint8Array(GRID.cols * GRID.rows);
+    GRID.runs.forEach((row, r) => {
+      for (let i = 0; i < row.length; i += 2) landCache!.fill(1, r * GRID.cols + row[i], r * GRID.cols + row[i] + row[i + 1]);
+    });
+  }
+  return landCache;
+}
+
+type Os = "mac" | "windows" | "linux" | "android";
+interface Device {
+  id: string;
+  name: [string, string];
+  os: Os;
+  lat: number;
+  lng: number;
+  kind: "self" | "online" | "offline";
+  /** 名字放在点的哪一边 */
+  side: "left" | "right";
+}
+
+/** 演示用的几台设备，都放在大标题两边（东亚、东南亚、澳洲、北美西岸），不压字：
+    本机在上海，连着北京、深圳、新加坡、悉尼和旧金山；西雅图那台离线 */
+const DEVICES: Device[] = [
+  { id: "self", name: ["这台电脑", "This computer"], os: "mac", lat: 31.2, lng: 121.5, kind: "self", side: "right" },
+  { id: "mini", name: ["工作室 Mac mini", "Studio Mac mini"], os: "mac", lat: 39.9, lng: 116.4, kind: "online", side: "right" },
+  { id: "pc", name: ["办公室 PC", "Office PC"], os: "windows", lat: 22.5, lng: 114.1, kind: "online", side: "right" },
+  { id: "sg", name: ["新加坡服务器", "Singapore server"], os: "linux", lat: 1.35, lng: 103.8, kind: "online", side: "right" },
+  { id: "sydney", name: ["安卓手机", "Android phone"], os: "android", lat: -33.9, lng: 151.2, kind: "online", side: "left" },
+  { id: "sf", name: ["出差的 MacBook", "Travel MacBook"], os: "mac", lat: 37.8, lng: -122.4, kind: "online", side: "left" },
+  { id: "seattle", name: ["家里的 Linux", "Home Linux box"], os: "linux", lat: 47.6, lng: -122.3, kind: "offline", side: "left" },
+];
+
+const ICONS: Record<Exclude<Os, "windows">, SimpleIcon> = { mac: siApple, linux: siLinux, android: siAndroid };
+
+/** 首屏背景：整张点阵世界地图铺满宽度，本机和几台设备之间有线在流动 */
+export function HeroMap({ className }: { className?: string }) {
+  const zh = useLang() === "zh-CN";
+  const ref = useRef<HTMLDivElement>(null);
+  // 服务端渲染时按一块常见的屏幕宽度先画出来
+  const [width, setWidth] = useState(1440);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => {
+      if (e.contentRect.width > 0) setWidth(Math.round(e.contentRect.width));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const step = Math.max(4, Math.round((DOT_GAP_PX * GRID.cols) / width));
+  const path = useMemo(() => {
+    const l = land();
+    const parts: string[] = [];
+    const half = Math.floor(step / 2);
+    for (let r = 0; r + half < GRID.rows; r += step)
+      for (let c = 0; c + half < GRID.cols; c += step)
+        if (l[(r + half) * GRID.cols + c + half]) parts.push(`M${c + step / 2} ${r + step / 2}h0`);
+    return parts.join("");
+  }, [step]);
+
+  const pins = DEVICES.map((d) => {
+    const { x, y } = toGrid(d.lat, d.lng);
+    return { ...d, x, y, left: x / GRID.cols, top: y / GRID.rows };
+  });
+  const self = pins[0];
+  const arc = (x1: number, y1: number, x2: number, y2: number) => {
+    const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+    // 往上拱的弧线，远的拱得高一点
+    const bend = Math.min(len * 0.2, 120);
+    const [mx, my] = [(x1 + x2) / 2, (y1 + y2) / 2];
+    const sign = x2 < x1 ? 1 : -1;
+    return { d: `M${x1} ${y1}Q${mx + sign * ((y2 - y1) / len) * bend} ${my - sign * ((x2 - x1) / len) * bend} ${x2} ${y2}`, dur: 1.6 + len / 300 };
+  };
+  const links = pins.filter((p) => p.kind === "online").flatMap((p) =>
+    // 离得比半个地球还远的走太平洋：从右边出去，再从左边进来，不横穿大标题
+    Math.abs(p.x - self.x) > GRID.cols / 2
+      ? [
+        { id: `${p.id}-a`, ...arc(self.x, self.y, p.x + GRID.cols, p.y) },
+        { id: `${p.id}-b`, ...arc(self.x - GRID.cols, self.y, p.x, p.y) },
+      ]
+      : [{ id: p.id, ...arc(self.x, self.y, p.x, p.y) }],
+  );
+
+  return (
+    <div ref={ref} aria-hidden="true" style={{ aspectRatio: `${GRID.cols} / ${GRID.rows}` }}
+      className={cn("pointer-events-none absolute inset-x-0 top-0 overflow-hidden", className)}>
+      <svg className="absolute inset-0 size-full" viewBox={`0 0 ${GRID.cols} ${GRID.rows}`} preserveAspectRatio="none">
+        <path d={path} fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth={step * 0.42}
+          className="text-foreground/[0.13]" />
+        {links.map((l) => (
+          <g key={l.id}>
+            <path d={l.d} fill="none" stroke="var(--brand)" strokeOpacity={0.55} strokeWidth={1.4} strokeLinecap="round"
+              strokeDasharray="4 5" vectorEffect="non-scaling-stroke" className="hero-map-flow" />
+            {/* 顺着线跑的一个亮点：数据在走 */}
+            <circle r={step * 0.35} fill="var(--brand)" className="hero-map-packet">
+              <animateMotion dur={`${l.dur}s`} repeatCount="indefinite" path={l.d} keyPoints="0;1" keyTimes="0;1" calcMode="linear" />
+            </circle>
+          </g>
+        ))}
+      </svg>
+      {pins.map((p) => (
+        <span
+          key={p.id}
+          className={cn("absolute flex items-center gap-1.5", p.side === "left" ? "flex-row-reverse -translate-x-[calc(100%-6px)]" : "-translate-x-1.5", "-translate-y-1/2")}
+          style={{ left: `${p.left * 100}%`, top: `${p.top * 100}%` }}
+        >
+          <span
+            className={cn(
+              "size-3 flex-none rounded-full border-2 border-background",
+              p.kind === "self" && "bg-brand shadow-[0_0_0_4px_color-mix(in_oklab,var(--brand)_30%,transparent)]",
+              p.kind === "online" && "bg-emerald-400 shadow-[0_0_10px_var(--color-emerald-400)]",
+              p.kind === "offline" && "bg-slate-400",
+            )}
+          />
+          <span
+            className={cn(
+              "hidden items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card/75 px-2 py-0.5 text-xs backdrop-blur xl:inline-flex",
+              p.kind === "offline" ? "text-muted-foreground" : "text-foreground/85",
+            )}
+          >
+            {p.os === "windows"
+              ? <RawSvg svg={windows} className="size-3 [&_path]:fill-current" />
+              : <BrandIcon icon={ICONS[p.os]} mono className="size-3" />}
+            {zh ? p.name[0] : p.name[1]}
+          </span>
+        </span>
+      ))}
+    </div>
+  );
+}
