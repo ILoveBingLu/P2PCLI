@@ -2912,5 +2912,6 @@
   "跑命令": "Run commands",
   "截屏": "Take screenshots",
   "读出设备名单和中继设置": "Read device list and relay settings",
-  "导入设备名单和中继设置": "Import device list and relay settings"
+  "导入设备名单和中继设置": "Import device list and relay settings",
+  "打开终端": "Open terminal"
 }

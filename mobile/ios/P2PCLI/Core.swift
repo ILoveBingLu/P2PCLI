@@ -352,6 +352,13 @@ final class Core {
         scanning = true
     }
 
+    /// 打开输入设备码面板；扫码页开着时先关掉
+    func openConnect() {
+        guard connecting == nil else { return }
+        scanning = false
+        prompt = ConnectPrompt()
+    }
+
     /// 扫码页里点“输入设备码”：换成连接面板
     func scanToManual() {
         scanning = false
@@ -538,17 +545,30 @@ final class Core {
         }
     }
 
-    /// 响应小组件、控制中心、通知、实时活动发起的跳转：App 未就绪或设备未连上时先记着，连上后自动直达
+    /// 响应小组件、控制中心、长按图标快捷方式、通知、实时活动发起的跳转：App 未就绪或设备未连上时先记着，连上后自动直达
     func handleRoute(_ route: WidgetRoute) {
         guard p2p != nil else {
             pendingRoute = route
             return
         }
+        // 正全屏看着远程画面时，跳去别的动作先把全屏关掉，免得把新页面盖住
+        if let activeScreen = screen {
+            if case .screen(let eid) = route, resolveEndpoint(eid) == activeScreen.endpointId {
+                return
+            }
+            closeScreen()
+        }
         // 从外面跳进来要看设备、会话：停在设置标签时先回设备标签
-        if tab == .settings, route != .scan { tab = .devices }
+        if tab == .settings, route != .scan, route != .connect, route != .sessions { tab = .devices }
         switch route {
         case .scan:
             openScan()
+        case .connect:
+            openConnect()
+        case .sessions:
+            scanning = false
+            prompt = nil
+            selectTab(.sessions)
         case .device(let eid):
             if conns[eid] != nil {
                 selection = .device(eid)
@@ -627,7 +647,7 @@ final class Core {
             return eid == endpointId
         case .device(let eid):
             return eid == endpointId
-        case .scan:
+        case .scan, .connect, .sessions:
             return false
         }
     }
@@ -733,6 +753,7 @@ final class Core {
         if WidgetStore.saveSnapshot(snap) {
             WidgetCenter.shared.reloadAllTimelines()
         }
+        QuickActions.sync(devices: widgetDevices, totalSessions: widgetSessions.count, waitingAgents: waitingAgentCount)
     }
 
     /// 现在屏幕上那个终端的会话：前台收到它的通知就不再弹横幅

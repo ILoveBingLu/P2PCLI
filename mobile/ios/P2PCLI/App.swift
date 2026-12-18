@@ -37,6 +37,7 @@ struct P2PCLIApp: App {
 /// - 界面方向：平时按 Info.plist（iPhone 竖屏、横屏都行，iPad 四个方向）；
 ///   远程画面点“旋转屏幕”时临时锁到横屏，SwiftUI 没有别的地方能告诉系统“现在只许横屏”
 /// - 推送：系统给的推送标识；点了通知打开那个会话（通知的 thread-id 是会话编号）
+/// - 长按图标快捷方式：经 SceneDelegate 接住冷启动与后台唤起的 UIApplicationShortcutItem
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     /// 临时锁定的方向；nil 是没锁，按平时的来
     @MainActor static var orientationLock: UIInterfaceOrientationMask?
@@ -51,6 +52,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         UNUserNotificationCenter.current().delegate = self
         MainActor.assumeIsolated { Push.shared.launched() }
         return true
+    }
+
+    func application(_ application: UIApplication,
+                     configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -79,6 +88,22 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             MainActor.assumeIsolated { Core.shared.openSession(endpointId: nil, sessionId: thread) }
             completionHandler()
         }
+    }
+}
+
+/// 接住主屏幕长按 App 图标的快捷方式（冷启动走 willConnectTo，后台切回走 performActionFor）
+final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        if let item = connectionOptions.shortcutItem {
+            MainActor.assumeIsolated { _ = QuickActions.handle(item) }
+        }
+    }
+
+    func windowScene(_ windowScene: UIWindowScene,
+                     performActionFor shortcutItem: UIApplicationShortcutItem,
+                     completionHandler: @escaping (Bool) -> Void) {
+        let ok = MainActor.assumeIsolated { QuickActions.handle(shortcutItem) }
+        completionHandler(ok)
     }
 }
 

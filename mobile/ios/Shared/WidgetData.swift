@@ -153,7 +153,7 @@ struct WidgetSession: Codable, Equatable, Identifiable, Hashable {
     var id: String { "\(endpointId)|\(sessionId)" }
 }
 
-/// 小组件、实时活动、控制中心回跳主 App 的统一路由：p2pcli://<action>?...
+/// 小组件、实时活动、控制中心、长按图标快捷方式回跳主 App 的统一路由：p2pcli://<action>?...
 enum WidgetRoute: Codable, Equatable {
     /// 打开指定会话的终端（兼容灵动岛和锁屏实时活动）
     case session(endpointId: String?, sessionId: String)
@@ -167,6 +167,10 @@ enum WidgetRoute: Codable, Equatable {
     case device(endpointId: String)
     /// 打开扫码连接
     case scan
+    /// 打开输入设备码面板
+    case connect
+    /// 切换到跨设备会话页
+    case sessions
 
     var url: URL {
         var c = URLComponents()
@@ -199,6 +203,10 @@ enum WidgetRoute: Codable, Equatable {
             c.queryItems = [URLQueryItem(name: "endpoint", value: endpointId)]
         case .scan:
             c.host = "scan"
+        case .connect:
+            c.host = "connect"
+        case .sessions:
+            c.host = "sessions"
         }
         return c.url ?? URL(string: "p2pcli://scan")!
     }
@@ -223,6 +231,10 @@ enum WidgetRoute: Codable, Equatable {
             return .device(endpointId: endpoint)
         case "scan":
             return .scan
+        case "connect":
+            return .connect
+        case "sessions":
+            return .sessions
         default:
             return nil
         }
