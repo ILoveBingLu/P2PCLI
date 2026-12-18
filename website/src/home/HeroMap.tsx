@@ -63,9 +63,21 @@ const DEVICES: Device[] = [
   { id: "saopaulo", name: ["圣保罗", "São Paulo"], os: "linux", lat: -23.5, lng: -46.6, kind: "online" },
 ];
 
+/** 设备之间怎么连：是一张网，不是一台连所有。近的互相连，再加几条跨洋、跨洲的线 */
+const EDGES: [string, string][] = [
+  // 东亚、东南亚、澳洲
+  ["self", "mini"], ["self", "pc"], ["mini", "pc"], ["pc", "sg"], ["sg", "sydney"], ["self", "sydney"],
+  // 欧洲、中东、非洲
+  ["london", "berlin"], ["berlin", "dubai"], ["london", "nairobi"], ["dubai", "nairobi"], ["nairobi", "capetown"],
+  // 南美
+  ["saopaulo", "capetown"], ["saopaulo", "london"],
+  // 跨洲：亚欧、中东到东南亚、太平洋、大西洋
+  ["mini", "berlin"], ["dubai", "sg"], ["self", "sf"], ["sf", "london"], ["sf", "saopaulo"],
+];
+
 const ICONS: Record<Exclude<Os, "windows">, SimpleIcon> = { mac: siApple, linux: siLinux, android: siAndroid };
 
-/** 首屏背景：整张点阵世界地图铺满宽度，本机和几台设备之间有线在流动 */
+/** 首屏背景：整张点阵世界地图铺满宽度，各地的设备连成一张网，线上数据来回走 */
 export function HeroMap({ className }: { className?: string }) {
   const zh = useLang() === "zh-CN";
   const ref = useRef<HTMLDivElement>(null);
@@ -96,7 +108,7 @@ export function HeroMap({ className }: { className?: string }) {
     const { x, y } = toGrid(d.lat, d.lng);
     return { ...d, x, y, left: x / GRID.cols, top: y / GRID.rows };
   });
-  const self = pins[0];
+  const byId = new Map(pins.map((p) => [p.id, p]));
   const arc = (x1: number, y1: number, x2: number, y2: number) => {
     const len = Math.hypot(x2 - x1, y2 - y1) || 1;
     // 往上拱的弧线，远的拱得高一点
@@ -105,15 +117,20 @@ export function HeroMap({ className }: { className?: string }) {
     const sign = x2 < x1 ? 1 : -1;
     return { d: `M${x1} ${y1}Q${mx + sign * ((y2 - y1) / len) * bend} ${my - sign * ((x2 - x1) / len) * bend} ${x2} ${y2}`, dur: 1.6 + len / 300 };
   };
-  const links = pins.filter((p) => p.kind === "online").flatMap((p) =>
-    // 离得比半个地球还远的走太平洋：从右边出去，再从左边进来，不横穿大标题
-    Math.abs(p.x - self.x) > GRID.cols / 2
-      ? [
-        { id: `${p.id}-a`, faint: !p.side, ...arc(self.x, self.y, p.x + GRID.cols, p.y) },
-        { id: `${p.id}-b`, faint: !p.side, ...arc(self.x - GRID.cols, self.y, p.x, p.y) },
-      ]
-      : [{ id: p.id, faint: !p.side, ...arc(self.x, self.y, p.x, p.y) }],
-  );
+  const links = EDGES.flatMap(([from, to], i) => {
+    const [a, b] = [byId.get(from)!, byId.get(to)!];
+    // 两头有一台在文字后面（不写名字）的线淡一点
+    const faint = !a.side || !b.side;
+    // 隔了大半个地球的走另一边：从一边出去、另一边进来，不横穿大标题
+    if (Math.abs(a.x - b.x) > GRID.cols / 2) {
+      const shift = a.x > b.x ? GRID.cols : -GRID.cols;
+      return [
+        { id: `${i}-a`, faint, ...arc(a.x, a.y, b.x + shift, b.y) },
+        { id: `${i}-b`, faint, ...arc(a.x - shift, a.y, b.x, b.y) },
+      ];
+    }
+    return [{ id: String(i), faint, ...arc(a.x, a.y, b.x, b.y) }];
+  });
 
   return (
     <div ref={ref} aria-hidden="true" style={{ aspectRatio: `${GRID.cols} / ${GRID.rows}` }}
@@ -125,10 +142,14 @@ export function HeroMap({ className }: { className?: string }) {
           <g key={l.id}>
             <path d={l.d} fill="none" stroke="var(--brand)" strokeOpacity={l.faint ? 0.3 : 0.55} strokeWidth={l.faint ? 1 : 1.4} strokeLinecap="round"
               strokeDasharray="4 5" vectorEffect="non-scaling-stroke" className="hero-map-flow" />
-            {/* 顺着线跑的一个亮点：数据在走 */}
-            <circle r={step * (l.faint ? 0.25 : 0.35)} fill="var(--brand)" fillOpacity={l.faint ? 0.7 : 1} className="hero-map-packet">
-              <animateMotion dur={`${l.dur}s`} repeatCount="indefinite" path={l.d} keyPoints="0;1" keyTimes="0;1" calcMode="linear" />
-            </circle>
+            {/* 每条线上两个亮点，一来一回：两头互相在传 */}
+            {(["0;1", "1;0"] as const).map((dir, k) => (
+              <circle key={dir} r={step * (l.faint ? 0.25 : 0.35)} fill={k ? "var(--brand-blue)" : "var(--brand)"}
+                fillOpacity={l.faint ? 0.7 : 1} className="hero-map-packet">
+                <animateMotion dur={`${l.dur}s`} begin={`${-(l.dur * k) / 2}s`} repeatCount="indefinite" path={l.d}
+                  keyPoints={dir} keyTimes="0;1" calcMode="linear" />
+              </circle>
+            ))}
           </g>
         ))}
       </svg>
