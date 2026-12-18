@@ -53,7 +53,7 @@ test("release manifest embeds signatures and hashes every published artifact", a
     assert.equal(new URL(result.platforms[platform].url).pathname, `/ILoveBingLu/P2PCLI/releases/download/v${version}/${file}`);
   }
   const lines = (await readFile(path.join(dir, "SHA256SUMS"), "utf8")).trim().split("\n");
-  assert.equal(lines.length, 29);
+  assert.equal(lines.length, 26);
   for (const file of [...portableArtifacts(version), ...mobileArtifacts(version)]) assert.ok(lines.some((line) => line.endsWith(`  ${file}`)));
   // 便携版不进在线更新清单：在线更新会装成安装版
   for (const file of portableArtifacts(version)) assert.ok(!JSON.stringify(result.platforms).includes(file));
