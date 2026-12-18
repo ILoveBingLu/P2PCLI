@@ -113,7 +113,8 @@ export function Hero({ stable, platform }: { stable: Build; platform: Platform |
           </p>
         </BlurFade>
 
-        <BlurFade delay={0.45} className="mt-16 w-full max-w-3xl">
+        {/* 终端往下放到地图南半球那几台设备下面，不挡地图；宽屏地图更高，跟着多往下一点，但不出首屏 */}
+        <BlurFade delay={0.45} className="mt-[max(4rem,calc(46vw-33rem))] w-full max-w-3xl">
           <HeroTerminal />
         </BlurFade>
       </div>
