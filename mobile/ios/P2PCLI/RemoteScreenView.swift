@@ -18,7 +18,7 @@ struct RemoteScreenView: View {
                 if showPads {
                     InputPads(screen: screen)
                 }
-                if screen.keyboardUp {
+                if screen.keyboardUp && screen.canInput {
                     ScreenKeyBar(screen: screen)
                 } else if screen.toolbarCollapsed {
                     HStack {
@@ -60,14 +60,35 @@ struct RemoteScreenView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+        .onAppear {
+            // 进远控前先把底下页面（比如终端）可能还留着的键盘焦点清掉，免得转屏时误触发键盘通知
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            screen.keyboardUp = false
+        }
+        .onChange(of: showPanel) { _, open in
+            if open { screen.canvas.hideKeyboard() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+            guard screen.canInput, screen.canvas.isKeyboardActive, Self.keyboardVisible(in: note, canvas: screen.canvas) else { return }
             screen.keyboardUp = true
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             screen.keyboardUp = false
         }
         // 离开远程画面（包括对方断开后点关闭）：方向恢复成 App 平时的设置
-        .onDisappear { screen.restoreOrientation() }
+        .onDisappear {
+            screen.canvas.hideKeyboard()
+            screen.restoreOrientation()
+        }
+    }
+
+    /// 键盘结束位置确实落在当前窗口内且高度大于 0 才算可见，过滤转屏或系统过渡期发的空键盘通知
+    private static func keyboardVisible(in note: Notification, canvas: ScreenCanvas) -> Bool {
+        guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              end.height > 0 else { return false }
+        guard let window = canvas.window else { return true }
+        let local = window.convert(end, from: nil)
+        return window.bounds.intersection(local).height > 0
     }
 
     private var live: Bool { screen.phase == .live && screen.hasVideo }

@@ -168,6 +168,7 @@ final class RemoteScreen: Identifiable {
 
     /// 横着就转回竖屏（放开方向锁，之后手机怎么拿跟着怎么转），竖着就锁到横屏
     func toggleRotation() {
+        canvas.hideKeyboard()
         if Orientation.isLandscape {
             forcedLandscape = false
             Orientation.set(lock: nil, rotateTo: .portrait)
@@ -947,11 +948,22 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
 
     // MARK: 键盘
 
+    /// 只有主动点了工具栏里的“键盘”且输入框确实拿着焦点时，才算远控键盘已弹起
+    var isKeyboardActive: Bool { keyCatcher.wantsKeyboard && keyCatcher.isFirstResponder }
+
     func showKeyboard() {
+        keyCatcher.wantsKeyboard = true
         if !keyCatcher.isFirstResponder { keyCatcher.reset() }
-        keyCatcher.becomeFirstResponder()
+        if !keyCatcher.becomeFirstResponder() {
+            keyCatcher.wantsKeyboard = false
+        }
     }
-    func hideKeyboard() { keyCatcher.resignFirstResponder() }
+
+    func hideKeyboard() {
+        keyCatcher.wantsKeyboard = false
+        keyCatcher.resignFirstResponder()
+        screen?.keyboardUp = false
+    }
 }
 
 /// 藏起来的输入框：系统键盘（包括中文输入法、语音听写）打的字从这里拿。
@@ -959,10 +971,16 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
 /// 而是保留框里的文字、和上次已发给被控端的 synced 做增量对比，只发差异（退格 + 新字），收起键盘时再清空
 final class KeyCatcher: UITextField, UITextFieldDelegate {
     weak var canvas: ScreenCanvas?
+    /// 只有用户主动点开“键盘”才允许成为第一响应者，避免转屏或关闭面板时被系统焦点拉起
+    var wantsKeyboard = false
     /// 已经同步发给被控端的文字；和框里当前已确认的文字做差，算出退格和新增
     private var synced = ""
     /// 正在清空本地缓冲区，忽略回调免得当成用户删除
     private var resetting = false
+
+    override var canBecomeFirstResponder: Bool {
+        wantsKeyboard && super.canBecomeFirstResponder
+    }
 
     override init(frame: CGRect) {
         super.init(frame: CGRect(x: -1000, y: -1000, width: 10, height: 10))
@@ -997,8 +1015,10 @@ final class KeyCatcher: UITextField, UITextFieldDelegate {
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
+        wantsKeyboard = false
         sync()
         reset()
+        MainActor.assumeIsolated { canvas?.screen?.keyboardUp = false }
     }
 
     /// 把框里已确认的文字同步给被控端：算出和 synced 的最长公共前缀，先补退格再发新字
