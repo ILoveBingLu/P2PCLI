@@ -281,7 +281,7 @@ fun TerminalScreen(core: Core, key: Int) {
                     // 文字变多行时按钮留在右下角，文字不会压到它底下
                     val controls = agent?.controls.orEmpty()
                     if (agent != null && controls.isNotEmpty()) {
-                        AgentControlsButton(core, term, agent.name, controls, Modifier.padding(end = 8.dp, bottom = 8.dp))
+                        AgentControlsButton(core, term, agent.kind, agent.name, controls, Modifier.padding(end = 8.dp, bottom = 8.dp))
                     }
                 }
                 Box(

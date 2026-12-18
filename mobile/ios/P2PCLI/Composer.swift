@@ -51,7 +51,7 @@ struct TerminalComposer: View {
                     if expanded || !controls.isEmpty {
                         HStack(spacing: 4) {
                             if !controls.isEmpty {
-                                AgentSettingsButton(term: term, controls: controls, compact: expanded)
+                                AgentSettingsButton(term: term, agentKind: agent?.kind ?? "", controls: controls, compact: expanded)
                             }
                             if expanded {
                                 Button(action: onSend) {
@@ -151,11 +151,12 @@ private extension View {
 }
 
 /// 输入框里右下角的小按钮：模型、思考强度、权限合成一个，
-/// 空输入时显示滑杆图标加当前模型；输入文字时收成紧凑图标给输入框腾出空间。
+/// 空输入时显示当前 AI 图标加当前模型；输入文字时收成紧凑图标给输入框腾出空间。
 /// 点开一个菜单，每项一节：有选项的直接勾选切换；没选项的打开 AI 自己的选择框；现在切不了的变灰，节尾说原因
 struct AgentSettingsButton: View {
     @Environment(Core.self) private var core
     let term: RemoteTerminal
+    let agentKind: String
     let controls: [AgentControlView]
     var compact = false
     /// 正在切哪一项（model、effort、mode）：按钮转圈，切完之前菜单里都不让点
@@ -171,7 +172,7 @@ struct AgentSettingsButton: View {
                         if switching != nil {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Icon("sliders-horizontal", size: 15).foregroundStyle(Hero.muted)
+                            AgentIcon(kind: agentKind, size: 17)
                         }
                     }
                     .frame(width: 32, height: 32)
@@ -181,7 +182,7 @@ struct AgentSettingsButton: View {
                         if switching != nil {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Icon("sliders-horizontal", size: 14).foregroundStyle(Hero.muted)
+                            AgentIcon(kind: agentKind, size: 15)
                         }
                         Text(summary).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
                     }

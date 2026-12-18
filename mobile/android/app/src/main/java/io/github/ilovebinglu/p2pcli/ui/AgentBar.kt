@@ -135,12 +135,19 @@ fun AgentBar(core: Core, term: RemoteTerminal, session: SessionView?, onPickDir:
 }
 
 /**
- * 正在跑的 AI 能切的模型、思考强度、权限：合成输入框里右下角的一个小按钮，滑杆图标加一个简短的当前值（优先显示模型）。
+ * 正在跑的 AI 能切的模型、思考强度、权限：合成输入框里右下角的一个小按钮，当前 AI 图标加一个简短的当前值（优先显示模型）。
  * 点开是一个面板，一项一段：有选项的直接选（和桌面的菜单一样，段底下一行说明切了影响到哪儿）；没有选项的那一行打开 AI 自己的选择框。
  * 现在切不了的那段变灰、写出原因，点了也说原因；正在切的时候按钮转圈，切完之前都不让点
  */
 @Composable
-fun AgentControlsButton(core: Core, term: RemoteTerminal, agentName: String, controls: List<AgentControlView>, modifier: Modifier = Modifier) {
+fun AgentControlsButton(
+    core: Core,
+    term: RemoteTerminal,
+    agentKind: String,
+    agentName: String,
+    controls: List<AgentControlView>,
+    modifier: Modifier = Modifier,
+) {
     val switching by core.switching.collectAsStateWithLifecycle()
     var open by remember { mutableStateOf(false) }
     if (controls.isEmpty()) {
@@ -160,7 +167,7 @@ fun AgentControlsButton(core: Core, term: RemoteTerminal, agentName: String, con
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        if (spinning) Spinner(14.dp, Hero.Accent) else Icon(Lucide.SlidersHorizontal, null, Modifier.size(14.dp), tint = Hero.Muted)
+        if (spinning) Spinner(14.dp, Hero.Accent) else AgentIcon(agentKind, 15.dp)
         Text(tr(summary), color = Hero.Foreground, fontSize = 12.sp, maxLines = 1,
             overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 90.dp))
     }

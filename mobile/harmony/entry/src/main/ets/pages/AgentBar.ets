@@ -228,7 +228,7 @@ export struct AgentSettings {
         if (this.term.switching !== null) {
           LoadingProgress().width(14).height(14).color(Hero.accent)
         } else {
-          Image($r('app.media.lucide_sliders_horizontal')).width(14).height(14)
+          Image(agentIcon(this.agent.kind)).width(15).height(15)
         }
         Text(this.summary()).fontSize(12).fontColor(Hero.foreground).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 90 })
