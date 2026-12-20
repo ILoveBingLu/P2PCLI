@@ -1,0 +1,4 @@
+# 只上传构建好的 dist/，源码不传
+/*
+!/dist
+!/vercel.json

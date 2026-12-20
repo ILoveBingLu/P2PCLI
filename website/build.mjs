@@ -1,5 +1,5 @@
 // 构建官网：生成文档数据 → 打包前端 → 在 Node 里把首页预渲染成 HTML 塞进 dist/index.html。
-// 仓库根目录跑 `pnpm run build:website`；部署：cd website && npx wrangler deploy（发 dist/）
+// 仓库根目录跑 `pnpm run build:website`；部署：cd website && vercel deploy --prod（只传 dist/，配置在 vercel.json）
 import { execFileSync } from "node:child_process";
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
