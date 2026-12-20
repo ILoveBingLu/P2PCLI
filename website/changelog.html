@@ -46,8 +46,9 @@
       if (dark) document.documentElement.classList.add("dark");
     })();
   </script>
+  <!-- 统计用 async 不用 defer：国内加载它要好几秒，defer 会让页面自己的脚本一直等它 -->
   <script
-    defer
+    async
     src="https://vibefriends.com/telemetry/v1.js"
     data-vc-product-id="cmwxnwh4x002e01pmiogrbq9v"
     data-vc-auth-key="vc_web_O9eKICvSa85DSGQEGiY_F3gHuJJ_PwbVwNqQVEK_u6c"
