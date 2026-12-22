@@ -6,6 +6,7 @@ import XCTest
 /// - P2PCLI_SHOTS：截图放哪个目录；不给就只放进测试结果
 /// - P2PCLI_CODE、P2PCLI_PASSWORD：一台测试主机（p2pcli-dev host）的设备码和配对密码；给了就连上去开终端打字
 /// - P2PCLI_LANG：zh-Hans 或 en
+/// - P2PCLI_SHARE：别人分享的会话链接（p2pcli://share?…），给了就从 App 外面点开它、在里面打字
 final class P2PCLIUITests: XCTestCase {
     private var app: XCUIApplication!
     private var shots: URL?
@@ -122,6 +123,54 @@ final class P2PCLIUITests: XCTestCase {
         }
         sleep(3)
         shot("f6-after")
+    }
+
+    /// 冷启动时点别人分享的会话链接：先确认，再直接进那个会话的终端
+    func testOpenShare() throws {
+        guard let link = ProcessInfo.processInfo.environment["P2PCLI_SHARE"].flatMap(URL.init) else {
+            throw XCTSkip("没给分享链接")
+        }
+        app.open(link)
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 30), "从外面点进来要先确认")
+        shot("s1-confirm")
+        alert.buttons.element(boundBy: alert.buttons.count - 1).tap()
+        let terminal = app.descendants(matching: .any)["terminal"].firstMatch
+        XCTAssertTrue(terminal.waitForExistence(timeout: 40), "没打开分享的会话")
+        sleep(4)
+        allowSystemAlert()
+        shot("s2-terminal")
+        terminal.tap()
+        sleep(1)
+        app.typeText("echo phone-$((6*7))\n")
+        sleep(3)
+        shot("s3-typed")
+        // 那头收到这行字就取消分享
+        sleep(12)
+        shot("s4-revoked")
+    }
+
+    /// 在自己开的会话上打开分享面板，二维码看截图
+    func testShareSheet() throws {
+        app.launch()
+        XCTAssertTrue(tab(2).waitForExistence(timeout: 30))
+        guard openTerminal() != nil else { throw XCTSkip("没给测试主机") }
+        allowSystemAlert()
+        let bar = app.navigationBars.firstMatch
+        bar.buttons.element(boundBy: bar.buttons.count - 1).tap()
+        let share = app.buttons["分享"].firstMatch
+        XCTAssertTrue(share.waitForExistence(timeout: 5), "终端的更多菜单里没有分享")
+        shot("q1-menu")
+        share.tap()
+        XCTAssertTrue(app.buttons["复制链接"].firstMatch.waitForExistence(timeout: 15), "没生成分享链接")
+        sleep(1)
+        shot("q2-sheet")
+    }
+
+    /// 系统弹窗（通知权限之类）挡着时点允许
+    private func allowSystemAlert() {
+        let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+        if alert.waitForExistence(timeout: 2) { alert.buttons.element(boundBy: alert.buttons.count - 1).tap() }
     }
 
     /// 系统标签栏的第几个标签：0 设备、1 会话、2 设置
