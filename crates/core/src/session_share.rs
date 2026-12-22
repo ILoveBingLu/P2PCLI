@@ -25,6 +25,8 @@ pub const INVITE_TTL_SECS: u64 = 10 * 60;
 /// 还没用的链接最多留几条、一台电脑上最多几条授权：防止无限攒下去
 const MAX_INVITES: usize = 64;
 const MAX_GRANTS: usize = 256;
+/// 会话自己退出了（没经过“结束会话”），它的分享过这么久再清掉：刚开机、会话管理器还没起来时别误删
+const GONE_AFTER_SECS: u64 = 24 * 60 * 60;
 
 /// 连接方用分享连上来（Hello 里带着）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -219,6 +221,20 @@ impl ShareStore {
         self.remove(|o, s, _| o == owner && s == session)
     }
 
+    /// 会话已经不在了、授权又是很久以前的：清掉，免得一直留着。alive 是现在还在的（谁开的, 会话编号）
+    pub fn prune(&self, guest: &str, alive: &[(String, String)]) -> Vec<String> {
+        self.prune_at(guest, alive, now_secs())
+    }
+
+    fn prune_at(&self, guest: &str, alive: &[(String, String)], now: u64) -> Vec<String> {
+        let gone: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            let old = |g: &&Grant| g.created_at + GONE_AFTER_SECS < now && !alive.iter().any(|(o, s)| *o == g.owner && *s == g.session);
+            state.grants.iter().filter(|g| g.guest.endpoint_id == guest).filter(old).map(|g| g.id.clone()).collect()
+        };
+        if gone.is_empty() { Vec::new() } else { self.remove(|_, _, id| gone.iter().any(|g| g == id)) }
+    }
+
     fn remove(&self, gone: impl Fn(&str, &str, &str) -> bool) -> Vec<String> {
         let mut state = self.state.lock().unwrap();
         state.invites.retain(|_, i| !gone(&i.owner, &i.session, &i.id));
@@ -300,6 +316,20 @@ mod tests {
         assert_eq!(s.redeem_at(&token, guest("a"), 1001), None);
         assert_eq!(s.redeem_at(&token, guest("c"), expires), None);
         assert_eq!(s.redeem_at("", guest("c"), 1001), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn grants_of_vanished_sessions_are_pruned_after_a_day() {
+        let (s, dir) = store("prune");
+        for session in ["gone", "alive"] {
+            let (_, token, _) = s.invite_at("a", session, 1000).unwrap();
+            s.redeem_at(&token, guest("c"), 1001).unwrap();
+        }
+        let alive = [("a".to_string(), "alive".to_string())];
+        assert!(s.prune_at("c", &alive, 2000).is_empty(), "刚不见的先留着");
+        assert_eq!(s.prune_at("c", &alive, 1002 + GONE_AFTER_SECS), vec!["c".to_string()]);
+        assert!(s.allowed("c", "a", "alive") && !s.allowed("c", "a", "gone"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

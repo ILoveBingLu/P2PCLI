@@ -7,6 +7,7 @@ A peer-to-peer remote terminal. Enter another computer's device code and pairing
 - **Direct connection first**: IPv6 direct, then IPv4 hole punching, then a relay as the fallback. End-to-end encrypted; a relay cannot read the traffic.
 - **Pairs like remote-desktop software**: a 9-digit device code plus a 6-digit pairing password; the right password connects directly. No code is needed on the same local network.
 - **Terminal tabs**: sessions keep running in the background after a disconnect or after the app quits, and you pick them up when you reconnect.
+- **Share a session**: hand one session to your phone or another computer with a QR code, and stop sharing at any time.
 - **Knows the AI in a session**: which AI it is, whether it is working or waiting for you, and a reminder when it needs you. An input box under the terminal sends a whole sentence at once.
 - **Code editor**: edit files on the other computer in place, with completion, go to definition, errors, and a Git panel.
 - **Files, port forwarding, remote control**: drop files into a terminal to send them, forward the other side's dev server to this computer in one click, and view or control its screen with a shared clipboard (text, images and files, any size).

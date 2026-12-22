@@ -826,7 +826,10 @@ impl Host {
                 out.push(s);
             }
         }
-        for (owner, mut s) in self.terminals.list_picked(&self.shares.shared_with(device)).await? {
+        let picked = self.terminals.list_picked(&self.shares.shared_with(device)).await?;
+        let alive: Vec<(String, String)> = picked.iter().map(|(owner, s)| (owner.clone(), s.id.clone())).collect();
+        self.cut_off(self.shares.prune(device, &alive));
+        for (owner, mut s) in picked {
             s.id = format!("{owner}-{}", s.id);
             s.owner = Some(self.session_owner(&owner));
             out.push(s);

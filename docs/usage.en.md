@@ -99,6 +99,19 @@ The right side of the terminal status bar shows the path and latency for this co
 
 To send files or run commands from a terminal, see [The p2pcli command-line tool](cli.en.md).
 
+## Sharing a session with another device
+
+A session you open on computer B from computer A is normally usable only from A. To pick up the same session on another device, such as a phone, right-click the session on A and choose Share. You get a QR code and a link. The other device scans the code, pastes the link in P2PCLI, or opens the link on a phone, and can then use that one session. It does not need to have connected to B before: no device code, no password, and nothing to approve on B.
+
+- The link is valid for 10 minutes and works once. A device that has used it is remembered and can open the session directly later
+- The other device connects straight to B, so A can be off as long as B is on and P2PCLI is running there
+- The other device can use only the shared session. It cannot see your other sessions, open new terminals, transfer files, view the screen, end the session, or share it again
+- The same place lists the devices using the session. Stop sharing disconnects a device right away. You can also do this on B itself
+- Phones using the session are also notified when the AI is waiting for confirmation or has finished
+- The other device can type into the session, and can run commands if the AI exits to the shell. Share only with people you trust
+- When two devices have the session open, the width usually follows the one used most recently
+- All three devices need a version that supports sharing
+
 ## Recognizing the AI in a session
 
 When an ordinary terminal sits at an empty prompt, launch capsules for the AIs installed on the controlled computer float at the bottom. Click one to start it in the current directory. The capsules hide while you type a command or enter another program, and come back at an empty prompt. Detection results are cached. The refresh button next to them detects again. Detection and launch both happen on the controlled side, so both sides need a version that includes the launcher. An unknown custom prompt hides the capsules rather than guessing.
