@@ -195,6 +195,10 @@ pub struct SessionView {
     pub agent: Option<AgentView>,
     /// 用户给这个会话起的备注
     pub remark: Option<String>,
+    /// 别的设备分享给本机的会话：是谁分享的（设备名，可能是空字符串）；自己开的是空
+    pub shared_by: Option<String>,
+    /// 自己开的会话分享给了几台设备
+    pub shared_to: u32,
 }
 
 impl SessionView {
@@ -216,7 +220,46 @@ impl SessionView {
             shell_ready: details.shell_ready,
             agent: s.agent.map(Into::into),
             remark: remark.filter(|r| !r.trim().is_empty()),
+            shared_by: s.owner.map(|o| o.name),
+            shared_to: s.shared,
         }
+    }
+}
+
+/// 新生成的会话分享链接：做成二维码给对方扫，或者复制发过去。只能用一次
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ShareLinkView {
+    /// 分享编号：有人用了以后，session_shares 里同一个编号的那条就有设备名了
+    pub id: String,
+    pub link: String,
+    /// 什么时候失效（秒）
+    pub expires_at: u64,
+}
+
+impl From<p2pcli_core::session_share::ShareLink> for ShareLinkView {
+    fn from(s: p2pcli_core::session_share::ShareLink) -> Self {
+        Self { id: s.id, link: s.link, expires_at: s.expires_at }
+    }
+}
+
+/// 一个会话的一条分享：给了哪台设备，或者还没人用的链接
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SessionShareView {
+    pub id: String,
+    /// 空着是链接还没人用
+    pub guest_name: Option<String>,
+    pub guest_platform: Option<String>,
+    pub created_at: u64,
+    /// 没人用的链接什么时候失效
+    pub expires_at: Option<u64>,
+}
+
+impl From<p2pcli_core::session_share::SessionShare> for SessionShareView {
+    fn from(s: p2pcli_core::session_share::SessionShare) -> Self {
+        let (guest_name, guest_platform) = s.guest.map(|g| (g.name, g.platform)).unzip();
+        Self { id: s.id, guest_name, guest_platform, created_at: s.created_at, expires_at: s.expires_at }
     }
 }
 
@@ -263,6 +306,8 @@ pub struct DeviceView {
     /// 后台探测拿到的会话列表；sessions_live 为假时是上次记住的
     pub sessions: Vec<SessionView>,
     pub sessions_live: bool,
+    /// 只靠别人分享的会话连过它：只有分享来的会话能用，新开终端、传文件、看屏幕都不行
+    pub limited: bool,
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -307,6 +352,10 @@ pub struct Connected {
     /// 按设备码连的才有
     pub code: Option<String>,
     pub path: PathView,
+    /// 只能用分享给本机的会话，别的功能都不行
+    pub limited: bool,
+    /// 刚用分享链接换到的会话：连上以后直接打开它
+    pub shared_session: Option<String>,
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -396,6 +445,8 @@ pub enum RejectReason {
     Locked,
     Version,
     ControllerOnly,
+    /// 会话分享的链接过期、被用过，或者对方取消了分享
+    ShareInvalid,
 }
 
 impl From<RejectCode> for RejectReason {
@@ -408,6 +459,7 @@ impl From<RejectCode> for RejectReason {
             RejectCode::Locked => Self::Locked,
             RejectCode::Version => Self::Version,
             RejectCode::ControllerOnly => Self::ControllerOnly,
+            RejectCode::ShareInvalid => Self::ShareInvalid,
         }
     }
 }

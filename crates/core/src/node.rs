@@ -25,6 +25,7 @@ use crate::proto::RejectCode;
 use crate::relay::{RelayPoolConfig, RelayProbeResult, ScreenRelayPolicy, parse_relay_entry_str, probe_pool_with_http_proxy};
 use crate::rendezvous::{RdvClient, RdvPush, RdvResponse, normalize_code, parse_rdv_server};
 use crate::store::{RecentDevice, RecentStore, now_secs};
+use crate::session_share::ShareJoin;
 use crate::{ALPN_FILE, ALPN_HOP, ALPN_PRESENCE, ALPN_PUNCH, ALPN_TERM, v6};
 
 /// IPv6 直连先跑这么久，还没通就同时走常规流程（中继加打洞），谁先通用谁
@@ -668,6 +669,7 @@ impl Node {
         for d in recent.list() {
             if let Ok(id) = d.endpoint_id.parse::<EndpointId>()
                 && !host.connected.contains(&id)
+                && !recent.is_shared_host(&d.endpoint_id)
                 && let Err(e) = host.connected.add(&id, &d.name, &d.platform)
             {
                 warn!("把连接历史补进连过的设备失败：{e:#}");
@@ -855,7 +857,7 @@ impl Node {
         debug!(?addr, "按设备码查到对方地址");
         let conn = self.dial(Some((rdv, &code)), addr).await?;
         let mut remote = self
-            .with_saved_password(id, password, |pw| client::handshake(conn, &self.me, pw))
+            .with_saved_password(id, password, |auth| client::handshake(conn, &self.me, auth))
             .await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
@@ -885,7 +887,7 @@ impl Node {
         let conn = self.dial(None, addr).await?;
         let given_pw = password.or(ticket.password);
         let mut remote = self
-            .with_saved_password(id, given_pw, |pw| client::handshake(conn, &self.me, pw))
+            .with_saved_password(id, given_pw, |auth| client::handshake(conn, &self.me, auth))
             .await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
@@ -1213,7 +1215,7 @@ impl Node {
         }
         let addr = self.apply_device_preferred_relay(EndpointAddr::new(id));
         let mut remote = self
-            .with_saved_password(id, password, |pw| client::connect(&self.endpoint, addr, &self.me, pw))
+            .with_saved_password(id, password, |auth| client::connect(&self.endpoint, addr, &self.me, auth))
             .await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(id, &remote);
@@ -1229,15 +1231,19 @@ impl Node {
     /// 记住的密码被拒（对方换了密码）就忘掉它，按“需要密码”返回，让用户重新输。
     async fn with_saved_password<F, Fut>(&self, id: EndpointId, given: Option<String>, connect: F) -> Result<RemoteHost, ConnectError>
     where
-        F: FnOnce(Option<String>) -> Fut,
+        F: FnOnce(client::Auth) -> Fut,
         Fut: std::future::Future<Output = Result<RemoteHost, ConnectError>>,
     {
         let key = id.to_string();
         let saved = if given.is_none() { self.recent.password(&key) } else { None };
         let used_saved = saved.is_some();
         let password = given.or(saved);
-        match connect(password.clone()).await {
+        // 以前只靠别人分享的会话连过、又没有密码：接着用那个分享
+        let share = (password.is_none() && self.recent.is_shared_host(&key)).then(ShareJoin::default);
+        let by_share = share.is_some();
+        match connect(client::Auth { password: password.clone(), share }).await {
             Ok(remote) => {
+                self.remember_shared_host(&key, remote.info.limited);
                 if let Some(p) = &password
                     && let Err(e) = self.recent.save_password(&key, p)
                 {
@@ -1252,8 +1258,73 @@ impl Node {
                 }
                 Err(ConnectError::Rejected(RejectCode::NeedPassword))
             }
+            Err(ConnectError::Rejected(RejectCode::ShareInvalid)) if by_share => {
+                info!(id = %id.fmt_short(), "对方取消了会话分享");
+                // 下次点它就按平常的连接来，要配对密码
+                self.remember_shared_host(&key, false);
+                Err(ConnectError::Rejected(RejectCode::ShareInvalid))
+            }
             Err(e) => Err(e),
         }
+    }
+
+    fn remember_shared_host(&self, endpoint_id: &str, shared: bool) {
+        if let Err(e) = self.recent.set_shared_host(endpoint_id, shared) {
+            warn!("记分享来的设备失败：{e:#}");
+        }
+    }
+
+    /// 打开别人分享的会话（`p2pcli://share?...`）：连上跑会话的那台电脑，换到授权。
+    /// 要打开哪个会话在返回的 `info.shared_session` 里
+    pub async fn join_share(&self, link: &str) -> Result<RemoteHost, ConnectError> {
+        let ticket = crate::ticket::parse_share_link(link)?;
+        let id = ticket.endpoint_id;
+        let key = id.to_string();
+        if id == self.id() {
+            return Err(anyhow!("这个会话就在本机上，直接在会话列表里打开").into());
+        }
+        // 链接里的地址可能过时：有设备码就问牵线服务器拿最新的。设备码要对得上公钥才记进历史，
+        // 免得一条假链接把别的设备码改指到它自己
+        let mut addr = ticket.to_endpoint_addr();
+        let mut code = None;
+        if let (Some(rdv), Some(claimed)) = (&self.rdv, &ticket.code)
+            && let Ok(Ok(RdvResponse::Found { endpoint_id, addr: found, .. })) =
+                tokio::time::timeout(Duration::from_secs(5), rdv.lookup_expected(claimed, Some(id))).await
+            && endpoint_id == id
+        {
+            code = Some(claimed.clone());
+            if let Some(found) = found.filter(|a| a.id == id) {
+                addr.addrs.extend(found.addrs);
+            }
+        }
+        let addr = self.apply_device_preferred_relay(addr);
+        let conn = self.dial(self.rdv.as_deref().zip(code.as_deref()), addr).await?;
+        let auth = client::Auth { password: self.recent.password(&key), share: Some(ShareJoin { token: Some(ticket.token) }) };
+        let mut remote = client::handshake(conn, &self.me, auth).await?;
+        remote.set_relay_policy(self.host.relay_policy_handle());
+        self.remember_shared_host(&key, remote.info.limited);
+        self.remember_connected(id, &remote);
+        let (name, platform) = (remote.info.name.clone(), remote.info.platform.clone());
+        let saved = match code {
+            Some(code) => self.recent.upsert(RecentDevice { code, endpoint_id: key, name, platform, sort_at: 0, last_used: now_secs() }),
+            None => self.recent.touch(&key, &name, &platform),
+        };
+        if let Err(e) = saved {
+            warn!("记最近设备失败：{e:#}");
+        }
+        self.prober.refresh_now();
+        Ok(remote)
+    }
+
+    /// 会话分享链接：本机的地址、设备码，加上一次性口令
+    pub(crate) async fn share_link(&self, token: &str) -> String {
+        if !self.config.offline {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), self.endpoint.online()).await;
+        }
+        let addr = crate::rendezvous::without_symmetric_v4(&self.endpoint, self.endpoint.addr());
+        let extra_v6 = v6::local_candidates(&self.endpoint);
+        let code = self.rdv.as_ref().and_then(|r| r.code());
+        crate::ticket::build_share_link(&addr, &extra_v6, &self.me.name, code.as_deref(), token)
     }
 
     /// 直接用对方公钥（加可选地址）连，开发和测试用
@@ -1306,7 +1377,7 @@ impl Node {
             let _ = conn_watch.closed().await;
         });
         let mut remote = self
-            .with_saved_password(target_id, password, |pw| client::handshake(conn, &self.me, pw))
+            .with_saved_password(target_id, password, |auth| client::handshake(conn, &self.me, auth))
             .await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
         self.remember_connected(target_id, &remote);
@@ -1340,6 +1411,10 @@ impl Node {
 
     /// 记下本机成功连过这台设备：它以后反过来连本机时不要求配对密码，只要主人点同意
     fn remember_connected(&self, id: EndpointId, remote: &RemoteHost) {
+        // 只是借用了它分享的会话，两台设备谈不上互相认识：不让它反过来连本机，也不和它交换中继
+        if remote.info.limited {
+            return;
+        }
         if let Err(e) = self.host.connected.add(&id, &remote.info.name, &remote.info.platform) {
             warn!("记连过的设备失败：{e:#}");
         }

@@ -257,7 +257,8 @@ mod hub {
             let owners: HashSet<&str> = subs.iter().map(|(o, _)| o.as_str()).collect();
             seen.retain(|(o, _), _| owners.contains(o.as_str()));
             for (owner, sub) in &subs {
-                let Ok(sessions) = host.terminals.list(owner).await else { continue };
+                // 自己开的，加上别的设备分享给它的
+                let Ok(sessions) = host.sessions_for(owner, host.is_paired(owner)).await else { continue };
                 let mut alive = HashSet::new();
                 let mut sends = Vec::new();
                 for s in &sessions {

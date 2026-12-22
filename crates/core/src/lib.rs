@@ -66,6 +66,7 @@ pub mod screen_rtc;
 pub(crate) mod turn;
 pub mod store;
 pub mod sessions;
+pub mod session_share;
 mod session_diagnostics;
 pub mod ticket;
 pub mod v6;

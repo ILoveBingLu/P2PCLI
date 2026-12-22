@@ -215,6 +215,93 @@ pub fn parse_connect_ticket(input: &str) -> Result<ConnectTicket> {
     })
 }
 
+/// 会话分享链接（`p2pcli://share?...`）：跑会话的电脑在哪、一次性口令。见 [`crate::session_share`]
+pub const SHARE_LINK_PREFIX: &str = "p2pcli://share";
+/// 分享链接要做成二维码给手机扫，地址带多了太密扫不出来；先要最可能通的几个，剩下的靠设备码、中继找
+const MAX_SHARE_HINTS: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareTicket {
+    pub endpoint_id: EndpointId,
+    pub hints: Vec<SocketAddr>,
+    pub relays: Vec<RelayUrl>,
+    pub name: Option<String>,
+    /// 跑会话那台电脑的设备码：没连着牵线服务器时没有
+    pub code: Option<String>,
+    pub token: String,
+}
+
+impl ShareTicket {
+    pub fn to_endpoint_addr(&self) -> EndpointAddr {
+        let ips = self.hints.iter().copied().map(TransportAddr::Ip);
+        let relays = self.relays.iter().cloned().map(TransportAddr::Relay);
+        EndpointAddr::from_parts(self.endpoint_id, ips.chain(relays))
+    }
+}
+
+/// 从扫到的、粘贴的一段话里找出会话分享链接
+pub fn extract_share_link(text: &str) -> Option<&str> {
+    let rest = &text[text.find(SHARE_LINK_PREFIX)?..];
+    if !rest[SHARE_LINK_PREFIX.len()..].starts_with('?') {
+        return None;
+    }
+    // 链接里的内容都转义过，碰到空白、引号、中文标点就是到头了
+    let end = rest.find(|c: char| !c.is_ascii() || c.is_ascii_whitespace() || "\"'`<>".contains(c)).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+pub fn build_share_link(addr: &EndpointAddr, extra_v6: &[SocketAddr], name: &str, code: Option<&str>, token: &str) -> String {
+    let mut hints = collect_hints(addr, extra_v6);
+    // 局域网地址排在公网后面，截断时给它留一个位置：同一个局域网里直连最快
+    if hints.len() > MAX_SHARE_HINTS
+        && let Some(lan) = hints.iter().position(|h| h.is_ipv4() && hint_priority(h) == 2)
+        && lan >= MAX_SHARE_HINTS
+    {
+        hints.swap(lan, MAX_SHARE_HINTS - 1);
+    }
+    hints.truncate(MAX_SHARE_HINTS);
+    let mut url = url::Url::parse(SHARE_LINK_PREFIX).expect("合法的链接前缀");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("id", &addr.id.to_string());
+        q.append_pair("t", token);
+        if let Some(code) = code {
+            q.append_pair("code", code);
+        }
+        if !hints.is_empty() {
+            q.append_pair("hints", &hints.iter().map(ToString::to_string).collect::<Vec<_>>().join(","));
+        }
+        if let Some(relay) = addr.relay_urls().next() {
+            q.append_pair("relay", relay.as_str());
+        }
+        if !name.trim().is_empty() {
+            q.append_pair("name", name.trim());
+        }
+        q.append_pair("v", "1");
+    }
+    url.to_string()
+}
+
+pub fn parse_share_link(text: &str) -> Result<ShareTicket> {
+    let link = extract_share_link(text).ok_or_else(|| anyhow!("这不是会话分享链接"))?;
+    let url = url::Url::parse(link).context("会话分享链接格式不对")?;
+    let get = |key: &str| {
+        url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty())
+    };
+    let endpoint_id = get("id").and_then(|id| EndpointId::from_str(&id).ok()).ok_or_else(|| anyhow!("会话分享链接不完整"))?;
+    let token = get("t").ok_or_else(|| anyhow!("会话分享链接不完整"))?;
+    // 地址只是帮忙连得快，认不出来的跳过就行
+    let list = |key: &str| get(key).unwrap_or_default().split(',').map(str::to_string).collect::<Vec<_>>();
+    Ok(ShareTicket {
+        endpoint_id,
+        hints: list("hints").iter().filter_map(|h| h.parse().ok()).take(MAX_HINTS).collect(),
+        relays: list("relay").iter().filter_map(|r| r.parse().ok()).take(MAX_HINTS).collect(),
+        name: get("name"),
+        code: get("code").and_then(|c| crate::rendezvous::normalize_code(&c)),
+        token,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +374,24 @@ mod tests {
         assert!(parse_connect_ticket("https://connect?id=abc").is_err());
         assert!(parse_connect_ticket("p2pcli://connect?hints=1.2.3.4:5").is_err());
         assert!(parse_connect_ticket(&format!("p2pcli://connect?id={id}&hints=not-an-addr")).is_err());
+    }
+
+    #[test]
+    fn share_link_roundtrip() {
+        let id = iroh::SecretKey::generate().public();
+        let mut ips: Vec<TransportAddr> = (1..=5).map(|n| TransportAddr::Ip(format!("198.51.100.{n}:7000").parse().unwrap())).collect();
+        ips.push(TransportAddr::Ip("192.168.1.50:7000".parse().unwrap()));
+        ips.push(TransportAddr::Relay("https://relay.example.com/".parse().unwrap()));
+        let link = build_share_link(&EndpointAddr::from_parts(id, ips), &[], "工作室 Mac", Some("123456789"), "abc");
+        let t = parse_share_link(&format!("来用这个会话：{link}。")).unwrap();
+        assert_eq!((t.endpoint_id, t.token.as_str(), t.code.as_deref()), (id, "abc", Some("123456789")));
+        assert_eq!(t.name.as_deref(), Some("工作室 Mac"));
+        assert_eq!(t.hints.len(), 4);
+        assert!(t.hints.iter().any(|h| h.to_string() == "192.168.1.50:7000"), "要留一个局域网地址");
+        assert_eq!(t.relays.len(), 1);
+        assert!(!is_connect_ticket(&link));
+        assert!(parse_share_link(&format!("p2pcli://share?id={id}")).is_err());
+        assert!(parse_share_link("p2pcli://connect?id=1").is_err());
+        assert!(extract_share_link("p2pcli://shared?x=1").is_none());
     }
 }

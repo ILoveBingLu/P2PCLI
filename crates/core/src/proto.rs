@@ -43,6 +43,8 @@ pub const CLIPBOARD_SYNC_V1: &str = "clipboard_sync_v1";
 pub const TRUST_ME_V1: &str = "trust_me_v1";
 /// 手机能订阅推送（Msg::PushSubscribe），见 docs/push.md
 pub const PUSH_V1: &str = "push_v1";
+/// 能把自己开的会话分享给别的设备（Msg::ShareSession），见 [`crate::session_share`]
+pub const SESSION_SHARE_V1: &str = "session_share_v1";
 /// 桌面受控端无条件支持的能力列表（握手时由 `client::handshake` 宣告、`host::serves` 匹配，避免两端清单漂移）
 pub const HOST_CAPABILITIES: &[&str] = &[
     COLLABORATION_V1,
@@ -62,6 +64,7 @@ pub const HOST_CAPABILITIES: &[&str] = &[
     WEB_WINDOW_V1,
     TRUST_ME_V1,
     PUSH_V1,
+    SESSION_SHARE_V1,
 ];
 const KIND_DATA: u8 = 2;
 /// 单帧上限，防对面发超大长度把内存吃光
@@ -82,6 +85,8 @@ pub enum RejectCode {
     Version,
     /// 对方是手机：只能连别人，不能被连接。老版本认不出这个原因，只会报对方回了意外的消息
     ControllerOnly,
+    /// 会话分享的链接过期、被用过，或者分享已经取消。只回给用分享连上来的设备，它们都认得
+    ShareInvalid,
 }
 
 impl RejectCode {
@@ -94,6 +99,7 @@ impl RejectCode {
             RejectCode::Locked => "密码错误次数太多，请稍后再试",
             RejectCode::Version => "两边软件版本不兼容，请更新",
             RejectCode::ControllerOnly => "对方是手机，只能用来连别的设备，不能被连接",
+            RejectCode::ShareInvalid => "分享已失效：链接过期、已经被用过，或者对方取消了分享",
         }
     }
 }
@@ -114,6 +120,9 @@ pub enum Msg {
         os: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         capabilities: Vec<String>,
+        /// 用别人分享的会话连上来，不用密码、不用对方点同意，只能用分享给自己的会话
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share: Option<crate::session_share::ShareJoin>,
     },
     /// 被连方同意
     Welcome {
@@ -129,6 +138,12 @@ pub enum Msg {
         multiplexer: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         capabilities: Vec<String>,
+        /// 这条连接只能用分享给自己的会话，别的（新开终端、传文件、看屏幕）都不行
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        limited: bool,
+        /// 刚用分享链接换到的会话，编号和会话列表里的一样
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_session: Option<String>,
     },
     Reject {
         code: RejectCode,
@@ -161,6 +176,15 @@ pub enum Msg {
     PushSubscribed,
     EndTerminal { session_id: String },
     TerminalEnded,
+    /// 分享自己开的会话：对方生成一条一次性链接。需要 session_share_v1
+    ShareSession { session_id: String },
+    SessionShared { share: crate::session_share::ShareLink },
+    /// 这个会话分享给了谁、有哪些还没用的链接
+    ListSessionShares { session_id: String },
+    SessionShares { shares: Vec<crate::session_share::SessionShare> },
+    /// 取消一条分享（设备或者没用的链接）；正在用的马上断开
+    RevokeSessionShare { session_id: String, share_id: String },
+    SessionShareRevoked,
     ListInstalledAgents { refresh: bool },
     InstalledAgents { agents: Vec<crate::launchers::InstalledAgent> },
     LaunchAgent { session_id: String, kind: String, allow_bypass: bool },
@@ -379,6 +403,10 @@ pub enum Msg {
     },
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -395,10 +423,13 @@ pub struct TerminalSession {
     /// 在线探测也带着它（只有程序种类和状态），后台的会话也能提醒
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<crate::agents::AgentInfo>,
-    /// 别的设备开在本机上的会话：是哪台设备开的。只出现在本机自己的会话列表里，
-    /// 本机的人能接着用手机、别的电脑开的会话；网络上回给连接方的列表里永远没有这项
+    /// 不是自己开的会话：是哪台设备开的。两种情况有：本机自己的列表里，手机、别的电脑开在本机上的会话；
+    /// 连接方的列表里，别的设备分享给它的会话。这时编号写成“设备公钥-编号”
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SessionOwner>,
+    /// 这个会话分享给了几台设备。分享给别人的那台看不到这项
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shared: u32,
 }
 
 /// 开这个会话的设备
@@ -685,6 +716,7 @@ mod tests {
             version: None,
             os: None,
             capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into()],
+            share: None,
         };
         let welcome = Msg::Welcome {
             name: "new".into(),
@@ -694,6 +726,8 @@ mod tests {
             os: None,
             multiplexer: None,
             capabilities: vec![COLLABORATION_V1.into(), AGENT_MESSAGE_V1.into()],
+            limited: false,
+            shared_session: None,
         };
         for msg in [hello, welcome] {
             let json = serde_json::to_string(&msg).unwrap();
@@ -734,6 +768,7 @@ mod tests {
             version: Some("0.1.4".into()),
             os: None,
             capabilities: vec![COLLABORATION_V1.into()],
+            share: None,
         };
         write_msg(&mut a, &hello).await.unwrap();
         write_data(&mut a, "你好\r\n".as_bytes()).await.unwrap();

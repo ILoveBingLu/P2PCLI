@@ -28,7 +28,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
-pub use pair::{PairInfo, parse_pair_link, shell_quote};
+pub use pair::{PairInfo, is_share_link, parse_pair_link, shell_quote};
 pub use relays::{MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSharedRelay, is_relay_link, parse_relay_link_text, relay_share_link};
 pub use screen::*;
 pub use settings::{MobileSettings, ServerPreset, SettingsView};
@@ -201,6 +201,7 @@ impl P2p {
                         .map(|s| s.sessions.iter().cloned().map(|x| { let r = session_remark(&id, &x.id); SessionView::new(x, r) }).collect())
                         .unwrap_or_default(),
                     sessions_live: status.is_some_and(|s| s.sessions_live),
+                    limited: node.recent.is_shared_host(&id),
                     endpoint_id: id,
                 }
             })
@@ -221,6 +222,7 @@ impl P2p {
                 lan_online: d.online,
                 sessions: Vec::new(),
                 sessions_live: false,
+                limited: false,
             })
             .collect();
         Overview {
@@ -245,7 +247,9 @@ impl P2p {
     }
 
     /// 连一台设备。target 可以是 9 位设备码、设备公钥（局域网里的设备），或者调试用的 公钥@地址。
-    /// 对方要点同意，所以可能等比较久
+    /// 对方要点同意，所以可能等比较久。
+    /// 也可以是别人发来的会话分享链接（见 is_share_link）：不用密码、不用点同意，
+    /// 连上后打开返回的 shared_session
     pub async fn connect(&self, target: String, password: Option<String>) -> Result<Connected, P2pError> {
         let node = self.node();
         let remotes = self.remotes.clone();
@@ -255,7 +259,9 @@ impl P2p {
         self.run(async move {
             let password = password.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
             let code = normalize_code(&target);
-            let res = if p2pcli_core::ticket::is_connect_ticket(&target) {
+            let res = if p2pcli_core::ticket::extract_share_link(&target).is_some() {
+                node.join_share(&target).await
+            } else if p2pcli_core::ticket::is_connect_ticket(&target) {
                 node.connect_ticket_str(&target, password).await
             } else {
                 match &code {
@@ -290,6 +296,8 @@ impl P2p {
                 platform: remote.info.platform.clone(),
                 code,
                 path: remote.path().into(),
+                limited: remote.info.limited,
+                shared_session: remote.info.shared_session.clone(),
             })
         })
         .await
@@ -327,6 +335,33 @@ impl P2p {
     pub async fn end_session(&self, conn_id: u64, session_id: String) -> Result<(), P2pError> {
         let remote = self.remote(conn_id)?;
         self.run(async move { remote.end_terminal(session_id).await.map_err(P2pError::from_anyhow) }).await
+    }
+
+    /// 对方电脑能不能分享会话（要新版本，而且会话是本机自己开的）
+    pub fn supports_session_share(&self, conn_id: u64) -> bool {
+        self.remote(conn_id).map(|r| !r.info.limited && r.supports_session_share()).unwrap_or(false)
+    }
+
+    /// 分享自己开的一个会话：每次生成一条新的一次性链接，10 分钟内有效
+    pub async fn share_session(&self, conn_id: u64, session_id: String) -> Result<ShareLinkView, P2pError> {
+        let remote = self.remote(conn_id)?;
+        self.run(async move { remote.share_session(session_id).await.map(Into::into).map_err(P2pError::from_anyhow) }).await
+    }
+
+    /// 这个会话分享给了哪些设备（在前）、有哪些还没用的链接（在后）
+    pub async fn session_shares(&self, conn_id: u64, session_id: String) -> Result<Vec<SessionShareView>, P2pError> {
+        let remote = self.remote(conn_id)?;
+        self.run(async move {
+            let shares = remote.session_shares(session_id).await.map_err(P2pError::from_anyhow)?;
+            Ok(shares.into_iter().map(Into::into).collect())
+        })
+        .await
+    }
+
+    /// 取消一条分享：正在用的设备马上断开，没用的链接作废
+    pub async fn revoke_session_share(&self, conn_id: u64, session_id: String, share_id: String) -> Result<(), P2pError> {
+        let remote = self.remote(conn_id)?;
+        self.run(async move { remote.revoke_session_share(session_id, share_id).await.map_err(P2pError::from_anyhow) }).await
     }
 
     /// 在 AI 的确认框里选一项

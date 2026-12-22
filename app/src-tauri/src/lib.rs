@@ -1739,7 +1739,9 @@ pub(crate) fn register_remote_connection(
     mutual: bool,
 ) -> Connected {
     // 互相信任：连上的这一刻主人明确勾了，才把对方记进本机的受信设备，它以后连本机不用密码也不用点同意
+    // 只靠会话分享连上的不算：两台设备谈不上互相信任
     let mutual_done = mutual
+        && !remote.info.limited
         && match remote.info.endpoint_id.parse::<iroh::EndpointId>() {
             Ok(id) => match state
                 .node()
@@ -1814,7 +1816,10 @@ async fn connect(
     let password = password.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
     let ticket = p2pcli_core::ticket::is_connect_ticket(&target);
     let code = if ticket { None } else { normalize_code(&target) };
-    let res = if ticket {
+    let res = if p2pcli_core::ticket::extract_share_link(&target).is_some() {
+        // 别人分享的会话：不用密码、对方不用点同意，要打开的会话在返回的 info.shared_session 里
+        state.node().join_share(&target).await
+    } else if ticket {
         state.node().connect_ticket_str(&target, password).await
     } else {
         match &code {
@@ -1963,6 +1968,23 @@ async fn list_terminals(state: State<'_, AppState>, conn_id: u64) -> Result<Vec<
 #[tauri::command]
 async fn end_terminal(state: State<'_, AppState>, conn_id: u64, session_id: String) -> Result<(), String> {
     state.remote(conn_id)?.end_terminal(session_id).await.map_err(|e| format!("{e:#}"))
+}
+
+/// 分享一个会话：每次生成一条新的一次性链接
+#[tauri::command]
+async fn share_session(state: State<'_, AppState>, conn_id: u64, session_id: String) -> Result<p2pcli_core::session_share::ShareLink, String> {
+    state.remote(conn_id)?.share_session(session_id).await.map_err(|e| format!("{e:#}"))
+}
+
+/// 这个会话分享给了哪些设备、有哪些还没用的链接
+#[tauri::command]
+async fn session_shares(state: State<'_, AppState>, conn_id: u64, session_id: String) -> Result<Vec<p2pcli_core::session_share::SessionShare>, String> {
+    state.remote(conn_id)?.session_shares(session_id).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn revoke_session_share(state: State<'_, AppState>, conn_id: u64, session_id: String, share_id: String) -> Result<(), String> {
+    state.remote(conn_id)?.revoke_session_share(session_id, share_id).await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -3515,6 +3537,9 @@ pub fn run() {
             collab_bind_terminal,
             collab_wake_terminal,
             collab_reconcile_artifacts,
+            share_session,
+            session_shares,
+            revoke_session_share,
             end_terminal,
             list_dir,
             change_dir,

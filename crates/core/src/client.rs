@@ -18,7 +18,8 @@ use crate::collaboration::model::{AgentSession, Reply, Request};
 use crate::host::{APPROVE_TIMEOUT, Host};
 use crate::identity::DeviceInfo;
 use crate::path::{self, PathInfo};
-use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, HOST_CAPABILITIES, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, TRUST_ME_V1, PUSH_V1, WEB_IDE_V1, WEB_WINDOW_V1, Frame, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_msg, write_data, write_msg};
+use crate::session_share::{SessionShare, ShareJoin, ShareLink};
+use crate::proto::{AGENT_MESSAGE_V1, CLIPBOARD_SYNC_V1, COLLAB_BRIDGE_V1, COLLABORATION_V1, DIR_PICKER_V1, HOST_CAPABILITIES, REMOTE_EDIT_V1, REMOTE_EDIT_V2, REMOTE_LSP_V1, PORT_FORWARD_V1, GIT_V1, REVERSE_FORWARD_V1, RELAY_OFFER_V1, SMART_DROP_V1, SSH_V1, TRUST_ME_V1, PUSH_V1, WEB_IDE_V1, WEB_WINDOW_V1, SESSION_SHARE_V1, Frame, Msg, RejectCode, TerminalSession, read_frame, read_msg, write_data, write_msg};
 use crate::web_ide::{WebIdeBackendKind, WebIdeDataMode, WebIdeProgress, WebIdeProxyMode, WebIdeReadyInfo, WebIdeStartRequest, WebIdeStatus};
 use crate::web_window::{WebWindowReadyInfo, WebWindowStartRequest, WebWindowStatus};
 #[cfg(feature = "host")]
@@ -58,6 +59,23 @@ pub struct RemoteInfo {
     pub version: Option<String>,
     pub os: Option<String>,
     pub multiplexer: Option<String>,
+    /// 只靠别人分享的会话连上的：只能用分享给本机的会话，别的功能都不行
+    pub limited: bool,
+    /// 刚用分享链接换到的会话，连上就打开它；编号和会话列表里的一样
+    pub shared_session: Option<String>,
+}
+
+/// 连对方时拿什么证明自己能进：配对密码，或者别人分享的会话
+#[derive(Debug, Clone, Default)]
+pub struct Auth {
+    pub password: Option<String>,
+    pub share: Option<ShareJoin>,
+}
+
+impl From<Option<String>> for Auth {
+    fn from(password: Option<String>) -> Self {
+        Self { password, share: None }
+    }
 }
 
 /// 一台已经同意连接的设备：远程的，或者本机自己
@@ -89,10 +107,10 @@ pub async fn connect(
     endpoint: &Endpoint,
     addr: EndpointAddr,
     me: &DeviceInfo,
-    password: Option<String>,
+    auth: impl Into<Auth>,
 ) -> Result<RemoteHost, ConnectError> {
     let conn = dial(endpoint, addr).await?;
-    handshake(conn, me, password).await
+    handshake(conn, me, auth).await
 }
 
 /// 只建 QUIC 连接，不发开场消息
@@ -118,8 +136,9 @@ fn client_hello_capabilities() -> Vec<String> {
 pub async fn handshake(
     conn: Connection,
     me: &DeviceInfo,
-    password: Option<String>,
+    auth: impl Into<Auth>,
 ) -> Result<RemoteHost, ConnectError> {
+    let Auth { password, share } = auth.into();
     let endpoint_id = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| anyhow!("{e}"))?;
     write_msg(
@@ -132,6 +151,7 @@ pub async fn handshake(
             version: me.version.clone(),
             os: me.os.clone(),
             capabilities: client_hello_capabilities(),
+            share,
         },
     )
     .await?;
@@ -148,6 +168,8 @@ pub async fn handshake(
             os,
             multiplexer,
             capabilities,
+            limited,
+            shared_session,
         } => Ok(RemoteHost {
             info: RemoteInfo {
                 endpoint_id,
@@ -157,6 +179,8 @@ pub async fn handshake(
                 version,
                 os,
                 multiplexer,
+                limited,
+                shared_session,
             },
             link: Link::Net { conn, _control: send, capabilities },
             relay_policy: Arc::new(std::sync::RwLock::new(crate::relay::ScreenRelayPolicy::default())),
@@ -171,7 +195,7 @@ pub async fn handshake(
 
 /// 本机连接上的会话编号对应哪台设备的哪个会话：本机自己开的是 32 位编号；
 /// 别的设备（手机、别的电脑）开在本机上的写成“设备公钥-编号”，本机的人也能接着用。
-/// 只有本机连接认这种写法，网络上来的请求永远只能碰连接方自己的会话
+/// 网络上来的请求也能写成这样，但要分享给了那台设备才行，由 `Host::session_target` 核对
 fn local_target<'a>(me: &'a str, session_id: &'a str) -> (&'a str, &'a str) {
     session_id.split_once('-').unwrap_or((me, session_id))
 }
@@ -194,6 +218,8 @@ impl RemoteHost {
                 version: me.version.clone(),
                 os: me.os.clone(),
                 multiplexer,
+                limited: false,
+                shared_session: None,
             },
             link: Link::Local { host: host.clone(), owner: endpoint_id },
             relay_policy: host.relay_policy_handle(),
@@ -266,20 +292,8 @@ impl RemoteHost {
 
     pub async fn list_terminals(&self) -> Result<Vec<TerminalSession>> {
         if let Link::Local { host, owner } = &self.link {
-            // 本机的人能接着用别的设备开在本机上的会话：列出所有设备开的，别人开的编号前面带上设备公钥
-            let sessions = host.terminals.list_all().await?;
-            return Ok(sessions.into_iter().map(|(device, mut session)| {
-                if device != *owner {
-                    let known = host.known_device(&device);
-                    session.id = format!("{device}-{}", session.id);
-                    session.owner = Some(SessionOwner {
-                        name: known.as_ref().map(|d| d.name.clone()).unwrap_or_default(),
-                        platform: known.map(|d| d.platform).unwrap_or_default(),
-                        endpoint_id: device,
-                    });
-                }
-                session
-            }).collect());
+            // 本机的人能接着用别的设备开在本机上的会话：列出所有设备开的
+            return host.all_sessions(owner).await;
         }
         match self.session_request(Msg::ListTerminals).await? {
             Msg::Terminals { sessions } => Ok(sessions),
@@ -320,11 +334,69 @@ impl RemoteHost {
     pub async fn end_terminal(&self, session_id: String) -> Result<()> {
         if let Link::Local { host, owner } = &self.link {
             let (owner, id) = local_target(owner, &session_id);
-            return host.terminals.end(owner, id).await;
+            return host.end_session(owner, id).await;
         }
         match self.session_request(Msg::EndTerminal { session_id }).await? {
             Msg::TerminalEnded => Ok(()),
             other => bail!("结束会话失败：{other:?}"),
+        }
+    }
+
+    /// 对方能不能分享会话；本机自己的会话也能分享给别的设备
+    pub fn supports_session_share(&self) -> bool {
+        match &self.link {
+            Link::Net { capabilities, .. } => capabilities.iter().any(|c| c == SESSION_SHARE_V1),
+            Link::Local { .. } => cfg!(feature = "host"),
+        }
+    }
+
+    fn require_session_share(&self) -> Result<()> {
+        if self.info.limited {
+            bail!("这是别的设备分享的会话，只有开它的设备能再分享");
+        }
+        if !self.supports_session_share() {
+            bail!("对方电脑上的 P2PCLI 版本较旧，不支持分享会话，请更新对方的 P2PCLI");
+        }
+        Ok(())
+    }
+
+    /// 分享一个会话：对方电脑生成一条一次性链接，别的设备打开它就能用这个会话
+    pub async fn share_session(&self, session_id: String) -> Result<ShareLink> {
+        self.require_session_share()?;
+        if let Link::Local { host, owner } = &self.link {
+            let (owner, id) = local_target(owner, &session_id);
+            return host.share_session(owner, id).await;
+        }
+        match self.session_request(Msg::ShareSession { session_id }).await? {
+            Msg::SessionShared { share } => Ok(share),
+            other => bail!("分享会话失败：{other:?}"),
+        }
+    }
+
+    /// 这个会话分享给了哪些设备、有哪些还没用的链接
+    pub async fn session_shares(&self, session_id: String) -> Result<Vec<SessionShare>> {
+        self.require_session_share()?;
+        if let Link::Local { host, owner } = &self.link {
+            let (owner, id) = local_target(owner, &session_id);
+            return Ok(host.shares.list(owner, id));
+        }
+        match self.session_request(Msg::ListSessionShares { session_id }).await? {
+            Msg::SessionShares { shares } => Ok(shares),
+            other => bail!("读取会话分享失败：{other:?}"),
+        }
+    }
+
+    /// 取消一条分享：正在用的设备马上断开，没用的链接作废
+    pub async fn revoke_session_share(&self, session_id: String, share_id: String) -> Result<()> {
+        self.require_session_share()?;
+        if let Link::Local { host, owner } = &self.link {
+            let (owner, id) = local_target(owner, &session_id);
+            host.revoke_share(owner, id, &share_id);
+            return Ok(());
+        }
+        match self.session_request(Msg::RevokeSessionShare { session_id, share_id }).await? {
+            Msg::SessionShareRevoked => Ok(()),
+            other => bail!("取消分享失败：{other:?}"),
         }
     }
 
@@ -1696,7 +1768,7 @@ mod collaboration_tests {
         write_msg(&mut control_send, &Msg::Hello {
             v: PROTO_VERSION, name: "desktop".into(), platform: "test".into(),
             password: Some(host.host.password()), version: None, os: None,
-            capabilities: vec![],
+            capabilities: vec![], share: None,
         }).await.unwrap();
         let reply = timeout(Duration::from_secs(10), read_msg(&mut control_recv)).await.unwrap().unwrap();
         assert!(matches!(reply, Msg::Reject { code: RejectCode::ControllerOnly }), "{reply:?}");
@@ -1720,7 +1792,7 @@ mod collaboration_tests {
         write_msg(&mut control_send, &Msg::Hello {
             v: PROTO_VERSION, name: "legacy".into(), platform: "test".into(),
             password: Some(host.host.password()), version: None, os: None,
-            capabilities: vec![],
+            capabilities: vec![], share: None,
         }).await.unwrap();
         let Msg::Welcome { capabilities, .. } = read_msg(&mut control_recv).await.unwrap() else {
             panic!("expected welcome");

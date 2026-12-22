@@ -133,6 +133,12 @@ pub fn parse_pair_link(text: String) -> Option<String> {
     ffi::parse_pair_link(text).map(|p| to_json(&p))
 }
 
+/// 是不是别人分享的会话（p2pcli://share?...，一段话里能找到就算）：是的话整段交给 connect
+#[napi]
+pub fn is_share_link(text: String) -> bool {
+    ffi::is_share_link(text)
+}
+
 /// 是不是中继口令（p2pcli://relay?...，一段话里能找到就算）
 #[napi]
 pub fn is_relay_link(text: String) -> bool {
@@ -189,6 +195,29 @@ impl P2p {
     #[napi]
     pub async fn end_session(&self, conn_id: i64, session_id: String) -> Result<()> {
         self.inner.end_session(conn_id as u64, session_id).await.map_err(err)
+    }
+
+    /// 对方电脑能不能分享会话
+    #[napi]
+    pub fn supports_session_share(&self, conn_id: i64) -> bool {
+        self.inner.supports_session_share(conn_id as u64)
+    }
+
+    /// 分享自己开的一个会话：返回 ShareLinkView 的 JSON，链接只能用一次、10 分钟内有效
+    #[napi]
+    pub async fn share_session(&self, conn_id: i64, session_id: String) -> Result<String> {
+        self.inner.share_session(conn_id as u64, session_id).await.map(|v| to_json(&v)).map_err(err)
+    }
+
+    /// 这个会话的分享：SessionShareView 数组的 JSON
+    #[napi]
+    pub async fn session_shares(&self, conn_id: i64, session_id: String) -> Result<String> {
+        self.inner.session_shares(conn_id as u64, session_id).await.map(|v| to_json(&v)).map_err(err)
+    }
+
+    #[napi]
+    pub async fn revoke_session_share(&self, conn_id: i64, session_id: String, share_id: String) -> Result<()> {
+        self.inner.revoke_session_share(conn_id as u64, session_id, share_id).await.map_err(err)
     }
 
     #[napi]

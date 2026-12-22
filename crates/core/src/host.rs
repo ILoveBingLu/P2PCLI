@@ -19,11 +19,12 @@ use crate::PROTO_VERSION;
 use crate::collaboration::{Store, model::{AgentSession, Reply, Request}};
 use crate::files::Files;
 use crate::identity::DeviceInfo;
-use crate::proto::{COLLABORATION_V1, Msg, RejectCode, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
+use crate::proto::{COLLABORATION_V1, Msg, RejectCode, SessionOwner, TerminalSession, read_frame, read_json, read_msg, write_json, write_msg};
 #[cfg(feature = "host")]
 use crate::proto::{CLIPBOARD_SYNC_V1, Frame, HOST_CAPABILITIES, write_data};
 #[cfg(feature = "host")]
 use crate::pty::{serve_session, serve_terminal};
+use crate::session_share::{ShareGuest, ShareStore};
 use crate::sessions::SessionManager;
 use crate::presence::{PresenceReq, PresenceResp};
 use crate::screen::{SCREEN_V1, SCREENSHOT_V1, ScreenBackend, ScreenViewerSummary};
@@ -50,6 +51,28 @@ fn is_clip_sync_capability(_capability: &str) -> bool {
 /// 远程编辑传文件内容时每帧的大小，低于单帧上限
 #[cfg(feature = "host")]
 const EDIT_CHUNK: usize = 256 * 1024;
+
+/// 只靠分享连上来的设备能发的请求：看会话列表、接会话、回答 AI 的确认、订阅推送。
+/// 接的是不是分享给它的那个会话，由 [`Host::session_target`] 再核对
+#[cfg(feature = "host")]
+fn allowed_when_limited(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::ListTerminals
+            | Msg::Open { persistent: true, session_id: Some(_), .. }
+            | Msg::ChooseAgentOption { .. }
+            | Msg::SendAgentMessage { .. }
+            | Msg::PushSubscribe { .. }
+    )
+}
+
+/// 受限的连接只告诉对方它用得上的能力，界面据此收起别的功能
+fn capability_when_limited(capability: &str) -> bool {
+    matches!(capability, crate::proto::AGENT_MESSAGE_V1 | crate::proto::PUSH_V1)
+}
+
+/// 取消分享后等这么久再断开对方的受限连接：让“分享已取消”先送到开着的终端里
+const REVOKE_GRACE: Duration = Duration::from_millis(500);
 
 /// 弹窗最多等多久
 pub const APPROVE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -253,6 +276,8 @@ struct SessionEntry {
     /// 这条连接是输对配对密码进来的：看画面也不再问主人
     #[cfg_attr(not(feature = "host"), allow(dead_code))]
     by_password: bool,
+    /// 只靠分享连上来的：分享全取消了就断开
+    limited: bool,
 }
 
 #[derive(Default)]
@@ -338,6 +363,8 @@ pub struct Host {
     /// 本机成功连过的设备（不管走设备码、局域网还是别的路）。它们反过来要连本机时不要求配对密码，
     /// 只要主人点同意：本机既然主动连过它，就认得这台设备
     pub connected: Arc<TrustStore>,
+    /// 本机上的会话分享给了哪些设备，见 [`crate::session_share`]
+    pub shares: Arc<ShareStore>,
     reverse_cooldown: Mutex<HashMap<EndpointId, Instant>>,
     limiter: Mutex<Limiter>,
     sessions: Mutex<HashMap<u64, SessionEntry>>,
@@ -435,6 +462,7 @@ impl Host {
             trust,
             paired,
             connected,
+            shares: Arc::new(ShareStore::open(data_dir)),
             reverse_cooldown: Mutex::new(HashMap::new()),
             limiter: Mutex::new(Limiter::default()),
             sessions: Mutex::new(HashMap::new()),
@@ -771,6 +799,125 @@ impl Host {
         ids
     }
 
+    /// 配对过或者受信任：能在后台看自己开的会话
+    pub(crate) fn is_paired(&self, endpoint_id: &str) -> bool {
+        self.trust.get(endpoint_id).is_some() || self.paired.get(endpoint_id).is_some()
+    }
+
+    fn session_owner(&self, endpoint_id: &str) -> SessionOwner {
+        let (name, platform) = match self.known_device(endpoint_id) {
+            Some(d) => (d.name, d.platform),
+            // 本机自己开的会话分享出去
+            None if self.node().is_some_and(|n| n.id().to_string() == endpoint_id) => {
+                let me = self.info();
+                (me.name, me.platform)
+            }
+            None => Default::default(),
+        };
+        SessionOwner { endpoint_id: endpoint_id.to_string(), name, platform }
+    }
+
+    /// 一台设备能看到的会话：自己开的（own 为真时），加上别的设备分享给它的
+    pub async fn sessions_for(&self, device: &str, own: bool) -> Result<Vec<TerminalSession>> {
+        let mut out = Vec::new();
+        if own {
+            for mut s in self.terminals.list(device).await? {
+                s.shared = self.shares.count(device, &s.id);
+                out.push(s);
+            }
+        }
+        for (owner, mut s) in self.terminals.list_picked(&self.shares.shared_with(device)).await? {
+            s.id = format!("{owner}-{}", s.id);
+            s.owner = Some(self.session_owner(&owner));
+            out.push(s);
+        }
+        out.sort_by_key(|s| s.created_at);
+        Ok(out)
+    }
+
+    /// 本机上的所有会话，给本机自己用：别的设备开的，编号前面带上它的公钥
+    pub async fn all_sessions(&self, me: &str) -> Result<Vec<TerminalSession>> {
+        let sessions = self.terminals.list_all().await?;
+        Ok(sessions
+            .into_iter()
+            .map(|(device, mut s)| {
+                s.shared = self.shares.count(&device, &s.id);
+                if device != me {
+                    s.id = format!("{device}-{}", s.id);
+                    s.owner = Some(self.session_owner(&device));
+                }
+                s
+            })
+            .collect())
+    }
+
+    /// 连接方说的会话编号是哪台设备开的哪个会话。别的设备开的要分享给了它才行；
+    /// 受限的连接连自己以前开的也不给，只有分享给它的
+    #[cfg(feature = "host")]
+    fn session_target<'a>(&self, caller: &'a str, limited: bool, session_id: &'a str) -> Result<(&'a str, &'a str)> {
+        match session_id.split_once('-') {
+            None if !limited => Ok((caller, session_id)),
+            Some((owner, id)) if owner == caller && !limited => Ok((owner, id)),
+            Some((owner, id)) if self.shares.allowed(caller, owner, id) => Ok((owner, id)),
+            _ => bail!("这个会话没有分享给这台设备，或者分享已经取消"),
+        }
+    }
+
+    /// 生成一条一次性分享链接。调用前要确认这个会话归请求的人管
+    pub async fn share_session(&self, owner: &str, id: &str) -> Result<crate::session_share::ShareLink> {
+        let picked = [(owner.to_string(), id.to_string())];
+        if self.terminals.list_picked(&picked).await?.is_empty() {
+            bail!("这个会话已经结束，不能分享");
+        }
+        let node = self.node().ok_or_else(|| anyhow::anyhow!("网络还没准备好"))?;
+        let (share_id, token, expires_at) = self.shares.invite(owner, id)?;
+        info!(share = %share_id, "生成了会话分享链接");
+        Ok(crate::session_share::ShareLink { id: share_id, link: node.share_link(&token).await, expires_at })
+    }
+
+    /// 取消一条分享，正在用的设备马上断开
+    pub fn revoke_share(&self, owner: &str, id: &str, share_id: &str) {
+        let guests = self.shares.revoke(owner, id, share_id);
+        self.cut_off(guests);
+    }
+
+    /// 结束会话，它的分享一起作废
+    pub async fn end_session(&self, owner: &str, id: &str) -> Result<()> {
+        self.terminals.end(owner, id).await?;
+        let guests = self.shares.forget_session(owner, id);
+        self.cut_off(guests);
+        Ok(())
+    }
+
+    /// 这些设备刚失去一个分享：没有别的分享了，就退掉推送、断开它们的受限连接
+    fn cut_off(&self, guests: Vec<String>) {
+        for guest in guests.into_iter().filter(|g| !self.shares.has_guest(g)) {
+            #[cfg(feature = "host")]
+            if !self.is_paired(&guest)
+                && let Err(e) = self.push.set(&guest, None)
+            {
+                warn!("退掉推送失败：{e:#}");
+            }
+            let conns: Vec<Connection> = self
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|e| e.limited && e.summary.remote == guest)
+                .map(|e| e.conn.clone())
+                .collect();
+            if conns.is_empty() {
+                continue;
+            }
+            tokio::spawn(async move {
+                tokio::time::sleep(REVOKE_GRACE).await;
+                for conn in conns {
+                    conn.close(2u32.into(), "对方取消了会话分享".as_bytes());
+                }
+            });
+        }
+    }
+
     pub fn is_hop_peer_trusted(&self, ep: &EndpointId) -> bool {
         self.trust.contains(ep) || self.paired.contains(ep) || self.connected.contains(ep)
     }
@@ -823,8 +970,8 @@ impl Host {
                 };
                 let resp = match req {
                     PresenceReq::Ping => PresenceResp::Pong,
-                    PresenceReq::Sessions if host.trust.contains(&remote) || host.paired.contains(&remote) => {
-                        match host.terminals.list(&owner).await {
+                    PresenceReq::Sessions if host.is_paired(&owner) || host.shares.has_guest(&owner) => {
+                        match host.sessions_for(&owner, host.is_paired(&owner)).await {
                             Ok(list) => PresenceResp::Sessions {
                                 sessions: list.into_iter().map(|s| TerminalSession { details: None, ..s }).collect(),
                             },
@@ -932,6 +1079,7 @@ impl Host {
             platform,
             password,
             capabilities,
+            share,
             ..
         } = timeout(Duration::from_secs(10), read_msg(&mut recv)).await??
         else {
@@ -954,7 +1102,30 @@ impl Host {
         let known = !trusted && self.connected.contains(&remote);
         // 配对密码对了直接进、不弹窗，和大部分远程软件一样；本机界面照样提示有设备连上
         let mut by_password = false;
-        if !trusted {
+        // 拿别人分享的会话连上来：分享还有效就进，不问主人；没有别的权限时这条连接只能用分享给它的会话
+        let mut limited = false;
+        let mut shared_session = None;
+        if let Some(join) = share {
+            if let Some(token) = &join.token {
+                let guest = ShareGuest { endpoint_id: remote.to_string(), name: name.clone(), platform: platform.clone() };
+                let Some((owner, id)) = self.shares.redeem(token, guest) else {
+                    info!(remote = %remote.fmt_short(), "会话分享链接无效，拒绝连接");
+                    return reject(conn, &mut send, RejectCode::ShareInvalid).await;
+                };
+                info!(remote = %remote.fmt_short(), %name, "用上了分享的会话");
+                shared_session = Some(format!("{owner}-{id}"));
+            }
+            if !trusted {
+                if !self.shares.has_guest(&remote.to_string()) {
+                    return reject(conn, &mut send, RejectCode::ShareInvalid).await;
+                }
+                // 记着配对密码的照样按平常的连接进来，别的功能也能用
+                let has_password = password.as_deref().is_some_and(|p| !p.trim().is_empty());
+                by_password = has_password && self.check_password(&remote, password.as_deref()).is_none();
+                limited = !by_password;
+            }
+        }
+        if !trusted && !limited && !by_password {
             let has_password = password.as_deref().is_some_and(|p| !p.trim().is_empty());
             let checked = if known && !has_password {
                 Some(RejectCode::NeedPassword)
@@ -971,7 +1142,7 @@ impl Host {
                 Some(_) => {}
             }
         }
-        if !trusted && !by_password {
+        if !trusted && !limited && !by_password {
             if known && self.cooling_down(&remote) {
                 info!(remote = %remote.fmt_short(), "刚被拒绝过，冷却中，不再弹窗");
                 return reject(conn, &mut send, RejectCode::Denied).await;
@@ -1015,7 +1186,8 @@ impl Host {
         }
 
         // 同意过（包括受信设备直接进来的）就记成配对过的设备，之后能在后台看延迟和会话列表
-        if !self.paired.contains(&remote)
+        if !limited
+            && !self.paired.contains(&remote)
             && let Err(e) = self.paired.add(&remote, &name, &platform)
         {
             warn!("记配对设备失败：{e:#}");
@@ -1033,6 +1205,7 @@ impl Host {
                 multiplexer: self.terminals.describe().await,
                 capabilities: capabilities
                     .iter()
+                    .filter(|capability| !limited || capability_when_limited(capability))
                     .filter(|capability| {
                         serves(capability)
                             || (matches!(capability.as_str(), SCREEN_V1 | SCREENSHOT_V1) && self.screen_backend().is_some())
@@ -1042,6 +1215,8 @@ impl Host {
                     })
                     .cloned()
                     .collect(),
+                limited,
+                shared_session,
             },
         )
         .await?;
@@ -1061,9 +1236,10 @@ impl Host {
                 },
                 proxy: None,
                 by_password,
+                limited,
             },
         );
-        info!(session, remote = %remote.fmt_short(), %name, trusted, by_password, "已连接");
+        info!(session, remote = %remote.fmt_short(), %name, trusted, by_password, limited, "已连接");
         self.delegate.event(HostEvent::Connected {
             session,
             remote: remote.to_string(),
@@ -1082,7 +1258,7 @@ impl Host {
                     Ok((s, r)) => {
                         let me = self.clone();
                         let conn = conn.clone();
-                        tokio::spawn(async move { me.terminal(session, remote.to_string(), collaboration, conn, s, r).await });
+                        tokio::spawn(async move { me.terminal(session, remote.to_string(), limited, collaboration, conn, s, r).await });
                     }
                     Err(_) => break,
                 },
@@ -1097,11 +1273,21 @@ impl Host {
         Ok(())
     }
 
-    async fn terminal(self: Arc<Self>, session: u64, owner: String, collaboration: bool, conn: Connection, mut send: SendStream, mut recv: RecvStream) {
+    async fn terminal(self: Arc<Self>, session: u64, owner: String, limited: bool, collaboration: bool, conn: Connection, mut send: SendStream, mut recv: RecvStream) {
         let request = match timeout(Duration::from_secs(10), read_msg(&mut recv)).await {
             Ok(Ok(msg)) => msg,
             _ => return,
         };
+        // 要放在所有分支前面：画面、剪贴板、声音这些在下面直接接走了流
+        #[cfg(feature = "host")]
+        if limited && !allowed_when_limited(&request) {
+            let message = "这台电脑只分享了会话给你，不能用别的功能".into();
+            let _ = write_msg(&mut send, &Msg::Error { message }).await;
+            let _ = send.finish();
+            return;
+        }
+        #[cfg(not(feature = "host"))]
+        let _ = limited;
         #[cfg(feature = "host")]
         if let Msg::ScreenOpen { open } = request {
             self.screen(session, &owner, conn, open, send, recv).await;
@@ -1141,12 +1327,14 @@ impl Host {
                 }
                 #[cfg(feature = "host")]
                 Msg::ChooseAgentOption { session_id, approval_id, option_id } => {
-                    self.terminals.choose_agent_option(&owner, &session_id, &approval_id, option_id).await?;
+                    let (owner, id) = self.session_target(&owner, limited, &session_id)?;
+                    self.terminals.choose_agent_option(owner, id, &approval_id, option_id).await?;
                     write_msg(&mut send, &Msg::AgentOptionChosen).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::SendAgentMessage { session_id, kind, request_id, text } => {
-                    self.terminals.send_agent_message(&owner, &session_id, &kind, &request_id, &text).await?;
+                    let (owner, id) = self.session_target(&owner, limited, &session_id)?;
+                    self.terminals.send_agent_message(owner, id, &kind, &request_id, &text).await?;
                     write_msg(&mut send, &Msg::AgentMessageSent).await?;
                 }
                 #[cfg(feature = "host")]
@@ -1172,7 +1360,8 @@ impl Host {
                 }
                 #[cfg(feature = "host")]
                 Msg::LaunchAgent { session_id, kind, allow_bypass } => {
-                    self.terminals.launch_agent(&owner, &session_id, &kind, allow_bypass).await?;
+                    let (owner, id) = self.session_target(&owner, limited, &session_id)?;
+                    self.terminals.launch_agent(owner, id, &kind, allow_bypass).await?;
                     write_msg(&mut send, &Msg::AgentLaunched).await?;
                 }
                 #[cfg(feature = "host")]
@@ -1187,13 +1376,28 @@ impl Host {
                 }
                 #[cfg(feature = "host")]
                 Msg::ListTerminals => {
-                    let sessions = self.terminals.list(&owner).await?;
+                    let sessions = self.sessions_for(&owner, !limited).await?;
                     write_msg(&mut send, &Msg::Terminals { sessions }).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::EndTerminal { session_id } => {
-                    self.terminals.end(&owner, &session_id).await?;
+                    self.end_session(&owner, own_session(&session_id)?).await?;
                     write_msg(&mut send, &Msg::TerminalEnded).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::ShareSession { session_id } => {
+                    let share = self.share_session(&owner, own_session(&session_id)?).await?;
+                    write_msg(&mut send, &Msg::SessionShared { share }).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::ListSessionShares { session_id } => {
+                    let shares = self.shares.list(&owner, own_session(&session_id)?);
+                    write_msg(&mut send, &Msg::SessionShares { shares }).await?;
+                }
+                #[cfg(feature = "host")]
+                Msg::RevokeSessionShare { session_id, share_id } => {
+                    self.revoke_share(&owner, own_session(&session_id)?, &share_id);
+                    write_msg(&mut send, &Msg::SessionShareRevoked).await?;
                 }
                 #[cfg(feature = "host")]
                 Msg::ListDir { path } => {
@@ -1202,7 +1406,8 @@ impl Host {
                 }
                 #[cfg(feature = "host")]
                 Msg::ChangeDir { session_id, path } => {
-                    self.terminals.change_dir(&owner, &session_id, &path).await?;
+                    let (owner, id) = self.session_target(&owner, limited, &session_id)?;
+                    self.terminals.change_dir(owner, id, &path).await?;
                     write_msg(&mut send, &Msg::DirChanged).await?;
                 }
                 #[cfg(feature = "host")]
@@ -1453,10 +1658,25 @@ impl Host {
                 }
                 #[cfg(feature = "host")]
                 Msg::Open { cols, rows, session_id, persistent, control } => {
+                    // 别的设备分享的会话：取消分享时要能马上掐断
+                    let mut shared = None;
                     let attachment = if persistent {
-                        let (cmd, id) = self.terminals.attach(&owner, session_id.as_deref(), cols, rows, &self.proxy_env(session)).await?;
+                        let (target, requested) = match session_id.as_deref() {
+                            Some(session_id) => {
+                                let (target, id) = self.session_target(&owner, limited, session_id)?;
+                                (target, Some(id))
+                            }
+                            None => (owner.as_str(), None),
+                        };
+                        let (cmd, id) = self.terminals.attach(target, requested, cols, rows, &self.proxy_env(session)).await?;
                         // psmux 的控制模式没验证过，Windows 上照旧
-                        let via = if control && !cfg!(windows) { Some(self.terminals.control_target(&owner, &id)?) } else { None };
+                        let via = if control && !cfg!(windows) { Some(self.terminals.control_target(target, &id)?) } else { None };
+                        if target != owner {
+                            let revoked = || self.shares.revoked(&owner, target, &id);
+                            shared = Some((revoked(), revoked()));
+                        }
+                        // 回给对方的编号要和它列表里的一样
+                        let id = if target != owner { format!("{target}-{id}") } else { id };
                         Some((cmd, id, via))
                     } else {
                         if session_id.is_some() { bail!("临时终端不能恢复后台会话"); }
@@ -1465,6 +1685,10 @@ impl Host {
                     self.bump_terminals(session, 1);
                     self.delegate.event(HostEvent::TerminalOpened { session });
                     let result = match attachment {
+                        Some((cmd, id, via)) if shared.is_some() => {
+                            let (input_gone, output_gone) = shared.take().expect("刚判断过");
+                            serve_shared(recv, &mut send, cols, rows, cmd, id, via, input_gone, output_gone).await
+                        }
                         Some((_, id, Some(via))) => crate::tmux_control::serve_control(recv, &mut send, cols, rows, via, id).await,
                         Some((cmd, id, None)) => serve_session(recv, &mut send, cols, rows, cmd, id).await,
                         None => serve_terminal(recv, &mut send, cols, rows, &self.proxy_env(session)).await,
@@ -1671,6 +1895,71 @@ impl Host {
 }
 
 /// 回一个拒绝，等对面读完再关
+/// 结束、分享这些只有开会话的设备自己能做，分享给它的会话不行
+#[cfg(feature = "host")]
+fn own_session(session_id: &str) -> Result<&str> {
+    if session_id.contains('-') {
+        bail!("这是别的设备分享的会话，只有开它的设备能结束或者再分享");
+    }
+    Ok(session_id)
+}
+
+/// 接别的设备分享的会话：中间垫一对管道，取消分享时马上不再收它的输入，输出在两帧之间停下，再告诉对方为什么断了
+#[cfg(feature = "host")]
+#[allow(clippy::too_many_arguments)]
+async fn serve_shared(
+    mut recv: RecvStream,
+    send: &mut SendStream,
+    cols: u16,
+    rows: u16,
+    cmd: portable_pty::CommandBuilder,
+    id: String,
+    via: Option<crate::sessions::ControlTarget>,
+    input_gone: impl Future<Output = ()> + Send + 'static,
+    output_gone: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    const PIPE: usize = 256 * 1024;
+    let (mut input, host_recv) = tokio::io::duplex(PIPE);
+    let (host_send, mut output) = tokio::io::duplex(PIPE);
+    let serve = tokio::spawn(async move {
+        match via {
+            Some(via) => crate::tmux_control::serve_control(host_recv, host_send, cols, rows, via, id).await,
+            None => serve_session(host_recv, host_send, cols, rows, cmd, id).await,
+        }
+    });
+    // 丢掉 input 就等于对方断开，终端那头自己收尾，后台会话留着
+    let pump = tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::io::copy(&mut recv, &mut input) => {}
+            _ = input_gone => {}
+        }
+    });
+    tokio::pin!(output_gone);
+    let result = loop {
+        let frame = tokio::select! {
+            biased;
+            _ = &mut output_gone => break Err(anyhow::anyhow!("对方取消了会话分享，或者会话已经结束")),
+            frame = read_frame(&mut output) => frame,
+        };
+        let sent = match frame {
+            Ok(Some(Frame::Data(data))) => write_data(send, &data).await,
+            Ok(Some(Frame::Msg(msg))) => write_msg(send, &msg).await,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        };
+        if let Err(e) = sent {
+            break Err(e);
+        }
+    };
+    pump.abort();
+    drop(output);
+    // 终端那头出的错（比如 tmux 起不来）要告诉对方；取消分享的不等它
+    if result.is_ok() {
+        return serve.await.map_err(|e| anyhow::anyhow!("终端任务失败：{e}"))?;
+    }
+    result
+}
+
 async fn reject(conn: &Connection, send: &mut SendStream, code: RejectCode) -> Result<()> {
     write_msg(send, &Msg::Reject { code }).await?;
     let _ = send.finish();

@@ -202,15 +202,23 @@ impl SessionManager {
 
     /// 这台设备开在本机上的会话
     pub async fn list(&self, owner: &str) -> Result<Vec<TerminalSession>> {
-        Ok(self.list_owned(Some(owner)).await?.into_iter().map(|(_, s)| s).collect())
+        Ok(self.list_owned(Some(owner), None).await?.into_iter().map(|(_, s)| s).collect())
+    }
+
+    /// 只要点名的这几个会话（谁开的, 会话编号）：给用别人分享的会话的设备，不读别的会话的画面
+    pub async fn list_picked(&self, picked: &[(String, String)]) -> Result<Vec<(String, TerminalSession)>> {
+        if picked.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.list_owned(None, Some(picked)).await
     }
 
     /// 本机上所有设备开的会话，带上是谁开的。只给本机自己用：连接方只能看自己的
     pub async fn list_all(&self) -> Result<Vec<(String, TerminalSession)>> {
-        self.list_owned(None).await
+        self.list_owned(None, None).await
     }
 
-    async fn list_owned(&self, only: Option<&str>) -> Result<Vec<(String, TerminalSession)>> {
+    async fn list_owned(&self, only: Option<&str>, picked: Option<&[(String, String)]>) -> Result<Vec<(String, TerminalSession)>> {
         let out = self.command(&["list-sessions", "-F", SESSION_FORMAT]).await?;
         if !out.status.success() {
             let error = String::from_utf8_lossy(&out.stderr).to_lowercase();
@@ -234,6 +242,7 @@ impl SessionManager {
                     None => rest.split_once('-'),
                 }) else { continue };
             if Self::name(owner, id).is_err() { continue; }
+            if picked.is_some_and(|p| !p.iter().any(|(o, i)| o == owner && i == id)) { continue; }
             let owner = owner.to_string();
             let mut session = TerminalSession {
                 id: id.to_string(),
@@ -242,6 +251,7 @@ impl SessionManager {
                 details: None,
                 agent: None,
                 owner: None,
+                shared: 0,
             };
             // Also repair restored sessions or options changed inside the terminal.
             // Normal polling needs no extra process when status is already off.
@@ -273,7 +283,10 @@ impl SessionManager {
             }
             sessions.push((owner, session));
         }
-        self.activity.lock().unwrap().retain(&prefix, &active);
+        // 只看了点名的几个时不清理，免得把别的会话的记录当成没了
+        if picked.is_none() {
+            self.activity.lock().unwrap().retain(&prefix, &active);
+        }
         sessions.sort_by_key(|(_, s)| s.created_at);
         Ok(sessions)
     }

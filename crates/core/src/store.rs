@@ -172,6 +172,9 @@ pub struct RecentStore {
     /// 设备大概在哪个城市（对方告诉本机的），设备地图用；对方离线了也还画在上次的位置
     locations_path: PathBuf,
     locations: Mutex<BTreeMap<String, crate::rendezvous::GeoLoc>>,
+    /// 只靠别人分享的会话连过的电脑（公钥）：再连时不用密码，接着用分享
+    shared_hosts_path: PathBuf,
+    shared_hosts: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl RecentStore {
@@ -196,6 +199,8 @@ impl RecentStore {
         let wallpapers = load_json(&wallpapers_dir.join("index.json"));
         let locations_path = data_dir.join("locations.json");
         let locations = load_json(&locations_path);
+        let shared_hosts_path = data_dir.join("shared_hosts.json");
+        let shared_hosts = load_json(&shared_hosts_path);
         Self {
             path,
             map: Mutex::new(map),
@@ -210,6 +215,8 @@ impl RecentStore {
             wallpapers: Mutex::new(wallpapers),
             locations_path,
             locations: Mutex::new(locations),
+            shared_hosts_path,
+            shared_hosts: Mutex::new(shared_hosts),
         }
     }
 
@@ -237,6 +244,7 @@ impl RecentStore {
             self.forget_password(&dev.endpoint_id)?;
             self.forget_sessions(&dev.endpoint_id)?;
             self.clear_wallpaper(&dev.endpoint_id)?;
+            self.set_shared_host(&dev.endpoint_id, false)?;
             self.save_location(&dev.endpoint_id, None)?;
             let mut remarks = self.remarks.lock().unwrap();
             if remarks.remove(&dev.endpoint_id).is_some() {
@@ -266,6 +274,20 @@ impl RecentStore {
 
     pub fn sessions(&self, endpoint_id: &str) -> Option<CachedSessions> {
         self.sessions.lock().unwrap().get(endpoint_id).cloned()
+    }
+
+    /// 本机连这台电脑是不是只靠别人分享的会话
+    pub fn is_shared_host(&self, endpoint_id: &str) -> bool {
+        self.shared_hosts.lock().unwrap().contains(endpoint_id)
+    }
+
+    pub fn set_shared_host(&self, endpoint_id: &str, shared: bool) -> Result<()> {
+        let mut set = self.shared_hosts.lock().unwrap();
+        let changed = if shared { set.insert(endpoint_id.to_string()) } else { set.remove(endpoint_id) };
+        if changed {
+            write_private(&self.shared_hosts_path, &serde_json::to_vec_pretty(&*set)?)?;
+        }
+        Ok(())
     }
 
     /// 记住的这台设备壁纸的标记；没有就是 None

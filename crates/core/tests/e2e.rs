@@ -1504,6 +1504,153 @@ async fn local_can_continue_sessions_opened_by_other_devices() {
     node.shutdown().await;
 }
 
+/// 起一台离线的设备
+async fn share_node(tag: &str, name: &str) -> (Arc<Node>, Arc<TestDelegate>) {
+    let delegate = TestDelegate::new();
+    let node = Node::start(
+        NodeConfig {
+            data_dir: temp_dir(tag),
+            device_name: Some(name.into()),
+            offline: true,
+            session_program: std::env::var_os("P2PCLI_TMUX").map(Into::into),
+            ..Default::default()
+        },
+        delegate.clone(),
+    )
+    .await
+    .unwrap();
+    (node, delegate)
+}
+
+/// 不带有效分享的设备进不来；换到分享的设备不算配对，除了分享的会话什么都碰不了。不用起 tmux
+#[tokio::test(flavor = "multi_thread")]
+async fn share_link_admits_a_limited_guest_only() {
+    use p2pcli_core::client::{Auth, connect};
+    use p2pcli_core::session_share::ShareJoin;
+
+    let (host, delegate) = share_node("share-limited-host", "工作室").await;
+    let (guest, _) = share_node("share-limited-guest", "手机").await;
+    let (stranger, _) = share_node("share-limited-stranger", "别人").await;
+    let owner = iroh::SecretKey::generate().public().to_string();
+    let session = "a".repeat(32);
+    let join = |token: Option<&str>| Auth { password: None, share: Some(ShareJoin { token: token.map(Into::into) }) };
+
+    // 没分享过：说自己有分享也没用
+    assert_eq!(rejected(connect(&guest.endpoint, local_addr(&host), &guest.me, join(None)).await), RejectCode::ShareInvalid);
+    assert_eq!(rejected(connect(&guest.endpoint, local_addr(&host), &guest.me, join(Some("bad"))).await), RejectCode::ShareInvalid);
+
+    let (share, token, _) = host.host.shares.invite(&owner, &session).unwrap();
+    let remote = connect(&guest.endpoint, local_addr(&host), &guest.me, join(Some(&token))).await.expect("链接有效就该连上");
+    assert!(remote.info.limited);
+    assert_eq!(remote.info.shared_session.as_deref(), Some(format!("{owner}-{session}").as_str()));
+    assert_eq!(delegate.request_count(), 0, "不用主人点同意");
+    assert!(!host.host.paired.contains(&guest.id()) && !host.host.trust.contains(&guest.id()), "不能算配对过的设备");
+    // 链接只能用一次
+    assert_eq!(rejected(connect(&stranger.endpoint, local_addr(&host), &stranger.me, join(Some(&token))).await), RejectCode::ShareInvalid);
+
+    // 别的功能都不行
+    let denied = |e: anyhow::Error| assert!(format!("{e:#}").contains("只分享了会话"), "{e:#}");
+    denied(remote.open_ephemeral_terminal(80, 24).await.err().expect("不能开临时终端"));
+    denied(remote.open_terminal(80, 24).await.err().expect("不能新开会话"));
+    denied(remote.installed_agents(false).await.unwrap_err());
+    denied(remote.end_terminal(session.clone()).await.unwrap_err());
+    let mut exec = remote.exec("echo hi", None, Some(5)).await.unwrap();
+    denied(exec.next().await.err().expect("不能跑命令"));
+    assert!(remote.request_trust().await.is_err(), "不能让对方信任自己");
+    assert!(remote.list_dir(String::new()).await.is_err() && remote.list_entries(String::new()).await.is_err());
+    // 没分享给它的会话接不上，包括猜出来的编号
+    for id in [session.clone(), format!("{owner}-{}", "b".repeat(32)), format!("{}-{session}", guest.id())] {
+        let e = remote.attach_terminal(Some(id), 80, 24).await.err().expect("没分享的会话不能接");
+        assert!(format!("{e:#}").contains("没有分享给这台设备"), "{e:#}");
+    }
+
+    // 不用链接也能再连；取消以后马上断开，再连也不行
+    let again = connect(&guest.endpoint, local_addr(&host), &guest.me, join(None)).await.expect("用过分享的能直接再连");
+    assert!(again.info.limited && again.info.shared_session.is_none());
+    host.host.revoke_share(&owner, &session, &share);
+    let reason = tokio::time::timeout(Duration::from_secs(5), remote.closed()).await.expect("取消后要断开");
+    assert!(reason.contains("取消"), "{reason}");
+    assert_eq!(rejected(connect(&guest.endpoint, local_addr(&host), &guest.me, join(None)).await), RejectCode::ShareInvalid);
+    for n in [&host, &guest, &stranger] {
+        n.shutdown().await;
+    }
+}
+
+/// 整条路走一遍：A 在 B 上开会话、分享，从没连过 B 的 C 打开链接就能用这一个会话，两边看到的一样；
+/// A 取消以后 C 的终端马上断。要真的起 tmux，默认不跑
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires tmux on macOS/Linux"]
+async fn shared_session_is_used_by_a_device_that_never_paired() {
+    let (b, _) = share_node("share-b", "B-Mac").await;
+    let (a, _) = share_node("share-a", "A-Mac").await;
+    let (c, _) = share_node("share-c", "C-iPhone").await;
+    b.host.set_password("abc234");
+    let on_a = a.connect_addr(local_addr(&b), Some("abc234".into())).await.unwrap();
+    let (mut a_in, mut a_out) = on_a.open_terminal(100, 30).await.unwrap();
+    let (mut other_in, other_out) = on_a.open_terminal(100, 30).await.unwrap();
+    let (session, other) = (a_out.session_id.clone(), other_out.session_id.clone());
+    a_in.write(b"echo from-a-$((2+3))\r").await.unwrap();
+    read_until(&mut a_in, &mut a_out, "from-a-5").await;
+
+    // 链接里带的地址是真实网卡的，测试走本机回环，这里只借它的口令
+    let share = on_a.share_session(session.clone()).await.unwrap();
+    let mut ticket = p2pcli_core::ticket::parse_share_link(&share.link).unwrap();
+    assert_eq!(ticket.endpoint_id, b.id());
+    ticket.hints = local_addr(&b).ip_addrs().copied().collect();
+    let link = p2pcli_core::ticket::build_share_link(&ticket.to_endpoint_addr(), &[], "B-Mac", None, &ticket.token);
+
+    let on_c = c.join_share(&link).await.expect("没连过 B 也能用分享");
+    assert!(on_c.info.limited && !c.host.connected.contains(&b.id()));
+    let shown = on_c.info.shared_session.clone().unwrap();
+    assert_eq!(shown, format!("{}-{session}", a.id()));
+    let sessions = on_c.list_terminals().await.unwrap();
+    assert_eq!(sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [shown.as_str()], "只看得到分享的那个");
+    assert_eq!(sessions[0].owner.as_ref().unwrap().name, "A-Mac");
+    assert!(on_c.attach_terminal(Some(format!("{}-{other}", a.id())), 80, 24).await.is_err(), "A 的别的会话不行");
+
+    let (mut c_in, mut c_out) = on_c.attach_terminal(Some(shown.clone()), 100, 30).await.unwrap();
+    assert_eq!(c_out.session_id, shown);
+    read_until(&mut c_in, &mut c_out, "from-a-5").await;
+    c_in.write(b"echo from-c-$((3+4))\r").await.unwrap();
+    read_until(&mut c_in, &mut c_out, "from-c-7").await;
+    read_until(&mut a_in, &mut a_out, "from-c-7").await;
+    assert!(on_c.end_terminal(shown.clone()).await.is_err(), "C 不能结束会话");
+    assert!(on_c.share_session(shown.clone()).await.is_err(), "C 不能再分享");
+
+    // A 看得到分享给了谁，取消后 C 的终端说明原因、马上断开，A 不受影响
+    let shares = on_a.session_shares(session.clone()).await.unwrap();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0].guest.as_ref().unwrap().name, "C-iPhone");
+    assert_eq!(on_a.list_terminals().await.unwrap().iter().find(|s| s.id == session).unwrap().shared, 1);
+    on_a.revoke_session_share(session.clone(), shares[0].id.clone()).await.unwrap();
+    let why = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match c_out.next().await {
+                Ok(Some(TermEvent::Output(_))) => {}
+                other => return format!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("取消后终端要断开");
+    assert!(why.contains("取消"), "{why}");
+    a_in.write(b"echo still-$((4+4))\r").await.unwrap();
+    read_until(&mut a_in, &mut a_out, "still-8").await;
+
+    // 会话结束，分享跟着作废
+    let share = on_a.share_session(other.clone()).await.unwrap();
+    other_in.close();
+    on_a.end_terminal(other).await.unwrap();
+    let token = p2pcli_core::ticket::parse_share_link(&share.link).unwrap().token;
+    let guest = p2pcli_core::session_share::ShareGuest { endpoint_id: c.id().to_string(), name: "C".into(), platform: "ios".into() };
+    assert!(b.host.shares.redeem(&token, guest).is_none());
+    on_a.end_terminal(session).await.unwrap();
+    for n in [&a, &b, &c] {
+        n.shutdown().await;
+    }
+}
+
 /// 拥塞控制按链路延迟自动选：本机回环延迟接近 0，要保持 Cubic（BBR3 在低延迟链路上更慢）。
 /// 跨境这类长延迟、有丢包的链路选 BBR3，在 tests/lossy_link.rs 里用模拟链路验证（手动跑）
 #[cfg(unix)]

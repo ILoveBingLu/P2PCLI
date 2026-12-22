@@ -39,6 +39,12 @@ pub fn shell_quote(path: String, platform: String) -> String {
     }
 }
 
+/// 是不是别人分享的会话（p2pcli://share?...，一段话里能找到就算）：是的话整段交给 connect
+#[uniffi::export]
+pub fn is_share_link(text: String) -> bool {
+    p2pcli_core::ticket::parse_share_link(&text).is_ok()
+}
+
 #[uniffi::export]
 pub fn parse_pair_link(text: String) -> Option<PairInfo> {
     let url = Url::parse(text.trim()).ok()?;

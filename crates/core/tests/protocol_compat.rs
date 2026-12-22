@@ -629,6 +629,7 @@ mod host_loopback {
                 version: Some("0.1.36".into()),
                 os: Some("windows".into()),
                 capabilities: vec![DIR_PICKER_V1.into(), WEB_IDE_V1.into()],
+                share: None,
             },
         )
         .await
@@ -711,6 +712,8 @@ mod host_loopback {
                         os: None,
                         multiplexer: Some("tmux 3.7c".into()),
                         capabilities: vec![WEB_IDE_V1.into()],
+                        limited: false,
+                        shared_session: None,
                     },
                 )
                 .await
