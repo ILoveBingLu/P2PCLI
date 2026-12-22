@@ -224,15 +224,7 @@ fun RelayScreen(core: Core) {
         HeroSheet(onDismiss = { shareLink = null }, title = t("分享中继")) {
             Text(t("把这段口令发给要用这个中继的人，对方在 P2PCLI 里粘贴就能导入。口令里带着中继的密码，别公开发。"),
                 color = Hero.Muted, fontSize = 13.5.sp, modifier = Modifier.padding(bottom = 12.dp))
-            val qr = remember(link) { qrBitmap(link) }
-            if (qr != null) {
-                Box(Modifier.fillMaxWidth().padding(bottom = 12.dp), contentAlignment = Alignment.Center) {
-                    Image(qr, contentDescription = t("中继口令二维码"),
-                        modifier = Modifier.size(220.dp).clip(RoundedCornerShape(12.dp)).background(androidx.compose.ui.graphics.Color.White).padding(10.dp),
-                        // 一格一个像素的小图放大：不要插值，不然边缘发虚扫不出来
-                        filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
-                }
-            }
+            QrCode(link, t("中继口令二维码"))
             Text(link, color = Hero.Foreground, fontFamily = Hero.Mono, fontSize = 12.sp, maxLines = 5, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Hero.Default).padding(10.dp))
             Spacer(Modifier.height(14.dp))
@@ -281,6 +273,17 @@ private fun HostAndStatus(url: String, probe: MobileRelayProbe?, probing: Boolea
     }
 }
 
+/** 一段文字的二维码：白底、留白边，深色界面里也扫得出来（分享中继、分享会话都用它）；太长编不了时不显示 */
+@Composable
+fun QrCode(text: String, description: String, size: androidx.compose.ui.unit.Dp = 220.dp) {
+    val qr = remember(text) { qrBitmap(text) } ?: return
+    Box(Modifier.fillMaxWidth().padding(bottom = 12.dp), contentAlignment = Alignment.Center) {
+        Image(qr, contentDescription = description,
+            modifier = Modifier.size(size).clip(RoundedCornerShape(12.dp)).background(androidx.compose.ui.graphics.Color.White).padding(10.dp),
+            // 一格一个像素的小图放大：不要插值，不然边缘发虚扫不出来
+            filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
+    }
+}
 
 /** 口令做成二维码图片（黑白，四周留一格白边）；太长编不了时返回空 */
 private fun qrBitmap(text: String): androidx.compose.ui.graphics.ImageBitmap? = try {

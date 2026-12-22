@@ -45,19 +45,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.ilovebinglu.p2pcli.CONNECTING_SHARE
 import io.github.ilovebinglu.p2pcli.ConnectPrompt
 import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.MainTab
 import io.github.ilovebinglu.p2pcli.R
 import io.github.ilovebinglu.p2pcli.Screen
 import io.github.ilovebinglu.p2pcli.StartState
+import uniffi.p2pcli_mobile.isShareLink
 
 @Composable
 fun Root(core: Core) {
@@ -67,6 +71,8 @@ fun Root(core: Core) {
     val prompt by core.prompt.collectAsStateWithLifecycle()
     val fileRequest by core.fileRequest.collectAsStateWithLifecycle()
     val remoteScreen by core.screen.collectAsStateWithLifecycle()
+    val connecting by core.connecting.collectAsStateWithLifecycle()
+    val incomingShare by core.incomingShare.collectAsStateWithLifecycle()
     val toasts = remember { SnackbarHostState() }
     LaunchedEffect(core) { core.notices.collect { toasts.showSnackbar(it) } }
 
@@ -119,6 +125,20 @@ fun Root(core: Core) {
             }
         }
 
+        // 正在打开分享的会话：在哪一页都看得到
+        if (connecting == CONNECTING_SHARE) {
+            Row(
+                Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(start = 16.dp, end = 16.dp, top = 8.dp)
+                    .shadow(12.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp))
+                    .background(Hero.Surface).padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Spinner(16.dp, Hero.Accent)
+                Text(t("正在打开分享的会话…"), color = Hero.Foreground, fontSize = 14.5.sp)
+            }
+        }
+
         // 提示：从顶上冒出来的小卡片，和桌面一样
         SnackbarHost(toasts, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp)) { data ->
             Row(
@@ -133,6 +153,17 @@ fun Root(core: Core) {
     }
 
     prompt?.let { ConnectSheet(core, it) }
+    // 从浏览器、聊天点链接进来的：谁都能发这种链接，先问一句。冷启动时等 App 起来了再问
+    if (incomingShare != null && start == StartState.Ready) {
+        val close = { core.incomingShare.value = null }
+        HeroSheet(onDismiss = close, title = t("打开别人分享的会话？")) {
+            Text(t("会连接到对方的电脑。只打开信得过的人发来的链接。"), color = Hero.Muted, fontSize = 14.sp,
+                textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp))
+            HeroButton(t("打开"), { core.openIncomingShare() }, Modifier.fillMaxWidth(), loading = connecting != null)
+            Spacer(Modifier.height(10.dp))
+            HeroButton(t("取消"), close, Modifier.fillMaxWidth(), kind = ButtonKind.Ghost)
+        }
+    }
     fileRequest?.let { req ->
         HeroSheet(onDismiss = { core.respondFiles(false) }, title = t("{{name}} 想发文件给你", "name" to req.name)) {
             Text(t("{{count}} 个文件：{{items}}", "count" to req.files, "items" to req.items.joinToString(t("、"))), color = Hero.Muted, fontSize = 14.sp,
@@ -220,6 +251,9 @@ private fun ConnectSheet(core: Core, prompt: ConnectPrompt) {
     var password by remember(prompt) { mutableStateOf("") }
     // 密码填错再弹出来时还记着勾没勾
     var mutual by remember(prompt.endpointId, prompt.target) { mutableStateOf(false) }
+    // 粘贴的不是分享链接时说一声
+    var pasteError by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
     val canSubmit = !busy && (knownDevice || code.length == 9)
     val submit = { if (canSubmit) core.submitPrompt(if (knownDevice) prompt.target else code, password, mutual) }
     HeroSheet(
@@ -231,6 +265,15 @@ private fun ConnectSheet(core: Core, prompt: ConnectPrompt) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     HeroButton(t("扫码连接"), { core.openScan() }, Modifier.fillMaxWidth(), icon = Lucide.ScanLine, enabled = !busy)
                     Text(t("在电脑上点标题栏的手机图标，会显示二维码"), color = Hero.Muted, fontSize = 12.5.sp)
+                    HeroButton(t("粘贴分享链接"), {
+                        val link = shareLinkInClipboard(context)
+                        if (link != null) {
+                            core.openShare(link)
+                        } else {
+                            pasteError = t("剪贴板里没有会话分享链接")
+                        }
+                    }, Modifier.fillMaxWidth(), kind = ButtonKind.Secondary, icon = Lucide.ClipboardPaste, enabled = !busy)
+                    pasteError?.let { Text(it, color = Hero.Danger, fontSize = 12.5.sp) }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box(Modifier.weight(1f).height(1.dp).background(Hero.Line))
@@ -239,7 +282,8 @@ private fun ConnectSheet(core: Core, prompt: ConnectPrompt) {
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Label(t("设备码"))
-                    CodeField(code, { code = it }, enabled = !busy)
+                    // 往设备码里粘贴了分享链接：直接打开那个会话
+                    CodeField(code, { code = it }, enabled = !busy) { if (isShareLink(it)) core.openShare(it) }
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

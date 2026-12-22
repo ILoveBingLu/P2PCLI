@@ -71,15 +71,18 @@ import io.github.ilovebinglu.p2pcli.t
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.p2pcli_mobile.isRelayLink
+import uniffi.p2pcli_mobile.isShareLink
 import uniffi.p2pcli_mobile.parsePairLink
 
 private enum class Phase {
     SCANNING, FOUND, WRONG, NO_CODE,
     /** 认出中继口令，正在导入 */
-    IMPORTING;
+    IMPORTING,
+    /** 认出别人分享的会话 */
+    SHARED;
 
     /** 认出来了，不再接着认 */
-    val done: Boolean get() = this == FOUND || this == IMPORTING
+    val done: Boolean get() = this == FOUND || this == IMPORTING || this == SHARED
 }
 
 private fun qrScanner() = BarcodeScanning.getClient(BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
@@ -89,6 +92,7 @@ private fun qrScanner() = BarcodeScanning.getClient(BarcodeScannerOptions.Builde
  * 相机画面铺满，不另画取景框、扫描线；下面一行字提示状态：认出来变绿、震一下，扫到别的码变红，接着扫。
  * 二维码在手机自己屏幕上（远程桌面、截图）拍不到，底下可以从相册选图认；没有相机权限、相机打不开时也能用。
  * 系统返回键、左上角的关闭都只关这一页。
+ * 别人分享会话的二维码（p2pcli://share）也认：扫到就打开那个会话。
  * 中继口令的二维码（p2pcli://relay）也认：扫到就导入中继，导完关掉这一页。从中继页打开时标题、提示换成导入中继的。
  */
 @Composable
@@ -99,10 +103,11 @@ fun ScanScreen(core: Core) {
     val phase = remember { mutableStateOf(Phase.SCANNING) }
     val relayMode by core.scanRelay.collectAsStateWithLifecycle()
 
-    // 认到一个或几个码（相机一帧、或者一张图片）：中继口令就导入，连接码就连，都不是就提示一下接着扫
+    // 认到一个或几个码（相机一帧、或者一张图片）：中继口令就导入，分享的会话就打开，连接码就连，都不是就提示一下接着扫
     val onCodes by rememberUpdatedState { codes: List<String> ->
         val relay = if (phase.value.done) null else codes.firstOrNull { isRelayLink(it) }
-        val pair = if (phase.value.done || relay != null) null else codes.firstNotNullOfOrNull { parsePairLink(it) }
+        val share = if (phase.value.done || relay != null) null else codes.firstOrNull { isShareLink(it) }
+        val pair = if (phase.value.done || relay != null || share != null) null else codes.firstNotNullOfOrNull { parsePairLink(it) }
         when {
             phase.value.done -> {}
             relay != null -> {
@@ -110,6 +115,11 @@ fun ScanScreen(core: Core) {
                 view.performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.LONG_PRESS)
                 // 导入要换一套网络，等几秒；成没成都弹提示，然后关掉扫码页
                 core.importRelay(relay) { core.closeScan() }
+            }
+            share != null -> {
+                phase.value = Phase.SHARED
+                view.performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.LONG_PRESS)
+                scope.launch { delay(550); core.scannedShare(share) }
             }
             pair != null -> {
                 phase.value = Phase.FOUND
@@ -253,12 +263,13 @@ private fun Hint(phase: Phase, relayMode: Boolean) {
             when (phase) {
                 Phase.FOUND -> t("已识别，正在连接…")
                 Phase.IMPORTING -> t("已识别，正在导入中继…")
+                Phase.SHARED -> t("正在打开分享的会话…")
                 Phase.WRONG -> if (relayMode) t("这不是中继的二维码") else t("这不是 P2PCLI 的连接二维码")
                 Phase.NO_CODE -> t("这张图片里没找到二维码")
                 Phase.SCANNING -> if (relayMode) t("对准中继口令的二维码") else t("对准电脑上 P2PCLI 显示的二维码")
             },
             color = when (phase) {
-                Phase.FOUND, Phase.IMPORTING -> Color(0xFF86EFAC)
+                Phase.FOUND, Phase.IMPORTING, Phase.SHARED -> Color(0xFF86EFAC)
                 Phase.WRONG, Phase.NO_CODE -> Color(0xFFFCA5A5)
                 Phase.SCANNING -> Color.White
             },

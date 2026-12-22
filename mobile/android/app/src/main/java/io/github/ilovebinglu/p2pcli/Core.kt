@@ -47,8 +47,11 @@ import uniffi.p2pcli_mobile.P2p
 import uniffi.p2pcli_mobile.P2pException
 import uniffi.p2pcli_mobile.PairInfo
 import uniffi.p2pcli_mobile.RejectReason
+import uniffi.p2pcli_mobile.SessionShareView
 import uniffi.p2pcli_mobile.SessionView
+import uniffi.p2pcli_mobile.ShareLinkView
 import uniffi.p2pcli_mobile.TransferView
+import uniffi.p2pcli_mobile.isShareLink
 import java.io.File
 
 /** 主底栏的三个标签页：设备、会话、设置 */
@@ -75,6 +78,13 @@ sealed interface StartState {
     data object Ready : StartState
     data class Failed(val message: String) : StartState
 }
+
+/** Core.connecting 是它时：正在打开别人分享的会话，还不知道是哪台设备 */
+const val CONNECTING_SHARE = "share"
+
+/** 这台设备只能用分享来的会话：连着的看这条连接，没连着的看记住的 */
+fun limitedDevice(conns: Map<String, Connected>, overview: Overview?, endpointId: String): Boolean =
+    conns[endpointId]?.limited ?: (overview?.devices?.firstOrNull { it.endpointId == endpointId }?.limited == true)
 
 /** 一台设备的会话列表；list 为空是还没读到 */
 data class SessionsState(val list: List<SessionView>? = null, val error: String? = null)
@@ -116,7 +126,9 @@ class Core(private val app: Application) : AppListener {
     val tab = MutableStateFlow(MainTab.DEVICES)
     val stack = MutableStateFlow<List<Screen>>(listOf(Screen.Home))
     private var pendingSession: Pair<String, String>? = null
-    /** 正在连哪台设备（公钥）；手输设备码时是 "new" */
+    /** 从别的 App 点进来的会话分享链接：先问一句，确认了才连 */
+    val incomingShare = MutableStateFlow<String?>(null)
+    /** 正在连哪台设备（公钥）；手输设备码时是 "new"，打开分享链接时是 CONNECTING_SHARE */
     val connecting = MutableStateFlow<String?>(null)
     /** 正在连的设备叫什么：扫码连的新设备列表里还没有，首页顶上显示一张卡片 */
     val connectingName = MutableStateFlow<String?>(null)
@@ -386,20 +398,80 @@ class Core(private val app: Application) : AppListener {
         connectPair(pair)
     }
 
-    private fun connect(target: String, password: String?, endpointId: String?, name: String?, mutual: Boolean = false) {
+    // ---- 别人分享的会话 ----
+
+    /**
+     * 别的 App 里点了 p2pcli://share 链接（MainActivity 收到的）。链接可能来自任何网页、聊天，
+     * 这里只记下来，界面弹确认，点了“打开”才连
+     */
+    fun offerShare(text: String) {
+        scope.launch {
+            if (withContext(Dispatchers.IO) { isShareLink(text) }) incomingShare.value = text
+            else notices.tryEmit(t("这条分享链接不完整"))
+        }
+    }
+
+    /** 确认框里点了“打开” */
+    fun openIncomingShare() {
+        val link = incomingShare.value ?: return
+        if (connecting.value != null) return
+        incomingShare.value = null
+        if (screen.value != null) closeScreen()
+        openShare(link)
+    }
+
+    /** 扫码页扫到了分享的会话 */
+    fun scannedShare(link: String) {
+        closeScan()
+        openShare(link)
+    }
+
+    /** 打开别人分享的会话：不要密码、对方不用点同意，连上直接进那个会话的终端。出错弹提示，不弹密码面板 */
+    fun openShare(link: String) {
+        if (connecting.value != null) {
+            notices.tryEmit(t("正在连别的设备，等一下再试"))
+            return
+        }
+        prompt.value = null
+        pendingSession = null
+        connect(link, null, null, null, share = true)
+    }
+
+    /**
+     * 用分享链接连上了，返回之后用哪条连接。本来就连着这台电脑的接着用原来那条（授权按设备记在对方电脑上，原来的也认）：
+     * 开着的终端不断，也不会从什么都能用变成只能用分享的会话
+     */
+    private fun pickShareConn(c: Connected): Connected {
+        val old = conns.value[c.endpointId] ?: return c
+        if (old.limited && !c.limited) return c
+        p2p?.disconnect(c.connId)
+        return old
+    }
+
+    fun isLimited(endpointId: String): Boolean = limitedDevice(conns.value, overview.value, endpointId)
+
+    private fun connect(target: String, password: String?, endpointId: String?, name: String?, mutual: Boolean = false, share: Boolean = false) {
         val p = p2p ?: return
         if (connecting.value != null) return
-        connecting.value = endpointId ?: "new"
+        connecting.value = if (share) CONNECTING_SHARE else endpointId ?: "new"
         connectingName.value = name
         scope.launch {
             try {
-                val c = p.connect(target, password)
+                val joined = p.connect(target, password)
+                val sharedSession = joined.sharedSession
+                val c = if (share) pickShareConn(joined) else joined
                 reconnects.remove(c.endpointId)
                 conns.update { it + (c.endpointId to c) }
                 // 第一次连上时问通知权限：常驻通知、AI 提醒都要它
                 askNotificationsOnce()
                 prompt.value = null
-                push(Screen.Device(c.endpointId))
+                if (sharedSession != null) {
+                    // 分享链接：直接进那个会话，返回时到这台设备的页面
+                    stack.value = listOf(Screen.Home, Screen.Device(c.endpointId))
+                    openTerminal(c.endpointId, sharedSession)
+                } else {
+                    push(Screen.Device(c.endpointId))
+                }
                 if (mutual) requestTrust(c, name ?: c.name)
                 loadSessions(c.endpointId)
                 refreshOverview()
@@ -409,7 +481,7 @@ class Core(private val app: Application) : AppListener {
                     openTerminal(c.endpointId, pending.second)
                 }
             } catch (e: P2pException.Rejected) {
-                if (e.reason == RejectReason.NEED_PASSWORD || e.reason == RejectReason.BAD_PASSWORD) {
+                if (!share && (e.reason == RejectReason.NEED_PASSWORD || e.reason == RejectReason.BAD_PASSWORD)) {
                     // 要密码：弹出面板填密码；密码不对时说一声
                     prompt.value = ConnectPrompt(
                         endpointId = endpointId,
@@ -418,7 +490,10 @@ class Core(private val app: Application) : AppListener {
                         error = if (e.reason == RejectReason.BAD_PASSWORD) e.detail else null,
                     )
                 } else {
-                    showError(e.detail)
+                    // 分享失效的不会再自己好：别记着“连上后打开哪个会话”，也不弹密码面板
+                    if (e.reason == RejectReason.SHARE_INVALID) pendingSession = null
+                    showError(errorText(e))
+                    refreshOverview()
                 }
             } catch (e: Exception) {
                 showError(errorText(e))
@@ -485,6 +560,7 @@ class Core(private val app: Application) : AppListener {
     /** 对方能不能远程控制（新版本的 macOS、Windows） */
     fun supportsScreen(endpointId: String): Boolean {
         val c = conns.value[endpointId] ?: return false
+        if (c.limited) return false
         return p2p?.supportsScreen(c.connId) ?: false
     }
 
@@ -554,12 +630,46 @@ class Core(private val app: Application) : AppListener {
         }
     }
 
+    // ---- 把自己开的会话分享给别的设备 ----
+
+    /** 对方电脑能不能分享会话（要新版本） */
+    fun supportsSessionShare(endpointId: String): Boolean {
+        val c = conns.value[endpointId] ?: return false
+        return p2p?.supportsSessionShare(c.connId) ?: false
+    }
+
+    /** 生成一条新的分享链接：只能用一次，10 分钟内有效。这几个出错时都抛出，分享面板自己显示 */
+    suspend fun shareSession(endpointId: String, sessionId: String): ShareLinkView {
+        val (p, c) = connected(endpointId)
+        return p.shareSession(c.connId, sessionId)
+    }
+
+    /** 这个会话分享给了哪些设备、有哪些还没用的链接 */
+    suspend fun sessionShares(endpointId: String, sessionId: String): List<SessionShareView> {
+        val (p, c) = connected(endpointId)
+        return p.sessionShares(c.connId, sessionId)
+    }
+
+    /** 取消一条分享：正在用的设备马上断开，没用的链接作废 */
+    suspend fun revokeSessionShare(endpointId: String, sessionId: String, shareId: String) {
+        val (p, c) = connected(endpointId)
+        p.revokeSessionShare(c.connId, sessionId, shareId)
+    }
+
+    private fun connected(endpointId: String): Pair<P2p, Connected> {
+        val p = p2p ?: error(t("连接已断开"))
+        val c = conns.value[endpointId] ?: error(t("连接已断开"))
+        return p to c
+    }
+
     // ---- 终端 ----
 
     /** 打开一个会话；sessionId 为空是新建。已经开着就切过去 */
     fun openTerminal(endpointId: String, sessionId: String?) {
         val p = p2p ?: return
         val c = conns.value[endpointId] ?: return
+        // 只能用分享来的会话，不能开新的
+        if (sessionId == null && c.limited) return
         val existing = sessionId?.let { id ->
             terms.value.firstOrNull { it.endpointId == endpointId && it.sessionId == id && it.state != RemoteTerminal.State.CLOSED }
         }
@@ -593,10 +703,19 @@ class Core(private val app: Application) : AppListener {
             openTerminal(term.endpointId, term.sessionId)
         } else {
             val d = overview.value?.devices?.firstOrNull { it.endpointId == term.endpointId }
+            val session = term.sessionId
             closeTerminal(term.key)
+            // 分享来的会话：设备连上后接着打开它，不停在设备页
+            if (d != null && session != null && connecting.value == null && isSharedToMe(term.endpointId, session)) {
+                pendingSession = term.endpointId to session
+            }
             if (d != null) openDevice(d) else notices.tryEmit(t("找不到这台设备，请回到首页重新连接"))
         }
     }
+
+    /** 是不是别人分享给本机的会话 */
+    private fun isSharedToMe(endpointId: String, sessionId: String): Boolean = isLimited(endpointId) ||
+        sessions.value[endpointId]?.list?.any { it.id == sessionId && it.sharedBy != null } == true
 
     fun chooseOption(term: RemoteTerminal, approvalId: String, optionId: ULong) {
         val p = p2p ?: return
@@ -1215,7 +1334,9 @@ class Core(private val app: Application) : AppListener {
             loadSessions(c.endpointId)
             refreshOverview()
             true
-        } catch (_: P2pException.Rejected) {
+        } catch (e: P2pException.Rejected) {
+            // 对方取消了分享：说一声，回到前台就看得到
+            if (e.reason == RejectReason.SHARE_INVALID) notices.tryEmit(errorText(e))
             true
         } catch (_: Exception) {
             false

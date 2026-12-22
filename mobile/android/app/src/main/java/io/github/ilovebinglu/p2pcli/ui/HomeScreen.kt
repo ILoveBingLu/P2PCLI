@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.ilovebinglu.p2pcli.CONNECTING_SHARE
 import io.github.ilovebinglu.p2pcli.ConnectPrompt
 import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.R
@@ -79,9 +80,9 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp)) {
             transfersSection(transfers)
-            // 扫码连的设备列表里还没有：顶上放一张“正在连接”的卡片
+            // 扫码连的设备列表里还没有：顶上放一张“正在连接”的卡片（打开分享链接的提示在 Root 里，哪一页都看得到）
             val pending = connecting
-            if (pending != null && devices.none { it.endpointId == pending } && nearby.none { it.endpointId == pending }) {
+            if (pending != null && pending != CONNECTING_SHARE && devices.none { it.endpointId == pending } && nearby.none { it.endpointId == pending }) {
                 item {
                     Row(
                         Modifier.fillMaxWidth().padding(top = 10.dp).clip(RoundedCornerShape(16.dp)).background(Hero.Surface).padding(horizontal = 14.dp, vertical = 12.dp),
@@ -165,7 +166,10 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
 @Composable
 fun ForgetDeviceSheet(core: Core, endpointId: String, name: String, onDismiss: () -> Unit) {
     HeroSheet(onDismiss = onDismiss, title = t("删除这台设备")) {
-        Text(t("从列表里删掉 {{name}}？以后要再连得重新输入设备码。", "name" to name), color = Hero.Muted, fontSize = 14.sp,
+        // 只靠分享连过的，删了就得让对方重新分享
+        val limited = remember(endpointId) { core.isLimited(endpointId) }
+        Text(if (limited) t("从列表里删掉 {{name}}？以后要再用得让对方重新分享。", "name" to name)
+            else t("从列表里删掉 {{name}}？以后要再连得重新输入设备码。", "name" to name), color = Hero.Muted, fontSize = 14.sp,
             modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp), textAlign = TextAlign.Center)
         HeroButton(t("删除"), { onDismiss(); core.forgetDevice(endpointId) }, Modifier.fillMaxWidth(), kind = ButtonKind.Danger, icon = Lucide.Trash2)
         Spacer(Modifier.height(10.dp))
@@ -196,7 +200,7 @@ private fun DeviceRow(
         title = { RowTitle(d.remark ?: d.name) },
         subtitle = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (busy) SubText(t("等待对方同意…"), Hero.Accent)
+                if (busy) SubText(if (d.limited) t("正在连接…") else t("等待对方同意…"), Hero.Accent)
                 else {
                     SubText(status, color ?: Hero.Muted)
                     if (d.lanOnline && !connected && d.known) Chip(t("局域网"))

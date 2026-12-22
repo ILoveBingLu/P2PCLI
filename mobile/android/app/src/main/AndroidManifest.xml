@@ -32,16 +32,25 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.P2PCLI">
+        <!-- singleTask：在浏览器、聊天里点分享链接时回到已经开着的 App（onNewIntent），不在对方 App 里再开一个 -->
         <!-- 远程画面能进小窗（画中画）；configChanges 里有尺寸、方向，进出小窗、转屏都不重建 Activity，画面不断 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|smallestScreenSize|density|uiMode"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 别人分享的会话：p2pcli://share?…，打开后先问一句再连。只登记这一种链接 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="p2pcli" android:host="share" />
             </intent-filter>
         </activity>
         <service

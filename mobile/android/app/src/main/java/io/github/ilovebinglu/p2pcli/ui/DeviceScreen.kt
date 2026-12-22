@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.ilovebinglu.p2pcli.Core
+import io.github.ilovebinglu.p2pcli.limitedDevice
 import io.github.ilovebinglu.p2pcli.terminal.RemoteTerminal
 import kotlinx.coroutines.delay
 import uniffi.p2pcli_mobile.PathKind
@@ -61,7 +62,10 @@ fun DeviceScreen(core: Core, endpointId: String) {
     var menuFor by remember { mutableStateOf<SessionView?>(null) }
     var confirmEnd by remember { mutableStateOf(false) }
     var renameFor by remember { mutableStateOf<SessionView?>(null) }
+    var shareFor by remember { mutableStateOf<SessionView?>(null) }
     var confirmForget by remember { mutableStateOf(false) }
+    // 只靠分享连上的：只有分享来的会话能用，新建终端、传文件、远程控制都不显示
+    val limited = limitedDevice(conns, overview, endpointId)
     // 只有“我的设备”里的才能删；附近设备本来就不在列表里
     val known = overview?.devices?.any { it.endpointId == endpointId } == true
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris -> core.sendFiles(endpointId, uris) }
@@ -82,7 +86,7 @@ fun DeviceScreen(core: Core, endpointId: String) {
                 else SubText(t("没有连着"), size = 12.5.sp)
             },
             onBack = { core.back() },
-            actions = { if (conn != null) HeroIconButton(Lucide.FileUp, t("发送文件"), { pickFiles.launch("*/*") }) },
+            actions = { if (conn != null && !limited) HeroIconButton(Lucide.FileUp, t("发送文件"), { pickFiles.launch("*/*") }) },
         )
         LazyColumn(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp)) {
             transfersSection(transfers)
@@ -95,7 +99,7 @@ fun DeviceScreen(core: Core, endpointId: String) {
                 item {
                     EmptyMessage(t("没有连着这台设备"), t("连接断开了，后台会话还在对方电脑上运行，重新连上就能接着用。")) {
                         val busy = connecting == endpointId
-                        HeroButton(if (busy) t("等待对方同意…") else t("重新连接"), { device?.let { core.openDevice(it) } }, Modifier.fillMaxWidth(),
+                        HeroButton(if (!busy) t("重新连接") else if (limited) t("正在连接…") else t("等待对方同意…"), { device?.let { core.openDevice(it) } }, Modifier.fillMaxWidth(),
                             icon = Lucide.Plug, loading = busy, enabled = device != null && connecting == null)
                         if (known) HeroButton(t("删除这台设备"), { confirmForget = true }, Modifier.fillMaxWidth(), kind = ButtonKind.Ghost,
                             icon = Lucide.Trash2, enabled = connecting == null)
@@ -104,7 +108,10 @@ fun DeviceScreen(core: Core, endpointId: String) {
                 return@LazyColumn
             }
             // 远程控制、新建终端放在一起，都是连上以后最常用的两件事
-            item {
+            if (limited) item {
+                Text(t("对方只分享了会话给你，不能用别的功能"), color = Hero.Muted, fontSize = 13.5.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 14.dp))
+            } else item {
                 Spacer(Modifier.height(18.dp))
                 Group {
                     if (core.supportsScreen(endpointId)) {
@@ -135,7 +142,7 @@ fun DeviceScreen(core: Core, endpointId: String) {
             item {
                 when {
                     state?.list == null && state?.error == null -> Placeholder(t("正在读取会话…"))
-                    list.isEmpty() -> Placeholder(t("这台设备上还没有会话，新建一个终端开始用。"))
+                    list.isEmpty() -> Placeholder(if (limited) t("分享给你的会话已经结束，或者对方取消了分享。") else t("这台设备上还没有会话，新建一个终端开始用。"))
                     else -> Group {
                         list.forEachIndexed { i, s ->
                             if (i > 0) GroupDivider()
@@ -153,6 +160,7 @@ fun DeviceScreen(core: Core, endpointId: String) {
                                         s.agent?.let { AgentStateLabel(it, 13.sp) } ?: s.command?.let { SubText(it, mono = true, size = 12.sp) }
                                         SubText(shortPath(s.currentPath), mono = true, size = 12.sp)
                                     }
+                                    shareNote(s)?.let { SubText(it, Hero.Accent, size = 12.sp) }
                                     SubText(t("{{time}}创建", "time" to relativeTime(s.createdAt)), Hero.Muted.copy(alpha = 0.8f), size = 12.sp)
                                 },
                                 trailing = { HeroIconButton(Lucide.EllipsisVertical, t("会话操作"), { menuFor = s; confirmEnd = false }, tint = Hero.Muted) },
@@ -199,7 +207,11 @@ fun DeviceScreen(core: Core, endpointId: String) {
             if (!confirmEnd) {
                 SheetAction(Lucide.SquareArrowOutUpRight, t("打开"), { menuFor = null; core.openTerminal(endpointId, s.id) })
                 SheetAction(Lucide.Pencil, t("重命名"), { menuFor = null; renameFor = s })
-                SheetAction(Lucide.Trash2, t("结束会话"), { confirmEnd = true }, description = t("关掉对方电脑上的这个会话和里面运行的程序"), danger = true)
+                // 别人分享来的只能用，不能再分享、不能结束
+                if (s.sharedBy == null && !limited) {
+                    ShareAction(core, endpointId) { menuFor = null; shareFor = s }
+                    SheetAction(Lucide.Trash2, t("结束会话"), { confirmEnd = true }, description = t("关掉对方电脑上的这个会话和里面运行的程序"), danger = true)
+                }
             } else {
                 Text(t("结束后里面运行的程序会被关掉，没保存的内容会丢失。"), color = Hero.Muted, fontSize = 14.sp,
                     modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
@@ -211,6 +223,7 @@ fun DeviceScreen(core: Core, endpointId: String) {
     }
 
     renameFor?.let { s -> RemarkSheet(core, endpointId, s.id, s.remark) { renameFor = null } }
+    shareFor?.let { s -> SessionShareSheet(core, endpointId, s.id) { shareFor = null } }
     if (confirmForget) ForgetDeviceSheet(core, endpointId, name) { confirmForget = false }
 }
 

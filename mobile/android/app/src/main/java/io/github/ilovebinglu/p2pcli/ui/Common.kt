@@ -65,6 +65,19 @@ fun sessionTitles(sessions: List<SessionView>): Map<String, String> {
     }
 }
 
+/** 列表里会话的分享情况：谁分享来的，或者分享给了几台；都不是就是空 */
+fun shareNote(s: SessionView): String? {
+    val from = s.sharedBy
+    return when {
+        from != null -> t("来自 {{name}} 的分享", "name" to shareName(from))
+        s.sharedTo > 0u -> t("已分享给 {{count}} 台", "count" to s.sharedTo)
+        else -> null
+    }
+}
+
+/** 分享里的设备名：对方没报名字时是空的 */
+fun shareName(name: String): String = name.ifBlank { t("未命名设备") }
+
 /** 刚刚、3 分钟前、2 小时前、5 天前 */
 fun relativeTime(secs: ULong): String {
     val diff = System.currentTimeMillis() / 1000 - secs.toLong()

@@ -1576,6 +1576,26 @@ async fn share_link_admits_a_limited_guest_only() {
     }
 }
 
+/// 没连过的设备靠分享连上，记成只有分享；以前正常连过的不降级，下次还按平常的连接来
+#[tokio::test(flavor = "multi_thread")]
+async fn joining_a_share_keeps_a_known_device_unrestricted() {
+    let (host, _) = share_node("share-keep-host", "工作室").await;
+    let (fresh, _) = share_node("share-keep-fresh", "新设备").await;
+    let (known, _) = share_node("share-keep-known", "老设备").await;
+    known.host.connected.add(&host.id(), "工作室", "macos").unwrap();
+    let owner = iroh::SecretKey::generate().public().to_string();
+    let id = host.id().to_string();
+    for (node, marked) in [(&fresh, true), (&known, false)] {
+        let (_, token, _) = host.host.shares.invite(&owner, &"a".repeat(32)).unwrap();
+        let remote = node.join_share(&host.share_link(&token).await).await.unwrap();
+        assert!(remote.info.limited);
+        assert_eq!(node.recent.is_shared_host(&id), marked);
+    }
+    for n in [&host, &fresh, &known] {
+        n.shutdown().await;
+    }
+}
+
 /// 整条路走一遍：A 在 B 上开会话、分享，从没连过 B 的 C 打开链接就能用这一个会话，两边看到的一样；
 /// A 取消以后 C 的终端马上断。要真的起 tmux，默认不跑
 #[cfg(not(windows))]

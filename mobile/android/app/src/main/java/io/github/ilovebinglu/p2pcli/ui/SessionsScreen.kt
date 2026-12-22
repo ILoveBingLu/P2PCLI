@@ -35,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,6 +46,7 @@ import io.github.ilovebinglu.p2pcli.ConnectPrompt
 import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.MainTab
 import io.github.ilovebinglu.p2pcli.Screen
+import io.github.ilovebinglu.p2pcli.limitedDevice
 import io.github.ilovebinglu.p2pcli.t
 import io.github.ilovebinglu.p2pcli.terminal.RemoteTerminal
 import kotlinx.coroutines.delay
@@ -63,6 +65,7 @@ fun MainTabDock(core: Core, modifier: Modifier = Modifier) {
     val sessions by core.sessions.collectAsStateWithLifecycle()
     val connecting by core.connecting.collectAsStateWithLifecycle()
     var showAddMenu by remember { mutableStateOf(false) }
+    val context = LocalContext.current
 
     val waitingCount = remember(overview, sessions) {
         val seen = HashSet<String>()
@@ -161,6 +164,16 @@ fun MainTabDock(core: Core, modifier: Modifier = Modifier) {
                     core.prompt.value = ConnectPrompt()
                 },
             )
+            SheetAction(
+                icon = Lucide.ClipboardPaste,
+                label = t("粘贴分享链接"),
+                onClick = {
+                    showAddMenu = false
+                    val link = shareLinkInClipboard(context)
+                    if (link != null) core.openShare(link) else core.notices.tryEmit(t("剪贴板里没有会话分享链接"))
+                },
+                description = t("用别人分享给你的会话"),
+            )
         }
     }
 }
@@ -236,6 +249,7 @@ fun SessionsScreen(core: Core, selected: Screen? = null) {
     var menuFor by remember { mutableStateOf<SessionActionTarget?>(null) }
     var confirmEnd by remember { mutableStateOf(false) }
     var renameFor by remember { mutableStateOf<SessionActionTarget?>(null) }
+    var shareFor by remember { mutableStateOf<SessionActionTarget?>(null) }
     var termMenuFor by remember { mutableStateOf<RemoteTerminal?>(null) }
 
     LaunchedEffect(Unit) {
@@ -412,6 +426,7 @@ fun SessionsScreen(core: Core, selected: Screen? = null) {
                                         val path = shortPath(s.currentPath)
                                         if (path.isNotEmpty()) SubText(path, mono = true, size = 12.sp)
                                     }
+                                    shareNote(s)?.let { SubText(it, Hero.Accent, size = 12.sp) }
                                     SubText(t("{{time}}创建", "time" to relativeTime(s.createdAt)), size = 12.sp)
                                 },
                                 trailing = {
@@ -436,13 +451,20 @@ fun SessionsScreen(core: Core, selected: Screen? = null) {
                     menuFor = null
                     renameFor = target
                 })
-                SheetAction(
-                    Lucide.Trash2,
-                    t("结束会话"),
-                    { confirmEnd = true },
-                    description = t("关掉对方电脑上的这个会话和里面运行的程序"),
-                    danger = true,
-                )
+                // 别人分享来的只能用，不能再分享、不能结束
+                if (target.session.sharedBy == null && !limitedDevice(conns, overview, target.endpointId)) {
+                    ShareAction(core, target.endpointId) {
+                        menuFor = null
+                        shareFor = target
+                    }
+                    SheetAction(
+                        Lucide.Trash2,
+                        t("结束会话"),
+                        { confirmEnd = true },
+                        description = t("关掉对方电脑上的这个会话和里面运行的程序"),
+                        danger = true,
+                    )
+                }
             } else {
                 Text(
                     t("结束后里面运行的程序会被关掉，没保存的内容会丢失。"),
@@ -469,6 +491,10 @@ fun SessionsScreen(core: Core, selected: Screen? = null) {
 
     renameFor?.let { target ->
         RemarkSheet(core, target.endpointId, target.session.id, target.session.remark) { renameFor = null }
+    }
+
+    shareFor?.let { target ->
+        SessionShareSheet(core, target.endpointId, target.session.id) { shareFor = null }
     }
 
     termMenuFor?.let { term ->

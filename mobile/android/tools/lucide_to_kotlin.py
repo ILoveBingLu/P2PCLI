@@ -28,6 +28,8 @@ NAMES = {
     "Camera": "camera", "Bell": "bell", "BatteryCharging": "battery-charging", "HardDrive": "hard-drive",
     # 关于页：官网、使用说明、更新日志、反馈问题、版本发布（GitHub 项目用 drawable 里的官方 mark）
     "Globe": "globe", "BookOpen": "book-open", "ScrollText": "scroll-text", "Bug": "bug", "Package": "package",
+    # 分享会话
+    "Share2": "share-2",
 }
 OUT = "mobile/android/app/src/main/java/io/github/ilovebinglu/p2pcli/ui/Lucide.kt"
 

@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.ilovebinglu.p2pcli.Core
+import io.github.ilovebinglu.p2pcli.limitedDevice
 import io.github.ilovebinglu.p2pcli.terminal.RemoteTerminal
 import io.github.ilovebinglu.p2pcli.terminal.TerminalCanvasView
 import kotlinx.coroutines.delay
@@ -70,6 +71,8 @@ fun TerminalScreen(core: Core, key: Int) {
     val list = sessionsMap[term.endpointId]?.list.orEmpty()
     val agent = if (term.state == RemoteTerminal.State.OPEN) list.firstOrNull { it.id == term.sessionId }?.agent else null
     val title = term.sessionId?.let { sessionTitles(list)[it] } ?: t("新终端")
+    // 只靠分享连上的：传文件、启动 AI、选目录、新建终端都不显示
+    val limited = limitedDevice(conns, overview, term.endpointId)
     fun deviceName(endpointId: String) = overview?.devices?.firstOrNull { it.endpointId == endpointId }?.let { it.remark ?: it.name }
         ?: conns[endpointId]?.name ?: ""
     var ctrl by remember { mutableStateOf(false) }
@@ -211,7 +214,8 @@ fun TerminalScreen(core: Core, key: Int) {
                         Text(if (term.exited) t("这个终端已经结束") else t("连接已断开"), color = Hero.Foreground, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         term.note?.let { Text(it, color = Hero.Foreground, fontSize = 13.5.sp) }
                         Text(t("会话还在对方电脑上运行的话，重新连上就能接着用。"), color = Hero.Muted, fontSize = 13.5.sp)
-                        HeroButton(if (term.exited) t("新建终端") else t("重新连接"), { core.reopen(term) }, Modifier.fillMaxWidth())
+                        // 分享来的会话结束了就没有了，不能新建
+                        if (!term.exited || !limited) HeroButton(if (term.exited) t("新建终端") else t("重新连接"), { core.reopen(term) }, Modifier.fillMaxWidth())
                         HeroButton(t("关闭"), { core.closeTerminal(term.key) }, Modifier.fillMaxWidth(), kind = ButtonKind.Ghost)
                     }
                 }
@@ -262,7 +266,7 @@ fun TerminalScreen(core: Core, key: Int) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 // 一行排下：左边“+”（上传文件），中间输入框（AI 的模型、思考强度、权限合成框里右下角一个小按钮），右边发送
-                Box(
+                if (!limited) Box(
                     Modifier.size(46.dp).clip(RoundedCornerShape(23.dp)).background(Hero.Surface)
                         .clickable(enabled = !uploading, onClickLabel = t("上传文件")) { panel = "upload" },
                     contentAlignment = Alignment.Center,
@@ -293,7 +297,7 @@ fun TerminalScreen(core: Core, key: Int) {
         }
 
         if (live) {
-            AgentBar(core, term, list.firstOrNull { it.id == term.sessionId }) { panel = "dir" }
+            if (!limited) AgentBar(core, term, list.firstOrNull { it.id == term.sessionId }) { panel = "dir" }
             KeyBar(
                 ctrl = ctrl, composing = composing,
                 onCtrl = { ctrl = !ctrl }, onCompose = { composing = !composing },
@@ -356,11 +360,12 @@ fun TerminalScreen(core: Core, key: Int) {
                 }
             }
             Spacer(Modifier.height(8.dp))
-            SheetAction(Lucide.Plus, t("在 {{name}} 上新建终端", "name" to deviceName(term.endpointId)), { panel = null; core.openTerminal(term.endpointId, null) })
+            if (!limited) SheetAction(Lucide.Plus, t("在 {{name}} 上新建终端", "name" to deviceName(term.endpointId)), { panel = null; core.openTerminal(term.endpointId, null) })
         }
         "rename" -> term.sessionId?.let { id ->
             RemarkSheet(core, term.endpointId, id, list.firstOrNull { it.id == id }?.remark) { panel = null }
         }
+        "share" -> term.sessionId?.let { id -> SessionShareSheet(core, term.endpointId, id) { panel = null } }
         "dir" -> DirPickerSheet(core, term, list.firstOrNull { it.id == term.sessionId }) { panel = null }
         "upload" -> HeroSheet(onDismiss = { panel = null }, title = t("上传文件")) {
             SheetAction(Lucide.Image, t("照片"), {
@@ -372,8 +377,11 @@ fun TerminalScreen(core: Core, key: Int) {
                 modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp))
         }
         "more" -> HeroSheet(onDismiss = { panel = null }, title = title) {
-            SheetAction(Lucide.Plus, t("新建终端"), { panel = null; core.openTerminal(term.endpointId, null) })
+            if (!limited) SheetAction(Lucide.Plus, t("新建终端"), { panel = null; core.openTerminal(term.endpointId, null) })
             if (term.sessionId != null) SheetAction(Lucide.Pencil, t("重命名"), { panel = "rename" })
+            // 只有自己开的会话能分享；会话列表还没读到时先不显示
+            val session = list.firstOrNull { it.id == term.sessionId }
+            if (session != null && session.sharedBy == null && !limited) ShareAction(core, term.endpointId) { panel = "share" }
             SheetAction(Lucide.X, t("关闭这个终端"), { panel = null; core.closeTerminal(term.key) }, description = t("会话在对方电脑上接着运行，之后还能打开"))
         }
     }

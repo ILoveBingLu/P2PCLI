@@ -463,12 +463,12 @@ fun HeroTextField(
     )
 }
 
-/** 9 位设备码：三格一组，和桌面的输入框一样 */
+/** 9 位设备码：三格一组，和桌面的输入框一样。onLink：往里粘贴的是 p2pcli:// 链接时，整段交给它，不当设备码 */
 @Composable
-fun CodeField(value: String, onValueChange: (String) -> Unit, enabled: Boolean = true) {
+fun CodeField(value: String, onValueChange: (String) -> Unit, enabled: Boolean = true, onLink: (String) -> Unit = {}) {
     BasicTextField(
         value = value,
-        onValueChange = { v -> onValueChange(v.filter { it.isDigit() }.take(9)) },
+        onValueChange = { v -> if ("p2pcli://" in v) onLink(v) else onValueChange(v.filter { it.isDigit() }.take(9)) },
         enabled = enabled,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Next),
         textStyle = TextStyle(color = Color.Transparent),

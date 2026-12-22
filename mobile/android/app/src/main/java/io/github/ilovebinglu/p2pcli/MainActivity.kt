@@ -44,7 +44,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             HeroTheme { Root(core) }
         }
-        if (savedInstanceState == null) openFromNotification(intent)
+        // 转屏、被系统收回再恢复时 savedInstanceState 不空：同一个 intent 不处理第二遍
+        if (savedInstanceState == null) handleIntent(intent)
     }
 
     override fun onStart() {
@@ -60,10 +61,26 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    /** App 开着时点了通知：通知带着 SINGLE_TOP，送到这里，不新开一个 */
+    /** App 开着时点了通知、分享链接：launchMode 是 singleTask，送到这里，不新开一个 */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
         openFromNotification(intent)
+        openShareLink(intent)
+    }
+
+    /** 在浏览器、聊天里点了 p2pcli://share 链接：交给 Core 弹确认。别的链接 AndroidManifest 里没登记，来了也不理 */
+    private fun openShareLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (uri.scheme != "p2pcli" || uri.host != "share") return
+        // 用过就清掉；从最近任务里重新打开时，系统会把上次的链接原样再送一遍，不算
+        intent.data = null
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        (application as P2pApplication).core.offerShare(uri.toString())
     }
 
     /** 点的是 AI 提醒或者常驻通知：进那个会话 */

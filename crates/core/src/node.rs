@@ -1302,7 +1302,8 @@ impl Node {
         let auth = client::Auth { password: self.recent.password(&key), share: Some(ShareJoin { token: Some(ticket.token) }) };
         let mut remote = client::handshake(conn, &self.me, auth).await?;
         remote.set_relay_policy(self.host.relay_policy_handle());
-        self.remember_shared_host(&key, remote.info.limited);
+        // 以前正常连过的（比如对方点过同意）不降成受限：下次点它还按平常的连接来
+        self.remember_shared_host(&key, remote.info.limited && !self.host.connected.contains(&id));
         self.remember_connected(id, &remote);
         let (name, platform) = (remote.info.name.clone(), remote.info.platform.clone());
         let saved = match code {
@@ -1317,7 +1318,7 @@ impl Node {
     }
 
     /// 会话分享链接：本机的地址、设备码，加上一次性口令
-    pub(crate) async fn share_link(&self, token: &str) -> String {
+    pub async fn share_link(&self, token: &str) -> String {
         if !self.config.offline {
             let _ = tokio::time::timeout(Duration::from_millis(1500), self.endpoint.online()).await;
         }
