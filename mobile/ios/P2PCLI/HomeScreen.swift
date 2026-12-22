@@ -31,8 +31,12 @@ struct HomeScreen: View {
                         ProgressView().frame(width: 36, height: 36)
                             .background(Circle().fill(Hero.accent.opacity(0.16)))
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(t("正在连接 {{name}}", ["name": core.connectingName ?? t("电脑")])).font(.body.weight(.medium))
-                            Text(t("等对方在电脑上点同意")).font(.footnote).foregroundStyle(Hero.muted)
+                            if core.openingShare {
+                                Text(t("正在打开分享的会话…")).font(.body.weight(.medium))
+                            } else {
+                                Text(t("正在连接 {{name}}", ["name": core.connectingName ?? t("电脑")])).font(.body.weight(.medium))
+                                Text(t("等对方在电脑上点同意")).font(.footnote).foregroundStyle(Hero.muted)
+                            }
                         }
                     }
                     .listRowBackground(Hero.surface)
@@ -287,7 +291,8 @@ private struct DeviceRow: View {
                 Text(device.remark ?? device.name).font(.body.weight(.medium)).lineLimit(1)
                 HStack(spacing: 8) {
                     if busy {
-                        Text(t("等待对方同意…")).foregroundStyle(Hero.accent)
+                        // 分享来的不用对方点同意
+                        Text(device.limited ? t("连接中") : t("等待对方同意…")).foregroundStyle(Hero.accent)
                     } else {
                         Text(status).foregroundStyle(color ?? Hero.muted)
                         if device.lanOnline && !connected && device.known { Chip(text: t("局域网")) }

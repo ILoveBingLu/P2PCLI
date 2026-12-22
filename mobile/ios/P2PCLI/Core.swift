@@ -106,6 +106,8 @@ final class Core {
     var connecting: String?
     /// 正在连的设备叫什么：扫码连的新设备列表里还没有，首页顶上显示一张卡片
     var connectingName: String?
+    /// 正在连的是别人分享的会话：不用等对方同意，提示的字不一样
+    private(set) var openingShare = false
     /// 回到前台后正在自己连回去的设备（公钥）：设备页、终端页显示“正在重新连接…”
     var reconnecting: Set<String> = []
     var prompt: ConnectPrompt?
@@ -127,6 +129,8 @@ final class Core {
     var uploaded: [Int: String] = [:]
     /// 从通知、实时活动、桌面小组件、控制中心点进来要打开的目标：App 还没启动好、设备还没连上时先记着
     @ObservationIgnored private var pendingRoute: WidgetRoute?
+    /// 从别的 App 点进来的分享链接：App 还没启动好时先记着，好了再问要不要打开
+    @ObservationIgnored private var pendingShare: String?
 
     // MARK: 启动
 
@@ -156,6 +160,10 @@ final class Core {
                 p2p = p
                 await refreshOverview()
                 start = .ready
+                if let link = pendingShare {
+                    pendingShare = nil
+                    confirmShare(link)
+                }
                 if let r = pendingRoute ?? WidgetStore.consumePendingRoute() {
                     pendingRoute = nil
                     handleRoute(r)
@@ -248,6 +256,16 @@ final class Core {
         return conns[id]?.name ?? ""
     }
 
+    /// 只靠别人分享的会话连着（连过）这台设备：只能用分享来的会话，别的功能都不行
+    func isLimited(_ endpointId: String) -> Bool {
+        conns[endpointId]?.limited ?? device(endpointId)?.limited ?? false
+    }
+
+    /// 会话是自己开的：能结束、能分享。别人分享来的都不行
+    func ownsSession(_ endpointId: String, _ s: SessionView) -> Bool {
+        s.sharedBy == nil && !isLimited(endpointId)
+    }
+
     func notify(_ text: String) {
         let n = Notice(text: text)
         notice = n
@@ -259,7 +277,14 @@ final class Core {
 
     // MARK: Rust 的回调（Bridge 已经切到主线程）
 
-    fileprivate func onDisconnected(_ connId: UInt64) {
+    fileprivate func onDisconnected(_ connId: UInt64, _ reason: String) {
+        // 对方取消了分享：不用再连，说一声
+        if let c = conns.first(where: { $0.value.connId == connId })?.value, c.limited, reason == "对方取消了会话分享" {
+            conns[c.endpointId] = nil
+            notify(t("对方取消了会话分享"))
+            syncWidgetSnapshot()
+            return
+        }
         // 自己点的断开在 disconnect 里已经从 conns 拿掉了，这里还在的是对方关了或者网络断了。
         // 在后台断的（多半是被系统挂起了），回到前台自己连回去
         if let eid = conns.first(where: { $0.value.connId == connId })?.key,
@@ -345,6 +370,34 @@ final class Core {
         connect(pair.code ?? pair.id, password: pair.password, endpointId: pair.id, name: pair.name.isEmpty ? nil : pair.name)
     }
 
+    /// 从别的 App 点了分享链接（p2pcli://share?…）：链接可能来自任何网页、聊天，先问一句再连
+    private func confirmShare(_ link: String) {
+        guard start == .ready else {
+            pendingShare = link
+            return
+        }
+        TopAlert.ask(title: t("打开别人分享的会话？"), message: t("会连到对方的电脑。只打开信得过的人发来的链接。"),
+                     confirm: t("打开")) { [weak self] in
+            self?.prompt = nil
+            self?.openShare(link)
+        }
+    }
+
+    /// 打开别人分享的会话：扫码、粘贴的直接到这里，从 App 外面点的先经过 confirmShare。
+    /// 从连接面板来的面板先留着，连不上时原因显示在里面
+    func openShare(_ link: String) {
+        scanning = false
+        guard connecting == nil else {
+            notify(t("正在连接别的设备，稍后再打开分享的会话"))
+            return
+        }
+        closeScreen()
+        pendingRoute = nil
+        prompt?.error = nil
+        notify(t("正在打开分享的会话…"))
+        connect(link, password: nil, endpointId: nil, name: nil, share: true)
+    }
+
     /// 打开扫码页；从连接面板里点的先把面板关了
     func openScan() {
         guard connecting == nil else { return }
@@ -371,25 +424,45 @@ final class Core {
         connectPair(pair)
     }
 
-    private func connect(_ target: String, password: String?, endpointId: String?, name: String?, mutual: Bool = false) {
+    private func connect(_ target: String, password: String?, endpointId: String?, name: String?, mutual: Bool = false, share: Bool = false) {
         guard let p = p2p, connecting == nil else { return }
         connecting = endpointId ?? "new"
         connectingName = name
+        openingShare = share
         Task {
             defer {
                 connecting = nil
                 connectingName = nil
+                openingShare = false
             }
             do {
-                let c = try await p.connect(target: target, password: password)
+                var c = try await p.connect(target: target, password: password)
+                let shared = c.sharedSession
+                if share, let old = conns[c.endpointId] {
+                    if !old.limited, c.limited, await Self.alive(p, old.connId) {
+                        // 本来就平常连着这台电脑，什么都能用：留着原来的连接，分享的会话在它上面一样能开
+                        p.disconnect(connId: c.connId)
+                        c = old
+                    } else {
+                        p.disconnect(connId: old.connId)
+                    }
+                }
                 lost.remove(c.endpointId)
                 conns[c.endpointId] = c
                 reviveTerminals(c)
                 prompt = nil
                 // 新设备要先进列表，列表的选中才对得上
                 await refreshOverview()
-                selection = .device(c.endpointId)
-                path = []
+                if let shared {
+                    // 别人分享的：直接打开那个会话的终端
+                    if tab == .settings { tab = .devices }
+                    selection = nil
+                    path = []
+                    openTerminal(c.endpointId, shared)
+                } else {
+                    selection = .device(c.endpointId)
+                    path = []
+                }
                 if mutual { requestTrust(c) }
                 Push.shared.connected(c)
                 await loadSessions(c.endpointId)
@@ -399,13 +472,16 @@ final class Core {
                     handleRoute(r)
                 }
             } catch P2pError.Rejected(let reason, let detail) {
-                if reason == .needPassword || reason == .badPassword {
+                // 分享链接不用密码；要密码的是对方版本太旧，填了也没用
+                if !share && (reason == .needPassword || reason == .badPassword) {
                     // 要密码：弹出面板填密码；密码不对时说一声
                     prompt = ConnectPrompt(endpointId: endpointId, name: name, target: target,
                                            error: reason == .badPassword ? tr(detail) : nil, mutual: mutual)
                 } else {
                     pendingRoute = nil
                     showError(tr(detail))
+                    // 对方取消了分享：这台设备不再算“分享来的”
+                    if reason == .shareInvalid { await refreshOverview() }
                 }
             } catch {
                 pendingRoute = nil
@@ -474,7 +550,7 @@ final class Core {
     }
 
     func openScreen(_ endpointId: String) {
-        guard let p = p2p, let c = conns[endpointId], screen == nil else { return }
+        guard let p = p2p, let c = conns[endpointId], !c.limited, screen == nil else { return }
         let connId = c.connId
         let s = RemoteScreen(endpointId: endpointId, connId: connId, name: deviceName(endpointId),
                              platform: device(endpointId)?.platform ?? c.platform) { quality, codecs, listener in
@@ -518,6 +594,32 @@ final class Core {
         }
     }
 
+    // MARK: 会话分享
+
+    /// 对方电脑能不能分享会话：版本太旧的不行
+    func supportsSessionShare(_ endpointId: String) -> Bool {
+        guard let p = p2p, let c = conns[endpointId] else { return false }
+        return p.supportsSessionShare(connId: c.connId)
+    }
+
+    /// 生成一条新的分享链接：10 分钟内有效，只能用一次
+    func shareSession(_ endpointId: String, _ sessionId: String) async throws -> ShareLinkView {
+        guard let p = p2p, let c = conns[endpointId] else { throw P2pError.Disconnected }
+        return try await p.shareSession(connId: c.connId, sessionId: sessionId)
+    }
+
+    /// 这个会话分享给了哪些设备、有哪些还没用的链接
+    func sessionShares(_ endpointId: String, _ sessionId: String) async throws -> [SessionShareView] {
+        guard let p = p2p, let c = conns[endpointId] else { throw P2pError.Disconnected }
+        return try await p.sessionShares(connId: c.connId, sessionId: sessionId)
+    }
+
+    /// 取消一条分享：正在用的设备马上断开，没用的链接作废
+    func revokeSessionShare(_ endpointId: String, _ sessionId: String, shareId: String) async throws {
+        guard let p = p2p, let c = conns[endpointId] else { throw P2pError.Disconnected }
+        try await p.revokeSessionShare(connId: c.connId, sessionId: sessionId, shareId: shareId)
+    }
+
     /// 给会话起备注（手机上显示的名字），空着是去掉备注；只存在本机
     func renameSession(_ endpointId: String, _ sessionId: String, remark: String) async {
         guard let p = p2p else { return }
@@ -538,9 +640,12 @@ final class Core {
         handleRoute(.session(endpointId: endpointId, sessionId: sessionId))
     }
 
-    /// 响应 p2pcli:// 链接（小组件、实时活动）
+    /// 响应 p2pcli:// 链接：别人分享的会话（先问再开），小组件、实时活动的跳转
     func handleURL(_ url: URL) {
-        if let route = WidgetRoute.parse(url) {
+        if url.scheme?.lowercased() == "p2pcli", url.host?.lowercased() == "share" {
+            let link = url.absoluteString
+            if isShareLink(text: link) { confirmShare(link) } else { notify(t("会话分享链接不完整")) }
+        } else if let route = WidgetRoute.parse(url) {
             handleRoute(route)
         }
     }
@@ -637,7 +742,8 @@ final class Core {
     private func resolveEndpoint(_ endpointId: String?) -> String? {
         if let endpointId, !endpointId.isEmpty { return endpointId }
         if case .device(let eid)? = selection { return eid }
-        if let first = overview?.devices.first?.endpointId { return first }
+        // 只分享了会话给本机的电脑开不了终端、看不了屏幕，先挑别的
+        if let first = overview?.devices.first(where: { !$0.limited }) ?? overview?.devices.first { return first.endpointId }
         return conns.keys.first
     }
 
@@ -717,6 +823,8 @@ final class Core {
                 )
                 widgetSessions.append((sessionPriority(s), s.createdAt, item))
             }
+            // 只分享了会话给本机的电脑：会话照样列出来，但不进“常用电脑”，那里都是开终端、看屏幕的按钮
+            if isLimited(d.endpointId) { continue }
             let pathKind: String? = {
                 if d.lanOnline { return "lan" }
                 switch (conns[d.endpointId]?.path ?? d.path)?.kind {
@@ -769,6 +877,10 @@ final class Core {
     /// 打开一个会话；sessionId 为空是新建。已经开着就切过去
     func openTerminal(_ endpointId: String, _ sessionId: String?) {
         guard let p = p2p, let c = conns[endpointId] else { return }
+        if sessionId == nil && c.limited {
+            notify(t("这台电脑只分享了会话给你，不能用别的功能"))
+            return
+        }
         if let id = sessionId,
            let existing = terms.first(where: { $0.endpointId == endpointId && $0.sessionId == id && $0.state != .closed }) {
             return goTerminal(existing.key)
@@ -825,6 +937,10 @@ final class Core {
         } else {
             let d = device(term.endpointId)
             closeTerminal(term.key)
+            // 分享来的：连上以后直接回到这个会话
+            if let d, d.limited, connecting == nil, let sid = term.sessionId {
+                pendingRoute = .session(endpointId: d.endpointId, sessionId: sid)
+            }
             if let d { openDevice(d) } else { notify(t("找不到这台设备，请回到首页重新连接")) }
         }
     }
@@ -1290,7 +1406,12 @@ final class Core {
                         handleRoute(r)
                     }
                     return
-                } catch P2pError.Rejected {
+                } catch P2pError.Rejected(let reason, let detail) {
+                    // 对方取消了分享：说一声，不然看着像网络不好
+                    if reason == .shareInvalid {
+                        notify(tr(detail))
+                        await refreshOverview()
+                    }
                     break
                 } catch {
                     continue
@@ -1338,7 +1459,7 @@ private final class Bridge: AppListener, @unchecked Sendable {
     }
 
     func onOverviewChanged() { main { core in Task { await core.refreshOverview() } } }
-    func onDisconnected(connId: UInt64, reason: String) { main { $0.onDisconnected(connId) } }
+    func onDisconnected(connId: UInt64, reason: String) { main { $0.onDisconnected(connId, reason) } }
     func onTransfersChanged(transfers: [TransferView]) { main { $0.onTransfers(transfers) } }
     func onFileRequest(request: FileRequestView) { main { $0.onFileRequest(request) } }
     func onFileRequestCancelled(id: UInt64) { main { $0.onFileRequestCancelled(id) } }

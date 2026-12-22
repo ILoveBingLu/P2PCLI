@@ -9,9 +9,12 @@ struct DeviceScreen: View {
     @State private var ending: SessionView?
     @State private var renaming: SessionView?
     @State private var removing: DeviceView?
+    @State private var sharing: SessionShareTarget?
 
     var body: some View {
         let conn = core.conns[endpointId]
+        // 只分享了会话给本机：开终端、传文件、看屏幕都不放
+        let limited = core.isLimited(endpointId)
         let device = core.device(endpointId)
         let name = device.map { $0.remark ?? $0.name } ?? conn?.name ?? t("设备")
         let platform = device?.platform ?? conn?.platform ?? ""
@@ -63,7 +66,7 @@ struct DeviceScreen: View {
                         } label: {
                             HStack(spacing: 8) {
                                 if busy { ProgressView().controlSize(.small).tint(.white) } else { Icon("plug", size: 18) }
-                                Text(reconnecting ? t("正在重新连接…") : busy ? t("等待对方同意…") : t("重新连接")).lineLimit(1)
+                                Text(reconnecting ? t("正在重新连接…") : busy ? (limited ? t("连接中") : t("等待对方同意…")) : t("重新连接")).lineLimit(1)
                             }
                             .fixedSize()
                             .padding(.horizontal, 6)
@@ -77,21 +80,23 @@ struct DeviceScreen: View {
                 .id("disconnected")
             } else {
                 // 远程控制、新建终端放在一起，都是连上以后最常用的两件事
-                Section {
-                    if core.supportsScreen(endpointId) {
-                        actionRow(icon: "monitor", title: t("远程控制"), subtitle: t("看对方的屏幕，用手指操作鼠标和键盘")) {
-                            core.openScreen(endpointId)
+                if !limited {
+                    Section {
+                        if core.supportsScreen(endpointId) {
+                            actionRow(icon: "monitor", title: t("远程控制"), subtitle: t("看对方的屏幕，用手指操作鼠标和键盘")) {
+                                core.openScreen(endpointId)
+                            }
+                            .accessibilityIdentifier("remote-control")
+                            .id("action-screen")
                         }
-                        .accessibilityIdentifier("remote-control")
-                        .id("action-screen")
+                        actionRow(icon: "square-terminal", title: t("新建终端"), subtitle: t("在对方电脑上开一个新的终端会话")) {
+                            core.openTerminal(endpointId, nil)
+                        }
+                        .accessibilityIdentifier("new-terminal")
+                        .id("action-terminal")
                     }
-                    actionRow(icon: "square-terminal", title: t("新建终端"), subtitle: t("在对方电脑上开一个新的终端会话")) {
-                        core.openTerminal(endpointId, nil)
-                    }
-                    .accessibilityIdentifier("new-terminal")
-                    .id("action-terminal")
+                    .id("actions")
                 }
-                .id("actions")
                 Section {
                     if let err = state?.error {
                         Text(t("读不到会话列表：{{error}}", ["error": tr(err)])).font(.footnote).foregroundStyle(Hero.danger)
@@ -106,18 +111,24 @@ struct DeviceScreen: View {
                         .listRowBackground(Hero.surface)
                         .id("sessions-loading")
                     } else if list.isEmpty {
-                        Text(t("这台设备上还没有会话，新建一个终端开始用。")).font(.subheadline).foregroundStyle(Hero.muted)
+                        Text(limited ? t("分享给你的会话已经结束了") : t("这台设备上还没有会话，新建一个终端开始用。")).font(.subheadline).foregroundStyle(Hero.muted)
                             .listRowBackground(Hero.surface)
                             .id("sessions-empty")
                     }
                     ForEach(list, id: \.id) { s in
+                        // 分享、结束只能对自己开的会话
+                        let owned = core.ownsSession(endpointId, s)
                         Button { core.openTerminal(endpointId, s.id) } label: {
                             SessionRow(session: s, title: titles[s.id] ?? t("会话"), open: openIds.contains(s.id))
                         }
                         .buttonStyle(.plain)
                         .listRowBackground(Hero.surface)
                         .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) { ending = s } label: { lucideLabel(t("结束会话"), "trash") }
+                            if owned {
+                                Button(role: .destructive) { ending = s } label: { lucideLabel(t("结束会话"), "trash") }
+                                Button { share(s, titles) } label: { lucideLabel(t("分享"), "share-2") }
+                                    .tint(Hero.accent)
+                            }
                         }
                         .swipeActions(edge: .leading) {
                             Button { renaming = s } label: { lucideLabel(t("重命名"), "pencil-line") }
@@ -126,11 +137,16 @@ struct DeviceScreen: View {
                         .contextMenu {
                             Button { core.openTerminal(endpointId, s.id) } label: { lucideLabel(t("打开"), "square-arrow-out-up-right") }
                             Button { renaming = s } label: { lucideLabel(t("重命名"), "pencil-line") }
-                            Button(role: .destructive) { ending = s } label: { lucideLabel(t("结束会话"), "trash") }
+                            if owned {
+                                Button { share(s, titles) } label: { lucideLabel(t("分享"), "share-2") }
+                                Button(role: .destructive) { ending = s } label: { lucideLabel(t("结束会话"), "trash") }
+                            }
                         }
                     }
                 } header: {
                     Text(t("会话"))
+                } footer: {
+                    if limited { Text(t("这台电脑只分享了会话给你，不能用别的功能")) }
                 }
                 .id("sessions")
 
@@ -152,8 +168,10 @@ struct DeviceScreen: View {
         .refreshable { await core.loadSessions(endpointId) }
         .heroToolbar {
             if conn != nil {
-                ToolbarItem(placement: .secondaryAction) {
-                    Button { picking = true } label: { lucideLabel(t("发送文件"), "file-up") }
+                if !limited {
+                    ToolbarItem(placement: .secondaryAction) {
+                        Button { picking = true } label: { lucideLabel(t("发送文件"), "file-up") }
+                    }
                 }
                 ToolbarItem(placement: .secondaryAction) {
                     Button { Task { await core.loadSessions(endpointId) } } label: { lucideLabel(t("刷新会话"), "refresh-cw") }
@@ -168,6 +186,7 @@ struct DeviceScreen: View {
         }
         .modifier(SessionRemarkAlert(endpointId: endpointId, session: $renaming))
         .modifier(ForgetDeviceAlert(device: $removing))
+        .sheet(item: $sharing) { SessionShareSheet(target: $0) }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { core.sendFiles(endpointId, urls: urls) }
         }
@@ -186,6 +205,10 @@ struct DeviceScreen: View {
                 try? await Task.sleep(for: .seconds(3))
             }
         }
+    }
+
+    private func share(_ s: SessionView, _ titles: [String: String]) {
+        sharing = SessionShareTarget(endpointId: endpointId, sessionId: s.id, title: titles[s.id] ?? t("会话"))
     }
 
     /// 设备页上的一行大按钮：左边图标块、标题和一句说明、右边箭头
@@ -233,6 +256,11 @@ struct SessionRow: View {
                 }
                 Text(t("{{time}}创建", ["time": Format.relativeTime(session.createdAt)]))
                     .font(.caption).foregroundStyle(Hero.muted.opacity(0.8))
+                if let from = session.sharedBy {
+                    Text(t("来自 {{name}} 的分享", ["name": guestLabel(from)])).font(.caption).foregroundStyle(Hero.accent).lineLimit(1)
+                } else if session.sharedTo > 0 {
+                    Text(t("已分享给 {{count}} 台", ["count": Int(session.sharedTo)])).font(.caption).foregroundStyle(Hero.accent)
+                }
             }
             Spacer(minLength: 0)
             Icon("chevron-right", size: 16).foregroundStyle(Hero.muted.opacity(0.7))
@@ -277,7 +305,9 @@ struct ForgetDeviceAlert: ViewModifier {
                 Button(t("取消"), role: .cancel) {}
                 Button(t("删除"), role: .destructive) { core.forgetDevice(d.endpointId) }
             } message: { d in
-                Text(t("从列表里删掉 {{name}}？以后要再连得重新输入设备码。", ["name": d.remark ?? d.name]))
+                Text(d.limited
+                     ? t("从列表里删掉 {{name}}？以后要再用得让对方重新分享。", ["name": d.remark ?? d.name])
+                     : t("从列表里删掉 {{name}}？以后要再连得重新输入设备码。", ["name": d.remark ?? d.name]))
             }
     }
 }

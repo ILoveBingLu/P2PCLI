@@ -5,7 +5,7 @@ import Vision
 import VisionKit
 
 /// 扫码连接：扫电脑上 P2PCLI 显示的二维码（p2pcli://pair?…），里面有设备码和配对密码。
-/// 扫到中继口令（p2pcli://relay?…）就导入中继。中继页里打开时只认中继口令。
+/// 扫到别人分享的会话（p2pcli://share?…）就打开它；扫到中继口令（p2pcli://relay?…）就导入中继。中继页里打开时只认中继口令。
 /// 用系统的扫码控件：iPhone Duo 开合、换屏时它自己换摄像头。扫不了（模拟器、没给相机权限）时可以从相册选二维码图片。
 /// 和输入设备码一样是从底下弹上来的面板（sheet），不是全屏页
 struct ScanScreen: View {
@@ -112,7 +112,7 @@ struct ScanScreen: View {
         }
     }
 
-    /// 认出一个二维码：是 P2PCLI 的连接码就去连，是中继口令就导入，返回真
+    /// 认出一个二维码：是 P2PCLI 的连接码就去连，是分享的会话就打开，是中继口令就导入，返回真
     @discardableResult
     private func handle(_ text: String) -> Bool {
         guard !done else { return true }
@@ -121,6 +121,13 @@ struct ScanScreen: View {
             message = t("已识别，正在连接…")
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             core.scanned(pair)
+            return true
+        }
+        if !relayOnly, isShareLink(text: text) {
+            done = true
+            message = t("正在打开分享的会话…")
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            core.openShare(text)
             return true
         }
         guard isRelayLink(text: text) else {

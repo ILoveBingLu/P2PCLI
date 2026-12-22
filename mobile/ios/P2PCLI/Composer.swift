@@ -28,11 +28,13 @@ struct TerminalComposer: View {
     var body: some View {
         let controls = agent?.controls ?? []
         let busy = core.uploading[term.key] != nil
+        // 只分享了会话给本机的电脑：传不了文件，不放“+”
+        let limited = core.isLimited(term.endpointId)
         let uploadDisabled = busy || core.conns[term.endpointId] == nil
 
         GlassGroup(spacing: 12) {
             HStack(alignment: .bottom, spacing: 8) {
-                if expanded {
+                if expanded && !limited {
                     plusButton(id: "plusLeading", busy: busy, disabled: uploadDisabled)
                 }
 
@@ -77,7 +79,7 @@ struct TerminalComposer: View {
                 .heroGlass(cornerRadius: Self.height / 2)
                 .composerGlassID("field", in: glassNS)
 
-                if !expanded {
+                if !expanded && !limited {
                     plusButton(id: "plusTrailing", busy: busy, disabled: uploadDisabled)
                 }
             }

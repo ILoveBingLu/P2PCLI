@@ -23,6 +23,7 @@ struct TerminalScreen: View {
     @State private var barsHeight: CGFloat = 100
     /// 正在起备注的会话
     @State private var renaming: SessionView?
+    @State private var sharing: SessionShareTarget?
     /// 点击标题栏展开当前连接状态弹窗
     @State private var showStatus = false
     @FocusState private var draftFocused: Bool
@@ -46,6 +47,8 @@ struct TerminalScreen: View {
         let agent = term.state == .open ? currentSession?.agent : nil
         let title = term.sessionId.flatMap { Format.sessionTitles(list)[$0] } ?? t("新终端")
         let live = term.state == .open
+        // 只分享了会话给本机的电脑：不能新开终端、选目录、启动 AI
+        let limited = core.isLimited(term.endpointId)
         let path = core.conns[term.endpointId]?.path
         var subtitle = core.deviceName(term.endpointId)
         if !live { subtitle += " · " + t("已断开") } else if let path { subtitle += " · " + Format.path(path) }
@@ -176,25 +179,41 @@ struct TerminalScreen: View {
             ToolbarItem(placement: .primaryAction) {
                 Button { panel = .switcher } label: { lucideLabel(t("开着的终端"), "square-terminal") }
             }
-            ToolbarItem(placement: .secondaryAction) {
-                Button { core.openTerminal(term.endpointId, nil) } label: { lucideLabel(t("新建终端"), "plus") }
-                    .disabled(core.conns[term.endpointId] == nil)
+            if !limited {
+                ToolbarItem(placement: .secondaryAction) {
+                    Button { core.openTerminal(term.endpointId, nil) } label: { lucideLabel(t("新建终端"), "plus") }
+                        .disabled(core.conns[term.endpointId] == nil)
+                }
             }
             ToolbarItem(placement: .secondaryAction) {
                 Button { renaming = sessions(term).first { $0.id == term.sessionId } } label: { lucideLabel(t("重命名"), "pencil-line") }
                     .disabled(term.sessionId == nil || !sessions(term).contains { $0.id == term.sessionId })
+            }
+            if let s = currentSession, core.ownsSession(term.endpointId, s) {
+                ToolbarItem(placement: .secondaryAction) {
+                    Button {
+                        sharing = SessionShareTarget(endpointId: term.endpointId, sessionId: s.id, title: title)
+                    } label: { lucideLabel(t("分享"), "share-2") }
+                        .disabled(core.conns[term.endpointId] == nil)
+                }
             }
             ToolbarItem(placement: .secondaryAction) {
                 Button(role: .destructive) { core.closeTerminal(term.key) } label: { lucideLabel(t("关闭这个终端"), "x") }
             }
         }
         .modifier(SessionRemarkAlert(endpointId: term.endpointId, session: $renaming))
+        .sheet(item: $sharing) { SessionShareSheet(target: $0) }
         .sheet(item: $panel) { p in
             switch p {
             case .keys: KeysPanel(term: term).presentationDetents([.height(320)])
             case .switcher: SwitchPanel(current: term).presentationDetents([.medium, .large])
             case .dir: DirPickerSheet(term: term, session: sessions(term).first { $0.id == term.sessionId })
             }
+        }
+        // 换成了别的终端（比如从外面点了分享链接）：开着的面板收起来，不挡着新的
+        .onChange(of: key) { _, _ in
+            panel = nil
+            sharing = nil
         }
         // 输入栏上传完的文件：路径填进输入框
         .onChange(of: core.uploaded[term.key] != nil, initial: true) { _, ready in if ready { takeUploaded(term) } }
@@ -232,11 +251,13 @@ struct TerminalScreen: View {
                         Text(term.exited ? t("这个终端已经结束") : t("连接已断开")).font(.title3.weight(.semibold))
                         if let note = term.note { Text(note).font(.subheadline) }
                         Text(t("会话还在对方电脑上运行的话，重新连上就能接着用。")).font(.subheadline).foregroundStyle(Hero.muted)
-                        Button { core.reopen(term) } label: {
-                            Text(term.exited ? t("新建终端") : t("重新连接")).frame(maxWidth: .infinity)
+                        if !(term.exited && core.isLimited(term.endpointId)) {
+                            Button { core.reopen(term) } label: {
+                                Text(term.exited ? t("新建终端") : t("重新连接")).frame(maxWidth: .infinity)
+                            }
+                            .heroProminent()
+                            .controlSize(.large)
                         }
-                        .heroProminent()
-                        .controlSize(.large)
                         Button(t("关闭")) { core.closeTerminal(term.key) }
                             .buttonStyle(.borderless)
                     }
@@ -261,7 +282,9 @@ struct TerminalScreen: View {
         }
         if !folded && composing && live { composer(term, agent: agent) }
         if live {
-            AgentBar(term: term, session: sessions(term).first { $0.id == term.sessionId }) { panel = .dir }
+            if !core.isLimited(term.endpointId) {
+                AgentBar(term: term, session: sessions(term).first { $0.id == term.sessionId }) { panel = .dir }
+            }
             KeyBar(term: term, composing: composing, keyboardUp: keyboardUp,
                    onCompose: {
                        if composing {
@@ -611,7 +634,8 @@ private struct ConnectionStatusPopover: View {
                 }
             }
 
-            if term.state == .closed && !core.reconnecting.contains(term.endpointId) {
+            if term.state == .closed && !core.reconnecting.contains(term.endpointId)
+                && !(term.exited && core.isLimited(term.endpointId)) {
                 Button {
                     onClose()
                     core.reopen(term)
@@ -679,15 +703,17 @@ private struct SwitchPanel: View {
                         } label: { lucideLabel(t("关闭"), "x") }
                     }
                 }
-                Section {
-                    Button {
-                        dismiss()
-                        core.openTerminal(current.endpointId, nil)
-                    } label: {
-                        Label { Text(t("在 {{name}} 上新建终端", ["name": core.deviceName(current.endpointId)])) } icon: { Icon("plus", size: 18) }
+                if !core.isLimited(current.endpointId) {
+                    Section {
+                        Button {
+                            dismiss()
+                            core.openTerminal(current.endpointId, nil)
+                        } label: {
+                            Label { Text(t("在 {{name}} 上新建终端", ["name": core.deviceName(current.endpointId)])) } icon: { Icon("plus", size: 18) }
+                        }
+                        .disabled(core.conns[current.endpointId] == nil)
+                        .listRowBackground(Hero.surface)
                     }
-                    .disabled(core.conns[current.endpointId] == nil)
-                    .listRowBackground(Hero.surface)
                 }
             }
             .navigationTitle(t("开着的终端"))

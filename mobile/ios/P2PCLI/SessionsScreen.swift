@@ -6,6 +6,7 @@ struct SessionsScreen: View {
     @State private var ending: SessionTarget?
     @State private var renamingEndpointId: String?
     @State private var renamingSession: SessionView?
+    @State private var sharing: SessionShareTarget?
 
     private struct DeviceGroup: Identifiable {
         let device: DeviceView
@@ -71,6 +72,8 @@ struct SessionsScreen: View {
                     Section {
                         ForEach(group.sessions, id: \.id) { s in
                             let title = group.titles[s.id] ?? t("会话")
+                            // 分享、结束只能对自己开的会话
+                            let owned = group.connected && core.ownsSession(eid, s)
                             Button {
                                 core.openSessionFromOverview(endpointId: eid, sessionId: s.id)
                             } label: {
@@ -79,12 +82,18 @@ struct SessionsScreen: View {
                             .buttonStyle(.plain)
                             .listRowBackground(Hero.surface)
                             .swipeActions(edge: .trailing) {
-                                if group.connected {
+                                if owned {
                                     Button(role: .destructive) {
                                         ending = SessionTarget(endpointId: eid, session: s, title: title)
                                     } label: {
                                         lucideLabel(t("结束会话"), "trash")
                                     }
+                                    Button {
+                                        sharing = SessionShareTarget(endpointId: eid, sessionId: s.id, title: title)
+                                    } label: {
+                                        lucideLabel(t("分享"), "share-2")
+                                    }
+                                    .tint(Hero.accent)
                                 }
                             }
                             .swipeActions(edge: .leading) {
@@ -110,6 +119,13 @@ struct SessionsScreen: View {
                                         renamingSession = s
                                     } label: {
                                         lucideLabel(t("重命名"), "pencil-line")
+                                    }
+                                }
+                                if owned {
+                                    Button {
+                                        sharing = SessionShareTarget(endpointId: eid, sessionId: s.id, title: title)
+                                    } label: {
+                                        lucideLabel(t("分享"), "share-2")
                                     }
                                     Button(role: .destructive) {
                                         ending = SessionTarget(endpointId: eid, session: s, title: title)
@@ -159,6 +175,7 @@ struct SessionsScreen: View {
             }
         }
         .modifier(SessionRemarkAlert(endpointId: renamingEndpointId ?? "", session: $renamingSession))
+        .sheet(item: $sharing) { SessionShareSheet(target: $0) }
         .confirmationDialog(
             ending?.title ?? "",
             isPresented: Binding(get: { ending != nil }, set: { if !$0 { ending = nil } }),

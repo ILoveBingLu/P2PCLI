@@ -259,16 +259,7 @@ private struct RelayShareSheet: View {
                 VStack(spacing: 18) {
                     switch link {
                     case .success(let text):
-                        if let qr = Self.qrImage(text) {
-                            Image(uiImage: qr)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxWidth: 260)
-                                .padding(14)
-                                .background(Color.white, in: .rect(cornerRadius: 16))
-                                .accessibilityLabel(t("中继分享二维码"))
-                        }
+                        if let qr = qrCodeImage(text) { QRCodeCard(image: qr, label: t("中继分享二维码")) }
                         Text(text)
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(Hero.muted)
@@ -302,16 +293,16 @@ private struct RelayShareSheet: View {
         }
         .overlay(alignment: .top) { NoticeView() }
     }
+}
 
-    /// 用系统的 CoreImage 生成二维码，放大时不糊
-    private static func qrImage(_ text: String) -> UIImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(text.utf8)
-        filter.correctionLevel = "M"
-        guard let image = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
-              let cg = CIContext().createCGImage(image, from: image.extent) else { return nil }
-        return UIImage(cgImage: cg)
-    }
+/// 用系统的 CoreImage 生成二维码，放大时不糊。correction 是纠错等级（L、M、Q、H），越高码越密
+func qrCodeImage(_ text: String, correction: String = "M") -> UIImage? {
+    let filter = CIFilter.qrCodeGenerator()
+    filter.message = Data(text.utf8)
+    filter.correctionLevel = correction
+    guard let image = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
+          let cg = CIContext().createCGImage(image, from: image.extent) else { return nil }
+    return UIImage(cgImage: cg)
 }
 
 /// 分享面板用 sheet(item:) 打开：中继本来就有 id

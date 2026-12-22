@@ -16,7 +16,7 @@ struct P2PCLIApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Hero.accent)
                 .onAppear { if core.start == .starting { core.startCore() } }
-                // 点灵动岛、锁屏实时活动、桌面/锁屏小组件：p2pcli://...
+                // 点灵动岛、锁屏实时活动、桌面/锁屏小组件，或者别人发来的会话分享链接：p2pcli://...
                 .onOpenURL { url in
                     core.handleURL(url)
                 }

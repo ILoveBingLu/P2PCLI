@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 连接面板：新连一台设备（扫码或输入设备码），或者连某台设备时填配对密码
+/// 连接面板：新连一台设备（扫码、输入设备码，或者粘贴别人分享会话的链接），或者连某台设备时填配对密码
 struct ConnectSheet: View {
     @Environment(Core.self) private var core
     let prompt: ConnectPrompt
@@ -32,10 +32,22 @@ struct ConnectSheet: View {
                         Text(t("在电脑上点标题栏的手机图标，会显示二维码")).frame(maxWidth: .infinity)
                     }
                     Section(t("或者输入设备码")) {
-                        CodeField(code: $code, focused: $focus)
+                        // 把分享链接粘到这里也认
+                        CodeField(code: $code, focused: $focus) { core.openShare($0) }
                             .disabled(busy)
                             .padding(.vertical, 6)
                             .listRowBackground(Hero.surface)
+                    }
+                }
+                if !known {
+                    Section {
+                        Button { pasteShare() } label: {
+                            Label { Text(t("粘贴分享链接")) } icon: { Icon("clipboard-paste", size: 18) }
+                        }
+                        .disabled(busy)
+                        .listRowBackground(Hero.surface)
+                    } footer: {
+                        Text(t("别人分享了会话给你时用，不用设备码和密码"))
                     }
                 }
                 Section(t("配对密码")) {
@@ -68,7 +80,7 @@ struct ConnectSheet: View {
                     Button { submit(known) } label: {
                         HStack(spacing: 8) {
                             if busy { ProgressView() }
-                            Text(busy ? t("等待对方同意…") : t("连接"))
+                            Text(core.openingShare ? t("正在打开分享的会话…") : busy ? t("等待对方同意…") : t("连接"))
                         }
                         .frame(maxWidth: .infinity)
                     }
@@ -100,6 +112,14 @@ struct ConnectSheet: View {
         .presentationDetents(known ? [.medium, .large] : [.large])
     }
 
+    private func pasteShare() {
+        if let text = UIPasteboard.general.string, isShareLink(text: text) {
+            core.openShare(text)
+        } else {
+            core.prompt?.error = t("剪贴板里没有会话分享链接")
+        }
+    }
+
     private func submit(_ known: Bool) {
         core.submitPrompt(target: known ? prompt.target : code, password: password, mutual: mutual)
     }
@@ -109,6 +129,7 @@ struct ConnectSheet: View {
 private struct CodeField: View {
     @Binding var code: String
     var focused: FocusState<ConnectSheet.Field?>.Binding
+    let onShareLink: (String) -> Void
 
     var body: some View {
         ZStack {
@@ -118,6 +139,11 @@ private struct CodeField: View {
                 .foregroundStyle(.clear)
                 .tint(.clear)
                 .onChange(of: code) { _, v in
+                    if isShareLink(text: v) {
+                        code = ""
+                        onShareLink(v)
+                        return
+                    }
                     let digits = String(v.filter(\.isNumber).prefix(9))
                     if digits != v { code = digits }
                     if digits.count == 9 { focused.wrappedValue = .password }
