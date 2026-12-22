@@ -19,16 +19,25 @@ export function sessionTitles(sessions: TerminalSession[]): Map<string, string> 
   }));
 }
 
-/** 会话编号的前 8 位：别的设备开在本机上的会话编号前面带着设备公钥，跳过它 */
+/** 会话编号的前 8 位：别的设备开的会话编号前面带着设备公钥，跳过它 */
 export function shortSessionId(id: string): string {
   return id.slice(-32).slice(0, 8);
 }
 
-/** 别的设备开在本机上的会话：显示成“来自 xx”。设备名先用备注，没记过名字时说“其他设备” */
-export function ownerLabel(session: TerminalSession, deviceRemark: (endpointId: string) => string): string | null {
+/**
+ * 别的设备开的会话：本机列表里是开在本机上的，显示成“来自 xx”；远程设备列表里是分享给本机的，显示成“来自 xx 的分享”。
+ * 设备名先用备注，没记过名字时说“其他设备”
+ */
+export function ownerLabel(session: TerminalSession, deviceRemark: (endpointId: string) => string, local: boolean): string | null {
   const owner = session.owner;
   if (!owner) return null;
-  return t("来自 {{name}}", { name: deviceRemark(owner.endpoint_id).trim() || owner.name || t("其他设备") });
+  const name = deviceRemark(owner.endpoint_id).trim() || owner.name || t("其他设备");
+  return local ? t("来自 {{name}}", { name }) : t("来自 {{name}} 的分享", { name });
+}
+
+/** 分享出去的会话：显示成“已分享给 2 台” */
+export function sharedLabel(session: TerminalSession): string | null {
+  return session.shared ? t("已分享给 {{count}} 台", { count: session.shared }) : null;
 }
 
 /** 刚刚、3 分钟前、2 小时前、昨天 19:30、10月20日 */

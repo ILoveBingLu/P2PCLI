@@ -1591,6 +1591,25 @@ async fn joining_a_share_keeps_a_known_device_unrestricted() {
         assert!(remote.info.limited);
         assert_eq!(node.recent.is_shared_host(&id), marked);
     }
+    // 牵线服务器问不到设备码，也要记进历史，以后能从列表打开；但不能顶掉别的设备的记录
+    let join = |code: &'static str| {
+        let (_, token, _) = host.host.shares.invite(&owner, &"a".repeat(32)).unwrap();
+        p2pcli_core::ticket::build_share_link(&local_addr(&host), &[], "工作室", Some(code), &token)
+    };
+    let recorded = |code: &str| fresh.recent.list().into_iter().find(|d| d.code == code).map(|d| d.endpoint_id);
+    let other = p2pcli_core::store::RecentDevice {
+        code: "987654321".into(),
+        endpoint_id: "f".repeat(64),
+        name: "别的设备".into(),
+        platform: "macos".into(),
+        sort_at: 0,
+        last_used: 1,
+    };
+    fresh.recent.upsert(other).unwrap();
+    fresh.join_share(&join("987654321")).await.unwrap();
+    assert_eq!(recorded("987654321"), Some("f".repeat(64)));
+    fresh.join_share(&join("123456789")).await.unwrap();
+    assert_eq!(recorded("123456789"), Some(id));
     for n in [&host, &fresh, &known] {
         n.shutdown().await;
     }

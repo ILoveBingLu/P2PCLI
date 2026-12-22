@@ -47,7 +47,8 @@ export function AgentComposer({ agent, draft, expanded, onDraft, onSend, onTermi
   onSend: (text: string) => void;
   onTerminal: () => void;
   onToggle: () => void;
-  onUpload: () => Promise<void>;
+  /** 不能传文件时（只靠分享连上的设备）不给，按钮也不显示 */
+  onUpload?: () => Promise<void>;
   onChoose: (approvalId: string, optionId: number) => Promise<void>;
   inputRef: RefObject<HTMLTextAreaElement | null>;
 }) {
@@ -96,7 +97,7 @@ export function AgentComposer({ agent, draft, expanded, onDraft, onSend, onTermi
   }, [draft, expanded, inputRef]);
 
   const upload = async () => {
-    if (picking) return;
+    if (picking || !onUpload) return;
     setPicking(true);
     try { await onUpload(); } finally { setPicking(false); }
   };
@@ -161,10 +162,10 @@ export function AgentComposer({ agent, draft, expanded, onDraft, onSend, onTermi
       <div className="agent-composer-reveal">
         <div id={panelId} className="agent-composer-clip" inert={!expanded} aria-hidden={!expanded}>
           <div className="agent-composer" data-blocked={blocked ? "" : undefined}>
-            <Button variant="ghost" size="icon-sm" aria-label={t("上传文件")} title={t("上传文件")}
+            {onUpload && <Button variant="ghost" size="icon-sm" aria-label={t("上传文件")} title={t("上传文件")}
               isDisabled={picking} onPress={() => void upload()}>
               {picking ? <LoaderCircle className="animate-spin" /> : <Paperclip />}
-            </Button>
+            </Button>}
             <textarea
               ref={inputRef}
               rows={1}

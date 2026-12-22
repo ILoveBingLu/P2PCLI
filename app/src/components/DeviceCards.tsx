@@ -136,7 +136,8 @@ export function DeviceCards({ ov, devices, targets, paths, busy, onConnect, onCo
           openRemoteControl({ endpoint_id: device.endpoint_id, name: label, platform: device.platform });
         };
         const controllable = canBeControlled(device.platform);
-        const cantReach = !target && (busy || offline);
+        // 只靠分享连上的设备不能新建终端、不能远程；点卡片照样看分享来的会话
+        const cantReach = target ? !!target.info.limited : busy || offline;
         return (
           <li key={device.endpoint_id} className="device-card" data-offline={offline ? "" : undefined}
             onContextMenu={(e: MouseEvent) => deviceMenuBridge.open?.(e, device.endpoint_id)}>

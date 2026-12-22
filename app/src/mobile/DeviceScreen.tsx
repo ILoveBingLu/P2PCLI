@@ -5,7 +5,8 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { PlatformIcon } from "../components/PlatformIcon";
 import { AgentIcon, AgentStateLabel } from "../components/Agent";
-import { relativeTime, sessionTitles } from "../components/sessionText";
+import { ownerLabel, relativeTime, sessionTitles, sharedLabel } from "../components/sessionText";
+import { useRemarks } from "../components/Remarks";
 import { presence, shortPath, type Conn, type Term } from "./model";
 import { Sheet, SheetAction } from "./Sheet";
 import { t } from "@/i18n";
@@ -38,6 +39,9 @@ export function DeviceScreen({ name, platform, conn, status, snapshot, path, ter
   const [confirmEnd, setConfirmEnd] = useState(false);
   const [ending, setEnding] = useState(false);
   const p = presence(status, !!conn, path);
+  const remarks = useRemarks();
+  // 对方只分享了会话：不能新建终端、不能传文件
+  const limited = !!conn?.info.limited;
   const sessions = conn ? snapshot?.sessions ?? null : null;
   const titles = sessionTitles(sessions ?? []);
   const ordered = [...(sessions ?? [])].sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0));
@@ -58,7 +62,7 @@ export function DeviceScreen({ name, platform, conn, status, snapshot, path, ter
           <span className="m-nav-name">{name}</span>
           <span className="m-presence" data-tone={p.tone}>{p.text}</span>
         </div>
-        {conn && (
+        {conn && !limited && (
           <Button variant="ghost" size="icon" className="m-icon-button" aria-label={t("发送文件")} onPress={onSendFiles}>
             <FileUp />
           </Button>
@@ -99,7 +103,7 @@ export function DeviceScreen({ name, platform, conn, status, snapshot, path, ter
             {sessions === null && !snapshot?.error ? (
               <p className="m-section-empty"><LoaderCircle className="inline size-4 animate-spin" /> {t("正在读取会话…")}</p>
             ) : ordered.length === 0 ? (
-              <p className="m-section-empty">{t("这台设备上还没有会话，新建一个终端开始用。")}</p>
+              <p className="m-section-empty">{limited ? t("分享给你的会话已经结束，或者对方取消了分享。") : t("这台设备上还没有会话，新建一个终端开始用。")}</p>
             ) : (
               <div className="m-group">
                 {ordered.map((session) => {
@@ -121,7 +125,9 @@ export function DeviceScreen({ name, platform, conn, status, snapshot, path, ter
                             {agent ? <AgentStateLabel agent={agent} /> : command && <span className="m-mono">{command}</span>}
                             {where && <span className="m-mono m-truncate">{where}</span>}
                           </span>
-                          <span className="m-row-meta">{t("{{time}}创建", { time: relativeTime(session.created_at) })}</span>
+                          <span className="m-row-meta">
+                            {[ownerLabel(session, remarks.device, false) ?? sharedLabel(session), t("{{time}}创建", { time: relativeTime(session.created_at) })].filter(Boolean).join(" · ")}
+                          </span>
                         </span>
                       </button>
                       <Button variant="ghost" size="icon" className="m-icon-button" aria-label={t("会话操作")}
@@ -140,7 +146,7 @@ export function DeviceScreen({ name, platform, conn, status, snapshot, path, ter
           </section>
         )}
       </div>
-      {conn && (
+      {conn && !limited && (
         <div className="m-bottom-bar">
           <Button size="lg" className="w-full" onPress={() => onOpen()}>
             <Plus data-icon="inline-start" />
@@ -153,8 +159,9 @@ export function DeviceScreen({ name, platform, conn, status, snapshot, path, ter
         {menuFor && !confirmEnd && (
           <div className="m-sheet-actions">
             <SheetAction icon={<SquareArrowOutUpRight />} label={t("打开")} onPress={() => { const id = menuFor.id; closeMenu(); onOpen(id); }} />
-            <SheetAction icon={<Trash2 />} label={t("结束会话")} description={t("关掉对方电脑上的这个会话和里面运行的程序")} danger
-              onPress={() => setConfirmEnd(true)} />
+            {/* 别人分享来的会话不能结束 */}
+            {!menuFor.owner && <SheetAction icon={<Trash2 />} label={t("结束会话")} description={t("关掉对方电脑上的这个会话和里面运行的程序")} danger
+              onPress={() => setConfirmEnd(true)} />}
           </div>
         )}
         {menuFor && confirmEnd && (

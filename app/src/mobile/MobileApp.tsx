@@ -156,14 +156,21 @@ export default function MobileApp() {
       setPaths((p) => ({ ...p, [connId]: path }));
       const next = intent.current;
       intent.current = null;
-      if (next && next.then !== "device" && (next.endpointId === null || next.endpointId === info.endpoint_id))
+      // 用分享链接连上的：直接打开那个会话
+      if (info.shared_session) openTerminal(connId, info.endpoint_id, info.shared_session);
+      // 对方只分享了会话时不能新建终端，改成看它的会话
+      else if (next && !(info.limited && next.then !== "device" && next.then.open === null) && next.then !== "device" && (next.endpointId === null || next.endpointId === info.endpoint_id))
         openTerminal(connId, info.endpoint_id, next.then.open ?? undefined, next.then.replace);
       else showDevice(info.endpoint_id);
       // 连上就进设备页或终端，不再弹“已连接”，免得挡住顶栏
       refresh();
     },
     onOpenChange: (open, fail) => {
-      if (!open) return hideConnect();
+      if (!open) {
+        // 分享的会话打不开，已经提示过了：之前点的不再接着打开
+        if (fail) intent.current = null;
+        return hideConnect();
+      }
       // 要密码时弹出面板填密码；别的原因（对方拒绝、离线、超时）提示一下就行，面板开着时错误显示在面板里
       if (fail?.reject === "need_password" || fail?.reject === "bad_password") showConnect(false);
       else if (!connectOpen) {
@@ -231,6 +238,14 @@ export default function MobileApp() {
     setConnecting(pair.id);
     setPendingName(pair.name || t("电脑"));
     void connection.connectPair(pair);
+  };
+  /** 扫到别人分享的会话：不用密码，直接连 */
+  const scannedShare = (link: string) => {
+    closeScan();
+    intent.current = null;
+    setConnecting(null);
+    setPendingName(null);
+    void connection.doConnect(link, "");
   };
   /** 扫码页里点“输入设备码”：换成连接面板 */
   const scanToManual = () => {
@@ -317,6 +332,7 @@ export default function MobileApp() {
       title,
       device: deviceName(term.endpointId),
       platform: devicePlatform(term.endpointId),
+      limited: !!conns[term.endpointId]?.info.limited,
       agent: term.state === "open" || term.state === "opening" ? session?.agent ?? null : null,
       path: paths[term.connId],
     };
@@ -419,7 +435,7 @@ export default function MobileApp() {
           />
         )}
       </div>
-      {scanOpen && <ScanScreen onResult={scanned} onClose={closeScan} onManual={scanToManual} />}
+      {scanOpen && <ScanScreen onResult={scanned} onShare={scannedShare} onClose={closeScan} onManual={scanToManual} />}
       <ConnectSheet open={connectOpen} connection={connection} onScan={openScan} onClose={() => {
         hideConnect();
         // 没连上就关了面板：之前点的设备不再自动接着打开

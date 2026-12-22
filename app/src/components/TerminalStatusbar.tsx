@@ -42,8 +42,8 @@ export function TerminalStatusbar({ connId, info, sessionId, state, path, snapsh
         <span className="truncate">{details.command}</span>
       </Detail>}
       <div className="terminal-status-path">
-        {/* 后台会话能点开选目录；临时终端没有会话编号，只显示 */}
-        {sessionId && state === "open" && !error
+        {/* 后台会话能点开选目录；临时终端没有会话编号、只靠分享连上的不能选，只显示 */}
+        {sessionId && state === "open" && !error && !info.limited
           ? <DirPicker
             connId={connId}
             sessionId={sessionId}

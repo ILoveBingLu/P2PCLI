@@ -55,7 +55,7 @@ export function parseConnectPasscode(raw: string): ParsedConnectPasscode | null 
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_PASSCODE_INPUT_LEN) return null;
   const lower = trimmed.toLowerCase();
-  if (lower.includes("p2pcli://relay") || lower.includes("p2pcli://connect")) {
+  if (lower.includes("p2pcli://relay") || lower.includes("p2pcli://connect") || lower.includes("p2pcli://share")) {
     return null;
   }
 

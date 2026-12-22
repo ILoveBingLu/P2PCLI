@@ -21,6 +21,7 @@ import { RemarkDialog } from "./RemarkDialog";
 import { useRemarks } from "./Remarks";
 import { useContextMenu, type MenuAction } from "./ContextMenu";
 import { canBeControlled, openRemoteControl, type SessionTarget } from "./RemoteSessions";
+import type { ShareTarget } from "./SessionShareDialog";
 import { CollaborationAnchor, CollaborationSidebarStatus } from "./CollaborationPorts";
 import { t } from "@/i18n";
 import type { PluginInfo } from "../plugins/api";
@@ -33,7 +34,7 @@ const LOCAL_SEEDED_KEY = "p2pcli.sidebar.local-seeded";
 /** 侧边栏挂上时填好：别处（首页设备卡片）右键一台设备，弹出和侧边栏里一样的菜单 */
 export const deviceMenuBridge: { open?: (e: MouseEvent, endpointId: string) => void } = {};
 
-export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, clipSyncEndpoints = [], onToggleClipSync, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear, plugins = [], activePluginId = null, onOpenPlugin }: {
+export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, nearbyReveal, onScanNearby, tabs, paths, activeKey, sessionTarget, forwards, reverses, clipSyncEndpoints = [], onToggleClipSync, onForwardsChanged, onConnect, onConnectLan, onHopConnected, onRefresh, onOpenSession, onShowSessions, onSelectTab, onSessionEnded, onSessionsChanged, onSessionsLocalChange, onPendingOpen, onPendingClear, onPendingShare, onShareSession, plugins = [], activePluginId = null, onOpenPlugin }: {
   ov: Overview | null;
   liveSessions: Record<number, TerminalSessionSnapshot>;
   busy: boolean;
@@ -68,6 +69,9 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
   /** 没连上的设备上点了会话：连上以后直接打开它（null 是新建） */
   onPendingOpen: (endpointId: string, sessionId: string | null) => void;
   onPendingClear: (endpointId: string, sessionId: string) => void;
+  onPendingShare: (endpointId: string, sessionId: string, label: string) => void;
+  /** 打开会话的分享面板 */
+  onShareSession: (share: ShareTarget) => void;
   /** 挂在侧栏的插件（启用了、有界面）；一个都没有就不显示这一栏 */
   plugins?: PluginInfo[];
   activePluginId?: string | null;
@@ -227,6 +231,8 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
     const target = openTarget(pending.endpointId);
     if (!target) return;
     pendingAction.current = null;
+    // 连上才知道对方只分享了会话：这些功能都用不了
+    if (target.info.limited) return void toast.error(t("对方只分享了会话给你，不能用别的功能"));
     runAction(pending.kind, target, pending.name);
   });
   const networkActions = (endpointId: string, name: string, platform: string, connect: () => void, disabled: boolean): MenuAction[] => {
@@ -305,9 +311,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
       if (!device) return [];
       const target = targetFor(endpointId);
       const offline = statuses.get(endpointId)?.state === "offline";
+      // 只靠分享连上的设备：新建会话、远程控制、转发、传文件都用不了，不显示
+      const limited = !!target?.info.limited;
       actions = target
         ? [
-          { id: "new", label: t("新建会话"), icon: <Plus className="size-4" />, onAction: () => onOpenSession(target) },
+          ...(limited ? [] : [{ id: "new", label: t("新建会话"), icon: <Plus className="size-4" />, onAction: () => onOpenSession(target) }]),
           { id: "refresh", label: t("刷新会话"), icon: <RefreshCw className="size-4" />, onAction: onSessionsChanged },
         ]
         : [
@@ -317,10 +325,12 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
         ];
       actions = [
         ...actions,
-        ...controlAction(device, target, () => connectDevice(device), !target && (busy || offline)),
-        ...networkActions(endpointId, deviceLabel(device), device.platform, () => connectDevice(device), !target && (busy || offline)),
+        ...(limited ? [] : [
+          ...controlAction(device, target, () => connectDevice(device), !target && (busy || offline)),
+          ...networkActions(endpointId, deviceLabel(device), device.platform, () => connectDevice(device), !target && (busy || offline)),
+        ]),
         { id: "remark", label: deviceRemark(device).trim() ? t("修改备注") : t("添加备注"), icon: <Pencil className="size-4" />, onAction: () => setRemarkTarget({ endpointId, name: device.name, remark: deviceRemark(device) }) },
-        ...sendActions(endpointId, !target && offline),
+        ...(limited ? [] : sendActions(endpointId, !target && offline)),
         { id: "copy", label: t("复制设备码"), icon: <Copy className="size-4" />, onAction: () => void copyCode(device.code) },
         { id: "forget", label: t("从连接历史移除"), icon: <Trash2 className="size-4" />, danger: true, separated: true, onAction: () => void forget(endpointId) },
       ];
@@ -334,18 +344,21 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
       const device = nearby.find((d) => d.endpoint_id === endpointId);
       if (!device) return [];
       const target = targetFor(endpointId);
+      const limited = !!target?.info.limited;
       actions = target
-        ? [{ id: "new", label: t("新建会话"), icon: <Plus className="size-4" />, onAction: () => onOpenSession(target) }]
+        ? limited ? [] : [{ id: "new", label: t("新建会话"), icon: <Plus className="size-4" />, onAction: () => onOpenSession(target) }]
         : [{ id: "connect", label: t("连接"), icon: <ArrowUpRight className="size-4" />, disabled: busy || !device.online, onAction: () => onConnectLan(device) }];
-      actions.push(...controlAction(device, target, () => onConnectLan(device), !target && (busy || !device.online)));
-      actions.push(...networkActions(endpointId, deviceLabel(device), device.platform, () => onConnectLan(device), !target && (busy || !device.online)));
+      if (!limited) {
+        actions.push(...controlAction(device, target, () => onConnectLan(device), !target && (busy || !device.online)));
+        actions.push(...networkActions(endpointId, deviceLabel(device), device.platform, () => onConnectLan(device), !target && (busy || !device.online)));
+      }
       actions.push({
           id: "remark",
           label: deviceRemark(device) ? t("修改备注") : t("添加备注"),
           icon: <Pencil className="size-4" />,
           onAction: () => setRemarkTarget({ endpointId, name: device.name, remark: deviceRemark(device) }),
       });
-      actions = [...actions, ...sendActions(endpointId, !target && !device.online)];
+      if (!limited) actions = [...actions, ...sendActions(endpointId, !target && !device.online)];
     }
     return actions;
   }
@@ -435,7 +448,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
                     <div className="pb-2">
                       <div className="ml-4 min-w-0 border-l border-border pl-2">
                         {open && expandedSections.has("local") && expanded.has(localId) && <DeviceSessions
-                          key="local" target={localTarget}
+                          key="local" local target={localTarget}
                           deviceName={local.info.name}
                           tabs={tabs.filter((tab) => tab.info.endpoint_id === localId)}
                           endpointId={localId}
@@ -444,6 +457,8 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
                           onChangeSessions={(sessions) => onSessionsLocalChange(local.conn_id, sessions)}
                           onConnectOpen={() => onOpenSession(localTarget)}
                           onConnectClear={() => {}}
+                          onConnectShare={() => {}}
+                          onShare={onShareSession}
                           onOpen={onOpenSession} onSelect={onSelectTab}
                           onEnded={(id) => onSessionEnded(localId, id)}
                           openMenu={menu.open} />}
@@ -525,7 +540,7 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
                   <Accordion.Item id={device.endpoint_id} key={device.endpoint_id} className="py-1">
                     <Accordion.Heading className="flex items-stretch" data-menu={`device:${device.endpoint_id}`}>
                       <CollaborationAnchor endpoint={{ deviceId: device.endpoint_id, deviceName: label }}
-                        disabled={!target && status?.state === "offline"}>
+                        disabled={target ? !!target.info.limited : status?.state === "offline"}>
                       <Button slot={null} variant="ghost"
                         className="h-auto min-w-0 flex-1 justify-start gap-2 rounded-lg px-2 py-2 text-xs"
                         aria-label={`${target ? t("查看会话") : t("连接")} ${label}`}
@@ -578,6 +593,11 @@ export function ConnectionSidebar({ ov, liveSessions, busy, open, scanning, near
                               onPendingClear(device.endpoint_id, id);
                               connectDevice(device);
                             }}
+                            onConnectShare={(id, sessionLabel) => {
+                              onPendingShare(device.endpoint_id, id, sessionLabel);
+                              connectDevice(device);
+                            }}
+                            onShare={onShareSession}
                             onOpen={onOpenSession} onSelect={onSelectTab}
                             onEnded={(id) => onSessionEnded(device.endpoint_id, id)}
                             openMenu={menu.open} />}

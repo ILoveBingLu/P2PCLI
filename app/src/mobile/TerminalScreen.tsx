@@ -14,6 +14,8 @@ export interface TermMeta {
   title: string;
   device: string;
   platform: string;
+  /** 对方只分享了会话：不能新建终端、不能传文件 */
+  limited: boolean;
   agent: AgentInfo | null;
   path?: PathInfo;
 }
@@ -125,7 +127,7 @@ export function TerminalScreen({ visible, activeKey, terms, meta, handles, onBac
                   <p className="m-muted">{t("会话还在对方电脑上运行的话，重新连上就能接着用。")}</p>
                   {term.state === "closed" ? (
                     <Button size="lg" className="w-full" onPress={() => onReconnect(term)}>{t("重新连接")}</Button>
-                  ) : (
+                  ) : !meta(term).limited && (
                     <Button size="lg" className="w-full" onPress={() => onNew(term)}>
                       <Plus data-icon="inline-start" />
                       {t("新建终端")}
@@ -217,7 +219,7 @@ export function TerminalScreen({ visible, activeKey, terms, meta, handles, onBac
             );
           })}
         </div>
-        {active && (
+        {active && !info?.limited && (
           <div className="m-sheet-actions">
             <SheetAction icon={<Plus />} label={t("在 {{name}} 上新建终端", { name: info?.device ?? "" })}
               onPress={() => { hidePanel(); onNew(active); }} />
@@ -228,10 +230,10 @@ export function TerminalScreen({ visible, activeKey, terms, meta, handles, onBac
       <Sheet open={panel === "more"} title={info?.title} onClose={hidePanel}>
         {active && (
           <div className="m-sheet-actions">
-            <SheetAction icon={<FileUp />} label={t("发送文件到 {{name}}", { name: info?.device ?? "" })}
+            {!info?.limited && <SheetAction icon={<FileUp />} label={t("发送文件到 {{name}}", { name: info?.device ?? "" })}
               description={t("放在对方的下载文件夹里")} disabled={!live}
-              onPress={() => { hidePanel(); onSendFiles(active); }} />
-            <SheetAction icon={<Plus />} label={t("新建终端")} onPress={() => { hidePanel(); onNew(active); }} />
+              onPress={() => { hidePanel(); onSendFiles(active); }} />}
+            {!info?.limited && <SheetAction icon={<Plus />} label={t("新建终端")} onPress={() => { hidePanel(); onNew(active); }} />}
             <SheetAction icon={<X />} label={t("关闭这个终端")} description={t("会话在对方电脑上接着运行，之后还能打开")}
               onPress={() => { hidePanel(); onClose(active.key); }} />
           </div>

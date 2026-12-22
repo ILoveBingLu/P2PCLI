@@ -1,6 +1,6 @@
 import { Checkbox, Description, InputOTP, Popover, REGEXP_ONLY_DIGITS } from "@heroui/react";
 import { Fragment, useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Check, ClipboardPaste, LoaderCircle, LockKeyhole, Plus } from "lucide-react";
+import { ArrowUpRight, Check, ClipboardPaste, LoaderCircle, LockKeyhole, Plus, Share2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -11,6 +11,7 @@ import type { useConnection } from "./useConnection";
 import { isConnectTicket, normalizeConnectTicket, parseConnectTicketPreview } from "@/lib/connectTicket";
 import { readClipboardText } from "@/lib/clipboard";
 import { parseConnectText } from "@/lib/connectText";
+import { extractShareLink, isShareLinkHandled } from "@/lib/sessionShare";
 import { t } from "@/i18n";
 
 // Let the popover paint before OTP focus/selection initialization runs.
@@ -48,15 +49,32 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
   // 打开面板时看一眼剪贴板：是对方「复制双码」发来的那段话就填好设备码和密码，是连接票据就切到票据。
   // 已经填着别的设备（比如重连要密码时弹出来的）不动它
   const [clipFilled, setClipFilled] = useState<string | null>(null);
+  /** 剪贴板里有别人分享的会话：不自动打开（链接只能用一次），给个按钮 */
+  const [clipShare, setClipShare] = useState<string | null>(null);
+  /** 打开别人分享的会话：不用设备码和密码，关掉面板直接连 */
+  const openShare = (link: string) => {
+    setClipShare(null);
+    setTicketMode(false);
+    setTarget("");
+    setError(null);
+    onOpenChange(false);
+    return doConnect(link, "");
+  };
   const latest = useRef({ target, lanTarget, busy, ownCode });
   latest.current = { target, lanTarget, busy, ownCode };
   useEffect(() => {
+    setClipShare(null);
     if (!open) return;
     let alive = true;
     readClipboardText()
       .then((text) => {
         const cur = latest.current;
         if (!alive || !text || cur.busy || cur.lanTarget) return;
+        const share = extractShareLink(text);
+        if (share) {
+          if (!cur.target && !isShareLinkHandled(share)) setClipShare(share);
+          return;
+        }
         const invite = parseConnectText(text);
         if (invite) {
           if (invite.target === cur.ownCode || (cur.target && cur.target !== invite.target)) return;
@@ -84,6 +102,11 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
       const raw = (await readClipboardText()).trim();
       if (!raw) {
         toast.notice(t("剪贴板里还没有内容"));
+        return;
+      }
+      const share = extractShareLink(raw);
+      if (share) {
+        await openShare(share);
         return;
       }
       const passcode = parseConnectText(raw);
@@ -152,6 +175,13 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
               }}
             >
               <FieldGroup className="gap-3">
+                {clipShare && (
+                  <div className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm">
+                    <Share2 className="size-4 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1">{t("剪贴板里有别人分享的会话")}</span>
+                    <Button type="button" size="sm" disabled={busy} onPress={() => void openShare(clipShare)}>{t("打开")}</Button>
+                  </div>
+                )}
                 {lanTarget ? (
                   <Field data-disabled={busy}>
                     <FieldLabel>{t("局域网设备")}</FieldLabel>
@@ -188,7 +218,11 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
                       variant="secondary"
                       value={target}
                       placeholder="p2pcli://connect?id=..."
-                      onChange={(e) => setTarget(e.target.value)}
+                      onChange={(e) => {
+                        const share = extractShareLink(e.target.value);
+                        if (share) void openShare(share);
+                        else setTarget(e.target.value);
+                      }}
                       disabled={busy}
                       spellCheck={false}
                       autoComplete="off"
@@ -234,6 +268,12 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
                       onChange={setTarget}
                       onPaste={(e) => {
                         const text = e.clipboardData?.getData("text") ?? "";
+                        const share = extractShareLink(text);
+                        if (share) {
+                          e.preventDefault();
+                          void openShare(share);
+                          return;
+                        }
                         if (isConnectTicket(text)) {
                           e.preventDefault();
                           setTicketMode(true);
@@ -283,6 +323,12 @@ export function ConnectionPopover({ open, onOpenChange, connection, ownCode = nu
                     onChange={(e) => setPassword(e.target.value)}
                     onPaste={(e) => {
                       const text = e.clipboardData?.getData("text") ?? "";
+                      const share = extractShareLink(text);
+                      if (share) {
+                        e.preventDefault();
+                        void openShare(share);
+                        return;
+                      }
                       const parsed = parseConnectText(text);
                       if (parsed) {
                         e.preventDefault();

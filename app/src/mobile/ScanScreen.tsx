@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, KeyRound, X } from "lucide-react";
 import { parsePairLink, type PairInfo } from "@/lib/pairLink";
+import { extractShareLink } from "@/lib/sessionShare";
 import { t } from "@/i18n";
 
 type Phase = "scanning" | "found" | "wrong" | "denied" | "error";
@@ -14,16 +15,18 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * 扫描框、提示、返回按钮都是这一页自己画的；系统返回键和返回手势走页面栈，关掉这一页而不是退出软件。
  * 扫到 P2PCLI 的二维码就震一下、框变绿，交给 onResult；扫到别的二维码提示一下接着扫。
  */
-export function ScanScreen({ onResult, onClose, onManual }: {
+export function ScanScreen({ onResult, onShare, onClose, onManual }: {
   onResult: (pair: PairInfo) => void;
+  /** 扫到的是别人分享的会话 */
+  onShare: (link: string) => void;
   onClose: () => void;
   /** 改成手输设备码 */
   onManual: () => void;
 }) {
   const [phase, setPhase] = useState<Phase>("scanning");
   const [error, setError] = useState("");
-  const done = useRef(onResult);
-  done.current = onResult;
+  const done = useRef({ onResult, onShare });
+  done.current = { onResult, onShare };
 
   useEffect(() => {
     let alive = true;
@@ -54,11 +57,14 @@ export function ScanScreen({ onResult, onClose, onManual }: {
         }
         if (!alive) return;
         const pair = parsePairLink(content);
-        if (pair) {
+        const share = extractShareLink(content);
+        if (pair || share) {
           setPhase("found");
           void invoke("plugin:barcode-scanner|vibrate").catch(() => {});
           await sleep(500);
-          if (alive) done.current(pair);
+          if (!alive) return;
+          if (pair) done.current.onResult(pair);
+          else if (share) done.current.onShare(share);
           return;
         }
         setPhase("wrong");

@@ -21,6 +21,10 @@ export interface RemoteInfo {
   version?: string | null;
   os?: string | null;
   multiplexer?: string | null;
+  /** 只靠别人分享的会话连上的：只能用分享来的会话，新建会话、传文件、看屏幕都不行 */
+  limited?: boolean;
+  /** 刚用分享链接换到的会话，连上就打开它 */
+  shared_session?: string | null;
 }
 
 /** 连接信息卡片用的统计；字节数、包数从连上开始累计，界面自己算速率 */
@@ -50,17 +54,34 @@ export interface TerminalSession {
   } | null;
   /** 会话里跑着的命令行 AI；没认出来、或者对方是旧版本时没有 */
   agent?: AgentInfo | null;
-  /** 别的设备（手机、别的电脑）开在本机上的会话：是谁开的。本机自己开的、远程设备上的会话没有 */
+  /** 不是自己开的会话：是谁开的。本机列表里是别的设备（手机、别的电脑）开在本机上的；远程设备列表里是别人分享来的 */
   owner?: SessionOwner | null;
+  /** 分享给了几台设备 */
+  shared?: number;
 }
+
+/** 用上了分享的设备 */
+export interface ShareGuest { endpoint_id: string; name: string; platform: string }
+
+/** 一个会话的一条分享：给了谁，或者还没人用的链接（没有 guest） */
+export interface SessionShare {
+  id: string;
+  guest?: ShareGuest | null;
+  created_at: number;
+  /** 没人用的链接什么时候失效（Unix 秒，按跑会话那台电脑的时钟） */
+  expires_at?: number | null;
+}
+
+/** 新生成的一次性分享链接；有人用了以后，那条分享也是这个编号 */
+export interface SessionShareLink { id: string; link: string; expires_at: number }
 
 export interface InstalledAgent { kind: string; name: string; command: string }
 
 /** 同一条连接共享的会话快照；读取失败后不能再把旧 AI 状态当成实时状态。 */
-/** 开这个会话的设备：只有本机列表里、别的设备开在本机上的会话才有 */
+/** 开这个会话的设备：自己开的会话没有 */
 export interface SessionOwner {
   endpoint_id: string;
-  /** 本机没记过这台设备时是空的 */
+  /** 没记过这台设备时是空的 */
   name: string;
   platform: string;
 }
@@ -390,7 +411,7 @@ export interface Connected {
   mutual: boolean;
 }
 
-export type RejectCode = "need_password" | "bad_password" | "denied" | "timeout" | "locked" | "version" | "controller_only";
+export type RejectCode = "need_password" | "bad_password" | "denied" | "timeout" | "locked" | "version" | "controller_only" | "share_invalid";
 export interface ConnectFail {
   reject: RejectCode | null;
   message: string;
@@ -1727,6 +1748,13 @@ export const api = {
   collabReconcileArtifacts: (projectId: string, taskId: string) =>
     invoke<number>("collab_reconcile_artifacts", { projectId, taskId }),
   endTerminal: (connId: number, sessionId: string) => invoke("end_terminal", { connId, sessionId }),
+  /** 分享一个会话：每次生成一条新的一次性链接 */
+  shareSession: (connId: number, sessionId: string) => invoke<SessionShareLink>("share_session", { connId, sessionId }),
+  /** 这个会话分享给了哪些设备、有哪些还没用的链接 */
+  sessionShares: (connId: number, sessionId: string) => invoke<SessionShare[]>("session_shares", { connId, sessionId }),
+  /** 取消一条分享：正在用的设备马上断开，没用的链接作废 */
+  revokeSessionShare: (connId: number, sessionId: string, shareId: string) =>
+    invoke<void>("revoke_session_share", { connId, sessionId, shareId }),
   /** 列出对方电脑上某个目录的子目录；path 空着是用户目录 */
   listDir: (connId: number, path: string) => invoke<DirListing>("list_dir", { connId, path }),
   /** 会话在空闲提示符时切到这个目录 */

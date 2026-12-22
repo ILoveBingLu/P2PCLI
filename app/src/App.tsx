@@ -23,6 +23,7 @@ import {
   Monitor,
   Network,
   Plus,
+  Share2,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -90,6 +91,7 @@ import {
 } from "./components/AppDialogs";
 import { RemoteSessions, type SessionTarget } from "./components/RemoteSessions";
 import { ScreenPermissionGuide } from "./components/ScreenPermissions";
+import { SessionShareDialog, type ShareTarget } from "./components/SessionShareDialog";
 import { SettingsPage } from "./components/SettingsPage";
 import { Welcome } from "./components/Welcome";
 import { DeviceCards, homeDevices } from "./components/DeviceCards";
@@ -131,6 +133,7 @@ import { parseRelayLink, relayEntryFromShare, upsertRelayEntry } from "./lib/pai
 import { checkImportedRelay } from "./lib/relayImportCheck";
 import { type ParsedConnectPasscode } from "./lib/passcode";
 import { parseConnectText } from "./lib/connectText";
+import { extractShareLink, isForeignSession } from "./lib/sessionShare";
 import {
   Card,
   CardContent,
@@ -242,6 +245,8 @@ export default function App() {
   }, []);
   const termHandles = useRef(new Map<number, TerminalHandle>());
   const [sessionTarget, setSessionTarget] = useState<SessionTarget | null>(null);
+  /** 正开着分享面板的会话 */
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   // ?view=settings 直接打开设置（开发预览截图用，和 view=collab 一样）
   const [showSettings, setShowSettings] = useState(() => new URLSearchParams(location.search).get("view") === "settings");
   // 侧栏打开的插件：首页旁边临时多一个标签，关掉就没了
@@ -371,6 +376,7 @@ export default function App() {
           if (conn.connId === conn_id) collabConnections.current.delete(deviceId);
         }
         setSessionTarget((target) => target?.connId === conn_id ? null : target);
+        setShareTarget((target) => target?.connId === conn_id ? null : target);
         setTabs((ts) =>
           ts.map((tab) =>
             tab.connId === conn_id ? { ...tab, state: "closed", note: reason } : tab,
@@ -388,6 +394,8 @@ export default function App() {
   const [pasteRelayImport, setPasteRelayImport] = useState<RelayEntry | null>(null);
   const [importingPasteRelay, setImportingPasteRelay] = useState(false);
   const [pastePasscode, setPastePasscode] = useState<ParsedConnectPasscode | null>(null);
+  /** 粘贴了别人分享的会话：直接打开。监听只挂一次，里面取最新的函数 */
+  const openShareLinkRef = useRef<(link: string) => void>(() => {});
   const [clipSyncEndpoints, setClipSyncEndpoints] = useState<string[]>([]);
 
   useEffect(() => {
@@ -438,11 +446,23 @@ export default function App() {
             setPasteRelayImport(relayEntryFromShare(parsed));
             return;
           }
+          const share = extractShareLink(decoded);
+          if (share) {
+            e.preventDefault();
+            openShareLinkRef.current(share);
+            return;
+          }
         } catch {
-          // 非中继分享二维码图片，放行给终端/编辑器正常处理
+          // 非分享二维码图片，放行给终端/编辑器正常处理
         }
       }
       const text = e.clipboardData?.getData("text/plain") ?? "";
+      const share = extractShareLink(text);
+      if (share) {
+        e.preventDefault();
+        openShareLinkRef.current(share);
+        return;
+      }
       const parsed = parseRelayLink(text);
       if (parsed) {
         e.preventDefault();
@@ -493,13 +513,20 @@ export default function App() {
   const cwdOf = (tab: Tab) => tab.sessionId
     ? liveSessions[tab.connId]?.sessions?.find((s) => s.id === tab.sessionId)?.details?.current_path
     : undefined;
+  /** 只靠分享连上的设备只能用分享来的会话：别的功能点了说一声，返回 true */
+  const blockedByShare = (info: RemoteInfo) => {
+    if (info.limited) toast.error(t("对方只分享了会话给你，不能用别的功能"));
+    return !!info.limited;
+  };
   /** 代码编辑器在单独的窗口里，每台设备一个；已经开着就叫到前面。root 写了就让它换到这个目录 */
   const openEditor = (tab: Tab, root?: string) => {
+    if (blockedByShare(tab.info)) return;
     void api.openEditorWindow(tab.info.endpoint_id, tab.info.name, root ?? cwdOf(tab) ?? "", root !== undefined ? { root } : undefined)
       .catch((e) => toast.error(tr(String(e))));
   };
   /** 终端里 ⌘/Ctrl+点击了文件路径：相对路径按终端当前目录算，对方电脑上有这个文件才打开编辑器跳过去 */
   const openFromTerminal = async (tab: Tab, link: TerminalPathLink) => {
+    if (blockedByShare(tab.info)) return;
     const cwd = cwdOf(tab);
     const path = resolvePath(link.path, cwd);
     if (!path) return void toast.error(t("不知道终端现在在哪个目录，没法打开 {{path}}", { path: link.path }));
@@ -529,6 +556,7 @@ export default function App() {
   const isLocalTab = (tab: Tab) => tab.connId === ov?.local?.conn_id;
   /** 终端里 ⌘/Ctrl+点击了 http://localhost:5173/ 这种：对方电脑上的端口先转发到本机，再用浏览器打开 */
   const openUrlFromTerminal = async (tab: Tab, url: FoundUrl) => {
+    if (blockedByShare(tab.info)) return;
     try {
       if (isLocalTab(tab)) return await api.openLocalhost(url.port, url.path, url.https);
       const forward = await api.forwardPort(tab.connId, url.port);
@@ -797,6 +825,8 @@ export default function App() {
     endpointId: string;
     sessionId: string | null;
     clear?: boolean;
+    /** 连上后打开这个会话的分享面板，值是会话显示的名字 */
+    share?: string;
   } | null>(null);
 
   const onConnected = (
@@ -808,8 +838,12 @@ export default function App() {
     setPaths((m) => ({ ...m, [connId]: path }));
     const pending = pendingOpen.current;
     pendingOpen.current = null;
+    // 连上才知道对方只分享了会话，新建不了：改成看分享来的会话
+    const cantCreate = !!info.limited && !!pending && pending.sessionId === null;
     if (window.__ptTest) addTab(connId, info, code);
-    else if (pending && !pending.clear && pending.endpointId === info.endpoint_id) {
+    // 用分享链接连上的：直接打开那个会话
+    else if (info.shared_session) addTab(connId, info, code, info.shared_session);
+    else if (pending && !pending.clear && pending.share === undefined && !cantCreate && pending.endpointId === info.endpoint_id) {
       const drafts = [...pendingCollaborationDrafts.current.values()].filter((draft) => draft.endpoint.deviceId === info.endpoint_id);
       if (drafts.length) openCollaborationDrafts(connId, info, code, drafts);
       else addTab(connId, info, code, pending.sessionId ?? undefined);
@@ -817,6 +851,11 @@ export default function App() {
       if (sessionTarget && sessionTarget.connId !== connId && sessionTarget.connId !== ov?.local?.conn_id && !tabs.some((tab) => tab.connId === sessionTarget.connId))
         void api.disconnect(sessionTarget.connId).catch((e) => toast.error(String(e)));
       setSessionTarget({ connId, info, code });
+      if (cantCreate) toast.notice(t("对方只分享了会话给你，不能新建会话"));
+      if (pending?.share !== undefined) {
+        if (pending.endpointId !== info.endpoint_id || !pending.sessionId) toast.error(t("连接的设备和要分享的会话对不上，没有分享"));
+        else setShareTarget({ connId, sessionId: pending.sessionId, label: pending.share });
+      }
       if (pending?.clear) {
         if (pending.endpointId !== info.endpoint_id || !pending.sessionId) {
           toast.error(t("连接的设备与待清除会话不一致，未执行清除"));
@@ -835,7 +874,20 @@ export default function App() {
     toast.success(t("已连接 {{name}}", { name: info.name }));
   };
 
-  const connection = useConnection({ onConnected, onOpenChange: setShowConnect });
+  const connection = useConnection({
+    onConnected,
+    onOpenChange: (open, fail) => {
+      setShowConnect(open);
+      // 分享的会话打不开，面板没弹出来：之前点的会话不再自动打开
+      if (!open && fail) { pendingOpen.current = null; pendingCollaborationDrafts.current.clear(); }
+    },
+  });
+  openShareLinkRef.current = (link) => void connection.doConnect(link, "");
+  /** 断开的标签重新连上。分享来的会话连上后直接接回同一个，自己的照旧回到会话列表 */
+  const reconnectTab = (tab: Tab) => {
+    if (tab.sessionId && isForeignSession(tab.sessionId)) setPendingOpen(tab.info.endpoint_id, tab.sessionId);
+    void connection.doConnect(tab.code ?? ov?.recent.find((device) => device.endpoint_id === tab.info.endpoint_id)?.code ?? tab.info.endpoint_id, "");
+  };
   const sidebar = useSidebar();
   const updater = useUpdater();
   const scanNearby = async (reveal = false) => {
@@ -913,6 +965,7 @@ export default function App() {
     if (showSettings) return { blocked: t("先回到终端，再把文件拖进来") };
     if (at && document.elementFromPoint(at.x, at.y)?.closest(".collab-panel, .collab-link-dialog"))
       return { blocked: t("请把文件拖到目标终端") };
+    if ((sessionTarget ?? activeTab)?.info.limited) return { blocked: t("对方只分享了会话给你，不能传文件") };
     if (sessionTarget) return { info: sessionTarget.info };
     if (activeTab && (activeTab.state === "open" || activeTab.state === "opening")) {
       const box = composerRef.current?.closest(".agent-composer")?.getBoundingClientRect();
@@ -1011,7 +1064,8 @@ export default function App() {
       !target && device?.sessions_live && device.state === "online" ? device.sessions : [];
     const titles = sessionTitles(sessions);
     for (const session of sessions) {
-      if (!session.agent) continue;
+      // 别人分享来的会话归开它的设备，不能接进协作
+      if (!session.agent || (session.owner && deviceId !== ov?.endpoint_id)) continue;
       collaborationTerminals.push({
         deviceId, deviceName: ov?.remarks[deviceId]?.device || (deviceId === ov?.endpoint_id ? ov.name : ov?.recent.find((device) => device.endpoint_id === deviceId)?.name ?? deviceId.slice(0, 8)),
         terminalId: session.id, sessionName: ov?.remarks[deviceId]?.sessions[session.id] || titles.get(session.id) || session.agent.name,
@@ -1034,6 +1088,9 @@ export default function App() {
 
   const canReachDevice = (deviceId: string) => {
     if (deviceId === ov?.endpoint_id && ov.local) return true;
+    // 只靠分享连上的设备不能协作
+    if ([...(sessionTarget ? [sessionTarget] : []), ...tabs.filter((tab) => tab.state !== "closed")]
+      .some((target) => target.info.endpoint_id === deviceId && target.info.limited)) return false;
     if (sessionTarget?.info.endpoint_id === deviceId) return true;
     if (tabs.some((tab) => tab.info.endpoint_id === deviceId && tab.state !== "closed")) return true;
     if (collabConnections.current.has(deviceId)) return true;
@@ -1397,6 +1454,13 @@ export default function App() {
     const r = ov?.remarks[tab.info.endpoint_id];
     return (tab.sessionId && r?.sessions[tab.sessionId]?.trim()) || r?.device?.trim() || tab.info.name;
   };
+  // 只靠分享连上的设备不能新建终端，加号改成新建连接
+  const canNewTerminal = !!activeTab && activeTab.state !== "closed" && !activeTab.info.limited;
+  /** 能不能分享这个标签里的会话：本机的都行，远程的只有自己开的 */
+  const canShareTab = (tab: Tab) => !!tab.sessionId && (isLocalTab(tab) || (!tab.info.limited && !isForeignSession(tab.sessionId)));
+  /** 会话在分享面板里显示的名字，和侧边栏一样 */
+  const sessionLabel = (tab: Tab) => (tab.sessionId && (ov?.remarks[tab.info.endpoint_id]?.sessions[tab.sessionId]?.trim()
+    || sessionTitles(liveSessions[tab.connId]?.sessions ?? []).get(tab.sessionId))) || t("会话");
   const homeList = homeDevices(ov);
   // 每台设备正连着的连接：正在看它的会话页优先，其次开着的终端标签
   const homeTargets = new Map<string, SessionTarget>();
@@ -1469,6 +1533,11 @@ export default function App() {
           pendingCollaborationDrafts.current.clear();
           pendingOpen.current = { endpointId, sessionId, clear: true };
         }}
+        onPendingShare={(endpointId, sessionId, label) => {
+          pendingCollaborationDrafts.current.clear();
+          pendingOpen.current = { endpointId, sessionId, share: label };
+        }}
+        onShareSession={setShareTarget}
         busy={connection.busy}
         open={sidebar.open}
         scanning={scanningNearby}
@@ -1527,6 +1596,7 @@ export default function App() {
               .filter((tab) => tab.info.endpoint_id === sessionTarget.info.endpoint_id && (tab.state === "open" || tab.state === "opening") && tab.sessionId)
               .map((tab) => tab.sessionId!))}
             onOpen={(id) => addTab(sessionTarget.connId, sessionTarget.info, sessionTarget.code, id)}
+            onShare={setShareTarget}
             onBack={clearSessionTarget}
             onEnded={(id) => sessionEnded(sessionTarget.info.endpoint_id, id)}
             plugins={devicePlugins}
@@ -1642,9 +1712,9 @@ export default function App() {
                   variant="ghost"
                   size="icon-sm"
                   className="terminal-new-tab"
-                  aria-label={activeTab && activeTab.state !== "closed" ? t("新建终端") : t("新建连接")}
-                  title={activeTab && activeTab.state !== "closed" ? t("在当前设备上新建终端") : t("新建连接")}
-                  onClick={() => activeTab && activeTab.state !== "closed"
+                  aria-label={canNewTerminal ? t("新建终端") : t("新建连接")}
+                  title={canNewTerminal ? t("在当前设备上新建终端") : t("新建连接")}
+                  onClick={() => activeTab && canNewTerminal
                     ? addTab(activeTab.connId, activeTab.info, activeTab.code)
                     : setShowConnect(true)}
                 >
@@ -1802,7 +1872,7 @@ export default function App() {
                       else termHandles.current.delete(tab.key);
                     }}
                   />
-                  {tab.state === "open" && tab.sessionId && (
+                  {tab.state === "open" && tab.sessionId && !tab.info.limited && (
                     <AgentLauncher key={`${tab.connId}:${tab.sessionId}`} connId={tab.connId} sessionId={tab.sessionId}
                       active={!showSettings && !sessionTarget && tab.key === activeKey}
                       visible={!showSettings && !sessionTarget && tab.key === activeKey && !!promptReady[tab.key]
@@ -1838,12 +1908,12 @@ export default function App() {
                         <CardFooter className="justify-center gap-2">
                           <Button
                             onClick={() => tab.state === "closed"
-                              ? void connection.doConnect(tab.code ?? tab.info.endpoint_id, "")
+                              ? reconnectTab(tab)
                               : setSessionTarget(tab)}
                           >
                             {t("恢复会话")}
                           </Button>
-                          {tab.state === "exited" && (
+                          {tab.state === "exited" && !tab.info.limited && (
                             <Button
                               onClick={() => addTab(tab.connId, tab.info, tab.code)}
                             >
@@ -1864,9 +1934,17 @@ export default function App() {
                 </div>
                 );
               })}
-              {/* 右侧悬浮：代码编辑器（单独的窗口）、端口转发。不占标签栏，也不挡终端的字 */}
-              {activeTab && activeTab.state === "open" && !showSettings && !sessionTarget && (
+              {/* 右侧悬浮：分享会话、代码编辑器（单独的窗口）、端口转发。不占标签栏，也不挡终端的字。
+                  只靠分享连上的设备这些都用不了，整条不显示 */}
+              {activeTab && activeTab.state === "open" && !activeTab.info.limited && !showSettings && !sessionTarget && (
                 <div className="terminal-dock dark terminal-scope" role="toolbar" aria-label={t("设备工具")}>
+                  {canShareTab(activeTab) && (
+                    <Button variant="ghost" size="icon-sm" className="terminal-dock-button" aria-label={t("分享会话")}
+                      title={t("把这个会话分享给别的设备用")}
+                      onClick={() => setShareTarget({ connId: activeTab.connId, sessionId: activeTab.sessionId!, label: sessionLabel(activeTab) })}>
+                      <Share2 />
+                    </Button>
+                  )}
                   <Button variant="ghost" size="icon-sm" className="terminal-dock-button" aria-label={t("代码编辑器")}
                     title={t("在单独的窗口里打开代码编辑器，直接编辑这台设备上的文件")} onClick={() => openEditor(activeTab)}>
                     <FileCode2 />
@@ -1895,7 +1973,7 @@ export default function App() {
                   if (composerHidden) window.requestAnimationFrame(() => composerRef.current?.focus());
                   else termHandles.current.get(activeTab.key)?.focus();
                 }}
-                onUpload={uploadToComposer}
+                onUpload={activeTab.info.limited ? undefined : uploadToComposer}
                 onChoose={async (approvalId, optionId) => {
                   if (!activeTab.sessionId || activeTab.state !== "open") throw new Error(t("会话已断开"));
                   try { await api.chooseAgentOption(activeTab.connId, activeTab.sessionId, approvalId, optionId); }
@@ -1944,6 +2022,9 @@ export default function App() {
 
         </div>
       </main>
+      {shareTarget && (
+        <SessionShareDialog key={`${shareTarget.connId}:${shareTarget.sessionId}`} target={shareTarget} onClose={() => setShareTarget(null)} />
+      )}
       {showDiag && (
         <DiagDialog
           publicKey={ov?.endpoint_id ?? null}

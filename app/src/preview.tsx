@@ -1,7 +1,7 @@
 // 开发用：浏览器里假数据渲染界面，看排版。不进正式包。
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { Overview, SettingsView, SystemPermission, TerminalSession, Transfer } from "./api";
+import type { Overview, SessionShare, SettingsView, SystemPermission, TerminalSession, Transfer } from "./api";
 import type {
   CollaborationArtifact, CollaborationMember, CollaborationProject, CollaborationReply,
   CollaborationSession, CollaborationTask, CollaborationAction, CollaborationDelivery, CollaborationRequest, CollaborationEvent, SessionRef,
@@ -908,6 +908,20 @@ const sample = [
   "\x1b[2m  ⎿  a1b2c3d feat: 初始版本\x1b[0m\r\n",
 ].join("");
 
+// 会话分享：链接生成几秒后假装有手机扫了；s=share-wait 一直没人用，s=share-error 对方版本太旧，
+// s=shared 模拟自己是被分享的那台：粘贴任意 p2pcli://share?x 链接，连上后只有分享来的会话能用
+const previewShares = new Map<string, SessionShare[]>([["a".repeat(32), [
+  { id: "share-ipad", guest: { endpoint_id: "ipad", name: "我的 iPad", platform: "ios" }, created_at: now - 7200 },
+]]]);
+let shareSeq = 0;
+const sharesOf = (id: string) => (previewShares.get(id) ?? []).filter((x) => !x.expires_at || x.expires_at > Date.now() / 1000);
+const withShares = (session: TerminalSession): TerminalSession => ({ ...session, shared: sharesOf(session.id).filter((x) => x.guest).length });
+const previewSharedSession: TerminalSession = {
+  id: `${"e".repeat(64)}-${"f".repeat(32)}`, created_at: now - 1800, attached: true,
+  owner: { endpoint_id: "e".repeat(64), name: "小王的 MacBook", platform: "macos" },
+  agent: { kind: "claude", name: "Claude Code", state: "working" },
+  details: { window_index: 0, window_name: "claude", window_count: 1, command: "claude", current_path: "/Users/me/Projects/demo" },
+};
 let previewScanCancel: (() => void) | null = null;
 let previewScanCount = 0;
 // 扫码时网页是透明的，后面垫一张假的“相机画面”，看得出哪里透明
@@ -945,6 +959,8 @@ mockIPC(
         }, 3000));
       case "connect": {
         if (s === "error") return Promise.reject({ reject: "bad_password", message: "配对密码不正确，请向对方获取最新密码。" });
+        const joining = String(args.target).startsWith("p2pcli://share");
+        if (s === "share-invalid") return Promise.reject({ reject: "share_invalid", message: "分享已失效：链接过期、已经被用过，或者对方取消了分享" });
         const lan = ov.nearby.find((d) => d.endpoint_id === args.target);
         const collabRemote = s.startsWith("collab") ? ov.recent.find((device) => device.code === args.target || device.endpoint_id === args.target) : null;
         if (lan && lan.endpoint_id !== "x" && !args.password)
@@ -957,7 +973,8 @@ mockIPC(
                 code: lan ? null : "123456789",
                 info: { endpoint_id: collabRemote?.endpoint_id ?? lan?.endpoint_id ?? "x", name: collabRemote?.name ?? lan?.name ?? "工作室 Mac mini", platform: collabRemote?.platform ?? lan?.platform ?? "macos", user: "me",
                   // s=old-peer：对方是不交换版本的旧版本
-                  ...(s === "old-peer" ? {} : { version: "0.1.4", os: "macOS 26.1 Tahoe · arm64", multiplexer: "tmux 3.7c" }) },
+                  ...(s === "old-peer" ? {} : { version: "0.1.4", os: "macOS 26.1 Tahoe · arm64", multiplexer: "tmux 3.7c" }),
+                  ...(s === "shared" ? { limited: true, shared_session: joining ? previewSharedSession.id : null } : {}) },
                 path: { kind: s === "relay" ? "relay" : "ipv6", rtt_ms: s === "relay" ? 180 : 12, remote: "[240e::1]:7788" },
               }),
             600,
@@ -971,6 +988,7 @@ mockIPC(
           const id = (Number(args.connId) === 2 ? "b" : "a").repeat(32);
           return collabClone(terminalSessions.filter((session) => session.id === id));
         }
+        if (s === "shared") return [{ ...previewSharedSession }];
         if (s === "sessions-error") return Promise.reject("无法连接到会话服务，请检查被控端运行状态。");
         // s=status-live: change metadata, fail briefly, then recover without a reload.
         const elapsed = statusStartedAt ? Date.now() - statusStartedAt : 0;
@@ -979,7 +997,7 @@ mockIPC(
         const changed = s === "status-live" && elapsed >= 6000;
         // 模拟网络往返，看得出刷新时列表有没有闪
         return new Promise((r) => setTimeout(() => r(terminalSessions.map((session) => ({
-          ...session,
+          ...withShares(session),
           details: session.details ?? (changed
             ? { window_index: 1, window_name: "编辑器", window_count: 2, command: "vim", current_path: "/Users/demo/Projects/updated" }
             : { window_index: 0, window_name: "工作终端", window_count: 1, command: "zsh", current_path: "/Users/demo/Projects/P2PCLI" }),
@@ -1204,6 +1222,24 @@ mockIPC(
         }
         return null;
       }
+      case "share_session": {
+        await new Promise((r) => setTimeout(r, 400));
+        const created = Math.floor(Date.now() / 1000);
+        const share: SessionShare = { id: `share-${++shareSeq}`, created_at: created, expires_at: created + 600 };
+        previewShares.set(args.sessionId, [...sharesOf(args.sessionId), share]);
+        if (s !== "share-wait") setTimeout(() => {
+          previewShares.set(args.sessionId, sharesOf(args.sessionId).map((x) => x.id === share.id
+            ? { id: x.id, created_at: x.created_at, guest: { endpoint_id: `phone-${share.id}`, name: "小王的 iPhone", platform: "ios" } } : x));
+        }, 8000);
+        return { id: share.id, expires_at: share.expires_at,
+          link: `p2pcli://share?id=${ov.endpoint_id}&t=preview${shareSeq}&code=123456789&hints=203.0.113.7%3A7788%2C192.168.1.20%3A7788&name=${encodeURIComponent("工作室 Mac mini")}&v=1` };
+      }
+      case "session_shares":
+        if (s === "share-error") return Promise.reject("对方电脑上的 P2PCLI 版本较旧，不支持分享会话，请更新对方的 P2PCLI");
+        return sharesOf(args.sessionId);
+      case "revoke_session_share":
+        previewShares.set(args.sessionId, sharesOf(args.sessionId).filter((x) => x.id !== args.shareId));
+        return null;
       case "end_terminal": {
         await new Promise((r) => setTimeout(r, 500));
         if (s === "collab-clear-error") throw new Error("模拟清除失败：设备连接已断开");
@@ -1222,7 +1258,8 @@ mockIPC(
       }
       case "open_terminal": {
         let session = terminalSessions.find((session) => session.id === args.sessionId) ??
-          ov.devices.flatMap((device) => device.sessions).find((session) => session.id === args.sessionId);
+          ov.devices.flatMap((device) => device.sessions).find((session) => session.id === args.sessionId) ??
+          (args.sessionId === previewSharedSession.id ? previewSharedSession : undefined);
         if (!session && args.sessionId) return Promise.reject("会话已结束");
         if (!session) { session = { id: crypto.randomUUID().replaceAll("-", ""), created_at: Math.floor(Date.now() / 1000), attached: true }; terminalSessions.push(session); }
         session.attached = true;

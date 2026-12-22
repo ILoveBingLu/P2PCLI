@@ -1283,8 +1283,7 @@ impl Node {
         if id == self.id() {
             return Err(anyhow!("这个会话就在本机上，直接在会话列表里打开").into());
         }
-        // 链接里的地址可能过时：有设备码就问牵线服务器拿最新的。设备码要对得上公钥才记进历史，
-        // 免得一条假链接把别的设备码改指到它自己
+        // 链接里的地址可能过时：有设备码就问牵线服务器拿最新的
         let mut addr = ticket.to_endpoint_addr();
         let mut code = None;
         if let (Some(rdv), Some(claimed)) = (&self.rdv, &ticket.code)
@@ -1306,6 +1305,9 @@ impl Node {
         self.remember_shared_host(&key, remote.info.limited && !self.host.connected.contains(&id));
         self.remember_connected(id, &remote);
         let (name, platform) = (remote.info.name.clone(), remote.info.platform.clone());
+        // 设备码没核对上（牵线服务器一时连不上）也要记，不然列表里没有它，以后打不开。
+        // 只是别顶掉别的设备：免得一条假链接把人家的设备码改指到它自己。码是假的，下次按码连时公钥对不上，会被拒
+        let code = code.or(ticket.code).filter(|c| !self.recent.list().iter().any(|d| d.code == *c && d.endpoint_id != key));
         let saved = match code {
             Some(code) => self.recent.upsert(RecentDevice { code, endpoint_id: key, name, platform, sort_at: 0, last_used: now_secs() }),
             None => self.recent.touch(&key, &name, &platform),
