@@ -95,6 +95,21 @@ export function sessionTitles(sessions: SessionView[]): Map<string, string> {
   return out;
 }
 
+/** 会话的分享情况：别人分享来的写“来自 xx 的分享”，分享出去的写“已分享给 2 台”；都不是就是空 */
+export function shareText(s: SessionView): string | null {
+  if (s.shared_by !== null) {
+    const name = s.shared_by.trim();
+    return t('来自 {{name}} 的分享', ['name', name.length > 0 ? name : t('其他设备')]);
+  }
+  return s.shared_to > 0 ? t('已分享给 {{count}} 台', ['count', s.shared_to]) : null;
+}
+
+/** 598 → 9:58 */
+export function countdown(secs: number): string {
+  const s = secs % 60;
+  return `${Math.floor(secs / 60)}:${s < 10 ? '0' : ''}${s}`;
+}
+
 /** 刚刚、3 分钟前、2 小时前、5 天前 */
 export function relativeTime(secs: number): string {
   const diff = Math.floor(Date.now() / 1000) - secs;

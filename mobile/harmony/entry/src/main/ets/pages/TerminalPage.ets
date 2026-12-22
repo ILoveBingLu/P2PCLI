@@ -9,6 +9,7 @@ import { AgentView, ApprovalChoice, SessionView } from '../common/Model';
 import { pathText, sessionTitles } from '../common/Format';
 import { AgentStateLabel, SessionTile } from '../common/Widgets';
 import { AgentBar, AgentSettings, DirPicker } from './AgentBar';
+import { ShareSheet } from './ShareSheet';
 import { barGlass, GlassButton, sheetBackground } from '../common/Glass';
 
 /** 网页（终端）发回来的消息 */
@@ -41,6 +42,7 @@ export struct TerminalPage {
   @Local showKeys: boolean = false;
   @Local showSwitch: boolean = false;
   @Local showDir: boolean = false;
+  @Local showShare: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
   private ports: webview.WebMessagePort[] = [];
   /** 跑起 AI 时自动打开过一次输入栏：切模型、思考强度、权限都在输入栏里 */
@@ -92,6 +94,19 @@ export struct TerminalPage {
   title(): string {
     const sid = this.term()?.sessionId ?? null;
     return sid !== null ? (sessionTitles(this.sessions()).get(sid) ?? t('新终端')) : t('新终端');
+  }
+
+  /** 只能用别人分享来的会话：新建终端、上传文件、启动 AI、选目录都收起来 */
+  limited(): boolean {
+    const term = this.term();
+    return term !== undefined && this.core.limited(term.endpointId);
+  }
+
+  /** 这个会话能不能分享给别的设备 */
+  canShare(): boolean {
+    const term = this.term();
+    const s = this.session();
+    return term !== undefined && term.state === 'open' && s !== null && this.core.canShare(term.endpointId, s);
   }
 
   /** 标题前和列表里一样：跑着 AI 显示它的图标，普通终端显示终端图标 */
@@ -224,6 +239,8 @@ export struct TerminalPage {
   build() {
     NavDestination() {
       if (this.term() !== undefined) {
+        // 外面多一层只为挂分享面板：一个组件只能挂一个 bindSheet
+        Stack() {
         Column() {
           Stack() {
             Web({ src: $rawfile('terminal/index.html'), controller: this.controller })
@@ -262,9 +279,11 @@ export struct TerminalPage {
             this.composeBar()
           }
           if (this.term()?.state === 'open') {
-            AgentBar({ term: this.term() as TermModel, session: this.session(), onPickDir: () => {
-              this.showDir = true;
-            } })
+            if (!this.limited()) {
+              AgentBar({ term: this.term() as TermModel, session: this.session(), onPickDir: () => {
+                this.showDir = true;
+              } })
+            }
             this.keyBar()
           }
         }
@@ -279,25 +298,20 @@ export struct TerminalPage {
             this.showKeys = false;
           }
         })
+        }
+        .width('100%')
+        .height('100%')
+        .bindSheet(this.showShare!!, this.shareSheet(), {
+          height: SheetSize.FIT_CONTENT,
+          backgroundColor: sheetBackground(),
+          title: { title: t('分享「{{label}}」', ['label', this.title()]) }
+        })
       }
     }
     .title(this.titleBar(), { systemMaterial: barGlass() })
     // 终端的底色延伸到状态栏、手势条下面，标题和按键条仍然在安全区里
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-    .menus([
-      { value: t('开着的终端'), icon: $r('app.media.menu_square_terminal'), action: () => {
-        this.showSwitch = true;
-      } },
-      { value: t('新建终端'), icon: $r('app.media.menu_plus'), action: () => {
-        const term = this.term();
-        if (term !== undefined) {
-          this.core.openTerminal(term.endpointId, null, true);
-        }
-      } },
-      { value: t('关闭这个终端'), icon: $r('app.media.menu_x'), action: () => {
-        this.core.closeTerminal(this.termKey);
-      } }
-    ])
+    .menus(this.menuItems())
     .backgroundColor(Hero.terminal)
     .bindSheet(this.showSwitch, this.switchPanel(), {
       height: SheetSize.MEDIUM,
@@ -307,6 +321,38 @@ export struct TerminalPage {
         this.showSwitch = false;
       }
     })
+  }
+
+  /** 标题栏上的按钮；窄屏放不下的系统收进“更多”里 */
+  menuItems(): NavigationMenuItem[] {
+    const list: NavigationMenuItem[] = [];
+    list.push({ value: t('开着的终端'), icon: $r('app.media.menu_square_terminal'), action: () => {
+      this.showSwitch = true;
+    } });
+    if (!this.limited()) {
+      list.push({ value: t('新建终端'), icon: $r('app.media.menu_plus'), action: () => {
+        const term = this.term();
+        if (term !== undefined) {
+          this.core.openTerminal(term.endpointId, null, true);
+        }
+      } });
+    }
+    if (this.canShare()) {
+      list.push({ value: t('分享'), icon: $r('app.media.menu_share_2'), action: () => {
+        this.showShare = true;
+      } });
+    }
+    list.push({ value: t('关闭这个终端'), icon: $r('app.media.menu_x'), action: () => {
+      this.core.closeTerminal(this.termKey);
+    } });
+    return list;
+  }
+
+  @Builder
+  shareSheet() {
+    if (this.session() !== null) {
+      ShareSheet({ endpointId: this.term()?.endpointId ?? '', sessionId: this.session()?.id ?? '' })
+    }
   }
 
   @Builder
@@ -327,13 +373,16 @@ export struct TerminalPage {
         Text(this.term()?.note ?? '').fontSize(14).fontColor(Hero.foreground).textAlign(TextAlign.Center)
       }
       Text(t('会话还在对方电脑上运行的话，重新连上就能接着用。')).fontSize(14).fontColor(Hero.muted).textAlign(TextAlign.Center)
-      Button(this.term()?.exited ? t('新建终端') : t('重新连接')).width('100%').height(46).backgroundColor(Hero.accent)
-        .onClick(() => {
-          const term = this.term();
-          if (term !== undefined) {
-            this.core.reopen(term);
-          }
-        })
+      // 别人分享来的会话结束了就没了，不能在对方电脑上新开
+      if (!this.term()?.exited || !this.limited()) {
+        Button(this.term()?.exited ? t('新建终端') : t('重新连接')).width('100%').height(46).backgroundColor(Hero.accent)
+          .onClick(() => {
+            const term = this.term();
+            if (term !== undefined) {
+              this.core.reopen(term);
+            }
+          })
+      }
       Button(t('关闭')).width('100%').height(42).backgroundColor(Color.Transparent).fontColor(Hero.accent)
         .onClick(() => this.core.closeTerminal(this.termKey))
     }
@@ -376,7 +425,9 @@ export struct TerminalPage {
   @Builder
   composeBar() {
     Row({ space: 8 }) {
-      this.uploadButton()
+      if (!this.limited()) {
+        this.uploadButton()
+      }
       // 文字和小按钮并排，字不会跑到按钮底下；字多了框变高，按钮留在右下角
       Row() {
         TextArea({ placeholder: this.agent() !== null ? t('发给 {{name}}', ['name', this.agent()?.name ?? ''])

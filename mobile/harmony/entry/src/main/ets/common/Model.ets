@@ -77,6 +77,29 @@ export interface SessionView {
   shell_ready: boolean;
   agent: AgentView | null;
   remark: string | null;
+  /** 别的设备分享给本机的会话：是谁分享的（设备名，可能是空字符串）；自己开的是空 */
+  shared_by: string | null;
+  /** 自己开的会话分享给了几台设备 */
+  shared_to: number;
+}
+
+/** 新生成的会话分享链接：只能用一次 */
+export interface ShareLinkView {
+  id: string;
+  link: string;
+  /** 什么时候失效（Unix 秒，对方电脑的时钟） */
+  expires_at: number;
+}
+
+/** 一个会话的一条分享：给了哪台设备，或者还没人用的链接（guest_name 为空） */
+export interface SessionShareView {
+  id: string;
+  /** 设备名，可能是空字符串 */
+  guest_name: string | null;
+  guest_platform: string | null;
+  created_at: number;
+  /** 没人用的链接什么时候失效 */
+  expires_at: number | null;
 }
 
 /** 对方电脑上装了的一个命令行 AI */
@@ -105,6 +128,8 @@ export interface DeviceView {
   lan_online: boolean;
   sessions: SessionView[];
   sessions_live: boolean;
+  /** 只靠别人分享的会话连过它：只有分享来的会话能用 */
+  limited: boolean;
 }
 
 export interface ServerState {
@@ -128,6 +153,10 @@ export interface Connected {
   platform: string;
   code: string | null;
   path: PathView;
+  /** 只能用分享给本机的会话，别的功能都不行 */
+  limited: boolean;
+  /** 刚用分享链接换到的会话：连上以后直接打开它 */
+  shared_session: string | null;
 }
 
 export interface TransferView {
@@ -238,7 +267,7 @@ export interface AppEvent {
 /** Rust 抛的错误（Error.message 里的 JSON） */
 export interface P2pError {
   kind: string; // rejected | disconnected | failed
-  reason?: string; // need_password | bad_password | denied | timeout | locked | version | controller_only
+  reason?: string; // need_password | bad_password | denied | timeout | locked | version | controller_only | share_invalid
   detail: string;
 }
 

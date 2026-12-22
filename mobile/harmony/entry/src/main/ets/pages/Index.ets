@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import p2pcli from 'libp2pcli.so';
 import { ConnectPrompt, Core, SessionsState } from '../common/Core';
 import { Hero } from '../common/Hero';
@@ -118,6 +119,11 @@ struct Index {
     this.core.prompt = null;
     const options: scanBarcode.ScanOptions = { scanTypes: [scanCore.ScanType.QR_CODE], enableMultiMode: false, enableAlbum: true };
     scanBarcode.startScanForResult(ctx, options).then((r: scanBarcode.ScanResult) => {
+      // 别人分享的会话：直接打开
+      if (p2pcli.isShareLink(r.originalValue)) {
+        this.core.openShare(r.originalValue);
+        return;
+      }
       // 扫到的是中继口令：直接导入，不当成连接二维码
       if (p2pcli.isRelayLink(r.originalValue)) {
         this.core.importRelayLink(r.originalValue);
@@ -310,9 +316,12 @@ struct Index {
           Row({ space: 12 }) {
             LoadingProgress().width(24).height(24).color(Hero.accent)
             Column({ space: 3 }) {
-              Text(t('正在连接 {{name}}', ['name', this.core.connectingName ?? t('电脑')]))
+              Text(this.core.openingShare ? t('正在打开分享的会话…')
+                : t('正在连接 {{name}}', ['name', this.core.connectingName ?? t('电脑')]))
                 .fontSize(16).fontWeight(FontWeight.Medium).fontColor(Hero.foreground)
-              Text(t('等对方在电脑上点同意')).fontSize(13).fontColor(Hero.muted)
+              if (!this.core.openingShare) {
+                Text(t('等对方在电脑上点同意')).fontSize(13).fontColor(Hero.muted)
+              }
             }.alignItems(HorizontalAlign.Start)
           }
           .width('100%').padding(14).borderRadius(16).backgroundColor(Hero.surface).margin({ top: 10 })
@@ -395,6 +404,10 @@ struct Index {
     })
   }
 
+  forgetName(): string {
+    return this.forgetTarget?.remark ?? this.forgetTarget?.name ?? '';
+  }
+
   askForget(d: DeviceView): void {
     this.forgetTarget = d;
     this.showForget = true;
@@ -413,8 +426,9 @@ struct Index {
   @Builder
   forgetSheet() {
     Column({ space: 12 }) {
-      Text(t('从列表里删掉 {{name}}？以后要再连得重新输入设备码。',
-        ['name', this.forgetTarget !== null ? (this.forgetTarget.remark ?? this.forgetTarget.name) : '']))
+      Text(this.forgetTarget !== null && this.core.limited(this.forgetTarget.endpoint_id)
+        ? t('从列表里删掉 {{name}}？以后要再用得让对方重新分享。', ['name', this.forgetName()])
+        : t('从列表里删掉 {{name}}？以后要再连得重新输入设备码。', ['name', this.forgetName()]))
         .fontSize(14).fontColor(Hero.muted).textAlign(TextAlign.Center)
       Button(t('删除')).width('100%').height(46).backgroundColor(Hero.danger).onClick(() => {
         const d = this.forgetTarget;
@@ -615,6 +629,18 @@ struct ConnectSheet {
           .onChange((v: string) => {
             this.code = v.replace(new RegExp('[^0-9]', 'g'), '');
           })
+        // 上面只能输数字，分享链接从这里粘贴。用系统的粘贴控件：读剪贴板不用申请权限
+        Row({ space: 12 }) {
+          Text(t('用别人分享给你的会话')).fontSize(12).fontColor(Hero.muted).layoutWeight(1)
+          PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Normal })
+            .iconColor(Hero.foreground).fontColor(Hero.foreground).backgroundColor(Hero.tile).borderRadius(18).height(36)
+            .enabled(this.core.connecting === null)
+            .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.paste(pasteboard.getSystemPasteboard().getDataSync().getPrimaryText());
+              }
+            })
+        }.width('100%')
       }
       Text(t('配对密码')).fontSize(14).fontWeight(FontWeight.Medium).fontColor(Hero.foreground).width('100%')
       TextInput({ placeholder: t('输入对方的配对密码'), text: this.password })
@@ -646,7 +672,8 @@ struct ConnectSheet {
           if (this.core.connecting !== null) {
             LoadingProgress().width(20).height(20).color(Color.White)
           }
-          Text(this.core.connecting !== null ? t('等待对方同意…') : t('连接')).fontSize(16).fontColor(Color.White)
+          Text(this.core.openingShare ? t('正在打开分享的会话…')
+            : this.core.connecting !== null ? t('等待对方同意…') : t('连接')).fontSize(16).fontColor(Color.White)
         }
       }
       .width('100%').height(48).backgroundColor(Hero.accent)
@@ -658,6 +685,21 @@ struct ConnectSheet {
       }
     }
     .padding({ left: 20, right: 20, top: 8, bottom: 24 })
+  }
+
+  /** 粘贴的是分享链接就直接打开；是设备码就填进上面的框 */
+  paste(text: string): void {
+    if (text && p2pcli.isShareLink(text)) {
+      this.prompt.error = null;
+      this.core.openShare(text);
+      return;
+    }
+    const digits = (text ?? '').replace(new RegExp('[\\s-]', 'g'), '');
+    if (new RegExp('^[0-9]{9}$').test(digits)) {
+      this.code = digits;
+    } else {
+      this.prompt.error = t('剪贴板里没有会话分享链接');
+    }
   }
 
   submit(): void {

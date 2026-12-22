@@ -29,6 +29,14 @@
           {
             "entities": ["entity.system.home"],
             "actions": ["ohos.want.action.home"]
+          },
+          // 打开别人分享的会话：p2pcli://share?...。系统要求链接单独写一个 skill，不能和上面的入口写在一起
+          {
+            "entities": ["entity.system.browsable"],
+            "actions": ["ohos.want.action.viewData"],
+            "uris": [
+              { "scheme": "p2pcli", "host": "share" }
+            ]
           }
         ]
       }

@@ -9,11 +9,12 @@ import p2pcli from 'libp2pcli.so';
 import { P2p, Terminal } from 'libp2pcli.so';
 import {
   AgentChoiceView, AgentControlView, AgentView, AppEvent, Connected, DeviceView, DirListingView, FileRequestView, InstalledAgentView,
-  MobileConfig, MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSettings, Overview, PairInfo, parseError, SessionView,
-  SettingsView, TransferView
+  MobileConfig, MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSettings, Overview, PairInfo, parseError, SessionShareView,
+  SessionView, SettingsView, ShareLinkView, TransferView
 } from './Model';
 import { t, tr } from './I18n';
 import { relayHost, relayKey } from './Format';
+import { Hero } from './Hero';
 import { RemoteScreenModel } from './RemoteScreen';
 import { PushModel } from './Push';
 
@@ -308,6 +309,8 @@ export class Core {
   /** 正在连哪台设备（公钥）；手输设备码时是 "new" */
   @Trace connecting: string | null = null;
   @Trace connectingName: string | null = null;
+  /** 正在连的是别人分享的会话：不用等对方点同意 */
+  @Trace openingShare: boolean = false;
   /** 回到前台后正在自己连回去的设备（公钥）：设备页、终端页显示“正在重新连接…” */
   @Trace reconnecting: Set<string> = new Set<string>();
   @Trace prompt: ConnectPrompt | null = null;
@@ -335,6 +338,10 @@ export class Core {
   private lost: Set<string> = new Set<string>();
   private watchTimer: number = -1;
   private pendingOpen: PendingOpen | null = null;
+  /** 冷启动时点的会话分享链接：启动好了再问要不要打开 */
+  private pendingShare: string | null = null;
+  /** “打开别人分享的会话？”正开着：网页连着唤起几次也只问一次 */
+  private askingShare: boolean = false;
   private hooked: boolean = false;
   /** 各会话里 AI 上次的状态（公钥|会话 → working、waiting、done、none）：看它是不是刚开始干活 */
   private agentStates: Map<string, string> = new Map();
@@ -419,6 +426,11 @@ export class Core {
         this.pendingOpen = null;
         this.openSession(pending.endpointId, pending.sessionId);
       }
+      const share = this.pendingShare;
+      if (share !== null) {
+        this.pendingShare = null;
+        this.askShare(share);
+      }
     }).catch((e: Error) => {
       hilog.error(0x0001, 'p2pcli', 'start failed: %{public}s', e.message);
       this.startState = 'failed';
@@ -444,6 +456,11 @@ export class Core {
       return d.remark ?? d.name;
     }
     return this.conns.get(id)?.name ?? '';
+  }
+
+  /** 这台设备只能用分享来的会话：新建终端、传文件、远程画面、启动 AI、选目录的入口都收起来 */
+  limited(id: string): boolean {
+    return this.conns.get(id)?.limited ?? this.device(id)?.limited ?? false;
   }
 
   // ---- Rust 的回调（已经在主线程）----
@@ -576,6 +593,50 @@ export class Core {
     this.connect(tgt.length > 0 ? tgt : p.target, password, p.endpointId, p.name, mutual);
   }
 
+  /** 打开别人分享的会话（扫码、粘贴的，或者点链接确认过的）：text 里带着 p2pcli://share?...，不用密码 */
+  openShare(text: string): void {
+    if (this.p2p === undefined) {
+      return;
+    }
+    if (this.connecting !== null) {
+      this.showError(t('正在连别的设备，等一下再试'));
+      return;
+    }
+    this.openingShare = true;
+    this.notify(t('正在打开分享的会话…'));
+    this.connect(text, null, null, null, false);
+  }
+
+  /** 从 App 外面点了分享链接：链接可能来自任何网页、聊天，先问一声再连 */
+  private askShare(text: string): void {
+    if (this.p2p === undefined) {
+      this.pendingShare = text;
+      return;
+    }
+    if (this.askingShare) {
+      return;
+    }
+    this.askingShare = true;
+    promptAction.showDialog({
+      title: t('打开别人分享的会话？'),
+      message: t('会连到对方的电脑。只打开信得过的人发来的链接。'),
+      buttons: [
+        { text: t('取消'), color: Hero.muted },
+        { text: t('打开'), color: Hero.accent }
+      ]
+    }).then((r: promptAction.ShowDialogSuccessResponse) => {
+      if (r.index === 1) {
+        // 正全屏看着远程画面的话先关掉，不然会话开在它下面看不见
+        this.closeScreen();
+        this.openShare(text);
+      }
+    }).catch(() => {
+      // 按返回键、点外面关掉的：不打开
+    }).finally(() => {
+      this.askingShare = false;
+    });
+  }
+
   connectPair(pair: PairInfo): void {
     this.connect(pair.code ?? pair.id, pair.password, pair.id, pair.name.length > 0 ? pair.name : null, false);
   }
@@ -588,17 +649,32 @@ export class Core {
     }
     this.connecting = endpointId ?? 'new';
     this.connectingName = name;
+    const share = this.openingShare;
     p.connect(target, password).then((text: string) => {
       const c = JSON.parse(text) as Connected;
       this.lost.delete(c.endpoint_id);
-      const next = new Map<string, Connected>(this.conns);
-      next.set(c.endpoint_id, c);
-      this.conns = next;
-      this.reviveTerminals(c);
+      const old = this.conns.get(c.endpoint_id);
+      if (share && c.limited && old !== undefined && !old.limited) {
+        // 本来就连着这台电脑、什么都能用：接着用那条连接（分享来的会话它也能开），别换成受限的
+        p.disconnect(c.conn_id);
+      } else {
+        const next = new Map<string, Connected>(this.conns);
+        next.set(c.endpoint_id, c);
+        this.conns = next;
+        this.reviveTerminals(c);
+        if (share && old !== undefined && this.screen?.endpointId !== c.endpoint_id) {
+          p.disconnect(old.conn_id);
+        }
+      }
       this.prompt = null;
       this.refreshOverview();
+      const shared = c.shared_session ?? null;
       const pending = this.pendingOpen;
-      if (pending !== null && pending.endpointId === c.endpoint_id) {
+      if (shared !== null) {
+        // 分享链接连的：直接打开分享的那个会话
+        this.pendingOpen = null;
+        this.openTerminal(c.endpoint_id, shared, false);
+      } else if (pending !== null && pending.endpointId === c.endpoint_id) {
         // 点通知、实况窗连的：直接进那个会话
         this.pendingOpen = null;
         this.openTerminal(c.endpoint_id, pending.sessionId, false);
@@ -612,7 +688,8 @@ export class Core {
       this.syncPush(c.endpoint_id);
     }).catch((e: Error) => {
       const err = parseError(e);
-      if (err.kind === 'rejected' && (err.reason === 'need_password' || err.reason === 'bad_password')) {
+      // 分享的会话不靠密码，打不开（过期、用过、对方取消了）只提示，不弹密码框
+      if (!share && err.kind === 'rejected' && (err.reason === 'need_password' || err.reason === 'bad_password')) {
         // 要密码：弹出面板填密码；密码不对时说一声
         const prompt = new ConnectPrompt();
         prompt.endpointId = endpointId;
@@ -627,6 +704,7 @@ export class Core {
     }).finally(() => {
       this.connecting = null;
       this.connectingName = null;
+      this.openingShare = false;
     });
   }
 
@@ -766,6 +844,55 @@ export class Core {
     }).catch((e: Error) => {
       this.notify(t('结束会话失败：{{error}}', ['error', tr(parseError(e).detail)]));
     });
+  }
+
+  // ---- 分享会话 ----
+
+  /** 能不能分享这个会话：要是自己开的，对方电脑的版本也要支持 */
+  canShare(endpointId: string, s: SessionView): boolean {
+    const c = this.conns.get(endpointId);
+    if (this.p2p === undefined || c === undefined || s.shared_by !== null || this.limited(endpointId)) {
+      return false;
+    }
+    return this.p2p.supportsSessionShare(c.conn_id);
+  }
+
+  /** 能不能结束这个会话：别人分享来的不行 */
+  canEnd(endpointId: string, s: SessionView): boolean {
+    return s.shared_by === null && !this.limited(endpointId);
+  }
+
+  /** 生成一条新的分享链接 */
+  shareSession(endpointId: string, sessionId: string): Promise<ShareLinkView> {
+    const p = this.p2p;
+    const c = this.conns.get(endpointId);
+    if (p === undefined || c === undefined) {
+      return Promise.reject(new Error(t('连接已断开')));
+    }
+    return p.shareSession(c.conn_id, sessionId).then((text: string) => JSON.parse(text) as ShareLinkView);
+  }
+
+  /** 这个会话分享给了哪些设备、有哪些还没用的链接 */
+  sessionShares(endpointId: string, sessionId: string): Promise<SessionShareView[]> {
+    const p = this.p2p;
+    const c = this.conns.get(endpointId);
+    if (p === undefined || c === undefined) {
+      return Promise.reject(new Error(t('连接已断开')));
+    }
+    return p.sessionShares(c.conn_id, sessionId).then((text: string) => JSON.parse(text) as SessionShareView[]);
+  }
+
+  /** 取消几条分享：正在用的设备马上断开，没用的链接作废 */
+  async revokeShares(endpointId: string, sessionId: string, shareIds: string[]): Promise<void> {
+    const p = this.p2p;
+    const c = this.conns.get(endpointId);
+    if (p === undefined || c === undefined) {
+      throw new Error(t('连接已断开'));
+    }
+    for (let i = 0; i < shareIds.length; i++) {
+      await p.revokeSessionShare(c.conn_id, sessionId, shareIds[i]);
+    }
+    this.loadSessions(endpointId);
   }
 
   /** 给会话起备注（手机上显示的名字），空着是去掉；存好了返回真 */
@@ -988,7 +1115,11 @@ export class Core {
         try {
           text = await p.connect(target, null);
         } catch (e) {
-          if (parseError(e as Error).kind === 'rejected') {
+          const err = parseError(e as Error);
+          if (err.kind === 'rejected') {
+            if (err.reason === 'share_invalid') {
+              this.shareLost(eid, tr(err.detail));
+            }
             break;
           }
           continue;
@@ -1020,6 +1151,16 @@ export class Core {
     } finally {
       this.setReconnecting(eid, false);
     }
+  }
+
+  /** 自动重连时发现分享已经失效（多半是对方取消了）：说一声，断掉的终端上也写明原因 */
+  private shareLost(eid: string, detail: string): void {
+    this.notify(detail);
+    this.terms.forEach((x: TermModel) => {
+      if (x.endpointId === eid && x.state === 'closed') {
+        x.note = detail;
+      }
+    });
   }
 
   /** 设备连回来了：旧连接上的终端换到新连接，原地接回同一个会话 */
@@ -1082,8 +1223,17 @@ export class Core {
     PushModel.shared.prompted(term.endpointId, term.sessionId, agent.name, this.deviceName(term.endpointId));
   }
 
-  /** 点了通知或实况窗（EntryAbility 的 onCreate、onNewWant 转过来）：参数里有会话就打开它 */
+  /** 点了通知、实况窗（参数里有会话就打开它），或者会话分享链接（EntryAbility 的 onCreate、onNewWant 转过来） */
   openFromWant(want: Want): void {
+    const uri = want.uri;
+    if (uri !== undefined && uri.startsWith('p2pcli://share')) {
+      if (p2pcli.isShareLink(uri)) {
+        this.askShare(uri);
+      } else if (this.p2p !== undefined) {
+        this.notify(t('这条分享链接不完整'));
+      }
+      return;
+    }
     const params = want.parameters;
     if (params === undefined) {
       return;

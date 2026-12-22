@@ -32,6 +32,8 @@ LUCIDE = [
     "mouse-left", "mouse-right", "chevrons-up-down",
     # 终端下面切模型、思考强度、权限的按钮；会话改名
     "box", "brain", "shield-check", "pencil",
+    # 分享会话
+    "share-2",
     # 设置里的“权限”页：通知、实况窗
     "bell", "activity",
     # 设置里的“关于”页：官网、使用说明、更新日志、反馈问题、版本发布
@@ -41,7 +43,7 @@ COLORS = {"": "#FCFCFC", "_accent": "#0485F7", "_muted": "#9F9FA9", "_danger": "
 PLATFORMS = ["apple", "windows", "linux", "android", "harmonyos"]
 # 品牌标志（lucide 不收）：GitHub 用桌面 GithubMark 组件里的那个，白色和灰色各一份
 GITHUB_MARK = "app/src/components/GithubMark.tsx"
-MENU = ["scan-line", "settings", "plus", "file-up", "refresh-cw", "square-terminal", "x", "check"]
+MENU = ["scan-line", "settings", "plus", "file-up", "refresh-cw", "square-terminal", "x", "check", "share-2"]
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 

@@ -7,6 +7,8 @@ export const start: (config: string, onEvent: (event: string) => void) => Promis
 export const shellQuote: (path: string, platform: string) => string;
 /** 扫出来的不是 P2PCLI 的二维码时返回 null；是的话返回 PairInfo 的 JSON */
 export const parsePairLink: (text: string) => string | null;
+/** 是不是别人分享的会话（p2pcli://share?...，一段话里能找到就算）：是的话整段交给 connect */
+export const isShareLink: (text: string) => boolean;
 /** 是不是中继口令（p2pcli://relay?...，一段话里能找到就算） */
 export const isRelayLink: (text: string) => boolean;
 /** 解析中继口令，返回 MobileRelay 的 JSON；不是中继口令时抛错 */
@@ -17,10 +19,19 @@ export const relayShareLink: (relay: string) => string;
 export class P2p {
   overview(): string;
   scanNearby(): Promise<string>;
+  /** target 是设备码、公钥，或者整段会话分享链接（不用密码）。返回 Connected 的 JSON */
   connect(target: string, password: string | null): Promise<string>;
   disconnect(connId: number): void;
   listSessions(connId: number): Promise<string>;
   endSession(connId: number, sessionId: string): Promise<void>;
+  /** 对方电脑能不能分享会话：版本太旧、或者本机自己就是靠分享连上的，都是假 */
+  supportsSessionShare(connId: number): boolean;
+  /** 分享自己开的一个会话，返回 ShareLinkView 的 JSON：链接只能用一次、10 分钟内有效 */
+  shareSession(connId: number, sessionId: string): Promise<string>;
+  /** 这个会话的分享：SessionShareView 数组的 JSON */
+  sessionShares(connId: number, sessionId: string): Promise<string>;
+  /** 取消一条分享：正在用的设备马上断开，没用的链接作废 */
+  revokeSessionShare(connId: number, sessionId: string, shareId: string): Promise<void>;
   chooseAgentOption(connId: number, sessionId: string, approvalId: string, optionId: number): Promise<void>;
   installedAgents(connId: number, refresh: boolean): Promise<string>;
   launchAgent(connId: number, sessionId: string, kind: string, allowBypass: boolean): Promise<void>;

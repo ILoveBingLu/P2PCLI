@@ -1,5 +1,6 @@
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import p2pcli from 'libp2pcli.so';
 import { Core } from '../common/Core';
 import { Hero } from '../common/Hero';
 import { t } from '../common/I18n';
@@ -135,6 +136,11 @@ export struct RelayPage {
     }
     const options: scanBarcode.ScanOptions = { scanTypes: [scanCore.ScanType.QR_CODE], enableMultiMode: false, enableAlbum: true };
     scanBarcode.startScanForResult(ctx, options).then((r: scanBarcode.ScanResult) => {
+      // 扫到的是别人分享的会话：直接打开
+      if (p2pcli.isShareLink(r.originalValue)) {
+        this.core.openShare(r.originalValue);
+        return;
+      }
       this.core.importRelayLink(r.originalValue);
     }).catch(() => {
       // 用户返回了，什么都不做
@@ -143,6 +149,11 @@ export struct RelayPage {
 
   importText(text: string): void {
     if (text.trim().length === 0) {
+      return;
+    }
+    if (p2pcli.isShareLink(text)) {
+      this.showSheet = false;
+      this.core.openShare(text);
       return;
     }
     this.core.importRelayLink(text).then((ok: boolean) => {

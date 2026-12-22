@@ -3,16 +3,17 @@ import { Core, SessionsState, TermModel } from '../common/Core';
 import { Hero } from '../common/Hero';
 import { t, tr } from '../common/I18n';
 import { Connected, DeviceView, SessionView } from '../common/Model';
-import { pathText, relativeTime, sessionTitles, shortPath } from '../common/Format';
+import { pathText, relativeTime, sessionTitles, shareText, shortPath } from '../common/Format';
 import { AgentStateLabel, Chip, PlatformTile, sectionHeader, SessionTile } from '../common/Widgets';
 import { barGlass, sheetBackground } from '../common/Glass';
+import { ShareSheet } from './ShareSheet';
 
 /** 一台设备：它上面的后台会话，新建终端、发文件、断开 */
 @ComponentV2
 export struct DevicePage {
   @Param @Require endpointId: string;
   @Local core: Core = Core.shared;
-  /** 弹出面板：actions（长按会话）| rename | end | forget；一个组件只能挂一个 bindSheet，几种共用 */
+  /** 弹出面板：actions（长按会话）| rename | share | end | forget；一个组件只能挂一个 bindSheet，几种共用 */
   @Local sheet: string = '';
   @Local showSheet: boolean = false;
   /** 面板对着的会话 */
@@ -62,7 +63,13 @@ export struct DevicePage {
       return t('删除这台设备');
     }
     const s = this.target;
-    return s !== null ? (sessionTitles(this.state()?.list ?? []).get(s.id) ?? t('会话')) : '';
+    const title = s !== null ? (sessionTitles(this.state()?.list ?? []).get(s.id) ?? t('会话')) : '';
+    return this.sheet === 'share' ? t('分享「{{label}}」', ['label', title]) : title;
+  }
+
+  /** 只能用别人分享来的会话：新建终端、远程画面、发文件都收起来 */
+  limited(): boolean {
+    return this.core.limited(this.endpointId);
   }
 
   deviceTitle(): string {
@@ -118,19 +125,26 @@ export struct DevicePage {
             }.padding(20).width('100%')
           }
         } else {
-          // 远程控制、新建终端放在一起，都是连上以后最常用的两件事
-          ListItem() {
-            Column() {
-              if (this.core.supportsScreen(this.endpointId)) {
-                this.actionRow($r('app.media.lucide_monitor'), t('远程控制'), t('看对方的屏幕，用手指操作鼠标和键盘'),
-                  () => this.core.openScreen(this.endpointId))
-                Divider().color(Hero.surfaceSecondary).margin({ left: 68 })
-              }
-              this.actionRow($r('app.media.lucide_square_terminal'), t('新建终端'), t('在对方电脑上开一个新的终端会话'),
-                () => this.core.openTerminal(this.endpointId, null, true))
+          if (this.limited()) {
+            ListItem() {
+              Text(t('对方只分享了会话给你，不能用别的功能')).fontSize(13).fontColor(Hero.muted)
+                .textAlign(TextAlign.Center).width('100%').padding({ top: 4 })
             }
-            .width('100%').backgroundColor(Hero.surface).borderRadius(16).clip(true)
-            .margin({ top: 12 })
+          } else {
+            // 远程控制、新建终端放在一起，都是连上以后最常用的两件事
+            ListItem() {
+              Column() {
+                if (this.core.supportsScreen(this.endpointId)) {
+                  this.actionRow($r('app.media.lucide_monitor'), t('远程控制'), t('看对方的屏幕，用手指操作鼠标和键盘'),
+                    () => this.core.openScreen(this.endpointId))
+                  Divider().color(Hero.surfaceSecondary).margin({ left: 68 })
+                }
+                this.actionRow($r('app.media.lucide_square_terminal'), t('新建终端'), t('在对方电脑上开一个新的终端会话'),
+                  () => this.core.openTerminal(this.endpointId, null, true))
+              }
+              .width('100%').backgroundColor(Hero.surface).borderRadius(16).clip(true)
+              .margin({ top: 12 })
+            }
           }
           ListItem() {
             sectionHeader(t('会话'))
@@ -151,7 +165,7 @@ export struct DevicePage {
               }
             } else if (this.list().length === 0) {
               ListItem() {
-                Text(t('这台设备上还没有会话，新建一个终端开始用。')).fontSize(14).fontColor(Hero.muted).padding(14)
+                Text(this.limited() ? t('分享给你的会话已经结束，或者对方取消了分享。') : t('这台设备上还没有会话，新建一个终端开始用。')).fontSize(14).fontColor(Hero.muted).padding(14)
               }
             }
             ForEach(this.list(), (s: SessionView) => {
@@ -160,10 +174,11 @@ export struct DevicePage {
                   open: this.core.terms.some((x: TermModel) => x.endpointId === this.endpointId && x.sessionId === s.id && x.state !== 'closed') })
               }
               .onClick(() => this.core.openTerminal(this.endpointId, s.id, true))
-              // 长按：重命名、结束会话；左滑也有这两个按钮
+              // 长按：重命名、分享、结束会话；左滑有重命名、结束会话
               .gesture(LongPressGesture().onAction(() => this.openSheet('actions', s)))
               .swipeAction({ end: this.swipeButtons(s) })
-            }, (s: SessionView) => s.id + (s.agent?.state ?? '') + (s.current_path ?? '') + '|' + (s.remark ?? ''))
+            }, (s: SessionView) => s.id + (s.agent?.state ?? '') + (s.current_path ?? '') + '|' + (s.remark ?? '')
+              + '|' + (shareText(s) ?? ''))
           }
           // 卡片：标题在外面，组和组之间靠标题上方的留白隔开（和安卓、iOS 一样）
           .divider({ strokeWidth: 0.5, color: '#28282C', startMargin: 66, endMargin: 12 })
@@ -203,10 +218,7 @@ export struct DevicePage {
     .title(this.deviceTitle(), { systemMaterial: barGlass() })
     // 页面背景延伸到顶部状态栏、底部手势条下面（系统的安全区），不留窗口的黑底
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-    .menus(this.conn() !== undefined ? [
-      { value: t('发送文件'), icon: $r('app.media.menu_file_up'), action: () => this.pickFiles() },
-      { value: t('刷新会话'), icon: $r('app.media.menu_refresh_cw'), action: () => this.core.loadSessions(this.endpointId) }
-    ] : [])
+    .menus(this.menuItems())
     .backgroundColor(Hero.background)
     .bindSheet(this.showSheet!!, this.sheetContent(), {
       height: SheetSize.FIT_CONTENT,
@@ -217,6 +229,25 @@ export struct DevicePage {
         this.sheet = '';
       }
     })
+  }
+
+  /** 标题栏上的按钮：连着才有；只能用分享来的会话时不能发文件 */
+  menuItems(): NavigationMenuItem[] {
+    if (this.conn() === undefined) {
+      return [];
+    }
+    const refresh: NavigationMenuItem = {
+      value: t('刷新会话'), icon: $r('app.media.menu_refresh_cw'), action: () => {
+        this.core.loadSessions(this.endpointId);
+      }
+    };
+    if (this.limited()) {
+      return [refresh];
+    }
+    const send: NavigationMenuItem = {
+      value: t('发送文件'), icon: $r('app.media.menu_file_up'), action: () => this.pickFiles()
+    };
+    return [send, refresh];
   }
 
   /** 设备页上的一行大按钮：左边图标块、标题和一句说明、右边箭头 */
@@ -236,7 +267,7 @@ export struct DevicePage {
     .onClick(action)
   }
 
-  /** 左滑出来的两个按钮：改名、结束会话 */
+  /** 左滑出来的两个按钮：改名、结束会话（别人分享来的不能结束） */
   @Builder
   swipeButtons(s: SessionView) {
     Row() {
@@ -246,12 +277,14 @@ export struct DevicePage {
       .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.tile)
       .accessibilityText(t('重命名'))
       .onClick(() => this.openSheet('rename', s))
-      Row() {
-        Image($r('app.media.lucide_trash')).width(20).height(20)
+      if (this.core.canEnd(this.endpointId, s)) {
+        Row() {
+          Image($r('app.media.lucide_trash')).width(20).height(20)
+        }
+        .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.danger)
+        .accessibilityText(t('结束会话'))
+        .onClick(() => this.openSheet('end', s))
       }
-      .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.danger)
-      .accessibilityText(t('结束会话'))
-      .onClick(() => this.openSheet('end', s))
     }
     .height('100%')
   }
@@ -262,6 +295,8 @@ export struct DevicePage {
       this.actionsSheet()
     } else if (this.sheet === 'rename') {
       this.renameSheet()
+    } else if (this.sheet === 'share' && this.target !== null) {
+      ShareSheet({ endpointId: this.endpointId, sessionId: this.target.id })
     } else if (this.sheet === 'end') {
       this.endSheet()
     } else if (this.sheet === 'forget') {
@@ -269,7 +304,7 @@ export struct DevicePage {
     }
   }
 
-  /** 长按会话：重命名、结束会话 */
+  /** 长按会话：重命名、分享、结束会话；别人分享来的只能改名 */
   @Builder
   actionsSheet() {
     Column({ space: 4 }) {
@@ -282,14 +317,26 @@ export struct DevicePage {
         this.remark = this.target?.remark ?? '';
         this.sheet = 'rename';
       })
-      Row({ space: 12 }) {
-        Image($r('app.media.lucide_trash_danger')).width(20).height(20)
-        Text(t('结束会话')).fontSize(16).fontColor(Hero.danger).layoutWeight(1)
+      if (this.target !== null && this.core.canShare(this.endpointId, this.target)) {
+        Row({ space: 12 }) {
+          Image($r('app.media.lucide_share_2')).width(20).height(20)
+          Text(t('分享')).fontSize(16).fontColor(Hero.foreground).layoutWeight(1)
+        }
+        .width('100%').padding(14)
+        .onClick(() => {
+          this.sheet = 'share';
+        })
       }
-      .width('100%').padding(14)
-      .onClick(() => {
-        this.sheet = 'end';
-      })
+      if (this.target !== null && this.core.canEnd(this.endpointId, this.target)) {
+        Row({ space: 12 }) {
+          Image($r('app.media.lucide_trash_danger')).width(20).height(20)
+          Text(t('结束会话')).fontSize(16).fontColor(Hero.danger).layoutWeight(1)
+        }
+        .width('100%').padding(14)
+        .onClick(() => {
+          this.sheet = 'end';
+        })
+      }
     }
     .padding({ left: 12, right: 12, bottom: 24 })
   }
@@ -343,7 +390,8 @@ export struct DevicePage {
   @Builder
   forgetSheet() {
     Column({ space: 12 }) {
-      Text(t('从列表里删掉 {{name}}？以后要再连得重新输入设备码。', ['name', this.deviceTitle()])).fontSize(14).fontColor(Hero.muted)
+      Text(this.limited() ? t('从列表里删掉 {{name}}？以后要再用得让对方重新分享。', ['name', this.deviceTitle()])
+        : t('从列表里删掉 {{name}}？以后要再连得重新输入设备码。', ['name', this.deviceTitle()])).fontSize(14).fontColor(Hero.muted)
         .textAlign(TextAlign.Center)
       Button(t('删除')).width('100%').height(46).backgroundColor(Hero.danger).onClick(() => {
         this.showSheet = false;
@@ -379,6 +427,13 @@ export struct SessionRow {
             Text(this.session.command).fontSize(12).fontFamily('monospace').fontColor(Hero.muted)
           }
           Text(shortPath(this.session.current_path)).fontSize(12).fontFamily('monospace').fontColor(Hero.muted).maxLines(1)
+        }
+        if (shareText(this.session) !== null) {
+          Row({ space: 5 }) {
+            Image($r('app.media.lucide_share_2_muted')).width(12).height(12)
+            Text(shareText(this.session) ?? '').fontSize(12).fontColor(Hero.muted).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+          }
         }
         Text(t('{{time}}创建', ['time', relativeTime(this.session.created_at)]))
           .fontSize(12).fontColor(Hero.muted).opacity(0.8)

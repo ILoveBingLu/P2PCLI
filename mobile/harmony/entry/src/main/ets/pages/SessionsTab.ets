@@ -2,9 +2,10 @@ import { Core, TermModel } from '../common/Core';
 import { Hero } from '../common/Hero';
 import { I18n, t } from '../common/I18n';
 import { AgentView, DeviceView, SessionView } from '../common/Model';
-import { sessionTitles } from '../common/Format';
+import { sessionTitles, shareText } from '../common/Format';
 import { AgentStateLabel, sectionHeader, SessionTile } from '../common/Widgets';
 import { SessionRow } from './DevicePage';
+import { ShareSheet } from './ShareSheet';
 import { sheetBackground } from '../common/Glass';
 
 interface DeviceSessionGroup {
@@ -43,7 +44,7 @@ export struct SessionsTab {
   @Local core: Core = Core.shared;
   @Local i18n: I18n = I18n.shared;
   @Local target: SessionTarget | null = null;
-  /** actions | rename | end */
+  /** actions | rename | share | end */
   @Local sheet: string = '';
   @Local showSheet: boolean = false;
   @Local remarkDraft: string = '';
@@ -126,7 +127,22 @@ export struct SessionsTab {
     if (this.sheet === 'end') {
       return t('结束会话');
     }
+    if (this.sheet === 'share') {
+      return t('分享「{{label}}」', ['label', this.target?.title ?? t('会话')]);
+    }
     return this.target?.title ?? t('会话');
+  }
+
+  /** 面板对着的会话能不能分享 */
+  canShare(): boolean {
+    const item = this.target;
+    return item !== null && this.core.canShare(item.endpointId, item.session);
+  }
+
+  /** 面板对着的会话能不能结束：别人分享来的不行 */
+  canEnd(): boolean {
+    const item = this.target;
+    return item !== null && this.core.canEnd(item.endpointId, item.session);
   }
 
   build() {
@@ -204,7 +220,8 @@ export struct SessionsTab {
               .swipeAction(group.connected ? {
                 end: this.sessionSwipeButtons(group.device.endpoint_id, s, group.titles.get(s.id) ?? t('会话'))
               } : {})
-            }, (s: SessionView) => group.device.endpoint_id + ':' + s.id + (s.agent?.state ?? '') + '|' + (s.remark ?? ''))
+            }, (s: SessionView) => group.device.endpoint_id + ':' + s.id + (s.agent?.state ?? '') + '|' + (s.remark ?? '')
+              + '|' + (shareText(s) ?? ''))
           }
           .divider({ strokeWidth: 0.5, color: '#28282C', startMargin: 66, endMargin: 12 })
           .backgroundColor(Hero.surface).borderRadius(16).clip(true)
@@ -248,12 +265,15 @@ export struct SessionsTab {
       .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.tile)
       .accessibilityText(t('重命名'))
       .onClick(() => this.openSheet('rename', { endpointId: endpointId, session: session, title: title }))
-      Row() {
-        Image($r('app.media.lucide_trash')).width(20).height(20)
+      // 别人分享来的不能结束
+      if (this.core.canEnd(endpointId, session)) {
+        Row() {
+          Image($r('app.media.lucide_trash')).width(20).height(20)
+        }
+        .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.danger)
+        .accessibilityText(t('结束会话'))
+        .onClick(() => this.openSheet('end', { endpointId: endpointId, session: session, title: title }))
       }
-      .width(72).height('100%').justifyContent(FlexAlign.Center).backgroundColor(Hero.danger)
-      .accessibilityText(t('结束会话'))
-      .onClick(() => this.openSheet('end', { endpointId: endpointId, session: session, title: title }))
     }
   }
 
@@ -274,10 +294,19 @@ export struct SessionsTab {
             this.sheet = 'rename';
           }
         })
-        Button(t('结束会话')).width('100%').height(46).backgroundColor(Hero.danger).onClick(() => {
-          this.sheet = 'end';
-        })
+        if (this.canShare()) {
+          Button(t('分享')).width('100%').height(46).backgroundColor(Hero.tile).fontColor(Hero.foreground).onClick(() => {
+            this.sheet = 'share';
+          })
+        }
+        if (this.canEnd()) {
+          Button(t('结束会话')).width('100%').height(46).backgroundColor(Hero.danger).onClick(() => {
+            this.sheet = 'end';
+          })
+        }
       }.padding({ left: 20, right: 20, bottom: 24 })
+    } else if (this.sheet === 'share' && this.target !== null) {
+      ShareSheet({ endpointId: this.target.endpointId, sessionId: this.target.session.id })
     } else if (this.sheet === 'rename' && this.target !== null) {
       Column({ space: 14 }) {
         TextInput({ placeholder: t('起个好认的名字，空着就是去掉'), text: this.remarkDraft })

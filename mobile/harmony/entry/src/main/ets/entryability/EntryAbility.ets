@@ -9,11 +9,12 @@ export default class EntryAbility extends UIAbility {
     // 和桌面一样用深色界面
     this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
     // 点通知、实况窗启动的：带着要打开的会话，Core 启动时取走（Core.startCore），连上那台电脑后打开。
+    // 点会话分享链接（p2pcli://share?...）启动的也走这里，链接在 want.uri 里
     // 这里不直接引 Core：它在页面加载时才建（字段里有界面的东西）
     AppStorage.setOrCreate<Want>('launchWant', want);
   }
 
-  /** App 已经开着时点了通知、实况窗 */
+  /** App 已经开着时点了通知、实况窗、会话分享链接 */
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.context.eventHub.emit('p2pcli.open', want);
   }
