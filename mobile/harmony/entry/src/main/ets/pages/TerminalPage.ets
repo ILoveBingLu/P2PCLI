@@ -364,6 +364,11 @@ export struct TerminalPage {
     }
   }
 
+  /** 断开是因为对方取消了分享 */
+  private unshared(): boolean {
+    return (this.term()?.note ?? '').includes(t('对方取消了会话分享'));
+  }
+
   @Builder
   closedCard() {
     Column({ space: 10 }) {
@@ -372,9 +377,12 @@ export struct TerminalPage {
       if (this.term()?.note) {
         Text(this.term()?.note ?? '').fontSize(14).fontColor(Hero.foreground).textAlign(TextAlign.Center)
       }
-      Text(t('会话还在对方电脑上运行的话，重新连上就能接着用。')).fontSize(14).fontColor(Hero.muted).textAlign(TextAlign.Center)
+      // 对方取消了分享：再连也连不上，不给“重新连接”
+      if (!this.unshared()) {
+        Text(t('会话还在对方电脑上运行的话，重新连上就能接着用。')).fontSize(14).fontColor(Hero.muted).textAlign(TextAlign.Center)
+      }
       // 别人分享来的会话结束了就没了，不能在对方电脑上新开
-      if (!this.term()?.exited || !this.limited()) {
+      if (!this.unshared() && (!this.term()?.exited || !this.limited())) {
         Button(this.term()?.exited ? t('新建终端') : t('重新连接')).width('100%').height(46).backgroundColor(Hero.accent)
           .onClick(() => {
             const term = this.term();

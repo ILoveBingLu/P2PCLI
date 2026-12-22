@@ -245,13 +245,17 @@ struct TerminalScreen: View {
                     }
                 }
             case .closed:
+                // 对方取消了分享：再连也连不上，不给“重新连接”
+                let unshared = term.note?.contains(t("对方取消了会话分享")) == true
                 ZStack {
                     Hero.terminal.opacity(0.82)
                     VStack(spacing: 10) {
                         Text(term.exited ? t("这个终端已经结束") : t("连接已断开")).font(.title3.weight(.semibold))
                         if let note = term.note { Text(note).font(.subheadline) }
-                        Text(t("会话还在对方电脑上运行的话，重新连上就能接着用。")).font(.subheadline).foregroundStyle(Hero.muted)
-                        if !(term.exited && core.isLimited(term.endpointId)) {
+                        if !unshared {
+                            Text(t("会话还在对方电脑上运行的话，重新连上就能接着用。")).font(.subheadline).foregroundStyle(Hero.muted)
+                        }
+                        if !unshared && !(term.exited && core.isLimited(term.endpointId)) {
                             Button { core.reopen(term) } label: {
                                 Text(term.exited ? t("新建终端") : t("重新连接")).frame(maxWidth: .infinity)
                             }

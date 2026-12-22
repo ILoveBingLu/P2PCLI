@@ -213,9 +213,11 @@ fun TerminalScreen(core: Core, key: Int) {
                     ) {
                         Text(if (term.exited) t("这个终端已经结束") else t("连接已断开"), color = Hero.Foreground, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         term.note?.let { Text(it, color = Hero.Foreground, fontSize = 13.5.sp) }
-                        Text(t("会话还在对方电脑上运行的话，重新连上就能接着用。"), color = Hero.Muted, fontSize = 13.5.sp)
+                        // 对方取消了分享：再连也连不上，不给“重新连接”
+                        val unshared = term.note?.contains(t("对方取消了会话分享")) == true
+                        if (!unshared) Text(t("会话还在对方电脑上运行的话，重新连上就能接着用。"), color = Hero.Muted, fontSize = 13.5.sp)
                         // 分享来的会话结束了就没有了，不能新建
-                        if (!term.exited || !limited) HeroButton(if (term.exited) t("新建终端") else t("重新连接"), { core.reopen(term) }, Modifier.fillMaxWidth())
+                        if (!unshared && (!term.exited || !limited)) HeroButton(if (term.exited) t("新建终端") else t("重新连接"), { core.reopen(term) }, Modifier.fillMaxWidth())
                         HeroButton(t("关闭"), { core.closeTerminal(term.key) }, Modifier.fillMaxWidth(), kind = ButtonKind.Ghost)
                     }
                 }
