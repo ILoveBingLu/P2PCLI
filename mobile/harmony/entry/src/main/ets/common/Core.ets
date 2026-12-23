@@ -10,7 +10,7 @@ import p2pcli from 'libp2pcli.so';
 import { P2p, Terminal } from 'libp2pcli.so';
 import {
   AgentChoiceView, AgentControlView, AgentView, AppEvent, Connected, ConnStatsView, DeviceView, DirListingView, FileRequestView, InstalledAgentView,
-  MobileConfig, MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSettings, Overview, PairInfo, parseError, SessionShareView,
+  MobileConfig, MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSettings, NetCheck, Overview, PairInfo, parseError, SessionShareView,
   SessionView, SettingsView, ShareLinkView, TransferView
 } from './Model';
 import { t, tr } from './I18n';
@@ -18,6 +18,7 @@ import { relayHost, relayKey } from './Format';
 import { Hero } from './Hero';
 import { RemoteScreenModel } from './RemoteScreen';
 import { PushModel } from './Push';
+import { NetWatcher } from './NetWatcher';
 
 /** 一台设备的会话列表；list 为空是还没读到 */
 export class SessionsState {
@@ -383,6 +384,7 @@ export class Core {
     if (!this.hooked) {
       // 重试启动时又会进来：这些只做一次
       this.hooked = true;
+      NetWatcher.shared.start();
       // 推送：拿到 Token、实况窗开了或结束了，给连着的电脑重新订阅
       PushModel.shared.onChange = (endpointId: string | null) => this.syncPush(endpointId);
       // EntryAbility 转过来的：切前台后台、点通知或实况窗
@@ -810,6 +812,15 @@ export class Core {
       this.device(endpointId)?.platform ?? c.platform, prefs, (text: string) => this.notify(text));
     this.screen = s;
     s.open();
+  }
+
+  /** 检测手机自己的网络，要几秒 */
+  checkNetwork(): Promise<NetCheck> {
+    const p = this.p2p;
+    if (p === undefined) {
+      return Promise.reject(new Error(t('连接已断开')));
+    }
+    return p.checkNetwork().then((text: string) => JSON.parse(text) as NetCheck);
   }
 
   /** 连接详情；断着的时候没有 */

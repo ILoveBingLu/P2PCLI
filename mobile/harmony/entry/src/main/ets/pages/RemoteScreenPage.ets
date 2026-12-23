@@ -7,6 +7,7 @@ import { ConnStatsView, ScreenDisplay } from '../common/Model';
 import { relayHost } from '../common/Format';
 import { RemoteScreenModel } from '../common/RemoteScreen';
 import { GlassButton } from '../common/Glass';
+import { NetCheckPanel } from './NetCheckPanel';
 import { sectionHeader } from '../common/Widgets';
 
 /** 藏起来的输入框里一直放着这个字：框里看起来是空的，按删除时删掉它就知道是退格 */
@@ -213,6 +214,7 @@ export struct RemoteScreenPage {
   private keyScroller: Scroller = new Scroller();
   /** 连接详情开着；最近两次取到的数，用差算带宽和丢包率 */
   @Local showNetwork: boolean = false;
+  @Local showNetCheck: boolean = false;
   @Local net: ConnStatsView | null = null;
   @Local netBefore: ConnStatsView | null = null;
   @Local netAt: number = 0;
@@ -1320,7 +1322,7 @@ export struct RemoteScreenPage {
       .bindSheet(this.showNetwork!!, this.networkPanel(), {
         detents: [SheetSize.MEDIUM, SheetSize.LARGE],
         backgroundColor: Hero.surface,
-        title: { title: t('连接详情') }
+        title: { title: this.showNetCheck ? t('网络诊断') : t('连接详情') }
       })
     }
     .width('100%')
@@ -1462,6 +1464,7 @@ export struct RemoteScreenPage {
       .accessibilityText(t('连接详情'))
       .onClick(() => {
         this.wakeBar();
+        this.showNetCheck = false;
         this.showNetwork = true;
         this.sampleNet();
       })
@@ -1570,6 +1573,16 @@ export struct RemoteScreenPage {
 
   @Builder
   networkPanel() {
+    // 点了“检测手机的网络”：面板里换成网络诊断，不再叠一层
+    if (this.showNetCheck) {
+      NetCheckPanel()
+    } else {
+      this.networkDetails()
+    }
+  }
+
+  @Builder
+  networkDetails() {
     Scroll() {
       Column() {
         Column() {
@@ -1592,6 +1605,10 @@ export struct RemoteScreenPage {
         this.netGroup(NET_PATH)
         Column().height(12)
         this.netGroup(NET_PEER)
+        Button(t('检测手机的网络')).width('100%').height(46).margin({ top: 12 })
+          .backgroundColor(Hero.tile).fontColor(Hero.foreground).onClick(() => {
+            this.showNetCheck = true;
+          })
       }
       .padding({ left: 16, right: 16, bottom: 24 })
     }

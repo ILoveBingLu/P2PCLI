@@ -14,6 +14,7 @@ import { TerminalPage } from './TerminalPage';
 import { SettingsContent, SettingsPage } from './SettingsPage';
 import { SessionsTab } from './SessionsTab';
 import { RelayPage } from './RelayPage';
+import { NetCheckRow } from './NetCheckPanel';
 import { PermissionsPage } from './PermissionsPage';
 import { AboutPage } from './AboutPage';
 import { RemoteScreenPage } from './RemoteScreenPage';
@@ -338,6 +339,10 @@ struct Index {
           }
           .width('100%').padding(12).borderRadius(14).backgroundColor('#1FF5A524').margin({ top: 10 })
         }
+      }
+
+      ListItem() {
+        NetCheckRow()
       }
 
       if (this.core.overview !== null && this.core.overview.devices.length === 0 && this.core.overview.nearby.length === 0) {
