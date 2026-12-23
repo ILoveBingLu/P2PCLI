@@ -562,6 +562,12 @@ final class Core {
         s.open()
     }
 
+    /// 检测手机自己的网络，要几秒
+    func checkNetwork() async throws -> NetCheck {
+        guard let p = p2p else { throw P2pError.Disconnected }
+        return try await p.checkNetwork()
+    }
+
     /// 连接详情；断着的时候没有
     func connStats(_ endpointId: String) async -> ConnStatsView? {
         guard let p = p2p, let connId = conns[endpointId]?.connId else { return nil }

@@ -8,6 +8,7 @@
 //! 不占界面线程。回调（[`AppListener`]、[`TerminalListener`]）也从 Rust 的线程调过来，界面要自己切回主线程。
 
 mod agent_controls;
+mod net_check;
 mod pair;
 mod relays;
 mod screen;
@@ -29,6 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 pub use pair::{PairInfo, is_share_link, parse_pair_link, shell_quote};
+pub use net_check::{NatFiltering, NatPorts, NatType, NetCheck, NetRating};
 pub use relays::{MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSharedRelay, is_relay_link, parse_relay_link_text, relay_share_link};
 pub use screen::*;
 pub use settings::{MobileSettings, ServerPreset, SettingsView};

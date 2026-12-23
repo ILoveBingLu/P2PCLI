@@ -168,6 +168,11 @@ private struct SettingsForm: View {
                         Label { Text(t("中继服务器")) } icon: { Icon("server", size: 18) }
                     }
                 }
+                NavigationLink {
+                    NetCheckScreen()
+                } label: {
+                    Label { Text(t("网络诊断")) } icon: { Icon("activity", size: 18) }
+                }
             } footer: {
                 Text(t("两台设备连不上直连时，经中继转发加密数据。"))
             }

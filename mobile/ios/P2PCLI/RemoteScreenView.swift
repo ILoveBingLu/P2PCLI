@@ -59,7 +59,7 @@ struct RemoteScreenView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showNetwork) {
-            NetworkPanel(screen: screen)
+            NavigationStack { NetworkPanel(screen: screen) }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -329,7 +329,16 @@ private struct NetworkPanel: View {
                 row(t("对方版本"), stats.map { $0.version ?? t("0.1.4 以前的版本") } ?? "—")
                 row(t("对方系统"), stats?.os ?? PlatformTile.label(screen.platform))
             }
+            Section {
+                NavigationLink {
+                    NetCheckScreen()
+                } label: {
+                    Label { Text(t("检测手机的网络")) } icon: { Icon("activity", size: 18) }
+                }
+            }
         }
+        .navigationTitle(t("连接详情"))
+        .navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(.dark)
         .task {
             while !Task.isCancelled {
