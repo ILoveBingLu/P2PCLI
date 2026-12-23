@@ -205,10 +205,10 @@ private struct ScreenToolbar: View {
             Spacer(minLength: 0)
             GlassGroup(spacing: 6) {
                 HStack(spacing: 8) {
-                    button(t("连接详情"), signal.icon, color: signal.color) { showNetwork = true }
-                    button(t("操作"), "sliders-horizontal") { showPanel = true }
+                    button(t("连接详情")) { signal.bars(size: 20) } action: { showNetwork = true }
+                    button(t("操作")) { Icon("sliders-horizontal", size: 20) } action: { showPanel = true }
                     if screen.canInput {
-                        button(t("键盘"), "keyboard") { screen.canvas.showKeyboard() }
+                        button(t("键盘")) { Icon("keyboard", size: 20) } action: { screen.canvas.showKeyboard() }
                     }
                 }
             }
@@ -248,12 +248,12 @@ private struct ScreenToolbar: View {
             .onEnded { _ in dragFrom = nil }
     }
 
-    private func button(_ label: String, _ icon: String, color: Color = .white, action: @escaping () -> Void) -> some View {
+    private func button<V: View>(_ label: String, @ViewBuilder _ icon: () -> V, action: @escaping () -> Void) -> some View {
         Button {
             uses += 1
             action()
         } label: {
-            Icon(icon, size: 20).foregroundStyle(color).frame(width: Self.size, height: Self.size).contentShape(Circle())
+            icon().foregroundStyle(.white).frame(width: Self.size, height: Self.size).contentShape(Circle())
         }
         .buttonStyle(.plain)
         .heroCapsuleGlass(interactive: true)
@@ -272,6 +272,14 @@ private struct Signal {
         case .some(..<80): (icon, color) = ("signal-high", Hero.success)
         case .some(..<200): (icon, color) = ("signal-medium", Hero.warning)
         default: (icon, color) = ("signal-low", Hero.danger)
+        }
+    }
+
+    /// 五格都画出来，没亮的淡一些
+    func bars(size: CGFloat) -> some View {
+        ZStack {
+            Icon("signal", size: size).foregroundStyle(.white.opacity(0.3))
+            Icon(icon, size: size).foregroundStyle(color)
         }
     }
 }
@@ -295,7 +303,7 @@ private struct NetworkPanel: View {
         Form {
             Section {
                 HStack(spacing: 10) {
-                    Icon(signal.icon, size: 22).foregroundStyle(signal.color)
+                    signal.bars(size: 22)
                     Text(t("网络延时")).font(.headline)
                     Spacer()
                     Text(rtt.map { "\($0) ms" } ?? "—").font(.title2.weight(.semibold).monospacedDigit()).foregroundStyle(signal.color)
