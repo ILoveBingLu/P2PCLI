@@ -8,6 +8,7 @@ struct RemoteScreenView: View {
     let screen: RemoteScreen
     @State private var showPanel = false
     @State private var portrait = true
+    @State private var pageHeight: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -28,24 +29,14 @@ struct RemoteScreenView: View {
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { y in
                             if screen.keyboardUp { screen.canvas.setKeyboardTop(y) }
                         }
-                } else if screen.toolbarCollapsed {
-                    HStack {
-                        Spacer()
-                        Button { screen.toolbarCollapsed = false } label: {
-                            Icon("ellipsis", size: 20).foregroundStyle(.white).frame(width: 44, height: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .heroCapsuleGlass(interactive: true)
-                        .accessibilityLabel(t("显示工具栏"))
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
                 } else {
-                    ScreenToolbar(screen: screen, showPanel: $showPanel)
-                        .padding(.bottom, 8)
+                    ScreenToolbar(screen: screen, showPanel: $showPanel, pageHeight: pageHeight, canLift: !showPads)
+                        // 和按键条一样：折叠屏合上时右边留的空不要
+                        .ignoresSafeArea(.container, edges: portrait ? .horizontal : [])
                 }
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
         .overlay(alignment: .topLeading) {
             if live && screen.canControl && screen.viewOnly {
                 Label { Text(t("仅观看")) } icon: { Icon("eye", size: 14) }
@@ -176,27 +167,96 @@ private struct CanvasHost: UIViewRepresentable {
     func updateUIView(_ uiView: ScreenCanvas, context: Context) {}
 }
 
-/// 平时的工具栏：展开所有窗口、显示桌面、键盘、操作。不能操作（对方不让、或开了仅观看）时只留“操作”
+/// 平时的工具栏，在右下角：收起时只有“键盘”和“⋯”，点“⋯”展开出全部四个。
+/// 刚连上时展开几秒让人看到有什么；几秒没点、或者手指碰了画面就自己收起来。
+/// 展开前后“键盘”不挪地方，“⋯”原地变成“操作”，别的从左边出来。能上下拖，免得挡住对方屏幕的角。
+/// 不能操作（对方不让、或开了仅观看）时只有一个“操作”
 private struct ScreenToolbar: View {
     let screen: RemoteScreen
     @Binding var showPanel: Bool
+    let pageHeight: CGFloat
+    /// 画面上浮着鼠标键、按键映射时固定在底下，不然会压在一起
+    let canLift: Bool
+    /// 离底边多高，占能拖的范围的几分之几；记住，下次还在那里
+    @AppStorage("screenToolbarLift") private var lift = 0.0
+    @State private var dragFrom: Double?
+    /// 每点一下加一，重新数几秒
+    @State private var uses = 0
+
+    private static let size: CGFloat = 46
+    private static let idle: Duration = .seconds(4)
+
+    private var live: Bool { screen.phase == .live && screen.hasVideo }
+    private var expanded: Bool { screen.toolbarExpanded }
+    private var range: CGFloat { max(0, pageHeight - Self.size - 8 - 60) }
 
     var body: some View {
-        GlassGroup(spacing: 6) {
-            HStack(spacing: 6) {
-                if screen.canInput {
-                    button(t("展开所有窗口"), "layout-grid") { RemoteShortcut.allWindows(screen.isMac).send(screen) }
-                    button(t("显示桌面"), "monitor") { RemoteShortcut.desktop(screen.isMac).send(screen) }
-                    button(t("键盘"), "keyboard") { screen.canvas.showKeyboard() }
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            GlassGroup(spacing: 6) {
+                HStack(spacing: 8) {
+                    if screen.canInput {
+                        if expanded {
+                            button(t("展开所有窗口"), "layout-grid") { RemoteShortcut.allWindows(screen.isMac).send(screen) }
+                                .transition(.opacity.combined(with: .offset(x: 60)))
+                            button(t("显示桌面"), "monitor") { RemoteShortcut.desktop(screen.isMac).send(screen) }
+                                .transition(.opacity.combined(with: .offset(x: 40)))
+                        }
+                        button(t("键盘"), "keyboard") {
+                            screen.canvas.showKeyboard()
+                            set(false)
+                        }
+                    }
+                    if expanded || !screen.canInput {
+                        button(t("操作"), "sliders-horizontal") { showPanel = true }
+                    } else {
+                        button(t("显示工具栏"), "ellipsis") { set(true) }
+                    }
                 }
-                button(t("操作"), "sliders-horizontal") { showPanel = true }
             }
+            .opacity(expanded || !live || dragFrom != nil ? 1 : 0.6)
+            .highPriorityGesture(drag)
+        }
+        .padding(.trailing, 14)
+        .padding(.bottom, 8)
+        .offset(y: canLift ? -lift * range : 0)
+        .task(id: IdleKey(expanded: expanded, live: live, panel: showPanel, dragging: dragFrom != nil, uses: uses)) {
+            // 开着读屏时不自己收：慢慢听按钮的时候不能没了
+            guard expanded, live, !showPanel, dragFrom == nil, !UIAccessibility.isVoiceOverRunning else { return }
+            do { try await Task.sleep(for: Self.idle) } catch { return }
+            set(false)
+        }
+        .onChange(of: showPanel) { _, open in
+            if !open { set(false) }
         }
     }
 
+    private struct IdleKey: Equatable {
+        let expanded: Bool, live: Bool, panel: Bool, dragging: Bool, uses: Int
+    }
+
+    private func set(_ on: Bool) {
+        withAnimation(.spring(duration: 0.35, bounce: 0.2)) { screen.toolbarExpanded = on }
+    }
+
+    /// 上下拖：挪过一小段才算拖，点按钮不受影响
+    private var drag: some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .onChanged { g in
+                guard canLift, range > 0 else { return }
+                let from = dragFrom ?? lift
+                dragFrom = from
+                lift = min(1, max(0, from - g.translation.height / range))
+            }
+            .onEnded { _ in dragFrom = nil }
+    }
+
     private func button(_ label: String, _ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Icon(icon, size: 20).foregroundStyle(.white).frame(width: 44, height: 44)
+        Button {
+            uses += 1
+            action()
+        } label: {
+            Icon(icon, size: 20).foregroundStyle(.white).frame(width: Self.size, height: Self.size).contentShape(Circle())
         }
         .buttonStyle(.plain)
         .heroCapsuleGlass(interactive: true)
@@ -243,7 +303,7 @@ struct RemoteShortcut: Identifiable {
     }
 }
 
-/// “操作”面板：常用按钮一排，再是操作方式、画面、快捷键，最后收起工具栏。
+/// “操作”面板：常用按钮一排，再是操作方式、画面、快捷键。
 /// 开关、模式都记在这次远控的 RemoteScreen 上，关了面板再开还在
 private struct ControlPanel: View {
     @Environment(Core.self) private var core
@@ -344,15 +404,6 @@ private struct ControlPanel: View {
                     }
                 }
                 .padding(.vertical, 4)
-            }
-
-            Section {
-                Button {
-                    screen.toolbarCollapsed = true
-                    close()
-                } label: {
-                    Label { Text(t("收起工具栏")) } icon: { Icon("panel-bottom-close") }
-                }
             }
         }
         .preferredColorScheme(.dark)
