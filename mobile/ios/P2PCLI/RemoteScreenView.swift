@@ -7,14 +7,13 @@ struct RemoteScreenView: View {
     @Environment(Core.self) private var core
     let screen: RemoteScreen
     @State private var showPanel = false
-    @State private var portrait = true
+    /// 系统在四边留的空
+    @State private var insets = EdgeInsets()
     @State private var pageHeight: CGFloat = 0
 
     var body: some View {
         ZStack {
             CanvasHost(canvas: screen.canvas)
-                // 放在 ignoresSafeArea 里面，量的才是整个屏幕；放外面量到的是去掉键盘剩下的，折叠屏上会当成横屏
-                .onGeometryChange(for: Bool.self) { $0.size.height > $0.size.width } action: { portrait = $0 }
                 .ignoresSafeArea()
             status
             VStack(spacing: 12) {
@@ -24,19 +23,18 @@ struct RemoteScreenView: View {
                 }
                 if screen.keyboardUp && screen.canInput {
                     ScreenKeyBar(screen: screen)
-                        // iPhone Duo 合上时系统在右边给竖栏留了位置，这一页没有竖栏：和键盘一样铺满。横屏要让开刘海，不铺
-                        .ignoresSafeArea(.container, edges: portrait ? .horizontal : [])
+                        .padding(.trailing, -barReserve)
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { y in
                             if screen.keyboardUp { screen.canvas.setKeyboardTop(y) }
                         }
                 } else {
                     ScreenToolbar(screen: screen, showPanel: $showPanel, pageHeight: pageHeight, canLift: !showPads)
-                        // 和按键条一样：折叠屏合上时右边留的空不要
-                        .ignoresSafeArea(.container, edges: portrait ? .horizontal : [])
+                        .padding(.trailing, -barReserve)
                 }
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
+        .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets = $0 }
         .overlay(alignment: .topLeading) {
             if live && screen.canControl && screen.viewOnly {
                 Label { Text(t("仅观看")) } icon: { Icon("eye", size: 14) }
@@ -92,6 +90,10 @@ struct RemoteScreenView: View {
         let local = window.convert(end, from: nil)
         return window.bounds.intersection(local).height > 0
     }
+
+    /// iPhone Duo 上系统在右边给竖栏留了位置，这一页没有竖栏，那块可以用。
+    /// 刘海是左右留得一样多，只有右边比左边多出来的才是竖栏的
+    private var barReserve: CGFloat { max(0, insets.trailing - insets.leading) }
 
     private var live: Bool { screen.phase == .live && screen.hasVideo }
 
