@@ -291,6 +291,7 @@ final class Core {
            device(eid) != nil, !active || ContinuousClock.now - activeAt < .seconds(15) {
             lost.insert(eid)
         }
+        if let eid = conns.first(where: { $0.value.connId == connId })?.key, screen?.endpointId == eid { screen?.connectionLost() }
         conns = conns.filter { $0.value.connId != connId }
         if active { reconnectLost() }
         syncWidgetSnapshot()
@@ -551,10 +552,11 @@ final class Core {
 
     func openScreen(_ endpointId: String) {
         guard let p = p2p, let c = conns[endpointId], !c.limited, screen == nil else { return }
-        let connId = c.connId
-        let s = RemoteScreen(endpointId: endpointId, connId: connId, name: deviceName(endpointId),
-                             platform: device(endpointId)?.platform ?? c.platform) { quality, codecs, listener in
-            try await p.openScreen(connId: connId, quality: quality, control: true, codecs: codecs, listener: listener)
+        let s = RemoteScreen(endpointId: endpointId, name: deviceName(endpointId),
+                             platform: device(endpointId)?.platform ?? c.platform) { [weak self] quality, codecs, listener in
+            // 现取连接：断线重连以后编号变了
+            guard let now = self?.conns[endpointId] else { throw P2pError.Disconnected }
+            return try await p.openScreen(connId: now.connId, quality: quality, control: true, codecs: codecs, listener: listener)
         }
         screen = s
         s.open()
@@ -563,6 +565,23 @@ final class Core {
     func closeScreen() {
         screen?.stop()
         screen = nil
+    }
+
+    /// 画面断开后点“重新打开”：设备还连着就直接开，也断了就先连回去（连上后 reviveScreen 接着打开）
+    func reopenScreen() {
+        guard let s = screen else { return }
+        if conns[s.endpointId] != nil {
+            s.open(waitDirect: true)
+        } else {
+            s.reopenWhenConnected()
+            lost.insert(s.endpointId)
+            reconnectQuietly(s.endpointId)
+        }
+    }
+
+    /// 设备连回来了：看到一半断掉的画面接着打开
+    private func reviveScreen(_ endpointId: String) {
+        if let s = screen, s.endpointId == endpointId, s.interrupted { s.open(waitDirect: true) }
     }
 
     // MARK: 会话
@@ -1346,6 +1365,7 @@ final class Core {
         }
         for (eid, connId) in dead where conns[eid]?.connId == connId {
             lost.insert(eid)
+            if screen?.endpointId == eid { screen?.connectionLost() }
             conns[eid] = nil
             p.disconnect(connId: connId)
         }
@@ -1379,6 +1399,7 @@ final class Core {
         reconnecting.insert(eid)
         Task {
             defer { reconnecting.remove(eid) }
+            var failure = t("连接已断开")
             for wait in [0, 2, 4, 8] {
                 if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
                 // 又切到后台了：留着，下次回来再连
@@ -1398,6 +1419,7 @@ final class Core {
                     lost.remove(eid)
                     conns[eid] = c
                     reviveTerminals(c)
+                    reviveScreen(eid)
                     Push.shared.connected(c)
                     await refreshOverview()
                     await loadSessions(eid)
@@ -1407,6 +1429,7 @@ final class Core {
                     }
                     return
                 } catch P2pError.Rejected(let reason, let detail) {
+                    failure = tr(detail)
                     // 对方取消了分享：说一声，不然看着像网络不好
                     if reason == .shareInvalid {
                         notify(tr(detail))
@@ -1414,10 +1437,12 @@ final class Core {
                     }
                     break
                 } catch {
+                    failure = errorText(error)
                     continue
                 }
             }
             lost.remove(eid)
+            if screen?.endpointId == eid { screen?.reconnectFailed(failure) }
             if let r = pendingRoute, routeTargets(r, endpointId: eid) { pendingRoute = nil }
         }
     }

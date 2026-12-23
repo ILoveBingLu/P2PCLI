@@ -56,6 +56,10 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
     private var zoom = 1f
     private var panX = 0f
     private var panY = 0f
+    /** 键盘连同按键条的上沿（自己的坐标），它下面的画面被挡住了；键盘没弹出来是空 */
+    private var coveredTop: Float? = null
+    /** 没被键盘挡住的高度 */
+    private val visibleHeight: Float get() = min(height.toFloat(), coveredTop ?: height.toFloat()).coerceAtLeast(1f)
     /** 指针在对方屏幕上的位置（0~1） */
     private var cursorX = 0.5
     private var cursorY = 0.5
@@ -109,7 +113,7 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
 
     // ---- 摆放 ----
 
-    /** 画面按比例放进来，再按放大倍数和平移挪 */
+    /** 画面按比例放进来，再按放大倍数和平移挪。弹出键盘时大小不变，只在没挡住的那一块里摆 */
     private fun contentRect(): RectF {
         val bw = width.toFloat()
         val bh = height.toFloat()
@@ -120,7 +124,7 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
         fun axis(size: Float, bound: Float, offset: Float): Float =
             if (size <= bound) (bound - size) / 2 else min(0f, max(bound - size, (bound - size) / 2 + offset))
         val x = axis(w, bw, panX)
-        val y = axis(h, bh, panY)
+        val y = axis(h, visibleHeight, panY)
         return RectF(x, y, x + w, y + h)
     }
 
@@ -148,7 +152,28 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
     private fun clampPan() {
         val r = contentRect()
         panX = if (r.width() <= width) 0f else r.left - (width - r.width()) / 2
-        panY = if (r.height() <= height) 0f else r.top - (height - r.height()) / 2
+        panY = if (r.height() <= visibleHeight) 0f else r.top - (visibleHeight - r.height()) / 2
+    }
+
+    /**
+     * 键盘弹出、收起、换高度：画面跟着往上抬、往下放（和微信的输入框一样）。键盘的动画每一帧都会调，所以这里不用再做动画。
+     * 露出来的地方放不下整个画面时，保证指针（一般就是要打字的地方）看得见；挪指针时画面接着跟。
+     * windowY 是键盘连同按键条的上沿，窗口坐标；收起了传空
+     */
+    fun setKeyboardTop(windowY: Float?) {
+        val top = windowY?.let {
+            getLocationInWindow(location)
+            it - location[1]
+        }
+        if (top == coveredTop) return
+        val before = contentRect()
+        val oldHeight = visibleHeight
+        coveredTop = top
+        val y = before.top - (oldHeight - visibleHeight)
+        panY = y - (visibleHeight - before.height()) / 2
+        clampPan()
+        if (top != null) revealCursor()
+        layoutContent()
     }
 
     fun setVideoSize(w: Int, h: Int) {
@@ -221,25 +246,32 @@ class ScreenCanvas(context: Context, private val screen: RemoteScreen) : FrameLa
         cursorY = y.coerceIn(0.0, 1.0)
         lastLocalMove = System.currentTimeMillis()
         screen.send(ScreenInput.Move(cursorX, cursorY))
-        if (zoom > 1.01f) follow()
+        if (zoom > 1.01f || contentRect().height() > visibleHeight + 1) follow()
         invalidate()
     }
 
-    /** 放大时指针靠近边上，画面往那边挪 */
+    /** 放大（或键盘挡住一截）时指针靠近边上，画面往那边挪 */
     private fun follow() {
+        if (revealCursor()) layoutContent()
+    }
+
+    /** 平移到指针看得见的地方；本来就看得见返回假 */
+    private fun revealCursor(): Boolean {
         val r = contentRect()
         val px = r.left + cursorX.toFloat() * r.width()
         val py = r.top + cursorY.toFloat() * r.height()
         val margin = 60 * density
+        // 横屏弹着键盘时露出来的只有一小条，上下的边距跟着收窄
+        val marginY = min(margin, visibleHeight / 3)
         var dx = 0f
         var dy = 0f
         if (px < margin) dx = margin - px else if (px > width - margin) dx = width - margin - px
-        if (py < margin) dy = margin - py else if (py > height - margin) dy = height - margin - py
-        if (dx == 0f && dy == 0f) return
+        if (py < marginY) dy = marginY - py else if (py > visibleHeight - marginY) dy = visibleHeight - marginY - py
+        if (dx == 0f && dy == 0f) return false
         panX += dx
         panY += dy
         clampPan()
-        layoutContent()
+        return true
     }
 
     // ---- 手势 ----

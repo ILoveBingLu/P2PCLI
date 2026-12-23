@@ -11,6 +11,7 @@ import io.github.ilovebinglu.p2pcli.t
 import io.github.ilovebinglu.p2pcli.terminal.errorText
 import io.github.ilovebinglu.p2pcli.tr
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.p2pcli_mobile.ScreenAudioListener
 import uniffi.p2pcli_mobile.ScreenCodec
@@ -43,11 +44,11 @@ enum class Shortcut { SHOW_ALL_WINDOWS, SHOW_DESKTOP, COPY, PASTE, UNDO, SELECT_
 class RemoteScreen(
     context: Context,
     val endpointId: String,
-    val connId: ULong,
     val name: String,
     /** 对方的系统：Mac 上的 ⌘ 在 Windows 上是 Win 键 */
     val platform: String,
     private val scope: CoroutineScope,
+    /** 每次打开都现取这台设备当前的连接：断线重连以后连接换了，拿旧的打不开 */
     private val opener: suspend (ScreenQuality, List<ScreenCodec>, ScreenListener) -> ScreenView,
     /** 给人看的一句提示 */
     private val notify: (String) -> Unit,
@@ -70,7 +71,11 @@ class RemoteScreen(
         private set
     var display by mutableStateOf("")
         private set
-    var quality by mutableStateOf(ScreenQuality.BALANCED)
+    private val prefs = context.getSharedPreferences("p2pcli", Context.MODE_PRIVATE)
+    /** 画质：记着上次选的，下次打开、重连都接着用 */
+    var quality by mutableStateOf(
+        ScreenQuality.entries.firstOrNull { it.name == prefs.getString(KEY_QUALITY, null) } ?: ScreenQuality.BALANCED,
+    )
         private set
     var mode by mutableStateOf(PointerMode.TRACKPAD)
     var stats by mutableStateOf<Stats?>(null)
@@ -79,6 +84,12 @@ class RemoteScreen(
     val modifiers = mutableStateListOf<String>()
     /** 已经出过画面 */
     var hasVideo by mutableStateOf(false)
+        private set
+    /** 画面是看到一半断的（不是对方关的、也不是自己关的）：设备连回来后自动接着打开 */
+    var interrupted = false
+        private set
+    /** 设备断了，正在自己连回去 */
+    var reconnecting by mutableStateOf(false)
         private set
     /** 收起工具栏，只留一个小圆钮 */
     var toolbarCollapsed by mutableStateOf(false)
@@ -112,15 +123,23 @@ class RemoteScreen(
     /** 对方能传声音（老版本、抓不了系统声音的电脑不行） */
     val hasAudio: Boolean get() = started?.audio ?: false
 
-    fun open() {
+    /** waitDirect：断线后接着打开时用。刚连回来常常还走着中继，过几秒才换到直连，这时先等一等，不马上报错 */
+    fun open(waitDirect: Boolean = false) {
+        // 上一路没停干净的先停掉
+        releaseAudio()
+        handle?.stop()
+        handle = null
+        interrupted = false
+        reconnecting = false
         phase = Phase.Opening
         hasVideo = false
+        stats = null
         val b = Bridge(this)
         bridge = b
         val q = quality
         scope.launch {
             try {
-                val h = opener(q, VideoDecoder.supportedCodecs(), b)
+                val h = openStream(q, b, waitDirect)
                 // 等的时候已经关掉了
                 if (phase != Phase.Opening || bridge !== b) {
                     h.stop()
@@ -139,6 +158,45 @@ class RemoteScreen(
                 )
             }
         }
+    }
+
+    private suspend fun openStream(q: ScreenQuality, b: Bridge, waitDirect: Boolean): ScreenView {
+        var retries = if (waitDirect) 10 else 0
+        while (true) {
+            try {
+                return opener(q, VideoDecoder.supportedCodecs(), b)
+            } catch (e: Exception) {
+                if (retries-- <= 0 || bridge !== b || !errorText(e).startsWith("relay:")) throw e
+                delay(1000)
+                // 等的时候关掉了
+                if (bridge !== b) throw e
+            }
+        }
+    }
+
+    /** 设备的连接断了（可能比画面自己报的断开早）：停掉这一路，等连回来再打开。返回真是要自己连回去 */
+    fun connectionLost(): Boolean {
+        if (phase !is Phase.Closed) {
+            releaseAudio()
+            handle?.stop()
+            handle = null
+            bridge = null
+            interrupted = true
+            phase = Phase.Closed(t("连接已断开"))
+        }
+        return interrupted
+    }
+
+    /** 设备断了，开始连回去；连上后接着打开画面 */
+    fun reconnectStarted() {
+        interrupted = true
+        reconnecting = true
+    }
+
+    /** 没连回去：留着“重新打开”让用户自己再试；reason 是原因，没有就留着原来的 */
+    fun reconnectFailed(reason: String?) {
+        reconnecting = false
+        if (reason != null && phase is Phase.Closed) phase = Phase.Closed(reason)
     }
 
     fun stop() {
@@ -164,8 +222,10 @@ class RemoteScreen(
         handle?.switchDisplay(id)
     }
 
-    fun changeQuality(q: ScreenQuality) {
+    /** remember 为假是临时换的（这台手机解不了这块屏幕的画面），不改用户选的 */
+    fun changeQuality(q: ScreenQuality, remember: Boolean = true) {
         quality = q
+        if (remember) prefs.edit().putString(KEY_QUALITY, q.name).apply()
         handle?.setQuality(q)
     }
 
@@ -362,7 +422,7 @@ class RemoteScreen(
     private fun onUnsupported(w: Int, h: Int) {
         if (quality == ScreenQuality.SHARP) {
             notify(t("这台手机解不了 {{w}}×{{h}} 的画面，已换成均衡画质", "w" to w, "h" to h))
-            changeQuality(ScreenQuality.BALANCED)
+            changeQuality(ScreenQuality.BALANCED, remember = false)
         } else {
             stop()
             phase = Phase.Closed(t("这台手机解不了 {{w}}×{{h}} 的画面", "w" to w, "h" to h))
@@ -381,6 +441,7 @@ class RemoteScreen(
         handle = null
         releaseAudio()
         if (phase is Phase.Closed) return
+        interrupted = reason != null
         phase = Phase.Closed(reason?.let { tr(it) })
     }
 
@@ -430,5 +491,9 @@ class RemoteScreen(
         override fun onAudioClosed(reason: String?) {
             main.post { if (owner.audioBridge === this) owner.onAudioClosed(reason) }
         }
+    }
+
+    private companion object {
+        const val KEY_QUALITY = "screen_quality"
     }
 }

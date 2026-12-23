@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -94,7 +95,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.ilovebinglu.p2pcli.Core
 import io.github.ilovebinglu.p2pcli.screen.PointerMode
 import io.github.ilovebinglu.p2pcli.screen.RemoteScreen
@@ -116,7 +116,6 @@ import uniffi.p2pcli_mobile.ScreenQuality
 fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
-    val conns by core.conns.collectAsStateWithLifecycle()
     val keyboardUp = WindowInsets.isImeVisible
     var panel by remember { mutableStateOf(false) }
     val inPip = rememberInPictureInPicture(activity)
@@ -150,6 +149,10 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
     // 从后台回来：要一个关键帧
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { screen.resume() }
 
+    // 键盘收起了（或者进了小窗、不能操作了）：画面放回原来的位置
+    val covered = keyboardUp && screen.canInput && !inPip
+    LaunchedEffect(covered) { if (!covered) screen.canvas.setKeyboardTop(null) }
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { (screen.canvas.parent as? ViewGroup)?.removeView(screen.canvas); screen.canvas },
@@ -157,13 +160,13 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
         )
         // 小窗里只留画面：工具栏、面板、浮动按键都不要
         if (!inPip) {
-            Status(core, screen, reconnectable = conns.containsKey(screen.endpointId))
+            Status(core, screen)
             val live = screen.phase == RemoteScreen.Phase.Live && screen.hasVideo
             if (live && screen.viewOnly) ViewOnlyBadge()
             if (live && screen.canInput && !keyboardUp && (screen.mouseButtons || screen.keyMapping)) FloatingControls(screen)
             Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) {
                 when {
-                    keyboardUp && screen.canInput -> KeyBar(screen)
+                    keyboardUp && screen.canInput -> KeyBar(screen, Modifier.onGloballyPositioned { screen.canvas.setKeyboardTop(it.positionInWindow().y) })
                     screen.toolbarCollapsed -> Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp), contentAlignment = Alignment.BottomEnd) {
                         RoundButton(Lucide.Ellipsis, t("显示工具栏")) { screen.toolbarCollapsed = false }
                     }
@@ -191,7 +194,7 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
 
 /** 画面上面的提示：等同意、暂停、结束 */
 @Composable
-private fun Status(core: Core, screen: RemoteScreen, reconnectable: Boolean) {
+private fun Status(core: Core, screen: RemoteScreen) {
     when (val p = screen.phase) {
         RemoteScreen.Phase.Opening -> Card {
             Spinner(28.dp, Color.White)
@@ -217,13 +220,17 @@ private fun Status(core: Core, screen: RemoteScreen, reconnectable: Boolean) {
                 color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
             Text(t("远程画面只走直连，直连接通后自动接着放。"), color = Hero.Muted, fontSize = 14.sp, textAlign = TextAlign.Center)
         }
-        is RemoteScreen.Phase.Closed -> Card {
+        is RemoteScreen.Phase.Closed -> if (screen.reconnecting) Card {
+            Spinner(28.dp, Color.White)
+            Text(t("正在重新连接…"), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            HeroButton(t("关闭"), { core.closeScreen() }, Modifier.fillMaxWidth(), kind = ButtonKind.Secondary)
+        } else Card {
             Icon(Lucide.Monitor, null, Modifier.size(32.dp), tint = Color.White)
             Text(if (p.reason == null) t("远程画面已结束") else t("远程画面断开了"), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             p.reason?.let { Text(it, color = Hero.Muted, fontSize = 14.sp, textAlign = TextAlign.Center) }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 HeroButton(t("关闭"), { core.closeScreen() }, Modifier.weight(1f), kind = ButtonKind.Secondary)
-                if (reconnectable) HeroButton(t("重新打开"), { screen.open() }, Modifier.weight(1f))
+                HeroButton(t("重新打开"), { core.reopenScreen() }, Modifier.weight(1f))
             }
         }
     }
@@ -679,13 +686,24 @@ private fun <T> Segmented(options: List<Pair<T, String>>, selected: T, enabled: 
     }
 }
 
-/** 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它 */
+/**
+ * 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它。
+ * “收起键盘”最常用，固定在最右边，不跟着左边那些键一起滑
+ */
 @Composable
-private fun KeyBar(screen: RemoteScreen) {
+private fun KeyBar(screen: RemoteScreen, modifier: Modifier = Modifier) {
     Row(
-        Modifier.fillMaxWidth().background(Hero.Background).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier.fillMaxWidth().background(Hero.Background).padding(horizontal = 6.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        ScrollKeys(screen, Modifier.weight(1f))
+        Key(t("收起键盘"), Lucide.KeyboardOff) { screen.canvas.hideKeyboard() }
+    }
+}
+
+@Composable
+private fun ScrollKeys(screen: RemoteScreen, modifier: Modifier) {
+    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Key("Esc") { screen.tapKey("Escape") }
         Key("Tab") { screen.tapKey("Tab") }
         ModKey("Ctrl", "ControlLeft", screen)
@@ -697,7 +715,6 @@ private fun KeyBar(screen: RemoteScreen) {
         Key("↓", Lucide.ArrowDown) { screen.tapKey("ArrowDown") }
         Key("→", Lucide.ArrowRight) { screen.tapKey("ArrowRight") }
         Key(t("删除"), Lucide.Delete) { screen.tapKey("Delete") }
-        Key(t("收起键盘"), Lucide.KeyboardOff) { screen.canvas.hideKeyboard() }
     }
 }
 

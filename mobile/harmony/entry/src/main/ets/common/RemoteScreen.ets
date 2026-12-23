@@ -1,10 +1,16 @@
 import { image } from '@kit.ImageKit';
+import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { P2p, ScreenSession } from 'libp2pcli.so';
 import { parseError, ScreenEvent, ScreenInput, ScreenStartedView } from './Model';
 import { t, tr } from './I18n';
 import { ScreenAudioPlayer } from './ScreenAudio';
+
+/** 画质记在这个设置里：下次打开、重连都接着用 */
+const QUALITY_KEY: string = 'screen_quality';
+/** 断线后接着打开时，还走着中继就等一等直连：最多试几次，每次隔 1 秒 */
+const DIRECT_TRIES: number = 10;
 
 /** 声音断了时 Rust 交过来的：reason 有值是出错或连接断了 */
 interface AudioClosedInfo {
@@ -20,7 +26,6 @@ interface AudioClosedInfo {
 @ObservedV2
 export class RemoteScreenModel {
   readonly endpointId: string;
-  readonly connId: number;
   readonly name: string;
   /** 对方的系统：Mac 上的 ⌘ 在 Windows 上是 Win 键 */
   readonly platform: string;
@@ -42,6 +47,8 @@ export class RemoteScreenModel {
   @Trace webrtc: boolean = false;
   /** 粘住的修饰键（ControlLeft、AltLeft、MetaLeft、ShiftLeft）：下一次按键、点击带上它们，之后松开 */
   @Trace modifiers: string[] = [];
+  /** 画面是看到一半断的（不是对方关的、也不是自己关的）：设备连回来后自动接着打开 */
+  interrupted: boolean = false;
   /** 已经出过画面 */
   @Trace hasVideo: boolean = false;
   /** 收起工具栏，只留一个小圆钮 */
@@ -68,6 +75,9 @@ export class RemoteScreenModel {
   @Trace cursorHotY: number = 0;
 
   private p2p: P2p;
+  /** 这台设备当前的连接编号，每次打开都现取：断线重连以后编号变了，拿旧的打不开 */
+  private connId: () => number | undefined;
+  private prefs?: preferences.Preferences;
   private session: ScreenSession | null = null;
   private surfaceId: string | null = null;
   /** 第几次打开：重新打开以后，旧的那一路的回调就不认了 */
@@ -85,13 +95,21 @@ export class RemoteScreenModel {
   private audioGen: number = 0;
   private notify: (text: string) => void;
 
-  constructor(p2p: P2p, endpointId: string, connId: number, name: string, platform: string, notify: (text: string) => void) {
+  constructor(p2p: P2p, endpointId: string, connId: () => number | undefined, name: string, platform: string,
+    prefs: preferences.Preferences | undefined, notify: (text: string) => void) {
     this.p2p = p2p;
     this.endpointId = endpointId;
     this.connId = connId;
     this.name = name;
     this.platform = platform;
     this.notify = notify;
+    this.prefs = prefs;
+    if (prefs !== undefined) {
+      const saved = prefs.getSync(QUALITY_KEY, 'balanced') as string;
+      if (saved === 'sharp' || saved === 'smooth') {
+        this.quality = saved;
+      }
+    }
   }
 
   get isMac(): boolean {
@@ -113,13 +131,28 @@ export class RemoteScreenModel {
     return this.started?.audio ?? false;
   }
 
-  open(): void {
+  /** waitDirect：断线后接着打开时用。刚连回来常常还走着中继，过几秒才换到直连，这时先等一等，不马上报错 */
+  open(waitDirect: boolean = false): void {
     const gen = ++this.gen;
     this.stopAudio();
+    // 上一路没停干净的先停掉
+    this.session?.stop();
+    this.session = null;
+    this.interrupted = false;
     this.phase = 'opening';
     this.hasVideo = false;
     this.closedReason = null;
-    this.p2p.openScreen(this.connId, this.quality, (text: string) => this.onEvent(gen, text)).then((s: ScreenSession) => {
+    this.openStream(gen, waitDirect ? DIRECT_TRIES : 0);
+  }
+
+  private openStream(gen: number, retries: number): void {
+    const connId = this.connId();
+    if (connId === undefined) {
+      this.phase = 'closed';
+      this.closedReason = t('连接已断开');
+      return;
+    }
+    this.p2p.openScreen(connId, this.quality, (text: string) => this.onEvent(gen, text)).then((s: ScreenSession) => {
       // 等的时候已经关掉了
       if (gen !== this.gen || this.phase !== 'opening') {
         s.stop();
@@ -138,6 +171,14 @@ export class RemoteScreenModel {
         return;
       }
       const detail = parseError(e).detail;
+      if (retries > 0 && this.phase === 'opening' && detail.startsWith('relay:')) {
+        setTimeout(() => {
+          if (gen === this.gen && this.phase === 'opening') {
+            this.openStream(gen, retries - 1);
+          }
+        }, 1000);
+        return;
+      }
       hilog.warn(0x0001, 'p2pcli', 'screen: open failed %{public}s', detail);
       this.phase = 'closed';
       this.closedReason = detail.startsWith('relay:')
@@ -157,6 +198,27 @@ export class RemoteScreenModel {
     }
   }
 
+  /** 设备的连接断了（可能比画面自己报的断开早）：停掉这一路，等连回来再打开 */
+  connectionLost(): void {
+    if (this.phase === 'closed') {
+      return;
+    }
+    this.gen++;
+    this.stopAudio();
+    this.session?.stop();
+    this.session = null;
+    this.interrupted = true;
+    this.phase = 'closed';
+    this.closedReason = t('连接已断开');
+  }
+
+  /** 没连回去：写上原因，留着按钮让用户自己再试 */
+  reconnectFailed(reason: string): void {
+    if (this.phase === 'closed') {
+      this.closedReason = reason;
+    }
+  }
+
   /** XComponent 的 Surface 建好、销毁 */
   setSurface(id: string | null): void {
     this.surfaceId = id;
@@ -172,8 +234,13 @@ export class RemoteScreenModel {
     this.session?.switchDisplay(id);
   }
 
-  setQuality(q: string): void {
+  /** remember 为假是临时换的（这台手机解不了这块屏幕的画面），不改用户选的 */
+  setQuality(q: string, remember: boolean = true): void {
     this.quality = q;
+    if (remember && this.prefs !== undefined) {
+      this.prefs.putSync(QUALITY_KEY, q);
+      this.prefs.flush();
+    }
     this.session?.setQuality(q);
   }
 
@@ -432,7 +499,7 @@ export class RemoteScreenModel {
         const args: [string, number][] = [['w', ev.width ?? 0], ['h', ev.height ?? 0]];
         if (this.quality === 'sharp') {
           this.notify(t('这台手机解不了 {{w}}×{{h}} 的画面，已换成均衡画质', ...args));
-          this.setQuality('balanced');
+          this.setQuality('balanced', false);
         } else {
           this.stop();
           this.closedReason = t('这台手机解不了 {{w}}×{{h}} 的画面', ...args);
@@ -444,6 +511,7 @@ export class RemoteScreenModel {
         this.session = null;
         if (this.phase !== 'closed') {
           this.phase = 'closed';
+          this.interrupted = ev.reason ? true : false;
           this.closedReason = ev.reason ? tr(ev.reason) : null;
         }
         break;

@@ -38,14 +38,14 @@ final class RemoteScreen: Identifiable {
 
     let id = UUID()
     let endpointId: String
-    let connId: UInt64
     let name: String
     /// 对方的系统：Mac 上的 ⌘ 在 Windows 上是 Win 键
     let platform: String
     var phase: Phase = .opening
     var started: ScreenStartedView?
     var display = ""
-    var quality: ScreenQuality = .balanced
+    /// 画质：记着上次选的，下次打开、重连都接着用
+    private(set) var quality = RemoteScreen.savedQuality
     var mode: PointerMode = .trackpad
     var stats: Stats?
     /// 粘住的修饰键（ControlLeft、AltLeft、MetaLeft、ShiftLeft）：下一次按键、点击带上它们，之后松开
@@ -53,6 +53,8 @@ final class RemoteScreen: Identifiable {
     var keyboardUp = false
     /// 已经出过画面
     var hasVideo = false
+    /// 画面是看到一半断的（不是对方关的、也不是自己关的）：设备连回来后自动接着打开
+    @ObservationIgnored private(set) var interrupted = false
     /// 收起工具栏，只留一个小圆钮
     var toolbarCollapsed = false
     /// 仅观看：本机这边锁住，对方允许操作也不发任何点击、键盘、滚轮。只在这次远控里有效
@@ -74,10 +76,10 @@ final class RemoteScreen: Identifiable {
     @ObservationIgnored private var buttonMods: [ScreenMouseButton: [String]] = [:]
     @ObservationIgnored private let opener: (ScreenQuality, [ScreenCodec], ScreenListener) async throws -> ScreenView
 
-    init(endpointId: String, connId: UInt64, name: String, platform: String,
+    /// opener 每次打开都现取这台设备当前的连接：断线重连以后连接换了，拿旧的打不开
+    init(endpointId: String, name: String, platform: String,
          opener: @escaping (ScreenQuality, [ScreenCodec], ScreenListener) async throws -> ScreenView) {
         self.endpointId = endpointId
-        self.connId = connId
         self.name = name
         self.platform = platform
         self.opener = opener
@@ -91,9 +93,16 @@ final class RemoteScreen: Identifiable {
     /// 对方电脑能传声音
     var audioAvailable: Bool { started?.audio ?? false }
 
-    func open() {
+    /// waitDirect：断线后接着打开时用。刚连回来常常还走着中继，过几秒才换到直连，这时先等一等，不马上报错
+    func open(waitDirect: Bool = false) {
+        // 上一路没停干净的先停掉
+        stopAudio()
+        handle?.stop()
+        handle = nil
+        interrupted = false
         phase = .opening
         hasVideo = false
+        stats = nil
         let bridge = ScreenBridge(owner: self, decoder: canvas.decoder)
         self.bridge = bridge
         canvas.decoder.onNeedKeyframe = { [weak self] in
@@ -104,9 +113,9 @@ final class RemoteScreen: Identifiable {
         let quality = self.quality
         Task {
             do {
-                let h = try await opener(quality, codecs, bridge)
-                // 等的时候已经关掉了
-                guard case .opening = phase else { h.stop(); return }
+                let h = try await openStream(quality, codecs, bridge, waitDirect: waitDirect)
+                // 等的时候已经关掉了，或者又重新打开了一次
+                guard self.bridge === bridge, case .opening = phase else { h.stop(); return }
                 handle = h
                 let s = h.started()
                 started = s
@@ -114,8 +123,25 @@ final class RemoteScreen: Identifiable {
                 phase = .live
                 UIApplication.shared.isIdleTimerDisabled = true
             } catch {
+                guard self.bridge === bridge else { return }
                 let text = errorText(error)
                 phase = .closed(text.hasPrefix("relay:") ? t("现在这条连接走的是中继，远程画面只走直连。终端照常能用；直连接通后再打开画面") : text)
+            }
+        }
+    }
+
+    private func openStream(_ quality: ScreenQuality, _ codecs: [ScreenCodec], _ bridge: ScreenBridge,
+                            waitDirect: Bool) async throws -> ScreenView {
+        var retries = waitDirect ? 10 : 0
+        while true {
+            do {
+                return try await opener(quality, codecs, bridge)
+            } catch {
+                guard retries > 0, self.bridge === bridge, errorText(error).hasPrefix("relay:") else { throw error }
+                retries -= 1
+                try await Task.sleep(for: .seconds(1))
+                // 等的时候关掉了
+                guard self.bridge === bridge else { throw error }
             }
         }
     }
@@ -131,6 +157,27 @@ final class RemoteScreen: Identifiable {
         restoreOrientation()
     }
 
+    /// 设备的连接断了（可能比画面自己报的断开早）：停掉这一路，等连回来再打开
+    func connectionLost() {
+        if case .closed = phase { return }
+        stopAudio()
+        handle?.stop()
+        handle = nil
+        bridge = nil
+        interrupted = true
+        phase = .closed(t("连接已断开"))
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    /// 设备也断了，用户点了“重新打开”：连回来后接着打开
+    func reopenWhenConnected() { interrupted = true }
+
+    /// 没连回去：写上原因，留着按钮让用户自己再试
+    func reconnectFailed(_ reason: String) {
+        guard case .closed = phase else { return }
+        phase = .closed(reason)
+    }
+
     /// 回到前台：显示层和音频会话在后台会失效，清掉重来，要一个关键帧
     func resume() {
         canvas.decoder.reset()
@@ -143,7 +190,15 @@ final class RemoteScreen: Identifiable {
 
     func setQuality(_ q: ScreenQuality) {
         quality = q
+        UserDefaults.standard.set(Self.qualityNames[q], forKey: Self.qualityKey)
         handle?.setQuality(quality: q)
+    }
+
+    private static let qualityKey = "screenQuality"
+    private static let qualityNames: [ScreenQuality: String] = [.sharp: "sharp", .balanced: "balanced", .smooth: "smooth"]
+    private static var savedQuality: ScreenQuality {
+        let name = UserDefaults.standard.string(forKey: qualityKey)
+        return qualityNames.first { $0.value == name }?.key ?? .balanced
     }
 
     /// 开、关“仅观看”。开的时候先把按着的键和鼠标都松开，不然对方那边会一直按着；手机键盘也收起来
@@ -305,6 +360,7 @@ final class RemoteScreen: Identifiable {
 
     // MARK: Rust 的回调（已经切到主线程）
 
+    fileprivate func isCurrent(_ b: ScreenBridge) -> Bool { bridge === b }
     fileprivate func onCursor(x: Double, y: Double, visible: Bool) { canvas.remoteCursor(x: x, y: y, visible: visible) }
     fileprivate func onCursorShape(_ s: ScreenCursorShape) { canvas.setCursorShape(s) }
     fileprivate func onConfig(_ c: ScreenVideoConfig) { canvas.setVideoSize(CGSize(width: Int(c.width), height: Int(c.height))) }
@@ -329,6 +385,7 @@ final class RemoteScreen: Identifiable {
         audio = nil
         audioOn = false
         if case .closed = phase { return }
+        interrupted = reason != nil
         phase = .closed(reason.map(tr))
         UIApplication.shared.isIdleTimerDisabled = false
     }
@@ -348,7 +405,8 @@ private final class ScreenBridge: ScreenListener, @unchecked Sendable {
     private func main(_ f: @escaping @MainActor (RemoteScreen) -> Void) {
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                if let o = self.owner { f(o) }
+                // 重新打开以后，旧的那一路晚到的回调不认
+                if let o = self.owner, o.isCurrent(self) { f(o) }
             }
         }
     }
@@ -617,6 +675,10 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
     /// 放大倍数和平移（相对居中摆放）
     private var zoom: CGFloat = 1
     private var pan = CGPoint.zero
+    /// 键盘连同按键条的上沿（自己的坐标），它下面的画面被挡住了；键盘没弹出来是空
+    private var coveredTop: CGFloat?
+    /// 没被键盘挡住的高度
+    private var visibleHeight: CGFloat { max(1, min(bounds.height, coveredTop ?? bounds.height)) }
     /// 指针在对方屏幕上的位置（0~1）
     private var cursor = CGPoint(x: 0.5, y: 0.5)
     private var cursorVisible = true
@@ -664,7 +726,7 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
 
     // MARK: 摆放
 
-    /// 画面按比例放进来，再按放大倍数和平移挪
+    /// 画面按比例放进来，再按放大倍数和平移挪。弹出键盘时大小不变，只在没挡住的那一块里摆
     private var contentRect: CGRect {
         let b = bounds.size
         guard b.width > 0, b.height > 0, videoSize.width > 0, videoSize.height > 0 else { return .zero }
@@ -674,7 +736,7 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
             if size <= bound { return (bound - size) / 2 }
             return min(0, max(bound - size, (bound - size) / 2 + offset))
         }
-        return CGRect(x: axis(w, b.width, pan.x), y: axis(h, b.height, pan.y), width: w, height: h)
+        return CGRect(x: axis(w, b.width, pan.x), y: axis(h, visibleHeight, pan.y), width: w, height: h)
     }
 
     /// 上次摆放时的大小：转屏、横屏全屏后大小变了，平移量要重新收一下
@@ -702,7 +764,26 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
         let r = contentRect
         let b = bounds.size
         pan.x = r.width <= b.width ? 0 : r.minX - (b.width - r.width) / 2
-        pan.y = r.height <= b.height ? 0 : r.minY - (b.height - r.height) / 2
+        pan.y = r.height <= visibleHeight ? 0 : r.minY - (visibleHeight - r.height) / 2
+    }
+
+    /// 键盘弹出、收起、换高度：画面跟着往上抬、往下放（和微信的输入框一样）。
+    /// 露出来的地方放不下整个画面时，保证指针（一般就是要打字的地方）看得见；挪指针时画面接着跟。
+    /// windowY 是键盘连同按键条的上沿，窗口坐标；收起了传空
+    func setKeyboardTop(_ windowY: CGFloat?) {
+        let top = windowY.map { convert(CGPoint(x: 0, y: $0), from: nil).y }
+        guard top != coveredTop else { return }
+        let before = contentRect
+        let oldHeight = visibleHeight
+        coveredTop = top
+        let y = before.minY - (oldHeight - visibleHeight)
+        pan.y = y - (visibleHeight - before.height) / 2
+        clampPan()
+        if top != nil { revealCursor() }
+        UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+            self.decoder.view.frame = self.contentRect
+            self.layoutCursor()
+        }
     }
 
     func setVideoSize(_ size: CGSize) {
@@ -767,22 +848,30 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
         cursor = CGPoint(x: min(1, max(0, n.x)), y: min(1, max(0, n.y)))
         lastLocalMove = Date()
         screen?.send(.move(x: cursor.x, y: cursor.y))
-        if zoom > 1.01 { follow() }
+        if zoom > 1.01 || contentRect.height > visibleHeight + 1 { follow() }
         layoutCursor()
     }
 
-    /// 放大时指针靠近边上，画面往那边挪
+    /// 放大（或键盘挡住一截）时指针靠近边上，画面往那边挪
     private func follow() {
+        if revealCursor() { layoutContent() }
+    }
+
+    /// 平移到指针看得见的地方；本来就看得见返回假
+    @discardableResult
+    private func revealCursor() -> Bool {
         let p = viewPoint(cursor)
         let margin: CGFloat = 60
+        // 横屏弹着键盘时露出来的只有一小条，上下的边距跟着收窄
+        let marginY = min(margin, visibleHeight / 3)
         var dx: CGFloat = 0, dy: CGFloat = 0
         if p.x < margin { dx = margin - p.x } else if p.x > bounds.width - margin { dx = bounds.width - margin - p.x }
-        if p.y < margin { dy = margin - p.y } else if p.y > bounds.height - margin { dy = bounds.height - margin - p.y }
-        guard dx != 0 || dy != 0 else { return }
+        if p.y < marginY { dy = marginY - p.y } else if p.y > visibleHeight - marginY { dy = visibleHeight - marginY - p.y }
+        guard dx != 0 || dy != 0 else { return false }
         pan.x += dx
         pan.y += dy
         clampPan()
-        layoutContent()
+        return true
     }
 
     // MARK: 手势

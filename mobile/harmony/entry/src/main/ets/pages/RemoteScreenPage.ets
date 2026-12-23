@@ -18,6 +18,8 @@ const SIDE: number = 20;
 /** 按键映射的键之间的空隙、离屏幕边的距离 */
 const GAP: number = 8;
 const EDGE: number = 16;
+/** 键盘上面那条按键条的高度 */
+const KEY_BAR: number = 56;
 /** 操作面板第一排的常用按钮 */
 const TILES: string[] = ['exit', 'rotate', 'audio', 'viewOnly', 'pip'];
 /** 操作面板里的快捷键 */
@@ -142,6 +144,8 @@ export struct RemoteScreenPage {
   @Local core: Core = Core.shared;
   @Local w: number = 0;
   @Local h: number = 0;
+  /** 没弹键盘时页面有多高：键盘弹出来页面会变矮，画面大小还按原来的算，只往上抬、不缩小 */
+  @Local fullH: number = 0;
   /** 放大倍数和平移（相对居中摆放） */
   @Local zoom: number = 1;
   @Local panX: number = 0;
@@ -176,7 +180,9 @@ export struct RemoteScreenPage {
       this.syncedText = '';
       this.inputText = SENTINEL;
     }
-    this.keyboardUp = up;
+    this.resize(() => {
+      this.keyboardUp = up;
+    });
   };
 
   // 手势的状态
@@ -265,6 +271,30 @@ export struct RemoteScreenPage {
 
   // ---- 摆放 ----
 
+  /** 没被键盘、按键条挡住的高度 */
+  visibleH(): number {
+    return this.keyboardUp && this.screen.canInput && !this.inPip ? Math.max(1, this.h - KEY_BAR) : this.h;
+  }
+
+  /**
+   * 页面大小变了、键盘弹出或收起：画面跟着往上抬、往下放（和微信的输入框一样）。
+   * 露出来的地方放不下整个画面时，保证指针（一般就是要打字的地方）看得见；挪指针时画面接着跟
+   */
+  resize(apply: () => void): void {
+    const before = this.contentRect();
+    const oldH = this.visibleH();
+    apply();
+    const r = this.contentRect();
+    const newH = this.visibleH();
+    if (r.h === before.h && newH !== oldH) {
+      this.panY = before.y - (oldH - newH) - (newH - r.h) / 2;
+    }
+    this.clampPan();
+    if (this.keyboardUp) {
+      this.revealCursor();
+    }
+  }
+
   /** 画面按比例放进来，再按放大倍数和平移挪 */
   contentRect(): Rect {
     const r = new Rect();
@@ -273,11 +303,11 @@ export struct RemoteScreenPage {
     if (this.w <= 0 || this.h <= 0 || vw <= 0 || vh <= 0) {
       return r;
     }
-    const s = Math.min(this.w / vw, this.h / vh) * this.zoom;
+    const s = Math.min(this.w / vw, Math.max(this.h, this.fullH) / vh) * this.zoom;
     r.w = vw * s;
     r.h = vh * s;
     r.x = axis(r.w, this.w, this.panX);
-    r.y = axis(r.h, this.h, this.panY);
+    r.y = axis(r.h, this.visibleH(), this.panY);
     return r;
   }
 
@@ -285,7 +315,8 @@ export struct RemoteScreenPage {
   clampPan(): void {
     const r = this.contentRect();
     this.panX = r.w <= this.w ? 0 : r.x - (this.w - r.w) / 2;
-    this.panY = r.h <= this.h ? 0 : r.y - (this.h - r.h) / 2;
+    const h = this.visibleH();
+    this.panY = r.h <= h ? 0 : r.y - (h - r.h) / 2;
   }
 
   normX(x: number): number {
@@ -298,16 +329,23 @@ export struct RemoteScreenPage {
     return r.h <= 0 ? 0.5 : Math.min(1, Math.max(0, (y - r.y) / r.h));
   }
 
-  /** 本机挪了指针：发过去；放大时指针靠近边上，画面往那边挪 */
+  /** 本机挪了指针：发过去；放大（或键盘挡住一截）时指针靠近边上，画面往那边挪 */
   moveCursor(x: number, y: number): void {
     this.screen.move(x, y);
-    if (this.zoom <= 1.01) {
-      return;
+    if (this.zoom > 1.01 || this.contentRect().h > this.visibleH() + 1) {
+      this.revealCursor();
     }
+  }
+
+  /** 平移到指针看得见的地方 */
+  revealCursor(): void {
     const r = this.contentRect();
+    const h = this.visibleH();
     const px = r.x + this.screen.cursorX * r.w;
     const py = r.y + this.screen.cursorY * r.h;
     const margin = 60;
+    // 横屏弹着键盘时露出来的只有一小条，上下的边距跟着收窄
+    const marginY = Math.min(margin, h / 3);
     let dx = 0;
     let dy = 0;
     if (px < margin) {
@@ -315,10 +353,10 @@ export struct RemoteScreenPage {
     } else if (px > this.w - margin) {
       dx = this.w - margin - px;
     }
-    if (py < margin) {
-      dy = margin - py;
-    } else if (py > this.h - margin) {
-      dy = this.h - margin - py;
+    if (py < marginY) {
+      dy = marginY - py;
+    } else if (py > h - marginY) {
+      dy = h - marginY - py;
     }
     if (dx !== 0 || dy !== 0) {
       this.panX += dx;
@@ -618,9 +656,13 @@ export struct RemoteScreenPage {
       new KeyItem('↑', $r('app.media.lucide_arrow_up'), null, () => s.tapKey('ArrowUp')),
       new KeyItem('↓', $r('app.media.lucide_arrow_down'), null, () => s.tapKey('ArrowDown')),
       new KeyItem('→', $r('app.media.lucide_arrow_right'), null, () => s.tapKey('ArrowRight')),
-      new KeyItem(t('删除'), $r('app.media.lucide_delete'), null, () => s.tapKey('Delete')),
-      new KeyItem(t('收起键盘'), $r('app.media.lucide_keyboard_off'), null, () => this.hideKeyboard())
+      new KeyItem(t('删除'), $r('app.media.lucide_delete'), null, () => s.tapKey('Delete'))
     ];
+  }
+
+  /** “收起键盘”最常用：固定在按键条最右边，不跟着左边那些键一起滑 */
+  hideKey(): KeyItem {
+    return new KeyItem(t('收起键盘'), $r('app.media.lucide_keyboard_off'), null, () => this.hideKeyboard());
   }
 
   // ---- 工具栏、面板的动作 ----
@@ -1197,9 +1239,14 @@ export struct RemoteScreenPage {
     .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
     .onAreaChange((_: Area, a: Area) => {
-      this.w = a.width as number;
-      this.h = a.height as number;
-      this.clampPan();
+      const w = a.width as number;
+      const h = a.height as number;
+      this.resize(() => {
+        // 宽度没变只是变矮，那是键盘弹出来了；宽度变了是转屏，重新记
+        this.fullH = w === this.w ? Math.max(this.fullH, h) : h;
+        this.w = w;
+        this.h = h;
+      });
     })
     .bindSheet(this.showPanel!!, this.panel(), {
       detents: [SheetSize.MEDIUM, SheetSize.LARGE],
@@ -1267,6 +1314,11 @@ export struct RemoteScreenPage {
           Text(this.screen.relay ? t('现在这条连接走的是中继，画面暂停') : t('正在找直连的路，画面暂停'))
             .fontSize(17).fontWeight(FontWeight.Medium).fontColor(Color.White).textAlign(TextAlign.Center)
           Text(t('远程画面只走直连，直连接通后自动接着放。')).fontSize(14).fontColor(Hero.muted).textAlign(TextAlign.Center)
+        } else if (this.core.reconnecting.has(this.screen.endpointId)) {
+          LoadingProgress().width(28).height(28).color(Color.White)
+          Text(t('正在重新连接…')).fontSize(17).fontWeight(FontWeight.Medium).fontColor(Color.White)
+          Button(t('关闭')).width('100%').height(46).backgroundColor(Hero.tile).fontColor(Hero.foreground)
+            .onClick(() => this.core.closeScreen())
         } else {
           Image($r('app.media.lucide_monitor')).width(32).height(32)
           Text(this.screen.closedReason === null ? t('远程画面已结束') : t('远程画面断开了'))
@@ -1277,9 +1329,7 @@ export struct RemoteScreenPage {
           Row({ space: 12 }) {
             Button(t('关闭')).layoutWeight(1).height(46).backgroundColor(Hero.tile).fontColor(Hero.foreground)
               .onClick(() => this.core.closeScreen())
-            if (this.core.conns.has(this.screen.endpointId)) {
-              Button(t('重新打开')).layoutWeight(1).height(46).backgroundColor(Hero.accent).onClick(() => this.screen.open())
-            }
+            Button(t('重新打开')).layoutWeight(1).height(46).backgroundColor(Hero.accent).onClick(() => this.core.reopenScreen())
           }.width('100%')
         }
       }
@@ -1380,18 +1430,29 @@ export struct RemoteScreenPage {
   /** 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它 */
   @Builder
   keyBar() {
+    Row({ space: 6 }) {
+      this.scrollKeys()
+      this.keyButton(this.hideKey(), false)
+    }
+    .width('100%')
+    .height(KEY_BAR)
+    .padding({ right: 6 })
+    .backgroundColor(Hero.background)
+  }
+
+  @Builder
+  scrollKeys() {
     Scroll() {
       Row({ space: 4 }) {
         ForEach(this.keys(), (k: KeyItem) => {
           this.keyButton(k, k.modifier !== null && this.screen.modifiers.includes(k.modifier))
         }, (k: KeyItem) => k.label + (k.modifier !== null && this.screen.modifiers.includes(k.modifier)))
       }
-      .padding({ left: 6, right: 6, top: 8, bottom: 8 })
+      .padding({ left: 6, top: 8, bottom: 8 })
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
-    .width('100%')
-    .backgroundColor(Hero.background)
+    .layoutWeight(1)
   }
 
   @Builder

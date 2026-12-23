@@ -4,6 +4,7 @@ import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { preferences } from '@kit.ArkData';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import p2pcli from 'libp2pcli.so';
 import { P2p, Terminal } from 'libp2pcli.so';
@@ -477,6 +478,9 @@ export class Core {
         const inBackground = !this.foreground || Date.now() - this.foregroundAt < 15000;
         const next = new Map<string, Connected>();
         this.conns.forEach((c: Connected, id: string) => {
+          if (c.conn_id === ev.conn_id && this.screen?.endpointId === id) {
+            this.screen?.connectionLost();
+          }
           if (c.conn_id !== ev.conn_id) {
             next.set(id, c);
           } else if (inBackground && this.device(id) !== undefined) {
@@ -794,8 +798,16 @@ export class Core {
     if (p === undefined || c === undefined || this.screen !== null) {
       return;
     }
-    const s = new RemoteScreenModel(p, endpointId, c.conn_id, this.deviceName(endpointId),
-      this.device(endpointId)?.platform ?? c.platform, (text: string) => this.notify(text));
+    let prefs: preferences.Preferences | undefined = undefined;
+    try {
+      if (this.ctx !== undefined) {
+        prefs = preferences.getPreferencesSync(this.ctx, { name: 'p2pcli' } as preferences.Options);
+      }
+    } catch (e) {
+      hilog.warn(0x0001, 'p2pcli', 'screen: no preferences');
+    }
+    const s = new RemoteScreenModel(p, endpointId, () => this.conns.get(endpointId)?.conn_id, this.deviceName(endpointId),
+      this.device(endpointId)?.platform ?? c.platform, prefs, (text: string) => this.notify(text));
     this.screen = s;
     s.open();
   }
@@ -807,6 +819,29 @@ export class Core {
     }
     this.screen = null;
     s.stop();
+  }
+
+  /** 画面断开后点“重新打开”：设备还连着就直接开，也断了就先连回去（连上后 reviveScreen 接着打开） */
+  reopenScreen(): void {
+    const s = this.screen;
+    if (s === null) {
+      return;
+    }
+    if (this.conns.has(s.endpointId)) {
+      s.open(true);
+      return;
+    }
+    s.interrupted = true;
+    this.lost.add(s.endpointId);
+    this.reconnectQuietly(s.endpointId);
+  }
+
+  /** 设备连回来了：看到一半断掉的画面接着打开 */
+  private reviveScreen(endpointId: string): void {
+    const s = this.screen;
+    if (s !== null && s.endpointId === endpointId && s.interrupted) {
+      s.open(true);
+    }
   }
 
   // ---- 会话 ----
@@ -1051,6 +1086,9 @@ export class Core {
         return;
       }
       this.lost.add(c.endpoint_id);
+      if (this.screen?.endpointId === c.endpoint_id) {
+        this.screen?.connectionLost();
+      }
       const next = new Map<string, Connected>(this.conns);
       next.delete(c.endpoint_id);
       this.conns = next;
@@ -1096,6 +1134,7 @@ export class Core {
     this.setReconnecting(eid, true);
     try {
       const waits = [0, 2000, 4000, 8000];
+      let failure: string = t('连接已断开');
       for (let i = 0; i < waits.length; i++) {
         if (waits[i] > 0) {
           await sleep(waits[i]);
@@ -1116,6 +1155,7 @@ export class Core {
           text = await p.connect(target, null);
         } catch (e) {
           const err = parseError(e as Error);
+          failure = tr(err.detail);
           if (err.kind === 'rejected') {
             if (err.reason === 'share_invalid') {
               this.shareLost(eid, tr(err.detail));
@@ -1134,6 +1174,7 @@ export class Core {
         next.set(eid, c);
         this.conns = next;
         this.reviveTerminals(c);
+        this.reviveScreen(eid);
         this.refreshOverview();
         this.syncPush(eid);
         this.loadSessions(eid);
@@ -1145,6 +1186,9 @@ export class Core {
         return;
       }
       this.lost.delete(eid);
+      if (this.screen?.endpointId === eid) {
+        this.screen?.reconnectFailed(failure);
+      }
       if (this.pendingOpen !== null && this.pendingOpen.endpointId === eid) {
         this.pendingOpen = null;
       }

@@ -20,6 +20,9 @@ struct RemoteScreenView: View {
                 }
                 if screen.keyboardUp && screen.canInput {
                     ScreenKeyBar(screen: screen)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { y in
+                            if screen.keyboardUp { screen.canvas.setKeyboardTop(y) }
+                        }
                 } else if screen.toolbarCollapsed {
                     HStack {
                         Spacer()
@@ -75,6 +78,9 @@ struct RemoteScreenView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             screen.keyboardUp = false
         }
+        .onChange(of: screen.keyboardUp && screen.canInput) { _, up in
+            if !up { screen.canvas.setKeyboardTop(nil) }
+        }
         // 离开远程画面（包括对方断开后点关闭）：方向恢复成 App 平时的设置
         .onDisappear {
             screen.canvas.hideKeyboard()
@@ -129,6 +135,12 @@ struct RemoteScreenView: View {
                 Text(t("远程画面只走直连，直连接通后自动接着放。")).font(.subheadline).foregroundStyle(Hero.muted)
                     .multilineTextAlignment(.center)
             }
+        case .closed where core.reconnecting.contains(screen.endpointId):
+            card {
+                ProgressView().tint(.white)
+                Text(t("正在重新连接…")).font(.headline)
+                Button(t("关闭")) { core.closeScreen() }.buttonStyle(.bordered)
+            }
         case .closed(let reason):
             card {
                 Icon("monitor", size: 32)
@@ -136,9 +148,7 @@ struct RemoteScreenView: View {
                 if let reason { Text(reason).font(.subheadline).foregroundStyle(Hero.muted).multilineTextAlignment(.center) }
                 HStack(spacing: 12) {
                     Button(t("关闭")) { core.closeScreen() }.buttonStyle(.bordered)
-                    if core.conns[screen.endpointId] != nil {
-                        Button(t("重新打开")) { screen.open() }.heroProminent()
-                    }
+                    Button(t("重新打开")) { core.reopenScreen() }.heroProminent()
                 }
             }
         }
@@ -583,11 +593,23 @@ func qualityName(_ q: ScreenQuality) -> String {
     }
 }
 
-/// 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它
+/// 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它。
+/// “收起键盘”最常用，固定在最右边，不跟着左边那些键一起滑
 private struct ScreenKeyBar: View {
     let screen: RemoteScreen
 
     var body: some View {
+        HStack(spacing: 6) {
+            keys
+            KeyButton(label: t("收起键盘"), icon: "keyboard-off") { screen.canvas.hideKeyboard() }
+                .frame(width: Self.keyWidth)
+        }
+        .padding(.trailing, 6)
+        .frame(height: 40)
+        .padding(.vertical, 8)
+    }
+
+    private var keys: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             GlassGroup(spacing: 4) {
                 HStack(spacing: 4) {
@@ -609,14 +631,10 @@ private struct ScreenKeyBar: View {
                         .frame(width: Self.keyWidth)
                     KeyButton(label: t("删除"), icon: "delete") { screen.tapKey("Delete") }
                         .frame(width: Self.keyWidth)
-                    KeyButton(label: t("收起键盘"), icon: "keyboard-off") { screen.canvas.hideKeyboard() }
-                        .frame(width: Self.keyWidth)
                 }
             }
-            .padding(.horizontal, 6)
+            .padding(.leading, 6)
         }
-        .frame(height: 40)
-        .padding(.vertical, 8)
     }
 
     private func modifier(_ label: String, _ code: String) -> some View {

@@ -284,8 +284,13 @@ class Core(private val app: Application) : AppListener {
             // 自己点的断开在 disconnect 里已经从 conns 拿掉了，这里还在的是对方关了或者网络断了。
             // App 在后台时（多半是手机睡了、换了网络）过一会儿自己连回去；要先记下来再改 conns，前台服务才不会被停掉
             val lost = conns.value.values.firstOrNull { it.connId == connId }
-            if (lost != null && !foreground && overview.value?.devices?.any { it.endpointId == lost.endpointId } == true) {
-                reconnects[lost.endpointId] = Retry(SystemClock.elapsedRealtime() + 2000)
+            val viewing = lost?.let { l -> screen.value?.takeIf { it.endpointId == l.endpointId } }
+            val resume = viewing?.connectionLost() == true
+            // 刚切回来那一会儿断的也算在后台断的：进程被冻住时断线要等回来才知道
+            val away = !foreground || SystemClock.elapsedRealtime() - foregroundAt < 15_000
+            if (lost != null && away && overview.value?.devices?.any { it.endpointId == lost.endpointId } == true) {
+                reconnects[lost.endpointId] = Retry(SystemClock.elapsedRealtime() + if (foreground) 0 else 2000)
+                if (resume) viewing?.reconnectStarted()
                 startReconnect()
             }
             conns.update { all -> all.filterValues { it.connId != connId } }
@@ -570,8 +575,12 @@ class Core(private val app: Application) : AppListener {
         if (screen.value != null) return
         val device = overview.value?.devices?.firstOrNull { it.endpointId == endpointId }
         val s = RemoteScreen(
-            app, endpointId, c.connId, device?.remark ?: device?.name ?: c.name, device?.platform ?: c.platform, scope,
-            opener = { quality, codecs, listener -> p.openScreen(c.connId, quality, true, codecs, listener) },
+            app, endpointId, device?.remark ?: device?.name ?: c.name, device?.platform ?: c.platform, scope,
+            // 现取连接：断线重连以后编号变了
+            opener = { quality, codecs, listener ->
+                val now = conns.value[endpointId] ?: throw P2pException.Disconnected()
+                p.openScreen(now.connId, quality, true, codecs, listener)
+            },
             notify = { notices.tryEmit(it) },
         )
         screen.value = s
@@ -582,6 +591,25 @@ class Core(private val app: Application) : AppListener {
         val s = screen.value ?: return
         screen.value = null
         s.dispose()
+    }
+
+    /** 画面断开后点“重新打开”：设备还连着就直接开，也断了就先连回去（连上后 reconnectQuietly 接着打开） */
+    fun reopenScreen() {
+        val s = screen.value ?: return
+        if (conns.value.containsKey(s.endpointId)) {
+            s.open(waitDirect = true)
+        } else {
+            s.reconnectStarted()
+            reconnects[s.endpointId] = Retry(0)
+            startReconnect()
+        }
+    }
+
+    /** 不再自己重连这台设备了；画面页还等着的话告诉它没连上 */
+    private fun stopReconnect(endpointId: String, reason: String? = null) {
+        reconnects.remove(endpointId)
+        if (conns.value.containsKey(endpointId)) return
+        screen.value?.takeIf { it.endpointId == endpointId }?.reconnectFailed(reason)
     }
 
     // ---- 会话 ----
@@ -1077,6 +1105,8 @@ class Core(private val app: Application) : AppListener {
     @Volatile
     var foreground = false
         private set
+    /** 上次回到前台的时间 */
+    private var foregroundAt = 0L
     /** 界面在前台时由 MainActivity 给：弹系统的通知权限框 */
     private var askNotifications: (() -> Unit)? = null
 
@@ -1113,6 +1143,7 @@ class Core(private val app: Application) : AppListener {
 
     /** MainActivity 的 onStart、onStop；回到前台时在重连的设备马上再试一次，前台服务没开成的再开 */
     fun setForeground(on: Boolean, ask: (() -> Unit)?) {
+        if (on && !foreground) foregroundAt = SystemClock.elapsedRealtime()
         foreground = on
         askNotifications = ask
         if (!on) return
@@ -1138,7 +1169,7 @@ class Core(private val app: Application) : AppListener {
 
     /** 常驻通知上点了“断开全部” */
     fun disconnectAll() {
-        reconnects.clear()
+        reconnects.keys.toList().forEach { stopReconnect(it) }
         conns.value.keys.toList().forEach { disconnect(it) }
         syncKeepAlive()
     }
@@ -1302,10 +1333,10 @@ class Core(private val app: Application) : AppListener {
                     }
                     if (SystemClock.elapsedRealtime() < r.at || connecting.value != null) continue
                     if (reconnectQuietly(endpointId)) {
-                        reconnects.remove(endpointId)
+                        stopReconnect(endpointId)
                     } else {
                         r.tries++
-                        if (r.tries >= RECONNECT_TRIES) reconnects.remove(endpointId)
+                        if (r.tries >= RECONNECT_TRIES) stopReconnect(endpointId)
                         else r.at = SystemClock.elapsedRealtime() + (2000L shl r.tries).coerceAtMost(60_000L)
                     }
                 }
@@ -1331,12 +1362,15 @@ class Core(private val app: Application) : AppListener {
                 return true
             }
             conns.update { it + (c.endpointId to c) }
+            // 看到一半断掉的远程画面接着打开
+            screen.value?.takeIf { it.endpointId == c.endpointId && it.interrupted }?.open(waitDirect = true)
             loadSessions(c.endpointId)
             refreshOverview()
             true
         } catch (e: P2pException.Rejected) {
             // 对方取消了分享：说一声，回到前台就看得到
             if (e.reason == RejectReason.SHARE_INVALID) notices.tryEmit(errorText(e))
+            stopReconnect(endpointId, errorText(e))
             true
         } catch (_: Exception) {
             false
