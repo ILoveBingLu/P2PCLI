@@ -599,7 +599,8 @@ func qualityName(_ q: ScreenQuality) -> String {
 }
 
 /// 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它。
-/// 一整条玻璃，键都在里面；“收起键盘”最常用，固定在最右端。左边的键能横着滑，哪边还有没露出来的，哪边渐隐
+/// 一个个圆形玻璃按钮，和底部工具栏一样；“收起键盘”最常用，固定在最右边。
+/// 左边的键能横着滑，哪边还有没露出来的，哪边渐隐，后面不垫底色
 private struct ScreenKeyBar: View {
     let screen: RemoteScreen
     /// 能滑的那一段有多宽
@@ -608,39 +609,41 @@ private struct ScreenKeyBar: View {
     @State private var moreRight = false
 
     private static let keyCount: CGFloat = 11
-    private static let fade: CGFloat = 32
+    private static let size: CGFloat = 46
+    private static let fade: CGFloat = 28
 
-    /// 放不下时每个键 46，横着滑；横屏放得下就摊开占满，太宽（iPad）就不再撑
-    private var keyWidth: CGFloat { min(72, max(46, width / Self.keyCount)) }
+    /// 横屏放得下就把间距摊开，放不下就紧着排、横着滑
+    private var spacing: CGFloat {
+        min(20, max(6, (width - 16 - Self.size * Self.keyCount) / (Self.keyCount - 1)))
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             keys
-            BarKey(label: t("收起键盘"), icon: "keyboard-off") { screen.canvas.hideKeyboard() }
-                .frame(width: 48)
+            RoundKey(label: t("收起键盘"), icon: "keyboard-off") { screen.canvas.hideKeyboard() }
+                .padding(.trailing, 8)
         }
-        .padding(.horizontal, 4)
-        .frame(height: 44)
-        .heroCapsuleGlass()
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .frame(height: 56)
     }
 
     private var keys: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
-                key("Esc") { screen.tapKey("Escape") }
-                key("Tab") { screen.tapKey("Tab") }
+            HStack(spacing: spacing) {
+                RoundKey(label: "Esc") { screen.tapKey("Escape") }
+                RoundKey(label: "Tab") { screen.tapKey("Tab") }
                 modifier("Ctrl", "ControlLeft")
                 modifier(screen.isMac ? "⌥" : "Alt", "AltLeft")
                 modifier(screen.isMac ? "⌘" : "Win", "MetaLeft")
                 modifier("⇧", "ShiftLeft")
-                key("←", "arrow-left") { screen.tapKey("ArrowLeft") }
-                key("↑", "arrow-up") { screen.tapKey("ArrowUp") }
-                key("↓", "arrow-down") { screen.tapKey("ArrowDown") }
-                key("→", "arrow-right") { screen.tapKey("ArrowRight") }
-                key(t("删除"), "delete") { screen.tapKey("Delete") }
+                RoundKey(label: "←", icon: "arrow-left") { screen.tapKey("ArrowLeft") }
+                RoundKey(label: "↑", icon: "arrow-up") { screen.tapKey("ArrowUp") }
+                RoundKey(label: "↓", icon: "arrow-down") { screen.tapKey("ArrowDown") }
+                RoundKey(label: "→", icon: "arrow-right") { screen.tapKey("ArrowRight") }
+                RoundKey(label: t("删除"), icon: "delete") { screen.tapKey("Delete") }
             }
+            .padding(.leading, 8)
+            .padding(.trailing, 6)
+            .frame(height: 56)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { updateEdges($0) }
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
@@ -665,18 +668,13 @@ private struct ScreenKeyBar: View {
         }
     }
 
-    private func key(_ label: String, _ icon: String? = nil, action: @escaping () -> Void) -> some View {
-        BarKey(label: label, icon: icon, action: action).frame(width: keyWidth)
-    }
-
     private func modifier(_ label: String, _ code: String) -> some View {
-        BarKey(label: label, active: screen.modifiers.contains(code)) { screen.toggleModifier(code) }
-            .frame(width: keyWidth)
+        RoundKey(label: label, active: screen.modifiers.contains(code)) { screen.toggleModifier(code) }
     }
 }
 
-/// 按键条里的一个键：自己没有底，按着、粘住时才亮一块
-private struct BarKey: View {
+/// 按键条里的一个圆形玻璃键；粘住的修饰键是主题色
+private struct RoundKey: View {
     let label: String
     var icon: String?
     var active = false
@@ -692,24 +690,12 @@ private struct BarKey: View {
                 }
             }
             .foregroundStyle(.white)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: 46, height: 46)
+            .contentShape(Circle())
         }
-        .buttonStyle(BarKeyStyle(active: active))
+        .buttonStyle(.plain)
+        .heroCapsuleGlass(tint: active ? Hero.accent : nil, interactive: true)
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? .isSelected : [])
-    }
-}
-
-private struct BarKeyStyle: ButtonStyle {
-    let active: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background {
-                Capsule().fill(active ? Hero.accent : .white.opacity(configuration.isPressed ? 0.18 : 0))
-                    .padding(.horizontal, 2)
-                    .padding(.vertical, 5)
-            }
-            .contentShape(Rectangle())
     }
 }

@@ -20,9 +20,8 @@ const GAP: number = 8;
 const EDGE: number = 16;
 /** 键盘上面那条按键条的高度 */
 const KEY_BAR: number = 56;
-/** 按键条的底色，和它的全透明版（边缘渐隐用） */
-const BAR_COLOR: string = '#18181B';
-const BAR_CLEAR: string = '#0018181B';
+/** 按键条上一个圆键的大小 */
+const KEY_SIZE: number = 46;
 /** 操作面板第一排的常用按钮 */
 const TILES: string[] = ['exit', 'rotate', 'audio', 'viewOnly', 'pip'];
 /** 操作面板里的快捷键 */
@@ -1436,37 +1435,30 @@ export struct RemoteScreenPage {
 
   /**
    * 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它。
-   * 一整条圆角底，键都在里面；“收起键盘”固定在最右端。左边的键能横着滑，哪边还有没露出来的，哪边渐隐
+   * 一个个圆按钮，和底部工具栏一样；“收起键盘”最常用，固定在最右边。
+   * 左边的键能横着滑，哪边还有没露出来的，哪边渐隐，后面不垫底色
    */
   @Builder
   keyBar() {
     Row() {
-      Row() {
-        this.scrollKeys()
-        this.keyButton(this.hideKey(), false, 48)
-      }
-      .width('100%')
-      .height(44)
-      .padding({ left: 4, right: 4 })
-      .backgroundColor(BAR_COLOR)
-      .borderRadius(22)
-      .border({ width: 1, color: '#1AFCFCFC', radius: 22 })
-      .clip(true)
+      this.scrollKeys()
+      this.keyButton(this.hideKey(), false)
     }
     .width('100%')
     .height(KEY_BAR)
-    .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+    .padding({ right: 8 })
   }
 
   @Builder
   scrollKeys() {
     Stack() {
       Scroll(this.keyScroller) {
-        Row() {
+        Row({ space: this.keyGap() }) {
           ForEach(this.keys(), (k: KeyItem) => {
-            this.keyButton(k, k.modifier !== null && this.screen.modifiers.includes(k.modifier), this.keyWidth())
-          }, (k: KeyItem) => k.label + (k.modifier !== null && this.screen.modifiers.includes(k.modifier)) + this.keyWidth())
+            this.keyButton(k, k.modifier !== null && this.screen.modifiers.includes(k.modifier))
+          }, (k: KeyItem) => k.label + (k.modifier !== null && this.screen.modifiers.includes(k.modifier)))
         }
+        .padding({ left: 8, right: 6 })
       }
       .width('100%')
       .align(Alignment.Start)
@@ -1475,44 +1467,59 @@ export struct RemoteScreenPage {
       .onDidScroll(() => this.updateKeyEdges())
       .onAreaChange(() => this.updateKeyEdges())
 
-      // 底是实心的，盖一层同色的渐变就是渐隐；不接触摸，底下的键照样能按
-      Row() {
-        Row().width(32).height('100%').visibility(this.moreLeft ? Visibility.Visible : Visibility.Hidden)
-          .linearGradient({ direction: GradientDirection.Right, colors: [[BAR_COLOR, 0], [BAR_CLEAR, 1]] })
-        Blank()
-        Row().width(32).height('100%').visibility(this.moreRight ? Visibility.Visible : Visibility.Hidden)
-          .linearGradient({ direction: GradientDirection.Right, colors: [[BAR_CLEAR, 0], [BAR_COLOR, 1]] })
-      }
-      .width('100%')
-      .height('100%')
-      .hitTestBehavior(HitTestMode.None)
+      // 用渐变把两边擦淡：只留下渐变不透明的地方，底下的画面照样透出来；不接触摸
+      Row()
+        .width('100%')
+        .height('100%')
+        .linearGradient({
+          direction: GradientDirection.Right,
+          colors: [[this.moreLeft ? '#00000000' : '#FF000000', 0], ['#FF000000', this.fadeStop()],
+            ['#FF000000', 1 - this.fadeStop()], [this.moreRight ? '#00000000' : '#FF000000', 1]]
+        })
+        .blendMode(BlendMode.DST_IN, BlendApplyType.OFFSCREEN)
+        .hitTestBehavior(HitTestMode.None)
     }
     .height('100%')
     .layoutWeight(1)
+    .blendMode(BlendMode.SRC_OVER, BlendApplyType.OFFSCREEN)
   }
 
-  /** 放不下时每个键 46，横着滑；横屏放得下就摊开占满，太宽（平板）就不再撑 */
-  keyWidth(): number {
-    return Math.min(72, Math.max(46, (this.w - 72) / this.keys().length));
+  /** 能滑的那一段有多宽：去掉右边的“收起键盘”和边距 */
+  keysWidth(): number {
+    return Math.max(1, this.w - KEY_SIZE - 8);
+  }
+
+  /** 渐隐那一段占多宽（0~1） */
+  fadeStop(): number {
+    return Math.min(0.3, 28 / this.keysWidth());
+  }
+
+  /** 横屏放得下就把间距摊开，放不下就紧着排、横着滑 */
+  keyGap(): number {
+    const n = this.keys().length;
+    return Math.min(20, Math.max(6, (this.keysWidth() - 14 - KEY_SIZE * n) / (n - 1)));
   }
 
   updateKeyEdges(): void {
+    const n = this.keys().length;
+    const content = 14 + KEY_SIZE * n + this.keyGap() * (n - 1);
     this.moreLeft = (this.keyScroller.currentOffset()?.xOffset ?? 0) > 2;
-    this.moreRight = this.keyWidth() * this.keys().length > this.w - 72 + 2 && !this.keyScroller.isAtEnd();
+    this.moreRight = content > this.keysWidth() + 2 && !this.keyScroller.isAtEnd();
   }
 
-  /** 一个键：自己没有底，粘住时才亮一块（按下的反馈用系统的） */
+  /** 一个圆键；粘住的修饰键是主题色。这里不挂系统的玻璃材质：外面一层要做渐隐，材质叠在里面不一定画得对 */
   @Builder
-  keyButton(k: KeyItem, active: boolean, width: number) {
-    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+  keyButton(k: KeyItem, active: boolean) {
+    Button({ type: ButtonType.Circle, stateEffect: true }) {
       if (k.icon !== null) {
         Image(k.icon).width(19).height(19)
       } else {
-        Text(k.label).fontSize(15).fontWeight(FontWeight.Medium).maxLines(1).fontColor(Color.White)
+        Text(k.label).fontSize(14).fontWeight(FontWeight.Medium).maxLines(1).fontColor(Color.White)
       }
     }
-    .width(width - 4).height(34).margin({ left: 2, right: 2 }).padding(0)
-    .backgroundColor(active ? Hero.accent : Color.Transparent)
+    .width(KEY_SIZE).height(KEY_SIZE).padding(0)
+    .backgroundColor(active ? Hero.accent : '#8C000000')
+    .border({ width: 1, color: '#24FFFFFF', radius: KEY_SIZE / 2 })
     .accessibilityText(k.label)
     .onClick(k.action)
   }
