@@ -290,7 +290,8 @@ pub(crate) struct Events {
 
 impl ffi::ScreenListener for Events {
     fn on_config(&self, config: ffi::ScreenVideoConfig) {
-        (self.emit)(json!({ "type": "config", "width": config.width, "height": config.height }));
+        (self.emit)(json!({ "type": "config", "width": config.width, "height": config.height,
+            "h265": config.codec == ffi::ScreenCodec::H265 }));
         self.decoder.configure(config);
     }
     fn on_frame(&self, key: bool, data: Vec<u8>) {

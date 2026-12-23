@@ -91,8 +91,9 @@ class RemoteScreen(
     /** 设备断了，正在自己连回去 */
     var reconnecting by mutableStateOf(false)
         private set
-    /** 收起工具栏，只留一个小圆钮 */
-    var toolbarCollapsed by mutableStateOf(false)
+    /** 正在放的画面：编码、尺寸，连接详情里显示 */
+    var video by mutableStateOf<ScreenVideoConfig?>(null)
+        private set
     /** 仅观看：本机这边锁住，不发任何点击、键盘、滚轮（只在这次远控里有效） */
     var viewOnly by mutableStateOf(false)
         private set
@@ -458,7 +459,10 @@ class RemoteScreen(
         override fun onConfig(config: ScreenVideoConfig) {
             if (owner.bridge !== this) return
             owner.decoder.configure(config)
-            ui { canvas.setVideoSize(config.width.toInt(), config.height.toInt()) }
+            ui {
+                video = config
+                canvas.setVideoSize(config.width.toInt(), config.height.toInt())
+            }
         }
 
         override fun onFrame(key: Boolean, data: ByteArray) {

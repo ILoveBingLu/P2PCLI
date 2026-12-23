@@ -1299,7 +1299,6 @@
   "这台手机解不了 {{w}}×{{h}} 的画面，已换成均衡画质": "This phone can't decode a {{w}}×{{h}} picture, switched to Balanced quality",
   "这台手机解不了 {{w}}×{{h}} 的画面": "This phone can't decode a {{w}}×{{h}} picture",
   "看对方的屏幕，用手指操作鼠标和键盘": "See their screen and use your fingers as mouse and keyboard",
-  "收起工具栏": "Hide toolbar",
   "对方电脑上会弹窗问要不要让你看、能不能操作。": "Their computer will ask whether to let you view it and whether you can control it.",
   "只能看，不能操作：{{reason}}": "View only, no control: {{reason}}",
   "现在这条连接走的是中继，画面暂停": "Connection is on a relay, screen paused",

@@ -9,7 +9,7 @@ import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import p2pcli from 'libp2pcli.so';
 import { P2p, Terminal } from 'libp2pcli.so';
 import {
-  AgentChoiceView, AgentControlView, AgentView, AppEvent, Connected, DeviceView, DirListingView, FileRequestView, InstalledAgentView,
+  AgentChoiceView, AgentControlView, AgentView, AppEvent, Connected, ConnStatsView, DeviceView, DirListingView, FileRequestView, InstalledAgentView,
   MobileConfig, MobileRelay, MobileRelayPool, MobileRelayProbe, MobileSettings, Overview, PairInfo, parseError, SessionShareView,
   SessionView, SettingsView, ShareLinkView, TransferView
 } from './Model';
@@ -810,6 +810,19 @@ export class Core {
       this.device(endpointId)?.platform ?? c.platform, prefs, (text: string) => this.notify(text));
     this.screen = s;
     s.open();
+  }
+
+  /** 连接详情；断着的时候没有 */
+  connStats(endpointId: string): ConnStatsView | null {
+    const c = this.conns.get(endpointId);
+    if (this.p2p === undefined || c === undefined) {
+      return null;
+    }
+    try {
+      return JSON.parse(this.p2p.connStats(c.conn_id)) as ConnStatsView;
+    } catch (e) {
+      return null;
+    }
   }
 
   closeScreen(): void {

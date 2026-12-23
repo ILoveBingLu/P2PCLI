@@ -16,6 +16,23 @@ export interface PathView {
   rtt_ms: number | null;
 }
 
+/** 连接详情。字节数、包数都是从连上开始累计的，界面隔一秒取一次，自己算速率和丢包率 */
+export interface ConnStatsView {
+  path: PathView;
+  /** 经信任好友的电脑转的（path.kind 这时也是 relay） */
+  hop: boolean;
+  /** 对方的地址（带端口）；走中继时是中继的网址 */
+  remote: string | null;
+  local: string | null;
+  public_v4: string | null;
+  sent_bytes: number;
+  recv_bytes: number;
+  sent_packets: number;
+  lost_packets: number;
+  version: string | null;
+  os: string | null;
+}
+
 export interface ApprovalChoice {
   id: number;
   label: string;
@@ -307,6 +324,8 @@ export interface ScreenEvent {
   scale?: number;
   /** 指针图案：RGBA（不预乘透明度），base64 */
   rgba?: string;
+  /** config：画面是 H.265（假是 H.264） */
+  h265?: boolean;
   relay?: boolean;
   display?: string;
   bitrate?: number;

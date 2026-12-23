@@ -31,6 +31,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.p2pcli_mobile.AgentControlView
 import uniffi.p2pcli_mobile.AgentState
 import uniffi.p2pcli_mobile.AppListener
+import uniffi.p2pcli_mobile.ConnStatsView
 import uniffi.p2pcli_mobile.Connected
 import uniffi.p2pcli_mobile.DeviceView
 import uniffi.p2pcli_mobile.DirListingView
@@ -586,6 +587,18 @@ class Core(private val app: Application) : AppListener {
         screen.value = s
         s.open()
     }
+
+    /** 连接详情；断着的时候没有 */
+    suspend fun connStats(endpointId: String): ConnStatsView? {
+        val p = p2p ?: return null
+        val c = conns.value[endpointId] ?: return null
+        return withContext(Dispatchers.IO) { runCatching { p.connStats(c.connId) }.getOrNull() }
+    }
+
+    /** 远控工具栏离底边多高（占能拖的范围的几分之几）；记住，下次还在那里 */
+    var screenToolbarLift: Float
+        get() = prefs.getFloat(KEY_TOOLBAR_LIFT, 0f)
+        set(v) = prefs.edit().putFloat(KEY_TOOLBAR_LIFT, v).apply()
 
     fun closeScreen() {
         val s = screen.value ?: return
@@ -1414,6 +1427,7 @@ class Core(private val app: Application) : AppListener {
     private companion object {
         const val KEY_AI_ALERTS = "ai_alerts"
         const val KEY_NOTIFY_ASKED = "notify_asked"
+        const val KEY_TOOLBAR_LIFT = "screen_toolbar_lift"
         /** 后台重连最多试几次（大约 4 分钟） */
         const val RECONNECT_TRIES = 7
     }

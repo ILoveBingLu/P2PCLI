@@ -9,6 +9,8 @@ import { ScreenAudioPlayer } from './ScreenAudio';
 
 /** 画质记在这个设置里：下次打开、重连都接着用 */
 const QUALITY_KEY: string = 'screen_quality';
+/** 工具栏拖到了哪里 */
+const LIFT_KEY: string = 'screen_toolbar_lift';
 /** 断线后接着打开时，还走着中继就等一等直连：最多试几次，每次隔 1 秒 */
 const DIRECT_TRIES: number = 10;
 
@@ -51,8 +53,10 @@ export class RemoteScreenModel {
   interrupted: boolean = false;
   /** 已经出过画面 */
   @Trace hasVideo: boolean = false;
-  /** 收起工具栏，只留一个小圆钮 */
-  @Trace toolbarCollapsed: boolean = false;
+  /** 画面的编码，连接详情里显示；还没收到画面时是空 */
+  @Trace codec: string = '';
+  /** 工具栏离底边多高，占能拖的范围的几分之几 */
+  @Trace toolbarLift: number = 0;
   /** 仅观看：本机这边锁住，不发任何点击、键盘、滚轮（防误触；对方电脑上照样能操作） */
   @Trace viewOnly: boolean = false;
   /** 正在放对方电脑的声音 */
@@ -109,6 +113,7 @@ export class RemoteScreenModel {
       if (saved === 'sharp' || saved === 'smooth') {
         this.quality = saved;
       }
+      this.toolbarLift = prefs.getSync(LIFT_KEY, 0) as number;
     }
   }
 
@@ -242,6 +247,14 @@ export class RemoteScreenModel {
       this.prefs.flush();
     }
     this.session?.setQuality(q);
+  }
+
+  /** 工具栏拖完了：记住，下次还在那里 */
+  saveToolbarLift(): void {
+    if (this.prefs !== undefined) {
+      this.prefs.putSync(LIFT_KEY, this.toolbarLift);
+      this.prefs.flush();
+    }
   }
 
   // ---- 声音 ----
@@ -462,6 +475,7 @@ export class RemoteScreenModel {
       case 'config':
         this.videoW = ev.width ?? 16;
         this.videoH = ev.height ?? 10;
+        this.codec = ev.h265 ? 'H.265' : 'H.264';
         break;
       case 'first_frame':
         this.hasVideo = true;

@@ -3,7 +3,8 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { Core } from '../common/Core';
 import { Hero } from '../common/Hero';
 import { t, tr } from '../common/I18n';
-import { ScreenDisplay } from '../common/Model';
+import { ConnStatsView, ScreenDisplay } from '../common/Model';
+import { relayHost } from '../common/Format';
 import { RemoteScreenModel } from '../common/RemoteScreen';
 import { GlassButton } from '../common/Glass';
 import { sectionHeader } from '../common/Widgets';
@@ -22,10 +23,15 @@ const EDGE: number = 16;
 const KEY_BAR: number = 56;
 /** 按键条上一个圆键的大小 */
 const KEY_SIZE: number = 46;
+/** 信号格的五格；连接详情里各组有哪几行 */
+const SIGNAL_BARS: number[] = [0, 1, 2, 3, 4];
+const NET_SCREEN: string[] = ['size', 'fps', 'bitrate', 'channel', 'codec'];
+const NET_PATH: string[] = ['path', 'crypto', 'remote', 'local'];
+const NET_PEER: string[] = ['version', 'os'];
 /** 操作面板第一排的常用按钮 */
 const TILES: string[] = ['exit', 'rotate', 'audio', 'viewOnly', 'pip'];
 /** 操作面板里的快捷键 */
-const SHORTCUTS: string[] = ['copy', 'paste', 'undo', 'selectAll', 'switchApp', 'lock', 'taskManager'];
+const SHORTCUTS: string[] = ['copy', 'paste', 'undo', 'selectAll', 'allWindows', 'desktop', 'switchApp', 'lock', 'taskManager'];
 /** 按键映射：左下 WASD 摆成方向键，右下 Esc Q E / R F Shift / 空格 */
 const GAME_KEYS: string[] = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Escape', 'KeyQ', 'KeyE', 'KeyR', 'KeyF', 'ShiftLeft', 'Space'];
 
@@ -113,6 +119,59 @@ function axis(size: number, bound: number, offset: number): number {
   return Math.min(0, Math.max(bound - size, (bound - size) / 2 + offset));
 }
 
+function platformName(p: string): string {
+  return p === 'macos' ? 'macOS' : p === 'windows' ? 'Windows' : p === 'linux' ? 'Linux' : p;
+}
+
+function netRate(bytesPerSecond: number): string {
+  const bits = bytesPerSecond * 8;
+  if (bits < 1000) {
+    return `${Math.round(bits)} bps`;
+  }
+  if (bits < 1000000) {
+    return `${(bits / 1000).toFixed(bits < 10000 ? 1 : 0)} kbps`;
+  }
+  return `${(bits / 1000000).toFixed(1)} Mbps`;
+}
+
+/** “[240e::1]:7788”“1.2.3.4:5678”只留 IP；中继地址只留主机名 */
+function netHost(addr: string | null): string | null {
+  if (addr === null || addr.startsWith('hop')) {
+    return null;
+  }
+  if (addr.startsWith('http')) {
+    const h = relayHost(addr);
+    return h.endsWith('.') ? h.substring(0, h.length - 1) : h;
+  }
+  if (addr.startsWith('[')) {
+    return addr.substring(1, addr.indexOf(']'));
+  }
+  return addr.split(':')[0];
+}
+
+function isPrivateV4(ip: string): boolean {
+  const p = ip.split('.').map((x: string) => Number.parseInt(x));
+  if (p.length !== 4) {
+    return false;
+  }
+  return p[0] === 10 || p[0] === 127 || (p[0] === 192 && p[1] === 168) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+    (p[0] === 169 && p[1] === 254) || (p[0] === 100 && p[1] >= 64 && p[1] <= 127);
+}
+
+function netLocal(s: ConnStatsView): string | null {
+  if (s.hop) {
+    return t('经信任好友加密跳转');
+  }
+  if (s.path.kind === 'relay') {
+    return t('经中继，不直连');
+  }
+  // 内网地址对方看不到，把公网的也带上
+  if (s.local !== null && s.public_v4 !== null && isPrivateV4(s.local)) {
+    return t('{{publicV4}}（内网 {{local}}）', ['publicV4', s.public_v4], ['local', s.local]);
+  }
+  return s.local;
+}
+
 class KeyItem {
   label: string;
   icon: Resource | null;
@@ -152,6 +211,17 @@ export struct RemoteScreenPage {
   @Local moreLeft: boolean = false;
   @Local moreRight: boolean = false;
   private keyScroller: Scroller = new Scroller();
+  /** 连接详情开着；最近两次取到的数，用差算带宽和丢包率 */
+  @Local showNetwork: boolean = false;
+  @Local net: ConnStatsView | null = null;
+  @Local netBefore: ConnStatsView | null = null;
+  @Local netAt: number = 0;
+  @Local netBeforeAt: number = 0;
+  private netTimer: number = -1;
+  /** 工具栏几秒没碰，变淡了 */
+  @Local barDimmed: boolean = false;
+  private dimTimer: number = -1;
+  private liftFrom: number = 0;
   /** 放大倍数和平移（相对居中摆放） */
   @Local zoom: number = 1;
   @Local panX: number = 0;
@@ -217,6 +287,15 @@ export struct RemoteScreenPage {
   aboutToAppear(): void {
     this.xc.onCreated = (id: string) => this.screen.setSurface(id);
     this.xc.onDestroyed = () => this.screen.setSurface(null);
+    // 连接详情开着时每秒取一次；没开时两秒一次，只为了工具栏上的信号格
+    let tick = 0;
+    this.netTimer = setInterval(() => {
+      tick++;
+      if (this.showNetwork || tick % 2 === 0) {
+        this.sampleNet();
+      }
+    }, 1000);
+    this.wakeBar();
     try {
       this.pipOk = PiPWindow.isPiPEnabled();
     } catch (e) {
@@ -253,6 +332,8 @@ export struct RemoteScreenPage {
   aboutToDisappear(): void {
     this.gone = true;
     clearTimeout(this.longTimer);
+    clearInterval(this.netTimer);
+    clearTimeout(this.dimTimer);
     const pip = this.pip;
     this.pip = null;
     if (pip !== null) {
@@ -972,6 +1053,10 @@ export struct RemoteScreenPage {
         return t('撤销');
       case 'selectAll':
         return t('全选');
+      case 'allWindows':
+        return t('展开所有窗口');
+      case 'desktop':
+        return t('显示桌面');
       case 'switchApp':
         return t('切换应用');
       case 'lock':
@@ -983,9 +1068,9 @@ export struct RemoteScreenPage {
 
   // ---- 浮动按键的摆放 ----
 
-  /** 浮动按键摆在工具栏上面：工具栏收起时只剩右下角一个小圆钮，可以再往下一点 */
+  /** 浮动按键摆在工具栏上面 */
   bottomInset(): number {
-    return this.screen.toolbarCollapsed ? 72 : 92;
+    return 92;
   }
 
   /** 按键映射的键的大小：竖屏窄的手机上左右两组也放得下 */
@@ -1222,12 +1307,6 @@ export struct RemoteScreenPage {
           Blank()
         } else if (this.keyboardUp && this.screen.canInput) {
           this.keyBar()
-        } else if (this.screen.toolbarCollapsed) {
-          Row() {
-            this.roundButton(t('显示工具栏'), $r('app.media.lucide_ellipsis'), false, () => {
-              this.screen.toolbarCollapsed = false;
-            })
-          }.width('100%').justifyContent(FlexAlign.End).padding({ right: 16, bottom: 16 })
         } else {
           this.bottomBar()
         }
@@ -1235,7 +1314,14 @@ export struct RemoteScreenPage {
       .width('100%')
       .height('100%')
       .justifyContent(FlexAlign.End)
+      .alignItems(HorizontalAlign.End)
       .hitTestBehavior(HitTestMode.Transparent)
+      // 一个组件只能挂一个面板：操作面板挂在最外层，连接详情挂在这里
+      .bindSheet(this.showNetwork!!, this.networkPanel(), {
+        detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+        backgroundColor: Hero.surface,
+        title: { title: t('连接详情') }
+      })
     }
     .width('100%')
     .height('100%')
@@ -1362,30 +1448,289 @@ export struct RemoteScreenPage {
     .hitTestBehavior(HitTestMode.None)
   }
 
-  /** 平时的工具栏：展开所有窗口、显示桌面、键盘、操作。不能操作（或开了仅观看）时前三个置灰，“操作”一直能点 */
+  /**
+   * 平时的工具栏，固定在右下角：连接详情、操作、键盘。键盘在最右边，和弹出键盘后的“收起键盘”同一侧。
+   * 几秒没碰就变淡，少挡画面；能上下拖，免得挡住对方屏幕的角。不能操作（或开了仅观看）时没有键盘
+   */
   @Builder
   bottomBar() {
-    Row({ space: 12 }) {
-      this.roundButton(t('展开所有窗口'), $r('app.media.lucide_layout_grid'), true, () => this.sendCombo('allWindows', false))
-      this.roundButton(t('显示桌面'), $r('app.media.lucide_monitor'), true, () => this.sendCombo('desktop', false))
-      this.roundButton(t('键盘'), $r('app.media.lucide_keyboard'), true, () => this.showKeyboard())
-      this.roundButton(t('操作'), $r('app.media.lucide_sliders_horizontal'), false, () => this.openPanel())
+    Row({ space: 8 }) {
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        this.signalBars(1)
+      }
+      .width(48).height(48)
+      .accessibilityText(t('连接详情'))
+      .onClick(() => {
+        this.wakeBar();
+        this.showNetwork = true;
+        this.sampleNet();
+      })
+      .attributeModifier(new GlassButton('#8C000000'))
+
+      this.roundButton(t('操作'), $r('app.media.lucide_sliders_horizontal'), () => this.openPanel())
+      if (this.screen.canInput) {
+        this.roundButton(t('键盘'), $r('app.media.lucide_keyboard'), () => this.showKeyboard())
+      }
     }
-    .padding({ bottom: 28 })
+    .margin({ right: 8, bottom: 28 })
+    .translate({ y: this.canLift() ? -this.screen.toolbarLift * this.liftRange() : 0 })
+    .opacity(this.barDimmed ? 0.6 : 1)
+    .animation({ duration: 250 })
+    .priorityGesture(PanGesture({ direction: PanDirection.Vertical, distance: 10 })
+      .onActionStart(() => {
+        this.liftFrom = this.screen.toolbarLift;
+        this.wakeBar();
+      })
+      .onActionUpdate((e: GestureEvent) => {
+        if (this.canLift()) {
+          this.screen.toolbarLift = Math.min(1, Math.max(0, this.liftFrom - e.offsetY / this.liftRange()));
+        }
+      })
+      .onActionEnd(() => {
+        this.screen.saveToolbarLift();
+        this.wakeBar();
+      }))
   }
 
-  /** 玻璃圆钮，只放图标，读屏念 label。needsInput：要能操作才能点（状态在这里面读，参数是按值传的不会跟着变） */
+  /** 画面上浮着鼠标键、按键映射时工具栏固定在底下，不然会压在一起 */
+  canLift(): boolean {
+    return !(this.floatingVisible() && (this.screen.mouseButtons || this.screen.keyMapping));
+  }
+
+  liftRange(): number {
+    return Math.max(1, this.h - 48 - 28 - 60);
+  }
+
+  /** 碰了工具栏：亮起来，几秒后再变淡 */
+  wakeBar(): void {
+    this.barDimmed = false;
+    clearTimeout(this.dimTimer);
+    this.dimTimer = setTimeout(() => {
+      this.barDimmed = this.screen.phase === 'live' && this.screen.hasVideo;
+    }, 4000);
+  }
+
+  /** 玻璃圆钮，只放图标，读屏念 label */
   @Builder
-  roundButton(label: string, icon: Resource, needsInput: boolean, action: () => void) {
+  roundButton(label: string, icon: Resource, action: () => void) {
     Button({ type: ButtonType.Circle, stateEffect: true }) {
       Image(icon).width(21).height(21)
     }
     .width(48).height(48)
-    .enabled(!needsInput || this.screen.canInput)
-    .opacity(!needsInput || this.screen.canInput ? 1 : 0.4)
     .accessibilityText(label)
-    .onClick(action)
+    .onClick(() => {
+      this.wakeBar();
+      action();
+    })
     .attributeModifier(new GlassButton('#8C000000'))
+  }
+
+  // ---- 连接详情 ----
+
+  /** 取一次连接详情。断着的时候留着最后一次的数 */
+  sampleNet(): void {
+    const s = this.core.connStats(this.screen.endpointId);
+    if (s === null) {
+      return;
+    }
+    const last = this.net;
+    // 重连以后从头计数，不能和断开前的比
+    this.netBefore = last !== null && last.recv_bytes <= s.recv_bytes && last.sent_bytes <= s.sent_bytes &&
+      last.sent_packets <= s.sent_packets ? last : null;
+    this.netBeforeAt = this.netAt;
+    this.net = s;
+    this.netAt = Date.now();
+  }
+
+  /** 亮几格，和桌面端一样分档：80 毫秒内好，200 以内一般，再高就差 */
+  signalOn(): number {
+    const rtt = this.net?.path.rtt_ms ?? null;
+    return rtt === null ? 0 : rtt < 80 ? 4 : rtt < 200 ? 3 : 2;
+  }
+
+  signalColor(): string {
+    const on = this.signalOn();
+    return on === 4 ? Hero.success : on === 3 ? Hero.warning : on === 2 ? Hero.danger : Hero.foreground;
+  }
+
+  /** 信号格：五格都画出来，没亮的淡一些 */
+  @Builder
+  signalBars(scale: number) {
+    Row({ space: 2 * scale }) {
+      ForEach(SIGNAL_BARS, (i: number) => {
+        Column()
+          .width(2.2 * scale)
+          .height((3 + 3.4 * i) * scale)
+          .borderRadius(1.1 * scale)
+          .backgroundColor(i < this.signalOn() ? this.signalColor() : '#4DFFFFFF')
+      }, (i: number) => i.toString())
+    }
+    .alignItems(VerticalAlign.Bottom)
+  }
+
+  @Builder
+  networkPanel() {
+    Scroll() {
+      Column() {
+        Column() {
+          Row({ space: 10 }) {
+            this.signalBars(1.1)
+            Text(t('网络延时')).fontSize(16).fontWeight(FontWeight.Medium).fontColor(Hero.foreground).layoutWeight(1)
+            Text(this.netValue('rtt')).fontSize(21).fontWeight(FontWeight.Medium).fontColor(this.signalColor())
+          }
+          .width('100%').padding({ left: 14, right: 14, top: 12, bottom: 12 })
+          this.panelDivider()
+          this.netRow('speed')
+          this.panelDivider()
+          this.netRow('loss')
+        }
+        .width('100%').borderRadius(16).backgroundColor(Hero.surfaceSecondary).clip(true)
+
+        sectionHeader(t('画面'))
+        this.netGroup(NET_SCREEN)
+        sectionHeader(t('网络'))
+        this.netGroup(NET_PATH)
+        Column().height(12)
+        this.netGroup(NET_PEER)
+      }
+      .padding({ left: 16, right: 16, bottom: 24 })
+    }
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  netGroup(ids: string[]) {
+    Column() {
+      ForEach(ids, (id: string, i: number) => {
+        if (i > 0) {
+          this.panelDivider()
+        }
+        this.netRow(id)
+      }, (id: string) => id)
+    }
+    .width('100%').borderRadius(16).backgroundColor(Hero.surfaceSecondary).clip(true)
+  }
+
+  @Builder
+  netRow(id: string) {
+    Row({ space: 12 }) {
+      Text(this.netLabel(id)).fontSize(14.5).fontColor(Hero.foreground)
+      Text(this.netValue(id)).fontSize(14.5).fontColor(Hero.muted).textAlign(TextAlign.End).layoutWeight(1)
+        .copyOption(CopyOptions.LocalDevice)
+    }
+    .width('100%').padding({ left: 14, right: 14, top: 11, bottom: 11 })
+  }
+
+  netLabel(id: string): string {
+    switch (id) {
+      case 'speed':
+        return t('带宽占用');
+      case 'loss':
+        return t('丢包率');
+      case 'size':
+        return t('分辨率');
+      case 'fps':
+        return t('帧率');
+      case 'bitrate':
+        return t('码率上限');
+      case 'channel':
+        return t('视频通道');
+      case 'codec':
+        return t('编码');
+      case 'path':
+        return t('线路');
+      case 'crypto':
+        return t('加密');
+      case 'remote':
+        return t('对方地址');
+      case 'local':
+        return t('本机地址');
+      case 'version':
+        return t('对方版本');
+      default:
+        return t('对方系统');
+    }
+  }
+
+  netValue(id: string): string {
+    const s = this.net;
+    const none = '—';
+    const playing = this.screen.fps >= 0;
+    switch (id) {
+      case 'rtt':
+        return s === null || s.path.rtt_ms === null ? none : `${s.path.rtt_ms} ms`;
+      case 'speed':
+        return this.netSpeed();
+      case 'loss':
+        return this.netLoss();
+      case 'size':
+        return this.screen.codec === '' ? none : `${this.screen.videoW} × ${this.screen.videoH}`;
+      case 'fps':
+        return playing ? t('{{fps}} 帧/秒', ['fps', this.screen.fps]) : none;
+      case 'bitrate':
+        return playing ? `${(this.screen.bitrate / 1000000).toFixed(1)} Mbps` : none;
+      case 'channel':
+        return playing ? (this.screen.webrtc ? 'WebRTC' : 'QUIC') : none;
+      case 'codec':
+        return this.screen.codec === '' ? none : this.screen.codec;
+      case 'path':
+        return s === null ? none : this.netPath(s);
+      case 'crypto':
+        return t('QUIC · TLS 1.3 端到端');
+      case 'remote':
+        return s === null ? none : (netHost(s.remote) ?? none);
+      case 'local':
+        return s === null ? none : (netLocal(s) ?? none);
+      case 'version':
+        return s === null ? none : (s.version ?? t('0.1.4 以前的版本'));
+      default:
+        return s?.os ?? platformName(this.screen.platform);
+    }
+  }
+
+  netPath(s: ConnStatsView): string {
+    if (s.hop) {
+      return t('好友跳转');
+    }
+    switch (s.path.kind) {
+      case 'ipv6':
+        return t('IPv6 直连');
+      case 'ipv4':
+        return t('IPv4 直连');
+      case 'relay':
+        return t('中继');
+      case 'local':
+        return t('本机');
+      default:
+        return t('连接中');
+    }
+  }
+
+  netSpeed(): string {
+    const s = this.net;
+    const b = this.netBefore;
+    if (s === null || b === null) {
+      return t('统计中…');
+    }
+    const seconds = Math.max(0.001, (this.netAt - this.netBeforeAt) / 1000);
+    return `↑ ${netRate((s.sent_bytes - b.sent_bytes) / seconds)}  ↓ ${netRate((s.recv_bytes - b.recv_bytes) / seconds)}`;
+  }
+
+  /** 这一秒发得够多就按这一秒算，发得少就看从连上到现在的 */
+  netLoss(): string {
+    const s = this.net;
+    const b = this.netBefore;
+    if (s === null) {
+      return t('统计中…');
+    }
+    let ratio = s.sent_packets > 0 ? s.lost_packets / s.sent_packets : 0;
+    if (b !== null && s.sent_packets - b.sent_packets >= 20) {
+      ratio = (s.lost_packets - b.lost_packets) / (s.sent_packets - b.sent_packets);
+    }
+    return `${(Math.max(0, ratio) * 100).toFixed(1)}%`;
   }
 
   /** 浮动鼠标键：左键在左下、右键在右下 */
@@ -1527,7 +1872,7 @@ export struct RemoteScreenPage {
   // ---- 操作面板 ----
 
   /**
-   * 操作面板（半屏，往上拖能拉满）：常用按钮一排、操作、画面、快捷键、收起工具栏。
+   * 操作面板（半屏，往上拖能拉满）：常用按钮一排、操作、画面、快捷键。
    * 面板里的状态都在 RemoteScreenModel 上，关掉面板再打开还在；这些 builder 只收固定的 id，状态在里面读，开关一拨马上刷新
    */
   @Builder
@@ -1606,17 +1951,6 @@ export struct RemoteScreenPage {
           .width('100%')
           .enabled(this.screen.canInput)
           .opacity(this.screen.canInput ? 1 : 0.45)
-
-          Row({ space: 14 }) {
-            Text(t('收起工具栏')).fontSize(15.5).fontColor(Hero.foreground).layoutWeight(1)
-          }
-          .width('100%').constraintSize({ minHeight: 52 }).padding({ left: 14, right: 14 })
-          .margin({ top: 18 })
-          .borderRadius(16).backgroundColor(Hero.surfaceSecondary)
-          .onClick(() => {
-            this.showPanel = false;
-            this.screen.toolbarCollapsed = true;
-          })
         }
         .padding({ left: 16, right: 16, bottom: 24 })
       }

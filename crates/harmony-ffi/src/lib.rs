@@ -381,6 +381,12 @@ impl P2p {
         self.inner.supports_screen(conn_id as u64)
     }
 
+    /// 连接详情：ConnStatsView 的 JSON（线路、两头地址、收发字节和丢包计数、对方的版本和系统）
+    #[napi]
+    pub fn conn_stats(&self, conn_id: i64) -> Result<String> {
+        self.inner.conn_stats(conn_id as u64).map(|s| to_json(&s)).map_err(err)
+    }
+
     /// 开始看对方的画面：对方点了同意才返回。quality 是 sharp、balanced、smooth。
     /// on_event 收状态（JSON，type 是 config、first_frame、cursor、cursor_shape、paused、resumed、switched、stats、closed）；
     /// 画面不经过 ArkTS：Rust 直接喂给系统解码器，画到 set_surface 给的 XComponent 上

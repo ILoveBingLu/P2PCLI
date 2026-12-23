@@ -63,6 +63,8 @@ export class P2p {
   shutdown(): void;
   /** 对方能不能远程控制（新版本的 macOS、Windows） */
   supportsScreen(connId: number): boolean;
+  /** 连接详情：ConnStatsView 的 JSON。连接已经断开时抛错 */
+  connStats(connId: number): string;
   /** 开始看对方的画面，对方点了同意才返回。quality：sharp | balanced | smooth。
    *  onEvent 收状态（ScreenEvent 的 JSON）；画面不经过 ArkTS，Rust 直接解码画到 setSurface 给的 XComponent 上 */
   openScreen(connId: number, quality: string, onEvent: (event: string) => void): Promise<ScreenSession>;

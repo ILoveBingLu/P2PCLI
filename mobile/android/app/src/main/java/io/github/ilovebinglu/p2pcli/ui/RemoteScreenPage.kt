@@ -13,7 +13,15 @@ import android.util.Rational
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import android.os.SystemClock
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -64,12 +72,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -77,6 +88,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -86,6 +98,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -95,6 +108,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.coerceIn
 import androidx.compose.ui.unit.sp
@@ -107,16 +121,22 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.ilovebinglu.p2pcli.Core
+import io.github.ilovebinglu.p2pcli.relayHost
 import io.github.ilovebinglu.p2pcli.screen.PointerMode
 import io.github.ilovebinglu.p2pcli.screen.RemoteScreen
 import io.github.ilovebinglu.p2pcli.screen.Shortcut
 import io.github.ilovebinglu.p2pcli.t
 import io.github.ilovebinglu.p2pcli.tr
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+import uniffi.p2pcli_mobile.ConnStatsView
+import uniffi.p2pcli_mobile.PathKind
+import uniffi.p2pcli_mobile.ScreenCodec
 import uniffi.p2pcli_mobile.ScreenMouseButton
 import uniffi.p2pcli_mobile.ScreenQuality
 
 /**
- * 远程控制页：铺满屏幕的对方画面，底下一排浮着的圆按钮（展开所有窗口、显示桌面、键盘、操作）；
+ * 远程控制页：铺满屏幕的对方画面，右下角浮着三个圆按钮（连接详情、操作、键盘）；
  * 弹出键盘时换成按键条（Esc、Tab、修饰键、方向键）。“操作”打开半屏面板：退出、转屏、声音、仅观看、小窗、
  * 按键映射、触控方式、鼠标按键、画质、快捷键。
  * 盖在所有页面上面，藏起状态栏和导航栏；系统返回键关掉这一页（键盘弹着时先收键盘）。
@@ -129,6 +149,7 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
     val activity = remember(context) { context.findActivity() }
     val keyboardUp = WindowInsets.isImeVisible
     var panel by remember { mutableStateOf(false) }
+    var network by remember { mutableStateOf(false) }
     val inPip = rememberInPictureInPicture(activity)
     val pipSupported = remember(activity) { pipSupported(activity) }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -178,15 +199,16 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
             Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) {
                 when {
                     keyboardUp && screen.canInput -> KeyBar(screen, Modifier.onGloballyPositioned { screen.canvas.setKeyboardTop(it.positionInWindow().y) })
-                    screen.toolbarCollapsed -> Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp), contentAlignment = Alignment.BottomEnd) {
-                        RoundButton(Lucide.Ellipsis, t("显示工具栏")) { screen.toolbarCollapsed = false }
-                    }
-                    else -> Toolbar(screen) { panel = true }
+                    else -> Toolbar(
+                        core, screen, canLift = !(live && screen.canInput && (screen.mouseButtons || screen.keyMapping)),
+                        onNetwork = { network = true }, onPanel = { panel = true },
+                    )
                 }
             }
         }
     }
 
+    if (network && !inPip) NetworkSheet(core, screen) { network = false }
     if (panel && !inPip) {
         ControlSheet(
             core, screen, pipSupported,
@@ -258,29 +280,234 @@ private fun Card(content: @Composable () -> Unit) {
     }
 }
 
-/** 平时的工具栏：展开所有窗口、显示桌面、键盘、操作。不能操作（对方没允许、开了仅观看）时前三个置灰 */
+/**
+ * 平时的工具栏，固定在右下角：连接详情、操作、键盘。键盘在最右边，和弹出键盘后的“收起键盘”同一侧。
+ * 几秒没碰就变淡，少挡画面；能上下拖，免得挡住对方屏幕的角（浮着鼠标键、按键映射时固定在底下，不然会压在一起）。
+ * 不能操作（对方没允许、开了仅观看）时没有键盘
+ */
 @Composable
-private fun Toolbar(screen: RemoteScreen, onPanel: () -> Unit) {
-    val can = screen.canInput
-    Row(
-        Modifier.navigationBarsPadding().padding(bottom = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+private fun Toolbar(core: Core, screen: RemoteScreen, canLift: Boolean, onNetwork: () -> Unit, onPanel: () -> Unit) {
+    val live = screen.phase == RemoteScreen.Phase.Live && screen.hasVideo
+    var lift by remember { mutableFloatStateOf(core.screenToolbarLift) }
+    var dragging by remember { mutableStateOf(false) }
+    var dimmed by remember { mutableStateOf(false) }
+    // 每碰一下加一，重新数几秒
+    var uses by remember { mutableIntStateOf(0) }
+    var rtt by remember { mutableStateOf<ULong?>(null) }
+    val alpha by animateFloatAsState(if (dimmed) 0.6f else 1f, label = "toolbar")
+
+    LaunchedEffect(live, dragging, uses) {
+        dimmed = false
+        if (!live || dragging) return@LaunchedEffect
+        delay(4000)
+        dimmed = true
+    }
+    LaunchedEffect(live) {
+        while (live) {
+            rtt = core.connStats(screen.endpointId)?.path?.rttMs
+            delay(2000)
+        }
+    }
+
+    BoxWithConstraints(
+        Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).navigationBarsPadding(),
+        contentAlignment = Alignment.BottomEnd,
     ) {
-        RoundButton(Lucide.LayoutGrid, t("展开所有窗口"), enabled = can) { screen.press(Shortcut.SHOW_ALL_WINDOWS) }
-        RoundButton(Lucide.Monitor, t("显示桌面"), enabled = can) { screen.press(Shortcut.SHOW_DESKTOP) }
-        RoundButton(Lucide.Keyboard, t("键盘"), enabled = can) { screen.canvas.showKeyboard() }
-        RoundButton(Lucide.SlidersHorizontal, t("操作"), onClick = onPanel)
+        val range = with(LocalDensity.current) { (maxHeight - 48.dp - 12.dp - 60.dp).toPx() }.coerceAtLeast(1f)
+        val drag = rememberDraggableState { dy -> if (canLift) lift = (lift - dy / range).coerceIn(0f, 1f) }
+        Row(
+            Modifier.offset { IntOffset(0, if (canLift) -(lift * range).roundToInt() else 0) }
+                .padding(end = 8.dp, bottom = 12.dp).alpha(alpha)
+                .draggable(
+                    drag, Orientation.Vertical, enabled = canLift,
+                    onDragStarted = { dragging = true },
+                    onDragStopped = { dragging = false; core.screenToolbarLift = lift },
+                ),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            RoundButton(t("连接详情"), { uses++; onNetwork() }) { SignalBars(rtt, 20.dp) }
+            RoundButton(t("操作"), { uses++; onPanel() }) { Icon(Lucide.SlidersHorizontal, null, Modifier.size(21.dp), tint = Color.White) }
+            if (screen.canInput) {
+                RoundButton(t("键盘"), { uses++; screen.canvas.showKeyboard() }) { Icon(Lucide.Keyboard, null, Modifier.size(21.dp), tint = Color.White) }
+            }
+        }
     }
 }
 
 /** 画面上浮着的圆按钮：半透明黑底，不抢画面；只放图标，读屏念 label */
 @Composable
-private fun RoundButton(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+private fun RoundButton(label: String, onClick: () -> Unit, icon: @Composable () -> Unit) {
     Box(
-        Modifier.size(48.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        Modifier.size(48.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)).border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, label, Modifier.size(21.dp), tint = Color.White.copy(alpha = if (enabled) 1f else 0.35f)) }
+    ) { icon() }
+}
+
+// ---- 连接详情 ----
+
+/** 延时分档，和桌面端一样：80 毫秒内好（4 格），200 以内一般（3 格），再高就差（2 格） */
+private fun signalLevel(rtt: ULong?): Pair<Int, Color> = when {
+    rtt == null -> 0 to Color.White
+    rtt < 80u -> 4 to Hero.Success
+    rtt < 200u -> 3 to Hero.Warning
+    else -> 2 to Hero.Danger
+}
+
+/** 信号格：五格都画出来，没亮的淡一些 */
+@Composable
+private fun SignalBars(rtt: ULong?, size: Dp) {
+    val (on, color) = signalLevel(rtt)
+    Canvas(Modifier.size(size)) {
+        val w = this.size.width / 12
+        for (i in 0 until 5) {
+            val x = this.size.width * (0.1f + 0.2f * i)
+            val h = this.size.height * (0.06f + 0.19f * i)
+            drawLine(
+                if (i < on) color else Color.White.copy(alpha = 0.3f),
+                Offset(x, this.size.height * 0.88f), Offset(x, this.size.height * 0.88f - h), strokeWidth = w, cap = StrokeCap.Round,
+            )
+        }
+    }
+}
+
+private class NetSample(val at: Long, val stats: ConnStatsView)
+
+/** 连接详情：和桌面端点开线路按钮看到的一样。开着时每秒取一次，用前后两次的差算带宽和丢包率 */
+@Composable
+private fun NetworkSheet(core: Core, screen: RemoteScreen, onDismiss: () -> Unit) {
+    var now by remember { mutableStateOf<NetSample?>(null) }
+    var before by remember { mutableStateOf<NetSample?>(null) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            // 断着的时候留着最后一次的数
+            core.connStats(screen.endpointId)?.let { s ->
+                // 重连以后从头计数，不能和断开前的比
+                before = now?.takeIf { it.stats.recvBytes <= s.recvBytes && it.stats.sentBytes <= s.sentBytes && it.stats.sentPackets <= s.sentPackets }
+                now = NetSample(SystemClock.elapsedRealtime(), s)
+            }
+            delay(1000)
+        }
+    }
+    val stats = now?.stats
+    val rtt = stats?.path?.rttMs
+    HeroSheet(onDismiss = onDismiss, title = t("连接详情")) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            SheetGroup {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SignalBars(rtt, 22.dp)
+                    Text(t("网络延时"), color = Hero.Foreground, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Text(rtt?.let { "$it ms" } ?: "—", color = signalLevel(rtt).second, fontSize = 21.sp, fontWeight = FontWeight.SemiBold)
+                }
+                InfoRow(t("带宽占用"), netSpeed(before, now) ?: t("统计中…"))
+                InfoRow(t("丢包率"), netLoss(before?.stats, stats) ?: t("统计中…"))
+            }
+            SheetLabel(t("画面"))
+            SheetGroup {
+                InfoRow(t("分辨率"), screen.video?.let { "${it.width} × ${it.height}" } ?: "—", divider = false)
+                InfoRow(t("帧率"), screen.stats?.let { t("{{fps}} 帧/秒", "fps" to it.fps.toInt()) } ?: "—")
+                InfoRow(t("码率上限"), screen.stats?.let { "%.1f Mbps".format(it.bitrate.toDouble() / 1_000_000) } ?: "—")
+                InfoRow(t("视频通道"), screen.stats?.let { if (it.webrtc) "WebRTC" else "QUIC" } ?: "—")
+                InfoRow(t("编码"), screen.video?.let { if (it.codec == ScreenCodec.H265) "H.265" else "H.264" } ?: "—")
+            }
+            SheetLabel(t("网络"))
+            SheetGroup {
+                InfoRow(t("线路"), netPath(stats), divider = false)
+                InfoRow(t("加密"), t("QUIC · TLS 1.3 端到端"))
+                InfoRow(t("对方地址"), netHost(stats?.remote) ?: "—")
+                InfoRow(t("本机地址"), netLocal(stats) ?: "—")
+            }
+            Spacer(Modifier.height(12.dp))
+            SheetGroup {
+                InfoRow(t("对方版本"), stats?.let { it.version ?: t("0.1.4 以前的版本") } ?: "—", divider = false)
+                InfoRow(t("对方系统"), stats?.os ?: platformName(screen.platform))
+            }
+        }
+    }
+}
+
+private fun platformName(p: String): String =
+    mapOf("macos" to "macOS", "windows" to "Windows", "linux" to "Linux")[p] ?: p
+
+@Composable
+private fun InfoRow(label: String, value: String, divider: Boolean = true) {
+    if (divider) GroupDivider()
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(label, color = Hero.Foreground, fontSize = 14.5.sp)
+        SelectionContainer(Modifier.weight(1f)) {
+            Text(value, color = Hero.Muted, fontSize = 14.5.sp, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth())
+        }
+    }
+}
+
+private fun netSpeed(before: NetSample?, now: NetSample?): String? {
+    if (before == null || now == null) return null
+    val seconds = ((now.at - before.at) / 1000.0).coerceAtLeast(0.001)
+    val up = netRate((now.stats.sentBytes - before.stats.sentBytes).toDouble() / seconds)
+    val down = netRate((now.stats.recvBytes - before.stats.recvBytes).toDouble() / seconds)
+    return "↑ $up  ↓ $down"
+}
+
+private fun netRate(bytesPerSecond: Double): String {
+    val bits = bytesPerSecond * 8
+    return when {
+        bits < 1000 -> "${bits.toInt()} bps"
+        bits < 1_000_000 -> (if (bits < 10_000) "%.1f kbps" else "%.0f kbps").format(bits / 1000)
+        else -> "%.1f Mbps".format(bits / 1_000_000)
+    }
+}
+
+/** 这一秒发得够多就按这一秒算，发得少就看从连上到现在的 */
+private fun netLoss(b: ConnStatsView?, s: ConnStatsView?): String? {
+    if (s == null) return null
+    val sent = if (b != null) (s.sentPackets - b.sentPackets).toLong() else 0L
+    val ratio = when {
+        b != null && sent >= 20 -> (s.lostPackets.toDouble() - b.lostPackets.toDouble()) / sent
+        s.sentPackets > 0u -> s.lostPackets.toDouble() / s.sentPackets.toDouble()
+        else -> 0.0
+    }
+    return "%.1f%%".format(ratio.coerceAtLeast(0.0) * 100)
+}
+
+private fun netPath(s: ConnStatsView?): String = when {
+    s == null -> "—"
+    s.hop -> t("好友跳转")
+    else -> when (s.path.kind) {
+        PathKind.IPV6 -> t("IPv6 直连")
+        PathKind.IPV4 -> t("IPv4 直连")
+        PathKind.RELAY -> t("中继")
+        PathKind.LOCAL -> t("本机")
+        PathKind.UNKNOWN -> t("连接中")
+    }
+}
+
+private fun netLocal(s: ConnStatsView?): String? {
+    if (s == null) return null
+    if (s.hop) return t("经信任好友加密跳转")
+    if (s.path.kind == PathKind.RELAY) return t("经中继，不直连")
+    val local = s.local ?: return null
+    // 内网地址对方看不到，把公网的也带上
+    val pub = s.publicV4
+    return if (pub != null && isPrivateV4(local)) t("{{publicV4}}（内网 {{local}}）", "publicV4" to pub, "local" to local) else local
+}
+
+private fun isPrivateV4(ip: String): Boolean {
+    val p = ip.split(".").mapNotNull { it.toIntOrNull() }
+    if (p.size != 4) return false
+    return p[0] == 10 || p[0] == 127 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && p[1] in 16..31) ||
+        (p[0] == 169 && p[1] == 254) || (p[0] == 100 && p[1] in 64..127)
+}
+
+/** “[240e::1]:7788”“1.2.3.4:5678”只留 IP；中继地址只留主机名 */
+private fun netHost(addr: String?): String? = when {
+    addr == null || addr.startsWith("hop") -> null
+    addr.startsWith("http") -> relayHost(addr).trimEnd('.')
+    addr.startsWith("[") -> addr.drop(1).substringBefore("]")
+    else -> addr.substringBefore(":")
 }
 
 /** 开了仅观看：画面左上角一个小标记，免得以为卡了 */
@@ -472,7 +699,7 @@ private fun Modifier.canvasOverlay(screen: RemoteScreen): Modifier {
 
 // ---- “操作”面板 ----
 
-/** “操作”半屏面板：常用、操作、画面、快捷键、收起工具栏。开关都存在 RemoteScreen 里，关了面板还在 */
+/** “操作”半屏面板：常用、操作、画面、快捷键。开关都存在 RemoteScreen 里，关了面板还在 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ControlSheet(
@@ -583,6 +810,8 @@ private fun ControlSheet(
                 Triple(Lucide.ClipboardPaste, t("粘贴"), Shortcut.PASTE),
                 Triple(Lucide.Undo2, t("撤销"), Shortcut.UNDO),
                 Triple(Lucide.SquareDashedText, t("全选"), Shortcut.SELECT_ALL),
+                Triple(Lucide.LayoutGrid, t("展开所有窗口"), Shortcut.SHOW_ALL_WINDOWS),
+                Triple(Lucide.Monitor, t("显示桌面"), Shortcut.SHOW_DESKTOP),
                 Triple(Lucide.ArrowLeftRight, t("切换应用"), Shortcut.SWITCH_APP),
                 Triple(Lucide.Lock, t("锁屏"), Shortcut.LOCK_SCREEN),
                 Triple(Lucide.Activity, if (screen.isMac) t("强制退出") else t("任务管理器"), Shortcut.TASK_MANAGER),
@@ -595,12 +824,6 @@ private fun ControlSheet(
                     repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
-
-            Spacer(Modifier.height(4.dp))
-            SheetAction(Lucide.PanelBottomClose, t("收起工具栏"), {
-                onDismiss()
-                screen.toolbarCollapsed = true
-            })
         }
     }
 }
