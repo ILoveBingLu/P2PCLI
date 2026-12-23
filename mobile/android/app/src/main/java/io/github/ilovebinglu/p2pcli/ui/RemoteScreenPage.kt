@@ -21,8 +21,10 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -68,6 +70,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -86,6 +89,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.coerceIn
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.PictureInPictureModeChangedInfo
@@ -686,57 +690,77 @@ private fun <T> Segmented(options: List<Pair<T, String>>, selected: T, enabled: 
     }
 }
 
+/** 按键条里能滑的键有几个 */
+private const val BAR_KEYS = 11
+
 /**
  * 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它。
- * “收起键盘”最常用，固定在最右边，不跟着左边那些键一起滑
+ * 一整条圆角底，键都在里面；“收起键盘”最常用，固定在最右端。左边的键能横着滑，哪边还有没露出来的，哪边渐隐
  */
 @Composable
 private fun KeyBar(screen: RemoteScreen, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(22.dp)
     Row(
-        modifier.fillMaxWidth().background(Hero.Background).padding(horizontal = 6.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp).height(44.dp)
+            .clip(shape).background(Hero.Surface).border(1.dp, Hero.Foreground.copy(alpha = 0.1f), shape)
+            .padding(horizontal = 4.dp),
     ) {
         ScrollKeys(screen, Modifier.weight(1f))
-        Key(t("收起键盘"), Lucide.KeyboardOff) { screen.canvas.hideKeyboard() }
+        Key(t("收起键盘"), 48.dp, Lucide.KeyboardOff) { screen.canvas.hideKeyboard() }
     }
 }
 
 @Composable
 private fun ScrollKeys(screen: RemoteScreen, modifier: Modifier) {
-    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Key("Esc") { screen.tapKey("Escape") }
-        Key("Tab") { screen.tapKey("Tab") }
-        ModKey("Ctrl", "ControlLeft", screen)
-        ModKey(if (screen.isMac) "⌥" else "Alt", "AltLeft", screen)
-        ModKey(if (screen.isMac) "⌘" else "Win", "MetaLeft", screen)
-        ModKey("⇧", "ShiftLeft", screen)
-        Key("←", Lucide.ArrowLeft) { screen.tapKey("ArrowLeft") }
-        Key("↑", Lucide.ArrowUp) { screen.tapKey("ArrowUp") }
-        Key("↓", Lucide.ArrowDown) { screen.tapKey("ArrowDown") }
-        Key("→", Lucide.ArrowRight) { screen.tapKey("ArrowRight") }
-        Key(t("删除"), Lucide.Delete) { screen.tapKey("Delete") }
+    val scroll = rememberScrollState()
+    BoxWithConstraints(modifier) {
+        // 放不下时每个键 46，横着滑；横屏放得下就摊开占满，太宽（平板）就不再撑
+        val w = (maxWidth / BAR_KEYS).coerceIn(46.dp, 72.dp)
+        Row(Modifier.horizontalScroll(scroll)) {
+            Key("Esc", w) { screen.tapKey("Escape") }
+            Key("Tab", w) { screen.tapKey("Tab") }
+            ModKey("Ctrl", "ControlLeft", w, screen)
+            ModKey(if (screen.isMac) "⌥" else "Alt", "AltLeft", w, screen)
+            ModKey(if (screen.isMac) "⌘" else "Win", "MetaLeft", w, screen)
+            ModKey("⇧", "ShiftLeft", w, screen)
+            Key("←", w, Lucide.ArrowLeft) { screen.tapKey("ArrowLeft") }
+            Key("↑", w, Lucide.ArrowUp) { screen.tapKey("ArrowUp") }
+            Key("↓", w, Lucide.ArrowDown) { screen.tapKey("ArrowDown") }
+            Key("→", w, Lucide.ArrowRight) { screen.tapKey("ArrowRight") }
+            Key(t("删除"), w, Lucide.Delete) { screen.tapKey("Delete") }
+        }
+        // 底是实心的，盖一层同色的渐变就是渐隐；不接触摸，底下的键照样能按
+        val clear = Hero.Surface.copy(alpha = 0f)
+        if (scroll.canScrollBackward) EdgeFade(listOf(Hero.Surface, clear), Modifier.align(Alignment.CenterStart))
+        if (scroll.canScrollForward) EdgeFade(listOf(clear, Hero.Surface), Modifier.align(Alignment.CenterEnd))
     }
 }
 
 @Composable
-private fun ModKey(label: String, code: String, screen: RemoteScreen) {
-    Key(label, active = code in screen.modifiers) { screen.toggleModifier(code) }
+private fun EdgeFade(colors: List<Color>, modifier: Modifier) {
+    Box(modifier.width(32.dp).height(42.dp).background(Brush.horizontalGradient(colors)))
 }
 
-/** 一个键：有图标画图标（读屏念 label），没有就写 label。不要涟漪、不抢焦点，键盘不会收起 */
 @Composable
-private fun Key(label: String, icon: ImageVector? = null, active: Boolean = false, onClick: () -> Unit) {
+private fun ModKey(label: String, code: String, width: Dp, screen: RemoteScreen) {
+    Key(label, width, active = code in screen.modifiers) { screen.toggleModifier(code) }
+}
+
+/** 一个键：有图标画图标（读屏念 label），没有就写 label。自己没有底，按着、粘住时才亮一块；不抢焦点，键盘不会收起 */
+@Composable
+private fun Key(label: String, width: Dp, icon: ImageVector? = null, active: Boolean = false, onClick: () -> Unit) {
     val source = remember { MutableInteractionSource() }
-    val color = if (active) Hero.Accent else Hero.Foreground
+    val pressed by source.collectIsPressedAsState()
+    val fill = if (active) Hero.Accent else Color.White.copy(alpha = if (pressed) 0.18f else 0f)
     Box(
-        Modifier.height(40.dp).widthIn(min = 46.dp).clip(RoundedCornerShape(10.dp))
-            .background(if (active) Hero.AccentSoft.copy(alpha = 0.22f) else Hero.Tile)
-            .clickable(interactionSource = source, indication = null, onClick = onClick)
-            .padding(horizontal = 10.dp),
+        Modifier.width(width).height(44.dp)
+            .clickable(interactionSource = source, indication = null, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 5.dp)
+            .clip(RoundedCornerShape(17.dp)).background(fill),
         contentAlignment = Alignment.Center,
     ) {
-        if (icon != null) Icon(icon, label, Modifier.size(18.dp), tint = color)
-        else Text(label, color = color, fontFamily = Hero.Mono, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        if (icon != null) Icon(icon, label, Modifier.size(19.dp), tint = Color.White)
+        else Text(label, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 

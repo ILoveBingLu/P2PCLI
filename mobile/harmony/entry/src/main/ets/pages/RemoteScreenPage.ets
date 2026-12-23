@@ -20,6 +20,9 @@ const GAP: number = 8;
 const EDGE: number = 16;
 /** 键盘上面那条按键条的高度 */
 const KEY_BAR: number = 56;
+/** 按键条的底色，和它的全透明版（边缘渐隐用） */
+const BAR_COLOR: string = '#18181B';
+const BAR_CLEAR: string = '#0018181B';
 /** 操作面板第一排的常用按钮 */
 const TILES: string[] = ['exit', 'rotate', 'audio', 'viewOnly', 'pip'];
 /** 操作面板里的快捷键 */
@@ -146,6 +149,10 @@ export struct RemoteScreenPage {
   @Local h: number = 0;
   /** 没弹键盘时页面有多高：键盘弹出来页面会变矮，画面大小还按原来的算，只往上抬、不缩小 */
   @Local fullH: number = 0;
+  /** 按键条左右两边还有没露出来的键 */
+  @Local moreLeft: boolean = false;
+  @Local moreRight: boolean = false;
+  private keyScroller: Scroller = new Scroller();
   /** 放大倍数和平移（相对居中摆放） */
   @Local zoom: number = 1;
   @Local panX: number = 0;
@@ -1427,48 +1434,87 @@ export struct RemoteScreenPage {
       this.heldKeys.includes(code) ? '#590485F7' : undefined))
   }
 
-  /** 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它 */
+  /**
+   * 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它。
+   * 一整条圆角底，键都在里面；“收起键盘”固定在最右端。左边的键能横着滑，哪边还有没露出来的，哪边渐隐
+   */
   @Builder
   keyBar() {
-    Row({ space: 6 }) {
-      this.scrollKeys()
-      this.keyButton(this.hideKey(), false)
+    Row() {
+      Row() {
+        this.scrollKeys()
+        this.keyButton(this.hideKey(), false, 48)
+      }
+      .width('100%')
+      .height(44)
+      .padding({ left: 4, right: 4 })
+      .backgroundColor(BAR_COLOR)
+      .borderRadius(22)
+      .border({ width: 1, color: '#1AFCFCFC', radius: 22 })
+      .clip(true)
     }
     .width('100%')
     .height(KEY_BAR)
-    .padding({ right: 6 })
-    .backgroundColor(Hero.background)
+    .padding({ left: 8, right: 8, top: 6, bottom: 6 })
   }
 
   @Builder
   scrollKeys() {
-    Scroll() {
-      Row({ space: 4 }) {
-        ForEach(this.keys(), (k: KeyItem) => {
-          this.keyButton(k, k.modifier !== null && this.screen.modifiers.includes(k.modifier))
-        }, (k: KeyItem) => k.label + (k.modifier !== null && this.screen.modifiers.includes(k.modifier)))
+    Stack() {
+      Scroll(this.keyScroller) {
+        Row() {
+          ForEach(this.keys(), (k: KeyItem) => {
+            this.keyButton(k, k.modifier !== null && this.screen.modifiers.includes(k.modifier), this.keyWidth())
+          }, (k: KeyItem) => k.label + (k.modifier !== null && this.screen.modifiers.includes(k.modifier)) + this.keyWidth())
+        }
       }
-      .padding({ left: 6, top: 8, bottom: 8 })
+      .width('100%')
+      .align(Alignment.Start)
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .onDidScroll(() => this.updateKeyEdges())
+      .onAreaChange(() => this.updateKeyEdges())
+
+      // 底是实心的，盖一层同色的渐变就是渐隐；不接触摸，底下的键照样能按
+      Row() {
+        Row().width(32).height('100%').visibility(this.moreLeft ? Visibility.Visible : Visibility.Hidden)
+          .linearGradient({ direction: GradientDirection.Right, colors: [[BAR_COLOR, 0], [BAR_CLEAR, 1]] })
+        Blank()
+        Row().width(32).height('100%').visibility(this.moreRight ? Visibility.Visible : Visibility.Hidden)
+          .linearGradient({ direction: GradientDirection.Right, colors: [[BAR_CLEAR, 0], [BAR_COLOR, 1]] })
+      }
+      .width('100%')
+      .height('100%')
+      .hitTestBehavior(HitTestMode.None)
     }
-    .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Off)
+    .height('100%')
     .layoutWeight(1)
   }
 
+  /** 放不下时每个键 46，横着滑；横屏放得下就摊开占满，太宽（平板）就不再撑 */
+  keyWidth(): number {
+    return Math.min(72, Math.max(46, (this.w - 72) / this.keys().length));
+  }
+
+  updateKeyEdges(): void {
+    this.moreLeft = (this.keyScroller.currentOffset()?.xOffset ?? 0) > 2;
+    this.moreRight = this.keyWidth() * this.keys().length > this.w - 72 + 2 && !this.keyScroller.isAtEnd();
+  }
+
+  /** 一个键：自己没有底，粘住时才亮一块（按下的反馈用系统的） */
   @Builder
-  keyButton(k: KeyItem, active: boolean) {
-    Button({ type: ButtonType.Normal, stateEffect: true }) {
+  keyButton(k: KeyItem, active: boolean, width: number) {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
       if (k.icon !== null) {
-        Image(k.icon).width(18).height(18)
+        Image(k.icon).width(19).height(19)
       } else {
-        Text(k.label).fontSize(13).fontWeight(FontWeight.Medium).fontFamily('monospace').maxLines(1)
-          .fontColor(active ? Hero.accent : Hero.foreground)
+        Text(k.label).fontSize(15).fontWeight(FontWeight.Medium).maxLines(1).fontColor(Color.White)
       }
     }
-    .constraintSize({ minWidth: 46 }).height(40).borderRadius(10).padding({ left: 10, right: 10 })
+    .width(width - 4).height(34).margin({ left: 2, right: 2 }).padding(0)
+    .backgroundColor(active ? Hero.accent : Color.Transparent)
     .accessibilityText(k.label)
     .onClick(k.action)
-    .attributeModifier(new GlassButton(active ? '#380485F7' : Hero.tile, active ? '#590485F7' : undefined))
   }
 
   // ---- 操作面板 ----

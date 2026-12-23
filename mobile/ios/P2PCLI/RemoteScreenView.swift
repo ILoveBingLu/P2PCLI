@@ -594,54 +594,117 @@ func qualityName(_ q: ScreenQuality) -> String {
 }
 
 /// 键盘弹着时的按键条：手机键盘上没有的键。修饰键按一下粘住，下一个键或点击带上它。
-/// “收起键盘”最常用，固定在最右边，不跟着左边那些键一起滑
+/// 一整条玻璃，键都在里面；“收起键盘”最常用，固定在最右端。左边的键能横着滑，哪边还有没露出来的，哪边渐隐
 private struct ScreenKeyBar: View {
     let screen: RemoteScreen
+    /// 能滑的那一段有多宽
+    @State private var width: CGFloat = 0
+    @State private var moreLeft = false
+    @State private var moreRight = false
+
+    private static let keyCount: CGFloat = 11
+    private static let fade: CGFloat = 32
+
+    /// 放不下时每个键 46，横着滑；横屏放得下就摊开占满，太宽（iPad）就不再撑
+    private var keyWidth: CGFloat { min(72, max(46, width / Self.keyCount)) }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 0) {
             keys
-            KeyButton(label: t("收起键盘"), icon: "keyboard-off") { screen.canvas.hideKeyboard() }
-                .frame(width: Self.keyWidth)
+            BarKey(label: t("收起键盘"), icon: "keyboard-off") { screen.canvas.hideKeyboard() }
+                .frame(width: 48)
         }
-        .padding(.trailing, 6)
-        .frame(height: 40)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 4)
+        .frame(height: 44)
+        .heroCapsuleGlass()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
     }
 
     private var keys: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            GlassGroup(spacing: 4) {
-                HStack(spacing: 4) {
-                    KeyButton(label: "Esc") { screen.tapKey("Escape") }
-                        .frame(width: Self.keyWidth)
-                    KeyButton(label: "Tab") { screen.tapKey("Tab") }
-                        .frame(width: Self.keyWidth)
-                    modifier("Ctrl", "ControlLeft")
-                    modifier(screen.isMac ? "⌥" : "Alt", "AltLeft")
-                    modifier(screen.isMac ? "⌘" : "Win", "MetaLeft")
-                    modifier("⇧", "ShiftLeft")
-                    KeyButton(label: "←", icon: "arrow-left") { screen.tapKey("ArrowLeft") }
-                        .frame(width: Self.keyWidth)
-                    KeyButton(label: "↑", icon: "arrow-up") { screen.tapKey("ArrowUp") }
-                        .frame(width: Self.keyWidth)
-                    KeyButton(label: "↓", icon: "arrow-down") { screen.tapKey("ArrowDown") }
-                        .frame(width: Self.keyWidth)
-                    KeyButton(label: "→", icon: "arrow-right") { screen.tapKey("ArrowRight") }
-                        .frame(width: Self.keyWidth)
-                    KeyButton(label: t("删除"), icon: "delete") { screen.tapKey("Delete") }
-                        .frame(width: Self.keyWidth)
-                }
+            HStack(spacing: 0) {
+                key("Esc") { screen.tapKey("Escape") }
+                key("Tab") { screen.tapKey("Tab") }
+                modifier("Ctrl", "ControlLeft")
+                modifier(screen.isMac ? "⌥" : "Alt", "AltLeft")
+                modifier(screen.isMac ? "⌘" : "Win", "MetaLeft")
+                modifier("⇧", "ShiftLeft")
+                key("←", "arrow-left") { screen.tapKey("ArrowLeft") }
+                key("↑", "arrow-up") { screen.tapKey("ArrowUp") }
+                key("↓", "arrow-down") { screen.tapKey("ArrowDown") }
+                key("→", "arrow-right") { screen.tapKey("ArrowRight") }
+                key(t("删除"), "delete") { screen.tapKey("Delete") }
             }
-            .padding(.leading, 6)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { updateEdges($0) }
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .mask {
+            HStack(spacing: 0) {
+                LinearGradient(colors: [.black.opacity(moreLeft ? 0 : 1), .black], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: Self.fade)
+                Color.black
+                LinearGradient(colors: [.black, .black.opacity(moreRight ? 0 : 1)], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: Self.fade)
+            }
         }
     }
 
-    private func modifier(_ label: String, _ code: String) -> some View {
-        KeyButton(label: label, active: screen.modifiers.contains(code)) { screen.toggleModifier(code) }
-            .frame(width: Self.keyWidth)
+    private func updateEdges(_ content: CGRect) {
+        let left = content.minX < -2, right = content.maxX > width + 2
+        guard left != moreLeft || right != moreRight else { return }
+        withAnimation(.easeOut(duration: 0.15)) {
+            moreLeft = left
+            moreRight = right
+        }
     }
 
-    /// 按键条在横向滚动里，KeyButton 自己的“占满宽度”在这里拿不到宽度，会缩成字那么窄；每个键给定宽度（按 Ctrl 这样四个字符算，够放）
-    static let keyWidth: CGFloat = 48
+    private func key(_ label: String, _ icon: String? = nil, action: @escaping () -> Void) -> some View {
+        BarKey(label: label, icon: icon, action: action).frame(width: keyWidth)
+    }
+
+    private func modifier(_ label: String, _ code: String) -> some View {
+        BarKey(label: label, active: screen.modifiers.contains(code)) { screen.toggleModifier(code) }
+            .frame(width: keyWidth)
+    }
+}
+
+/// 按键条里的一个键：自己没有底，按着、粘住时才亮一块
+private struct BarKey: View {
+    let label: String
+    var icon: String?
+    var active = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if let icon {
+                    Icon(icon, size: 19)
+                } else {
+                    Text(label).font(.system(size: 15, weight: .medium)).lineLimit(1).minimumScaleFactor(0.7)
+                }
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .buttonStyle(BarKeyStyle(active: active))
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+private struct BarKeyStyle: ButtonStyle {
+    let active: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                Capsule().fill(active ? Hero.accent : .white.opacity(configuration.isPressed ? 0.18 : 0))
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 5)
+            }
+            .contentShape(Rectangle())
+    }
 }
