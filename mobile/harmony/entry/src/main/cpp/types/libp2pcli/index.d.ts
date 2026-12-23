@@ -58,6 +58,8 @@ export class P2p {
   importRelayLink(text: string): Promise<string>;
   /** 测一遍中继：MobileRelayProbe 数组的 JSON */
   probeRelays(): Promise<string>;
+  /** 检测手机自己的网络，要几秒：NetCheck 的 JSON */
+  checkNetwork(): Promise<string>;
   /** 不用某个共享来的中继了 */
   removeSharedRelay(url: string): Promise<boolean>;
   shutdown(): void;

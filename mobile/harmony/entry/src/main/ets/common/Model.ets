@@ -16,6 +16,26 @@ export interface PathView {
   rtt_ms: number | null;
 }
 
+/** 网络诊断的结果：检测手机自己的网络 */
+export interface NetCheck {
+  rating: string; // good | fair | poor | unknown
+  ipv6: string[];
+  /** 网卡上只有内网 IPv6、路由器转换成公网出去时的出口地址 */
+  ipv6_outbound: string | null;
+  ipv4: string | null;
+  nat: string; // open | cone | symmetric | unknown
+  ports: string | null; // same | sequential | random
+  port_step: number | null;
+  filtering: string | null; // open | address | address_port
+  server: ServerState | null;
+  relay: string | null;
+  relay_connected: boolean;
+  relay_rtt_ms: number | null;
+  /** 开着的 VPN、代理软件；proxy_blocking 是它接管了上网的路 */
+  proxy: string | null;
+  proxy_blocking: boolean;
+}
+
 /** 连接详情。字节数、包数都是从连上开始累计的，界面隔一秒取一次，自己算速率和丢包率 */
 export interface ConnStatsView {
   path: PathView;

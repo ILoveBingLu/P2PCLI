@@ -45,6 +45,7 @@ import uniffi.p2pcli_mobile.MobileSettings
 import uniffi.p2pcli_mobile.SettingsView
 import uniffi.p2pcli_mobile.Overview
 import uniffi.p2pcli_mobile.P2p
+import uniffi.p2pcli_mobile.NetCheck
 import uniffi.p2pcli_mobile.P2pException
 import uniffi.p2pcli_mobile.PairInfo
 import uniffi.p2pcli_mobile.RejectReason
@@ -586,6 +587,15 @@ class Core(private val app: Application) : AppListener {
         )
         screen.value = s
         s.open()
+    }
+
+    /** 手机连着什么网、上次网络诊断的结果 */
+    val net = NetWatcher(app)
+
+    /** 检测手机自己的网络，要几秒 */
+    suspend fun checkNetwork(): NetCheck {
+        val p = p2p ?: throw P2pException.Disconnected()
+        return p.checkNetwork()
     }
 
     /** 连接详情；断着的时候没有 */

@@ -364,6 +364,12 @@ impl P2p {
         to_json(&self.inner.probe_relays().await)
     }
 
+    /// 检测手机自己的网络，要几秒：NetCheck 的 JSON
+    #[napi]
+    pub async fn check_network(&self) -> Result<String> {
+        self.inner.check_network().await.map(|r| to_json(&r)).map_err(err)
+    }
+
     /// 不用某个共享来的中继了
     #[napi]
     pub async fn remove_shared_relay(&self, url: String) -> bool {
