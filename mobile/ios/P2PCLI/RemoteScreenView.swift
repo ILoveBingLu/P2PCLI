@@ -169,7 +169,7 @@ private struct CanvasHost: UIViewRepresentable {
     func updateUIView(_ uiView: ScreenCanvas, context: Context) {}
 }
 
-/// 平时的工具栏，在右下角：收起时只有“键盘”和“⋯”，点“⋯”展开出全部四个。
+/// 平时的工具栏，在右下角：收起时只有“⋯”和最右边的“键盘”（和弹出键盘后的“收起键盘”在同一个位置），点“⋯”展开出全部四个。
 /// 刚连上时展开几秒让人看到有什么；几秒没点、或者手指碰了画面就自己收起来。
 /// 展开前后“键盘”不挪地方，“⋯”原地变成“操作”，别的从左边出来。能上下拖，免得挡住对方屏幕的角。
 /// 不能操作（对方不让、或开了仅观看）时只有一个“操作”
@@ -197,29 +197,29 @@ private struct ScreenToolbar: View {
             Spacer(minLength: 0)
             GlassGroup(spacing: 6) {
                 HStack(spacing: 8) {
-                    if screen.canInput {
-                        if expanded {
-                            button(t("展开所有窗口"), "layout-grid") { RemoteShortcut.allWindows(screen.isMac).send(screen) }
-                                .transition(.opacity.combined(with: .offset(x: 60)))
-                            button(t("显示桌面"), "monitor") { RemoteShortcut.desktop(screen.isMac).send(screen) }
-                                .transition(.opacity.combined(with: .offset(x: 40)))
-                        }
-                        button(t("键盘"), "keyboard") {
-                            screen.canvas.showKeyboard()
-                            set(false)
-                        }
+                    if screen.canInput && expanded {
+                        button(t("展开所有窗口"), "layout-grid") { RemoteShortcut.allWindows(screen.isMac).send(screen) }
+                            .transition(.opacity.combined(with: .offset(x: 60)))
+                        button(t("显示桌面"), "monitor") { RemoteShortcut.desktop(screen.isMac).send(screen) }
+                            .transition(.opacity.combined(with: .offset(x: 40)))
                     }
                     if expanded || !screen.canInput {
                         button(t("操作"), "sliders-horizontal") { showPanel = true }
                     } else {
                         button(t("显示工具栏"), "ellipsis") { set(true) }
                     }
+                    if screen.canInput {
+                        button(t("键盘"), "keyboard") {
+                            screen.canvas.showKeyboard()
+                            set(false)
+                        }
+                    }
                 }
             }
             .opacity(expanded || !live || dragFrom != nil ? 1 : 0.6)
             .highPriorityGesture(drag)
         }
-        .padding(.trailing, 14)
+        .padding(.trailing, 8)
         .padding(.bottom, 8)
         .offset(y: canLift ? -lift * range : 0)
         .task(id: IdleKey(expanded: expanded, live: live, panel: showPanel, dragging: dragFrom != nil, uses: uses)) {
