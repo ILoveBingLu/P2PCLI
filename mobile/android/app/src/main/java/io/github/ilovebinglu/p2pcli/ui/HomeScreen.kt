@@ -104,6 +104,8 @@ fun HomeScreen(core: Core, selected: Screen? = null) {
                 else -> {}
             }
 
+            item { NetCheckRow(core) }
+
             if (empty) {
                 item {
                     EmptyMessage(t("连接你的电脑"), t("在电脑上打开 P2PCLI，点标题栏的手机图标，用这里扫它显示的二维码。")) {

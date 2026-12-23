@@ -150,6 +150,7 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
     val keyboardUp = WindowInsets.isImeVisible
     var panel by remember { mutableStateOf(false) }
     var network by remember { mutableStateOf(false) }
+    var netCheck by remember { mutableStateOf(false) }
     val inPip = rememberInPictureInPicture(activity)
     val pipSupported = remember(activity) { pipSupported(activity) }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -208,7 +209,8 @@ fun RemoteScreenPage(core: Core, screen: RemoteScreen) {
         }
     }
 
-    if (network && !inPip) NetworkSheet(core, screen) { network = false }
+    if (network && !inPip) NetworkSheet(core, screen, onCheck = { network = false; netCheck = true }) { network = false }
+    if (netCheck && !inPip) NetCheckSheet(core) { netCheck = false }
     if (panel && !inPip) {
         ControlSheet(
             core, screen, pipSupported,
@@ -376,7 +378,7 @@ private class NetSample(val at: Long, val stats: ConnStatsView)
 
 /** 连接详情：和桌面端点开线路按钮看到的一样。开着时每秒取一次，用前后两次的差算带宽和丢包率 */
 @Composable
-private fun NetworkSheet(core: Core, screen: RemoteScreen, onDismiss: () -> Unit) {
+private fun NetworkSheet(core: Core, screen: RemoteScreen, onCheck: () -> Unit, onDismiss: () -> Unit) {
     var now by remember { mutableStateOf<NetSample?>(null) }
     var before by remember { mutableStateOf<NetSample?>(null) }
     LaunchedEffect(Unit) {
@@ -426,6 +428,8 @@ private fun NetworkSheet(core: Core, screen: RemoteScreen, onDismiss: () -> Unit
                 InfoRow(t("对方版本"), stats?.let { it.version ?: t("0.1.4 以前的版本") } ?: "—", divider = false)
                 InfoRow(t("对方系统"), stats?.os ?: platformName(screen.platform))
             }
+            Spacer(Modifier.height(12.dp))
+            SheetGroup { SheetAction(Lucide.Activity, t("检测手机的网络"), onCheck) }
         }
     }
 }
@@ -434,12 +438,12 @@ private fun platformName(p: String): String =
     mapOf("macos" to "macOS", "windows" to "Windows", "linux" to "Linux")[p] ?: p
 
 @Composable
-private fun InfoRow(label: String, value: String, divider: Boolean = true) {
+internal fun InfoRow(label: String, value: String, divider: Boolean = true, color: Color = Hero.Muted) {
     if (divider) GroupDivider()
     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(label, color = Hero.Foreground, fontSize = 14.5.sp)
         SelectionContainer(Modifier.weight(1f)) {
-            Text(value, color = Hero.Muted, fontSize = 14.5.sp, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth())
+            Text(value, color = color, fontSize = 14.5.sp, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -856,7 +860,7 @@ private fun QuickTile(
 
 /** 面板里的一组：底色比面板亮一点（Hero 的 Group 和面板同色，放在面板里看不出来） */
 @Composable
-private fun SheetGroup(content: @Composable ColumnScope.() -> Unit) {
+internal fun SheetGroup(content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Hero.SurfaceSecondary), content = content)
 }
 
@@ -1004,7 +1008,7 @@ private fun Key(label: String, icon: ImageVector? = null, active: Boolean = fals
 }
 
 @Composable
-private fun SheetLabel(text: String) {
+internal fun SheetLabel(text: String) {
     Text(text, color = Hero.Muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, top = 20.dp, bottom = 8.dp))
 }
 
