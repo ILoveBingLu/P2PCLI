@@ -327,10 +327,10 @@ export struct NetCheckPanel {
         }
 
         sectionHeader(t('网络'))
-        this.group(this.rows())
+        this.group('net')
         if (this.net.result !== null) {
           Column().height(12)
-          this.group(this.serviceRows())
+          this.group('service')
         }
 
         Button(t('重新检测')).width('100%').height(46).margin({ top: 16 }).backgroundColor(Hero.accent)
@@ -366,10 +366,11 @@ export struct NetCheckPanel {
     .width('100%').padding(14).alignItems(VerticalAlign.Top)
   }
 
+  /** which：net | service。有哪几行在里面读状态：传数组进来是按值传的，测完了不会跟着刷新 */
   @Builder
-  group(ids: string[]) {
+  group(which: string) {
     Column() {
-      ForEach(ids, (id: string, i: number) => {
+      ForEach(which === 'net' ? this.rows() : this.serviceRows(), (id: string, i: number) => {
         if (i > 0) {
           Divider().strokeWidth(0.5).color('#33FFFFFF').margin({ left: 14 })
         }
