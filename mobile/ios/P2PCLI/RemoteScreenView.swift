@@ -7,15 +7,14 @@ struct RemoteScreenView: View {
     @Environment(Core.self) private var core
     let screen: RemoteScreen
     @State private var showPanel = false
-    /// 系统在左右两边留的空
-    @State private var insets = EdgeInsets()
     @State private var portrait = true
 
     var body: some View {
         ZStack {
             CanvasHost(canvas: screen.canvas)
-                .ignoresSafeArea()
+                // 放在 ignoresSafeArea 里面，量的才是整个屏幕；放外面量到的是去掉键盘剩下的，折叠屏上会当成横屏
                 .onGeometryChange(for: Bool.self) { $0.size.height > $0.size.width } action: { portrait = $0 }
+                .ignoresSafeArea()
             status
             VStack(spacing: 12) {
                 Spacer()
@@ -25,8 +24,7 @@ struct RemoteScreenView: View {
                 if screen.keyboardUp && screen.canInput {
                     ScreenKeyBar(screen: screen)
                         // iPhone Duo 合上时系统在右边给竖栏留了位置，这一页没有竖栏：和键盘一样铺满。横屏要让开刘海，不铺
-                        .padding(.leading, portrait ? -insets.leading : 0)
-                        .padding(.trailing, portrait ? -insets.trailing : 0)
+                        .ignoresSafeArea(.container, edges: portrait ? .horizontal : [])
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { y in
                             if screen.keyboardUp { screen.canvas.setKeyboardTop(y) }
                         }
@@ -58,9 +56,6 @@ struct RemoteScreenView: View {
                     .padding(12)
                     .allowsHitTesting(false)
             }
-        }
-        .background {
-            Color.clear.onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets = $0 }
         }
         // 提示条挂在根视图上，被这个全屏页盖住了，这里自己再挂一条
         .overlay(alignment: .top) { NoticeView() }
