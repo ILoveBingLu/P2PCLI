@@ -562,6 +562,9 @@ final class Core {
         s.open()
     }
 
+    /// 手机连着什么网、上次测的结果
+    @ObservationIgnored let net = NetWatcher()
+
     /// 检测手机自己的网络，要几秒
     func checkNetwork() async throws -> NetCheck {
         guard let p = p2p else { throw P2pError.Disconnected }

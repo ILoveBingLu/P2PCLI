@@ -58,6 +58,8 @@ struct HomeScreen: View {
                 .id("server-down")
             }
 
+            Section { NetCheckRow() }.id("net-check")
+
             if empty {
                 Section {
                     EmptyHome()

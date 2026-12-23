@@ -3002,5 +3002,6 @@
   "Wi-Fi": "Wi-Fi",
   "手机流量": "Mobile data",
   "其他网络": "Other network",
-  "检测手机的网络": "Check this phone's network"
+  "检测手机的网络": "Check this phone's network",
+  "看看这台手机的网络好不好直连": "See how well this phone's network connects directly"
 }

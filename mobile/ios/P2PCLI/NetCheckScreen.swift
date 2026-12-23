@@ -8,8 +8,11 @@ import SwiftUI
 final class NetWatcher {
     enum Kind: Equatable { case wifi, cellular, other, none }
     private(set) var kind: Kind?
-    /// 每换一次网加一
+    /// 每换一次网加一（从一个 Wi-Fi 换到另一个也算）
     private(set) var changes = 0
+    /// 这个网上测到的结果；换了网就清掉
+    var result: NetCheck?
+    @ObservationIgnored private var key: String?
     @ObservationIgnored private let monitor = NWPathMonitor()
 
     init() {
@@ -17,10 +20,16 @@ final class NetWatcher {
             let kind: Kind = path.status != .satisfied ? .none
                 : path.usesInterfaceType(.wifi) ? .wifi
                 : path.usesInterfaceType(.cellular) ? .cellular : .other
+            // 网关变了就是换了网；VPN 开关也要重测
+            let key = "\(kind) \(path.gateways.map { "\($0)" }.sorted()) \(path.usesInterfaceType(.other))"
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.kind != kind else { return }
-                    if self.kind != nil { self.changes += 1 }
+                    guard let self, self.key != key else { return }
+                    if self.key != nil {
+                        self.changes += 1
+                        self.result = nil
+                    }
+                    self.key = key
                     self.kind = kind
                 }
             }
@@ -29,18 +38,86 @@ final class NetWatcher {
     }
 
     deinit { monitor.cancel() }
+
+    var kindName: String {
+        switch kind {
+        case .wifi: return t("Wi-Fi")
+        case .cellular: return t("手机流量")
+        case .other: return t("其他网络")
+        case .some(.none): return t("没有网络")
+        case nil: return "—"
+        }
+    }
 }
 
-/// 网络诊断：测这台手机的网络好不好直连。进来就测，换了网自动重测。
+extension NetRating {
+    var title: String {
+        switch self {
+        case .good: return t("直连条件优秀")
+        case .fair: return t("一般能直连")
+        case .poor: return t("较难直连")
+        case .unknown: return t("没测出来")
+        }
+    }
+
+    var color: Color { self == .good || self == .fair ? Hero.success : Hero.warning }
+}
+
+/// 首页的入口：没测过时说它是干什么的，测过了直接显示结论
+struct NetCheckRow: View {
+    @Environment(Core.self) private var core
+    @State private var open = false
+
+    var body: some View {
+        let net = core.net
+        Button { open = true } label: {
+            HStack(spacing: 12) {
+                Icon("activity", size: 19).foregroundStyle(net.result?.rating.color ?? Hero.accent)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill((net.result?.rating.color ?? Hero.accent).opacity(0.16)))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(t("网络诊断")).font(.body.weight(.medium)).foregroundStyle(Hero.foreground)
+                    if net.kind == NetWatcher.Kind.none {
+                        Text(t("没有网络")).font(.footnote).foregroundStyle(Hero.warning)
+                    } else if let r = net.result {
+                        Text("\(net.kindName) · \(r.rating.title)").font(.footnote).foregroundStyle(r.rating.color)
+                    } else {
+                        Text(t("看看这台手机的网络好不好直连")).font(.footnote).foregroundStyle(Hero.muted)
+                    }
+                }
+                Spacer(minLength: 0)
+                Icon("chevron-right", size: 16).foregroundStyle(Hero.muted)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("net-check")
+        .listRowBackground(Hero.surface)
+        .sheet(isPresented: $open) {
+            NavigationStack {
+                NetCheckScreen()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button { open = false } label: { lucideLabel(t("关闭"), "x") }
+                        }
+                    }
+            }
+        }
+    }
+}
+
+/// 网络诊断：测这台手机的网络好不好直连。从首页、远控的连接详情里进；进来就测，换了网自动重测。
 /// 检测和桌面端是同一套，结论和建议按手机写
 struct NetCheckScreen: View {
     @Environment(Core.self) private var core
-    @State private var net = NetWatcher()
-    @State private var result: NetCheck?
     @State private var error: String?
     @State private var busy = false
     /// 每点一次“重新检测”加一
     @State private var runs = 0
+
+    private var net: NetWatcher { core.net }
+    private var result: NetCheck? { net.result }
 
     var body: some View {
         Form {
@@ -59,7 +136,7 @@ struct NetCheckScreen: View {
             }
 
             Section(t("网络")) {
-                row(t("当前网络"), kindName)
+                row(t("当前网络"), net.kindName)
                 if let r = result {
                     row(t("公网 IPv6"), r.ipv6.first ?? r.ipv6Outbound.map { t("{{addr}}（路由器转换后的出口）", ["addr": $0]) } ?? t("未检测到"),
                         color: r.rating == .good ? Hero.success : nil)
@@ -114,10 +191,10 @@ struct NetCheckScreen: View {
             let r = try await core.checkNetwork()
             // 测到一半换了网、又点了一次：这次的不算，新的那次接着测
             guard !Task.isCancelled else { return }
-            result = r
+            net.result = r
         } catch {
             guard !Task.isCancelled else { return }
-            result = nil
+            net.result = nil
             self.error = errorText(error)
         }
         busy = false
@@ -139,16 +216,16 @@ struct NetCheckScreen: View {
         } else if let r = result {
             switch r.rating {
             case .good:
-                headline("circle-check", Hero.success, t("直连条件优秀"),
+                headline("circle-check", r.rating.color, r.rating.title,
                          r.ipv6.isEmpty ? t("路由器能把 IPv6 转到公网。对方也有 IPv6 时，一般能打洞直连。")
                                         : t("有公网 IPv6。对方也有 IPv6 时，一般不用打洞就能直接连上。"))
             case .fair:
-                headline("circle-check", Hero.success, t("一般能直连"), t("没有公网 IPv6，但 IPv4 打洞一般能成功。"))
+                headline("circle-check", r.rating.color, r.rating.title, t("没有公网 IPv6，但 IPv4 打洞一般能成功。"))
             case .poor:
-                headline("triangle-alert", Hero.warning, t("较难直连"),
+                headline("triangle-alert", r.rating.color, r.rating.title,
                          t("没有公网 IPv6，IPv4 又是对称 NAT。对方网络好时还能直连，不然要走中继，会慢一些。"))
             case .unknown:
-                headline("triangle-alert", Hero.warning, t("没测出来"),
+                headline("triangle-alert", r.rating.color, r.rating.title,
                          t("可能是网络不通，或者检测被拦住了。连接时还是会自动尝试直连，不通就走中继。"))
             }
         }
@@ -190,16 +267,6 @@ struct NetCheckScreen: View {
         .font(.subheadline)
     }
 
-    private var kindName: String {
-        switch net.kind {
-        case .wifi: return t("Wi-Fi")
-        case .cellular: return t("手机流量")
-        case .other: return t("其他网络")
-        case .some(.none): return t("没有网络")
-        case nil: return "—"
-        }
-    }
-
     private func natName(_ n: NatType) -> String {
         switch n {
         case .open: return t("无 NAT")
@@ -228,14 +295,8 @@ struct NetCheckScreen: View {
     private func report(_ r: NetCheck) -> String {
         var lines = ["P2PCLI " + t("网络诊断")]
         func add(_ k: String, _ v: String) { lines.append("\(k): \(v)") }
-        let rating = switch r.rating {
-        case .good: t("直连条件优秀")
-        case .fair: t("一般能直连")
-        case .poor: t("较难直连")
-        case .unknown: t("没测出来")
-        }
-        lines.append(rating)
-        add(t("当前网络"), kindName)
+        lines.append(r.rating.title)
+        add(t("当前网络"), net.kindName)
         add(t("公网 IPv6"), r.ipv6.isEmpty ? (r.ipv6Outbound ?? t("未检测到")) : r.ipv6.joined(separator: ", "))
         add(t("公网 IPv4"), r.ipv4 ?? t("未检测到"))
         add(t("NAT 类型"), natName(r.nat))
