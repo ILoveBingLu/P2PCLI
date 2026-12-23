@@ -7,6 +7,8 @@ struct RemoteScreenView: View {
     @Environment(Core.self) private var core
     let screen: RemoteScreen
     @State private var showPanel = false
+    /// 系统在左右两边留的空
+    @State private var insets = EdgeInsets()
     @State private var portrait = true
 
     var body: some View {
@@ -23,7 +25,8 @@ struct RemoteScreenView: View {
                 if screen.keyboardUp && screen.canInput {
                     ScreenKeyBar(screen: screen)
                         // iPhone Duo 合上时系统在右边给竖栏留了位置，这一页没有竖栏：和键盘一样铺满。横屏要让开刘海，不铺
-                        .ignoresSafeArea(.container, edges: portrait ? .horizontal : [])
+                        .padding(.leading, portrait ? -insets.leading : 0)
+                        .padding(.trailing, portrait ? -insets.trailing : 0)
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { y in
                             if screen.keyboardUp { screen.canvas.setKeyboardTop(y) }
                         }
@@ -55,6 +58,9 @@ struct RemoteScreenView: View {
                     .padding(12)
                     .allowsHitTesting(false)
             }
+        }
+        .background {
+            Color.clear.onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets = $0 }
         }
         // 提示条挂在根视图上，被这个全屏页盖住了，这里自己再挂一条
         .overlay(alignment: .top) { NoticeView() }
