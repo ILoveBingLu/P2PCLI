@@ -611,6 +611,8 @@ private struct ScreenKeyBar: View {
     private static let keyCount: CGFloat = 11
     private static let size: CGFloat = 46
     private static let fade: CGFloat = 28
+    /// 上下多留一点：玻璃按钮按着时会鼓出来，下面紧挨着就被键盘盖住了
+    private static let height: CGFloat = 62
 
     /// 横屏放得下就把间距摊开，放不下就紧着排、横着滑
     private var spacing: CGFloat {
@@ -623,7 +625,7 @@ private struct ScreenKeyBar: View {
             RoundKey(label: t("收起键盘"), icon: "keyboard-off") { screen.canvas.hideKeyboard() }
                 .padding(.trailing, 8)
         }
-        .frame(height: 56)
+        .frame(height: Self.height)
     }
 
     private var keys: some View {
@@ -643,10 +645,12 @@ private struct ScreenKeyBar: View {
             }
             .padding(.leading, 8)
             .padding(.trailing, 6)
-            .frame(height: 56)
+            .frame(height: Self.height)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { updateEdges($0) }
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        // 滚动区域自己不裁：按钮按着时鼓出来的一圈会被切掉。左右的渐隐交给下面的 mask
+        .scrollClipDisabled()
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .mask {
             HStack(spacing: 0) {
@@ -656,6 +660,9 @@ private struct ScreenKeyBar: View {
                 LinearGradient(colors: [.black, .black.opacity(moreRight ? 0 : 1)], startPoint: .leading, endPoint: .trailing)
                     .frame(width: Self.fade)
             }
+            // 上下往外放，不切按钮；右边没有藏着的键时也放开一点
+            .padding(.vertical, -40)
+            .padding(.trailing, moreRight ? 0 : -16)
         }
     }
 
