@@ -7,6 +7,7 @@ struct RemoteScreenView: View {
     @Environment(Core.self) private var core
     let screen: RemoteScreen
     @State private var showPanel = false
+    @State private var showNetwork = false
     /// 系统在四边留的空
     @State private var insets = EdgeInsets()
     @State private var pageHeight: CGFloat = 0
@@ -28,7 +29,7 @@ struct RemoteScreenView: View {
                             if screen.keyboardUp { screen.canvas.setKeyboardTop(y) }
                         }
                 } else {
-                    ScreenToolbar(screen: screen, showPanel: $showPanel, pageHeight: pageHeight, canLift: !showPads)
+                    ScreenToolbar(screen: screen, showPanel: $showPanel, showNetwork: $showNetwork, pageHeight: pageHeight, canLift: !showPads)
                         .padding(.trailing, -barReserve)
                 }
             }
@@ -54,6 +55,11 @@ struct RemoteScreenView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showPanel) {
             ControlPanel(screen: screen) { showPanel = false }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showNetwork) {
+            NetworkPanel(screen: screen)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -169,76 +175,65 @@ private struct CanvasHost: UIViewRepresentable {
     func updateUIView(_ uiView: ScreenCanvas, context: Context) {}
 }
 
-/// 平时的工具栏，在右下角：收起时只有“⋯”和最右边的“键盘”（和弹出键盘后的“收起键盘”在同一个位置），点“⋯”展开出全部四个。
-/// 刚连上时展开几秒让人看到有什么；几秒没点、或者手指碰了画面就自己收起来。
-/// 展开前后“键盘”不挪地方，“⋯”原地变成“操作”，别的从左边出来。能上下拖，免得挡住对方屏幕的角。
-/// 不能操作（对方不让、或开了仅观看）时只有一个“操作”
+/// 平时的工具栏，固定在右下角：连接详情、操作、键盘。键盘在最右边，和弹出键盘后的“收起键盘”同一侧。
+/// 几秒没碰就变淡，少挡画面；能上下拖，免得挡住对方屏幕的角。
+/// 不能操作（对方不让、或开了仅观看）时没有键盘
 private struct ScreenToolbar: View {
+    @Environment(Core.self) private var core
     let screen: RemoteScreen
     @Binding var showPanel: Bool
+    @Binding var showNetwork: Bool
     let pageHeight: CGFloat
     /// 画面上浮着鼠标键、按键映射时固定在底下，不然会压在一起
     let canLift: Bool
     /// 离底边多高，占能拖的范围的几分之几；记住，下次还在那里
     @AppStorage("screenToolbarLift") private var lift = 0.0
     @State private var dragFrom: Double?
-    /// 每点一下加一，重新数几秒
+    @State private var dimmed = false
+    /// 每碰一下加一，重新数几秒
     @State private var uses = 0
+    @State private var rtt: UInt64?
 
     private static let size: CGFloat = 46
-    private static let idle: Duration = .seconds(4)
 
     private var live: Bool { screen.phase == .live && screen.hasVideo }
-    private var expanded: Bool { screen.toolbarExpanded }
     private var range: CGFloat { max(0, pageHeight - Self.size - 8 - 60) }
 
     var body: some View {
+        let signal = Signal(rtt: rtt)
         HStack(spacing: 0) {
             Spacer(minLength: 0)
             GlassGroup(spacing: 6) {
                 HStack(spacing: 8) {
-                    if screen.canInput && expanded {
-                        button(t("展开所有窗口"), "layout-grid") { RemoteShortcut.allWindows(screen.isMac).send(screen) }
-                            .transition(.opacity.combined(with: .offset(x: 60)))
-                        button(t("显示桌面"), "monitor") { RemoteShortcut.desktop(screen.isMac).send(screen) }
-                            .transition(.opacity.combined(with: .offset(x: 40)))
-                    }
-                    if expanded || !screen.canInput {
-                        button(t("操作"), "sliders-horizontal") { showPanel = true }
-                    } else {
-                        button(t("显示工具栏"), "ellipsis") { set(true) }
-                    }
+                    button(t("连接详情"), signal.icon, color: signal.color) { showNetwork = true }
+                    button(t("操作"), "sliders-horizontal") { showPanel = true }
                     if screen.canInput {
-                        button(t("键盘"), "keyboard") {
-                            screen.canvas.showKeyboard()
-                            set(false)
-                        }
+                        button(t("键盘"), "keyboard") { screen.canvas.showKeyboard() }
                     }
                 }
             }
-            .opacity(expanded || !live || dragFrom != nil ? 1 : 0.6)
+            .opacity(dimmed ? 0.6 : 1)
             .highPriorityGesture(drag)
         }
         .padding(.trailing, 8)
         .padding(.bottom, 8)
         .offset(y: canLift ? -lift * range : 0)
-        .task(id: IdleKey(expanded: expanded, live: live, panel: showPanel, dragging: dragFrom != nil, uses: uses)) {
-            // 开着读屏时不自己收：慢慢听按钮的时候不能没了
-            guard expanded, live, !showPanel, dragFrom == nil, !UIAccessibility.isVoiceOverRunning else { return }
-            do { try await Task.sleep(for: Self.idle) } catch { return }
-            set(false)
+        .task(id: IdleKey(live: live, dragging: dragFrom != nil, uses: uses)) {
+            withAnimation(.easeOut(duration: 0.15)) { dimmed = false }
+            guard live, dragFrom == nil else { return }
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            withAnimation(.easeInOut(duration: 0.4)) { dimmed = true }
         }
-        .onChange(of: showPanel) { _, open in
-            if !open { set(false) }
+        .task(id: live) {
+            while live, !Task.isCancelled {
+                rtt = await core.connStats(screen.endpointId)?.path.rttMs
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
     }
 
     private struct IdleKey: Equatable {
-        let expanded: Bool, live: Bool, panel: Bool, dragging: Bool, uses: Int
-    }
-
-    private func set(_ on: Bool) {
-        withAnimation(.spring(duration: 0.35, bounce: 0.2)) { screen.toolbarExpanded = on }
+        let live: Bool, dragging: Bool, uses: Int
     }
 
     /// 上下拖：挪过一小段才算拖，点按钮不受影响
@@ -253,16 +248,170 @@ private struct ScreenToolbar: View {
             .onEnded { _ in dragFrom = nil }
     }
 
-    private func button(_ label: String, _ icon: String, action: @escaping () -> Void) -> some View {
+    private func button(_ label: String, _ icon: String, color: Color = .white, action: @escaping () -> Void) -> some View {
         Button {
             uses += 1
             action()
         } label: {
-            Icon(icon, size: 20).foregroundStyle(.white).frame(width: Self.size, height: Self.size).contentShape(Circle())
+            Icon(icon, size: 20).foregroundStyle(color).frame(width: Self.size, height: Self.size).contentShape(Circle())
         }
         .buttonStyle(.plain)
         .heroCapsuleGlass(interactive: true)
         .accessibilityLabel(label)
+    }
+}
+
+/// 延时分档和信号格，和桌面端一样：80 毫秒内好，200 以内一般，再高就差
+private struct Signal {
+    let icon: String
+    let color: Color
+
+    init(rtt: UInt64?) {
+        switch rtt {
+        case nil: (icon, color) = ("signal", .white)
+        case .some(..<80): (icon, color) = ("signal-high", Hero.success)
+        case .some(..<200): (icon, color) = ("signal-medium", Hero.warning)
+        default: (icon, color) = ("signal-low", Hero.danger)
+        }
+    }
+}
+
+/// 连接详情：和桌面端点开线路按钮看到的一样。开着时每秒取一次，用前后两次的差算带宽和丢包率
+private struct NetworkPanel: View {
+    @Environment(Core.self) private var core
+    let screen: RemoteScreen
+
+    private struct Sample {
+        let at: ContinuousClock.Instant
+        let stats: ConnStatsView
+    }
+    @State private var now: Sample?
+    @State private var before: Sample?
+
+    var body: some View {
+        let stats = now?.stats
+        let rtt = stats?.path.rttMs
+        let signal = Signal(rtt: rtt)
+        Form {
+            Section {
+                HStack(spacing: 10) {
+                    Icon(signal.icon, size: 22).foregroundStyle(signal.color)
+                    Text(t("网络延时")).font(.headline)
+                    Spacer()
+                    Text(rtt.map { "\($0) ms" } ?? "—").font(.title2.weight(.semibold).monospacedDigit()).foregroundStyle(signal.color)
+                }
+                .accessibilityElement(children: .combine)
+                row(t("带宽占用"), speed ?? t("统计中…"))
+                row(t("丢包率"), loss ?? t("统计中…"))
+            }
+            Section(t("画面")) {
+                row(t("分辨率"), screen.video.map { "\($0.width) × \($0.height)" } ?? "—")
+                row(t("帧率"), screen.stats.map { t("{{fps}} 帧/秒", ["fps": Int($0.fps)]) } ?? "—")
+                row(t("码率上限"), screen.stats.map { String(format: "%.1f Mbps", Double($0.bitrate) / 1_000_000) } ?? "—")
+                row(t("视频通道"), screen.stats.map { $0.webrtc ? "WebRTC" : "QUIC" } ?? "—")
+                row(t("编码"), screen.video.map { $0.codec == .h265 ? "H.265" : "H.264" } ?? "—")
+            }
+            Section(t("网络")) {
+                row(t("线路"), pathName(stats))
+                row(t("加密"), t("QUIC · TLS 1.3 端到端"))
+                row(t("对方地址"), Self.host(stats?.remote) ?? "—", copyable: true)
+                row(t("本机地址"), local(stats) ?? "—", copyable: true)
+            }
+            Section {
+                row(t("对方版本"), stats.map { $0.version ?? t("0.1.4 以前的版本") } ?? "—")
+                row(t("对方系统"), stats?.os ?? PlatformTile.label(screen.platform))
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task {
+            while !Task.isCancelled {
+                // 断着的时候留着最后一次的数
+                if let s = await core.connStats(screen.endpointId) {
+                    // 重连以后从头计数，不能和断开前的比
+                    before = now.flatMap { $0.stats.recvBytes <= s.recvBytes && $0.stats.sentPackets <= s.sentPackets ? $0 : nil }
+                    now = Sample(at: .now, stats: s)
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func row(_ label: String, _ value: String, copyable: Bool = false) -> some View {
+        LabeledContent(label) {
+            if copyable {
+                Text(value).monospacedDigit().textSelection(.enabled)
+            } else {
+                Text(value).monospacedDigit()
+            }
+        }
+        .font(.subheadline)
+    }
+
+    private var speed: String? {
+        guard let now, let before else { return nil }
+        let d = now.at - before.at
+        let seconds = max(0.001, Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18)
+        let up = Self.rate(Double(now.stats.sentBytes - min(before.stats.sentBytes, now.stats.sentBytes)) / seconds)
+        let down = Self.rate(Double(now.stats.recvBytes - before.stats.recvBytes) / seconds)
+        return "↑ \(up)  ↓ \(down)"
+    }
+
+    /// 这一秒发得够多就按这一秒算，发得少就看从连上到现在的
+    private var loss: String? {
+        guard let s = now?.stats else { return nil }
+        var ratio = s.sentPackets > 0 ? Double(s.lostPackets) / Double(s.sentPackets) : 0
+        if let b = before?.stats, s.sentPackets - b.sentPackets >= 20 {
+            ratio = (Double(s.lostPackets) - Double(b.lostPackets)) / Double(s.sentPackets - b.sentPackets)
+        }
+        return String(format: "%.1f%%", max(0, ratio) * 100)
+    }
+
+    private func pathName(_ s: ConnStatsView?) -> String {
+        guard let s else { return "—" }
+        if s.hop { return t("好友跳转") }
+        switch s.path.kind {
+        case .ipv6: return t("IPv6 直连")
+        case .ipv4: return t("IPv4 直连")
+        case .relay: return t("中继")
+        case .local: return t("本机")
+        case .unknown: return t("连接中")
+        }
+    }
+
+    private func local(_ s: ConnStatsView?) -> String? {
+        guard let s else { return nil }
+        if s.hop { return t("经信任好友加密跳转") }
+        if s.path.kind == .relay { return t("经中继，不直连") }
+        guard let local = s.local else { return nil }
+        // 内网地址对方看不到，把公网的也带上
+        if let pub = s.publicV4, !local.contains(":"), Self.isPrivate(local) {
+            return t("{{publicV4}}（内网 {{local}}）", ["publicV4": pub, "local": local])
+        }
+        return local
+    }
+
+    private static func isPrivate(_ ip: String) -> Bool {
+        let p = ip.split(separator: ".").compactMap { Int($0) }
+        guard p.count == 4 else { return false }
+        return p[0] == 10 || p[0] == 127 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && (16...31).contains(p[1]))
+            || (p[0] == 169 && p[1] == 254) || (p[0] == 100 && (64...127).contains(p[1]))
+    }
+
+    private static func rate(_ bytesPerSecond: Double) -> String {
+        let bits = bytesPerSecond * 8
+        if bits < 1000 { return "\(Int(bits)) bps" }
+        if bits < 1_000_000 { return String(format: bits < 10_000 ? "%.1f kbps" : "%.0f kbps", bits / 1000) }
+        return String(format: "%.1f Mbps", bits / 1_000_000)
+    }
+
+    /// “[240e::1]:7788”“1.2.3.4:5678”只留 IP；中继地址只留主机名
+    private static func host(_ addr: String?) -> String? {
+        guard let addr, !addr.hasPrefix("hop") else { return nil }
+        if addr.hasPrefix("http"), let h = URL(string: addr)?.host() {
+            return h.hasSuffix(".") ? String(h.dropLast()) : h
+        }
+        if addr.hasPrefix("["), let end = addr.firstIndex(of: "]") { return String(addr[addr.index(after: addr.startIndex)..<end]) }
+        return addr.split(separator: ":").first.map(String.init) ?? addr
     }
 }
 
@@ -295,6 +444,8 @@ struct RemoteShortcut: Identifiable {
             RemoteShortcut(title: t("粘贴"), icon: "clipboard-paste", mods: [cmd], code: "KeyV"),
             RemoteShortcut(title: t("撤销"), icon: "undo-2", mods: [cmd], code: "KeyZ"),
             RemoteShortcut(title: t("全选"), icon: "square-dashed-text", mods: [cmd], code: "KeyA"),
+            allWindows(mac),
+            desktop(mac),
             RemoteShortcut(title: t("切换应用"), icon: "app-window", mods: [mac ? "MetaLeft" : "AltLeft"], code: "Tab"),
             RemoteShortcut(title: t("锁屏"), icon: "lock-keyhole",
                            mods: mac ? ["ControlLeft", "MetaLeft"] : ["MetaLeft"], code: mac ? "KeyQ" : "KeyL"),

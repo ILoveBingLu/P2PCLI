@@ -5,7 +5,7 @@ use p2pcli_core::agents::{AgentInfo, AgentState as CoreAgentState};
 use p2pcli_core::files::{Direction, Transfer, TransferState as CoreTransferState};
 use p2pcli_core::host::FileRequest;
 use p2pcli_core::lan::NearbyDevice;
-use p2pcli_core::path::{PathInfo, PathKind as CorePathKind};
+use p2pcli_core::path::{ConnStats, PathInfo, PathKind as CorePathKind};
 use p2pcli_core::presence::PresenceState;
 use p2pcli_core::proto::{RejectCode, TerminalSession};
 use p2pcli_core::rendezvous::RdvStatus;
@@ -67,6 +67,46 @@ pub struct PathView {
 impl From<PathInfo> for PathView {
     fn from(p: PathInfo) -> Self {
         Self { kind: p.kind.into(), rtt_ms: p.rtt_ms }
+    }
+}
+
+/// 连接详情。字节数、包数都是从连上开始累计的，界面隔一秒取一次，自己算速率和丢包率
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ConnStatsView {
+    pub path: PathView,
+    /// 经信任好友的电脑转的（path.kind 这时也是 Relay）
+    pub hop: bool,
+    /// 对方的地址（带端口）；走中继时是中继的网址
+    pub remote: Option<String>,
+    /// 本机这头的地址：IPv4 多半是内网地址；走中继时没有
+    pub local: Option<String>,
+    /// 本机对外的 IPv4 公网地址
+    pub public_v4: Option<String>,
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    /// 对方的软件版本、系统；旧版本不告诉
+    pub version: Option<String>,
+    pub os: Option<String>,
+}
+
+impl ConnStatsView {
+    pub(crate) fn new(s: ConnStats, version: Option<String>, os: Option<String>) -> Self {
+        Self {
+            hop: s.path.kind == CorePathKind::Hop,
+            remote: s.path.remote.clone(),
+            path: s.path.into(),
+            local: s.local,
+            public_v4: s.public_v4,
+            sent_bytes: s.sent_bytes,
+            recv_bytes: s.recv_bytes,
+            sent_packets: s.sent_packets,
+            lost_packets: s.lost_packets,
+            version,
+            os,
+        }
     }
 }
 

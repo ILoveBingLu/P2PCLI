@@ -34,7 +34,9 @@ LUCIDE = [
     # 远程控制的工具栏、“操作”面板、浮动鼠标键（text-select 在 lucide 里是 square-dashed-text 的别名，要写原名）
     "layout-grid", "sliders-horizontal", "log-out", "rotate-ccw-square", "volume-2", "volume-x", "eye",
     "picture-in-picture-2", "mouse-left", "mouse-right", "move-vertical", "gamepad-2", "square-dashed-text",
-    "app-window", "activity", "panel-bottom-close",
+    "app-window", "activity",
+    # 远控的连接详情：信号格
+    "signal", "signal-high", "signal-medium", "signal-low", "signal-zero",
     # 中继页：节点、分享、二维码
     "server", "share-2", "qr-code",
     # 终端下面切模型、思考强度、权限

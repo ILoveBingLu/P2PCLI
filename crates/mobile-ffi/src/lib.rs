@@ -314,6 +314,13 @@ impl P2p {
         Ok(self.remote(conn_id)?.path().into())
     }
 
+    /// 连接详情：线路、两头地址、收发字节和丢包计数，还有对方的版本、系统
+    pub fn conn_stats(&self, conn_id: u64) -> Result<ConnStatsView, P2pError> {
+        let remote = self.remote(conn_id)?;
+        let stats = remote.stats(&self.node().endpoint);
+        Ok(ConnStatsView::new(stats, remote.info.version.clone(), remote.info.os.clone()))
+    }
+
     /// 对方电脑上的后台会话。顺便记下来，断开以后列表里还能显示
     pub async fn list_sessions(&self, conn_id: u64) -> Result<Vec<SessionView>, P2pError> {
         let remote = self.remote(conn_id)?;

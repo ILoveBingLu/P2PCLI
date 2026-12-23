@@ -562,6 +562,12 @@ final class Core {
         s.open()
     }
 
+    /// 连接详情；断着的时候没有
+    func connStats(_ endpointId: String) async -> ConnStatsView? {
+        guard let p = p2p, let connId = conns[endpointId]?.connId else { return nil }
+        return await Task.detached { try? p.connStats(connId: connId) }.value
+    }
+
     func closeScreen() {
         screen?.stop()
         screen = nil

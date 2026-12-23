@@ -55,8 +55,8 @@ final class RemoteScreen: Identifiable {
     var hasVideo = false
     /// 画面是看到一半断的（不是对方关的、也不是自己关的）：设备连回来后自动接着打开
     @ObservationIgnored private(set) var interrupted = false
-    /// 工具栏展开着；刚打开时展开，过几秒自己收起
-    var toolbarExpanded = true
+    /// 正在放的画面：编码、尺寸，连接详情里显示
+    var video: ScreenVideoConfig?
     /// 仅观看：本机这边锁住，对方允许操作也不发任何点击、键盘、滚轮。只在这次远控里有效
     var viewOnly = false
     /// 画面上浮着左键、右键和滚轮条
@@ -363,7 +363,10 @@ final class RemoteScreen: Identifiable {
     fileprivate func isCurrent(_ b: ScreenBridge) -> Bool { bridge === b }
     fileprivate func onCursor(x: Double, y: Double, visible: Bool) { canvas.remoteCursor(x: x, y: y, visible: visible) }
     fileprivate func onCursorShape(_ s: ScreenCursorShape) { canvas.setCursorShape(s) }
-    fileprivate func onConfig(_ c: ScreenVideoConfig) { canvas.setVideoSize(CGSize(width: Int(c.width), height: Int(c.height))) }
+    fileprivate func onConfig(_ c: ScreenVideoConfig) {
+        video = c
+        canvas.setVideoSize(CGSize(width: Int(c.width), height: Int(c.height)))
+    }
     fileprivate func onFirstFrame() { hasVideo = true }
     fileprivate func onPaused(relay: Bool) { if case .live = phase { phase = .paused(relay: relay) } }
     fileprivate func onResumed() { if case .paused = phase { phase = .live } }
@@ -875,14 +878,6 @@ final class ScreenCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     // MARK: 手势
-
-    /// 手指一碰画面，展开着的工具栏就收起来
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        super.touchesBegan(touches, with: event)
-        if let screen, screen.toolbarExpanded, screen.phase == .live {
-            withAnimation(.spring(duration: 0.35, bounce: 0.2)) { screen.toolbarExpanded = false }
-        }
-    }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         // 两指的捏合和拖动一起认，开始后按先动的那个决定是缩放还是滚动
