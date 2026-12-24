@@ -5042,3 +5042,23 @@ html[data-mobile] [role="dialog"] {
   padding: 8px 10px;
   background: var(--muted-surface);
 }
+
+/* 窗口藏起来时停掉循环动画和过渡（data-hidden 由 lib/hiddenWindow.ts 挂）。
+   只停循环的：出现、消失那种只放一次的动画要是也停，窗口重新露出来时会再放一遍。
+   新写 infinite 动画要加到这里，scripts/check-hidden-window-animations.test.mjs 会查。 */
+html[data-hidden] :is(
+  .animate-spin, .animate-pulse, .spinner,
+  .device-map-links path,
+  .device-card-status[data-kind="checking"] i,
+  .island-arrow.is-up, .island-arrow.is-down,
+  .island-bar[data-indeterminate] > span,
+  .agent-state[data-state="working"] .agent-state-dot,
+  .agent-tab-state[data-state="working"],
+  .titlebar-in-use-dot
+),
+html[data-hidden] .screen-reconnect-bar::after {
+  animation: none !important;
+}
+html[data-hidden] *, html[data-hidden] *::before, html[data-hidden] *::after {
+  transition: none !important;
+}
