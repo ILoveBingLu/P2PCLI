@@ -2578,19 +2578,28 @@ img.agent-icon {
   .titlebar-in-use-compact .in-use-label { transition: none; }
 }
 .titlebar-in-use-dot {
+  position: relative;
   flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--warning);
+}
+/* 往外散的那圈光用缩放加透明度，不用 box-shadow：阴影动画每一帧都要主线程重画，有人连着本机就一直 60 帧 */
+.titlebar-in-use-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--warning) 55%, transparent);
   animation: in-use-pulse 2s ease-in-out infinite;
 }
 @keyframes in-use-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--warning) 55%, transparent); }
-  50% { box-shadow: 0 0 0 4px transparent; }
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0; transform: scale(2.34); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .titlebar-in-use-dot { animation: none; }
+  .titlebar-in-use-dot::after { animation: none; }
 }
 .in-use-list {
   display: flex;
@@ -5053,12 +5062,25 @@ html[data-hidden] :is(
   .island-arrow.is-up, .island-arrow.is-down,
   .island-bar[data-indeterminate] > span,
   .agent-state[data-state="working"] .agent-state-dot,
-  .agent-tab-state[data-state="working"],
-  .titlebar-in-use-dot
+  .agent-tab-state[data-state="working"]
 ),
+html[data-hidden] .titlebar-in-use-dot::after,
 html[data-hidden] .screen-reconnect-bar::after {
   animation: none !important;
 }
 html[data-hidden] *, html[data-hidden] *::before, html[data-hidden] *::after {
   transition: none !important;
+}
+
+/* 标签栏两头的渐隐（HeroUI ScrollShadow）默认靠两个跟着滚动走的动画，标签没超宽也一直挂着。
+   macOS 的 WebKit 每画一帧都给它们留下几十字节不还，窗口开两天能攒出 1 到 3 GB。
+   改成看组件自己标的 data-*-scroll：哪头还有内容，哪头就渐隐 */
+.scroll-shadow.scroll-shadow--fade[data-scroll-shadow-mode="auto"] {
+  animation: none;
+}
+.scroll-shadow.scroll-shadow--fade:is([data-left-scroll="true"], [data-left-right-scroll="true"], [data-top-scroll="true"], [data-top-bottom-scroll="true"]) {
+  --scroll-shadow-start-fade: var(--scroll-shadow-size);
+}
+.scroll-shadow.scroll-shadow--fade:is([data-right-scroll="true"], [data-left-right-scroll="true"], [data-bottom-scroll="true"], [data-top-bottom-scroll="true"]) {
+  --scroll-shadow-end-fade: var(--scroll-shadow-size);
 }
