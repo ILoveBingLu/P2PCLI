@@ -1078,13 +1078,10 @@ impl Connection {
         };
 
         // Schedule an ACK_FREQUENCY frame if a new one needs to be sent.
-        if let Some(config) = &self.config.ack_frequency_config {
-            let rtt = self
-                .paths
-                .values()
-                .map(|p| p.data.rtt.get())
-                .min()
-                .expect("one path exists");
+        // The path map can be empty while the NoAvailablePath grace timer runs.
+        if let Some(config) = &self.config.ack_frequency_config
+            && let Some(rtt) = self.paths.values().map(|p| p.data.rtt.get()).min()
+        {
             self.spaces[SpaceId::Data].pending.ack_frequency = self
                 .ack_frequency
                 .should_send_ack_frequency(rtt, config, &self.peer_params)
@@ -2231,6 +2228,7 @@ impl Connection {
         // Check for 1RTT space.
         if space_id == SpaceId::Data {
             let pn = space.for_path(path_id).peek_tx_number();
+            let ack_frequency = space.pending.ack_frequency;
             // Number of bytes available for frames if this is a 1-RTT packet. We're
             // guaranteed to be able to send an individual frame at least this large in the
             // next 1-RTT packet. This could be generalized to support every space, but it's
@@ -2238,6 +2236,16 @@ impl Connection {
             // (application datagrams).
             let frame_space_1rtt =
                 packet_size.saturating_sub(self.predict_1rtt_overhead(pn, path_id));
+
+            // Do not build a packet only for an ACK_FREQUENCY frame that would not fit into it.
+            if ack_frequency && frame_space_1rtt < frame::AckFrequency::SIZE_BOUND {
+                let space = &mut self.spaces[space_id];
+
+                space.pending.ack_frequency = false;
+                self.ack_frequency.frame_deferred();
+                can_send = space.can_send(path_id, &self.streams);
+            }
+
             can_send |= self.can_send_1rtt(path_id, frame_space_1rtt);
         }
 
@@ -6166,6 +6174,14 @@ impl Connection {
                     space_has_keys,
                 );
             }
+        }
+
+        // A later datagram of a GSO batch may be too small for an ACK_FREQUENCY frame.
+        if space.pending.ack_frequency
+            && builder.frame_space_remaining() < frame::AckFrequency::SIZE_BOUND
+        {
+            space.pending.ack_frequency = false;
+            self.ack_frequency.frame_deferred();
         }
 
         // ACK_FREQUENCY

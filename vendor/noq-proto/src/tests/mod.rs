@@ -5571,3 +5571,58 @@ fn qlog_packet_lost_trigger() {
         ]
     );
 }
+
+/// The ACK frequency parameters P2PCLI uses in `crates/core/src/quic.rs`.
+fn p2pcli_ack_frequency() -> AckFrequencyConfig {
+    let mut config = AckFrequencyConfig::default();
+    config
+        .ack_eliciting_threshold(VarInt::from_u32(1))
+        .reordering_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(5)));
+    config
+}
+
+/// P2PCLI patch regression test (n0-computer/noq#957).
+///
+/// On a lossy link a later datagram of a GSO batch can be too small for an ACK_FREQUENCY frame.
+#[test]
+fn ack_frequency_fits_into_small_gso_datagram() {
+    use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
+
+    for seed in 0..2_000 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut transport = TransportConfig::default();
+        transport
+            .deterministic_packet_numbers(false)
+            .ack_frequency_config(Some(p2pcli_ack_frequency()))
+            .max_concurrent_multipath_paths(8);
+        let transport = Arc::new(transport);
+        let mut server = server_config();
+        server.transport = transport.clone();
+        let mut client = client_config();
+        client.transport = transport;
+
+        let mut pair = Pair::new(Default::default(), server);
+        pair.routes.as_basic_mut().latency = Duration::from_millis(rng.random_range(30..100));
+        let loss = rng.random_range(30..65);
+        pair.begin_connect(client);
+
+        for _ in 0..80 {
+            pair.drive_client();
+            for (at, inbound) in pair.server.inbound.drain().collect::<Vec<_>>() {
+                if rng.random_range(0..100) >= loss {
+                    pair.server.inbound.push(at, inbound);
+                }
+            }
+            pair.drive_server();
+            for (at, inbound) in pair.client.inbound.drain().collect::<Vec<_>>() {
+                if rng.random_range(0..100) >= loss {
+                    pair.client.inbound.push(at, inbound);
+                }
+            }
+            if !pair.advance_time() {
+                break;
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/cli", "crates/dev", "crates/server", "crates/screen", "crates/service", "crates/mobile-ffi", "crates/harmony-ffi", "app/src-tauri"]
-exclude = ["vendor/tauri-plugin-window-controls", "vendor/iroh-mdns-address-lookup", "vendor/netdev", "vendor/iroh"]
+exclude = ["vendor/tauri-plugin-window-controls", "vendor/iroh-mdns-address-lookup", "vendor/netdev", "vendor/iroh", "vendor/noq-proto"]
 
 [patch.crates-io]
 tauri-plugin-window-controls = { path = "vendor/tauri-plugin-window-controls" }
@@ -10,6 +10,8 @@ iroh-mdns-address-lookup = { path = "vendor/iroh-mdns-address-lookup" }
 netdev = { path = "vendor/netdev" }
 # 常连自建中继（iroh 只常连一个主中继），见 vendor/iroh/PATCHES.md
 iroh = { path = "vendor/iroh" }
+# 开着 ack_frequency_config 时的两处崩溃，上游还没修，见 vendor/noq-proto/PATCHES.md
+noq-proto = { path = "vendor/noq-proto" }
 
 [workspace.package]
 version = "0.1.0"

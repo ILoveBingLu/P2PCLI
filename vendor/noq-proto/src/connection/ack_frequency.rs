@@ -102,6 +102,14 @@ impl AckFrequencyState {
         self.in_flight_ack_frequency_frame = Some((path_id, pn, requested_max_ack_delay));
     }
 
+    /// Notifies the [`AckFrequencyState`] that a pending ACK_FREQUENCY frame did not fit
+    ///
+    /// It may be the retransmission of the in-flight frame. Forgetting that one makes
+    /// [`Self::should_send_ack_frequency`] ask for a new frame.
+    pub(super) fn frame_deferred(&mut self) {
+        self.in_flight_ack_frequency_frame = None;
+    }
+
     /// Notifies the [`AckFrequencyState`] that a packet has been ACKed
     pub(super) fn on_acked(&mut self, path_id: PathId, pn: u64) {
         match self.in_flight_ack_frequency_frame {

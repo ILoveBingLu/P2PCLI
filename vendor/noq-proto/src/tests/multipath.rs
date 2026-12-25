@@ -2298,3 +2298,36 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
 
     Ok(())
 }
+
+/// P2PCLI patch regression test (n0-computer/noq#807).
+///
+/// The remote abandons our last path and the path is discarded before the NoAvailablePath grace
+/// timer fires. Polling the connection in that window must not panic.
+#[test]
+fn ack_frequency_with_empty_path_map() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    for transport in [
+        &mut builder.server_transport_cfg,
+        &mut builder.client_transport_cfg,
+    ] {
+        transport.ack_frequency_config(Some(super::p2pcli_ack_frequency()));
+    }
+    let mut pair = builder.connect();
+
+    let server_addr = pair.routes.public_server_addr();
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    pair.close_path(Client, PathId::ZERO, 0u8.into())?;
+    pair.drive();
+
+    pair.force_remote_abandon(Client, PathId::from(1u8));
+    pair.drive();
+
+    assert!(pair.is_closed(Client), "closes once the grace period ends");
+    Ok(())
+}

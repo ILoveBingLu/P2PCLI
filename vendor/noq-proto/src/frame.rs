@@ -2084,6 +2084,9 @@ pub(crate) struct AckFrequency {
 }
 
 impl AckFrequency {
+    /// Largest encoding: the two bytes of the type and four integers of eight bytes
+    pub(crate) const SIZE_BOUND: usize = 2 + 8 + 8 + 8 + 8;
+
     const fn get_type(&self) -> FrameType {
         FrameType::AckFrequency
     }
