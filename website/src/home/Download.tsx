@@ -57,7 +57,7 @@ function BuildCards({ build, platform, only }: { build: Build; platform: Platfor
             key={row.os}
             className={cn(rows.length > 1 && (!phone ? "lg:col-span-2" : phones > 1 ? "lg:col-span-3" : "lg:col-span-6"), rows.length > 1 && rows.length % 2 === 1 && i === rows.length - 1 && "md:col-span-2")}
           >
-            <div className={cn("relative h-full rounded-2xl border border-border bg-card p-6 shadow-xs", current && "border-brand/40", !qr && "overflow-hidden")}>
+            <div className={cn("relative h-full rounded-2xl border border-border bg-card p-6 shadow-xs", current && "border-brand/40", !qr && "overflow-clip")}>
               <div className="flex items-center gap-3">
                 <span className={cn("flex h-10 items-center justify-center rounded-xl bg-muted", row.os === "android" ? "gap-1.5 px-2.5 [&_svg]:size-4" : "w-10 [&_svg]:size-5")}>{row.icon}</span>
                 <div>
