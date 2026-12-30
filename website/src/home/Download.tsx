@@ -3,16 +3,18 @@ import { ArrowUpRight, ChevronDown, Download as DownloadIcon } from "lucide-reac
 import windows from "../assets/brands/windows.svg?raw";
 import { RawSvg } from "./Ais";
 import { siAndroid, siApple, siHarmonyos, siLinux } from "simple-icons";
+import { AppStoreBadge } from "../components/AppStoreBadge";
 import { BrandIcon } from "../components/BrandIcon";
+import { QrHover } from "../components/QrCode";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { cn } from "@/lib/utils";
 import { T, useLang } from "../lib/lang";
 import { RELEASES_URL, latestCanary } from "../lib/github";
-import { ASSET_SPECS, LINK_SPECS, buildFromRelease, type Build, type Os, type Platform } from "./downloads";
+import { APP_STORE, ASSET_SPECS, IOS_BETA, LINK_SPECS, TESTFLIGHT, TESTFLIGHT_URL, buildFromRelease, type Build, type Os, type Platform } from "./downloads";
 import { Section, SectionHead } from "./Section";
 
-const OS_ROWS: { os: Os; icon: ReactNode; name: [string, string]; small: [string, string]; note: [ReactNode, ReactNode] }[] = [
+const OS_ROWS: { os: Os; icon: ReactNode; name: [string, string]; small: [string, string]; note: [ReactNode, ReactNode]; betaNote?: [string, string] }[] = [
   { os: "mac", icon: <BrandIcon icon={siApple} mono />, name: ["macOS", "macOS"], small: ["15 及以上", "15+"], note: ["苹果菜单 → 关于本机 看芯片", "Apple menu → About This Mac"] },
   { os: "win", icon: <RawSvg svg={windows} className="size-5 [&_path]:fill-current" />, name: ["Windows", "Windows"], small: ["10 及以上", "10+"], note: ["大多数电脑选 x64", "Most PCs use x64"] },
   {
@@ -20,30 +22,44 @@ const OS_ROWS: { os: Os; icon: ReactNode; name: [string, string]; small: [string
     note: [<>内置 tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">说明</a></>, <>Bundled tmux · <a className="underline underline-offset-4" href="/docs?doc=linux">Notes</a></>],
   },
   {
-    os: "mobile",
-    // 手机三种系统并排：安卓、iPhone、鸿蒙
-    icon: <><BrandIcon icon={siAndroid} mono /><BrandIcon icon={siApple} mono /><BrandIcon icon={siHarmonyos} mono /></>,
-    name: ["手机", "Mobile"],
+    os: "ios", icon: <BrandIcon icon={siApple} mono />, name: ["iPhone / iPad", "iPhone / iPad"], small: ["iOS 17 及以上", "iOS 17+"],
+    note: ["App Store 中国大陆区还没上架，先用 TestFlight 安装", "Not on the App Store in your region yet (such as mainland China)? Use TestFlight"],
+    betaNote: ["和 App Store 版是同一个 App，装了会替换掉手机上的正式版", "Same app as on the App Store: installing the beta replaces it"],
+  },
+  {
+    os: "android",
+    icon: <><BrandIcon icon={siAndroid} mono /><BrandIcon icon={siHarmonyos} mono /></>,
+    name: ["安卓 / 鸿蒙", "Android / HarmonyOS"],
     small: ["预览版", "Preview"],
-    note: [
-      "安卓下载 APK（鸿蒙 4 及更早也装这个）；iPhone 通过 TestFlight 公开测试安装；鸿蒙 5.0 起需自己用电脑构建",
-      "Android: download the APK (also for HarmonyOS 4 and earlier). iPhone: TestFlight public beta. HarmonyOS 5.0+: build it yourself",
-    ],
+    note: ["安卓、鸿蒙 4 及更早下载 APK；鸿蒙 5.0 起需自己用电脑构建", "Android and HarmonyOS 4 or earlier: download the APK. HarmonyOS 5.0+: build it yourself"],
   },
 ];
 
 function BuildCards({ build, platform, only }: { build: Build; platform: Platform | null; only: boolean }) {
+  const specsOf = (os: Os) => ASSET_SPECS.filter((s) => s.os === os && build.files.has(s.suffix));
+  const rows = OS_ROWS.filter((row) => !only || specsOf(row.os).length > 0);
+  const phones = rows.filter((row) => row.os === "ios" || row.os === "android").length;
   return (
-    <div className="mt-8 grid gap-4 md:grid-cols-2">
-      {OS_ROWS.map((row, i) => {
-        const specs = ASSET_SPECS.filter((s) => s.os === row.os && build.files.has(s.suffix));
-        if (only && specs.length === 0) return null;
+    // 宽屏：上面一排三种电脑，下面一排 iPhone、安卓/鸿蒙；只有一张卡片时居中
+    <div className={cn("mt-8 grid gap-4", rows.length > 1 ? "md:grid-cols-2 lg:grid-cols-6" : "mx-auto max-w-xl")}>
+      {rows.map((row, i) => {
+        const specs = specsOf(row.os);
+        const phone = row.os === "ios" || row.os === "android";
+        const note = (only && row.betaNote) || row.note;
         const current = platform?.os === row.os;
+        // 二维码给电脑前的人用手机扫，手机和平板自己扫不了自己
+        const qr = row.os === "ios" && platform?.os !== "ios" && platform?.os !== "android";
+        const appStore = row.os === "ios" ? build.files.get(APP_STORE) : undefined;
         return (
-          <BlurFade inView delay={i * 0.05} key={row.os}>
-            <div className={cn("relative h-full overflow-hidden rounded-2xl border border-border bg-card p-6 shadow-xs", current && "border-brand/40")}>
+          <BlurFade
+            inView
+            delay={i * 0.05}
+            key={row.os}
+            className={cn(rows.length > 1 && (!phone ? "lg:col-span-2" : phones > 1 ? "lg:col-span-3" : "lg:col-span-6"), rows.length > 1 && rows.length % 2 === 1 && i === rows.length - 1 && "md:col-span-2")}
+          >
+            <div className={cn("relative h-full rounded-2xl border border-border bg-card p-6 shadow-xs", current && "border-brand/40", !qr && "overflow-hidden")}>
               <div className="flex items-center gap-3">
-                <span className={cn("flex h-10 items-center justify-center rounded-xl bg-muted", row.os === "mobile" ? "gap-1.5 px-2.5 [&_svg]:size-4" : "w-10 [&_svg]:size-5")}>{row.icon}</span>
+                <span className={cn("flex h-10 items-center justify-center rounded-xl bg-muted", row.os === "android" ? "gap-1.5 px-2.5 [&_svg]:size-4" : "w-10 [&_svg]:size-5")}>{row.icon}</span>
                 <div>
                   <div className="flex items-center gap-2 font-semibold">
                     <T zh={row.name[0]} en={row.name[1]} />
@@ -54,10 +70,18 @@ function BuildCards({ build, platform, only }: { build: Build; platform: Platfor
                   <div className="text-xs text-muted-foreground"><T zh={row.small[0]} en={row.small[1]} /></div>
                 </div>
               </div>
-              <div className="mt-5 flex flex-wrap gap-2">
-                {specs.map((s) => {
+              <div className={cn("mt-5 flex flex-wrap", row.os === "ios" ? "gap-3" : "gap-2")}>
+                {appStore &&
+                  (qr ? (
+                    <QrHover text={appStore} caption={<T zh="手机扫码去 App Store；中国大陆区还没上架，请扫 TestFlight 的码" en="Scan to open the App Store. In mainland China, use the TestFlight code" />}>
+                      <AppStoreBadge href={appStore} />
+                    </QrHover>
+                  ) : (
+                    <AppStoreBadge href={appStore} />
+                  ))}
+                {specs.filter((s) => s.suffix !== APP_STORE).map((s) => {
                   const rec = platform?.asset === s.suffix;
-                  return (
+                  const link = (
                     <a
                       key={s.suffix}
                       href={build.files.get(s.suffix)}
@@ -65,6 +89,8 @@ function BuildCards({ build, platform, only }: { build: Build; platform: Platfor
                       {...(build.files.get(s.suffix)?.startsWith("http") && LINK_SPECS.has(s.suffix) ? { target: "_blank", rel: "noopener" } : {})}
                       className={cn(
                         "inline-flex items-center gap-1.5 rounded-full border border-border px-3.5 py-1.5 text-sm transition-colors hover:bg-accent",
+                        // 和旁边的 App Store 徽章一样高、一样的圆角
+                        s.suffix === TESTFLIGHT && "h-12 rounded-lg px-4 font-medium",
                         rec && "border-transparent bg-foreground text-background hover:bg-foreground/85",
                       )}
                     >
@@ -73,9 +99,14 @@ function BuildCards({ build, platform, only }: { build: Build; platform: Platfor
                       <span className={cn("font-mono text-xs text-muted-foreground", rec && "text-background/60")}>{s.ext}</span>
                     </a>
                   );
+                  return qr ? (
+                    <QrHover key={s.suffix} text={TESTFLIGHT_URL} caption={<T zh="手机扫码装 TestFlight 测试版" en="Scan for the TestFlight beta" />}>{link}</QrHover>
+                  ) : (
+                    link
+                  );
                 })}
               </div>
-              <p className="mt-4 text-xs text-muted-foreground"><T zh={row.note[0]} en={row.note[1]} /></p>
+              <p className="mt-4 text-xs text-muted-foreground"><T zh={note[0]} en={note[1]} />{qr && <span className="mt-1 hidden [@media(hover:hover)]:block"><T zh="鼠标移到按钮上，可以用手机扫码安装" en="Hover a button to get a QR code for your phone" /></span>}</p>
               {current && <BorderBeam duration={7} size={110} colorFrom="#34d399" colorTo="#60a5fa" />}
             </div>
           </BlurFade>
@@ -142,28 +173,26 @@ export function Download({ stable, platform }: { stable: Build; platform: Platfo
         <>
           <p className={cn(meta, "mx-auto max-w-2xl")}>
             <T
-              zh="测试版先拿到新功能，可能不稳定。它和正式版分开安装（名字是 P2PCLI Canary），数据也分开，互不影响；装好后自己更新到新的测试版。"
-              en="Canary gets new features first and may be unstable. It installs separately from Stable (as P2PCLI Canary) with its own data, and updates itself to newer Canary builds."
+              zh="测试版先拿到新功能，可能不稳定。电脑的测试版和正式版分开安装（名字是 P2PCLI Canary），数据也分开，互不影响；装好后自己更新到新的测试版。"
+              en="Canary gets new features first and may be unstable. On desktop it installs separately from Stable (as P2PCLI Canary) with its own data, and updates itself to newer Canary builds."
             />
           </p>
           {canary ? (
-            <>
-              <p className={meta}>
-                <a href={canary.url} target="_blank" rel="noopener"><b className="font-mono">v{canary.version}</b></a>
-                {canary.publishedAt && <span> · {date(canary.publishedAt)}</span>}
-              </p>
-              <BuildCards build={canary} platform={platform} only />
-            </>
+            <p className={meta}>
+              <a href={canary.url} target="_blank" rel="noopener"><b className="font-mono">v{canary.version}</b></a>
+              {canary.publishedAt && <span> · {date(canary.publishedAt)}</span>}
+            </p>
           ) : canaryError ? (
             <p className={meta}>
               <T zh="没拿到测试版信息，" en="Couldn't load Canary builds. " />
               <a href={`${RELEASES_URL}?q=canary&expanded=true`} target="_blank" rel="noopener"><T zh="去 GitHub 看" en="See them on GitHub" /></a>
             </p>
           ) : canary === null ? (
-            <p className={meta}><T zh="现在没有测试版。" en="No Canary build right now." /></p>
+            <p className={meta}><T zh="电脑现在没有测试版，iPhone 可以用 TestFlight。" en="No desktop Canary build right now. iPhone has a TestFlight beta." /></p>
           ) : (
             <p className={meta}><T zh="正在读取…" en="Loading…" /></p>
           )}
+          <BuildCards build={canary ?? IOS_BETA} platform={platform} only />
           <p className={meta}>
             <a href={`${RELEASES_URL}?q=canary&expanded=true`} target="_blank" rel="noopener"><T zh="全部测试版" en="All Canary builds" /> →</a>
           </p>

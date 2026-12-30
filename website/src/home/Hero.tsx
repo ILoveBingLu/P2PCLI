@@ -6,13 +6,14 @@ import { ShimmerButton } from "@/components/ui/shimmer-button";
 import { AnimatedSpan, Terminal, TypingAnimation } from "@/components/ui/terminal";
 import type { SimpleIcon } from "simple-icons";
 import { siAndroid, siApple, siHarmonyos, siLinux } from "simple-icons";
+import { AppStoreBadge } from "../components/AppStoreBadge";
 import { BrandIcon } from "../components/BrandIcon";
 import windows from "../assets/brands/windows.svg?raw";
 import { RawSvg } from "./Ais";
 import { HeroMap } from "./HeroMap";
 import { LiquidTitle } from "./LiquidTitle";
 import { T, useLang } from "../lib/lang";
-import type { Build, Platform } from "./downloads";
+import { APP_STORE, type Build, type Platform } from "./downloads";
 
 /** 首屏大标题轮着说的几句 */
 const TITLES = {
@@ -84,14 +85,18 @@ export function Hero({ stable, platform }: { stable: Build; platform: Platform |
         </BlurFade>
 
         <BlurFade delay={0.28} className="mt-10 flex flex-col items-center gap-3 sm:flex-row">
-          <ShimmerButton
-            href={heroHref}
-            background="linear-gradient(135deg, oklch(0.55 0.13 163), oklch(0.5 0.15 230))"
-            className="h-12 gap-2 px-7 text-base font-medium shadow-lg shadow-emerald-500/20"
-          >
-            <Download className="size-4" />
-            {platform ? <T zh={platform.label[0]} en={platform.label[1]} /> : <T zh="下载 P2PCLI" en="Download P2PCLI" />}
-          </ShimmerButton>
+          {platform?.asset === APP_STORE ? (
+            <AppStoreBadge href={heroHref} />
+          ) : (
+            <ShimmerButton
+              href={heroHref}
+              background="linear-gradient(135deg, oklch(0.55 0.13 163), oklch(0.5 0.15 230))"
+              className="h-12 gap-2 px-7 text-base font-medium shadow-lg shadow-emerald-500/20"
+            >
+              <Download className="size-4" />
+              {platform ? <T zh={platform.label[0]} en={platform.label[1]} /> : <T zh="下载 P2PCLI" en="Download P2PCLI" />}
+            </ShimmerButton>
+          )}
           <a
             href="#download"
             className="group inline-flex h-12 items-center gap-2 rounded-full border border-border bg-card/60 px-6 text-base font-medium backdrop-blur transition-colors hover:bg-accent"
